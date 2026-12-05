@@ -1,0 +1,12 @@
+{
+  "description": "a summary field printed before the complete summary fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "tsc printed the summary field \"Files:          3\" outside its summary"
+  ]
+}
