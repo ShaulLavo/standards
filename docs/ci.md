@@ -27,9 +27,10 @@ The workflow emits one status context, `<caller job id> / check`. With the calle
 
 ## Releasing
 
-`.github/workflows/release.yml` runs on a push to `main` that changes `package.json`, and on manual dispatch from `main`. Pull requests never trigger it. To release, bump `version` in `package.json` in its own pull request.
+`.github/workflows/release.yml` runs on a push to `main` that changes `package.json`, and on manual dispatch from `main`. Pull requests never trigger it. To release, bump `version` in `package.json` in its own pull request. Each job holds one permission:
 
-1. **publish** (`contents: read`, `id-token: write`) skips everything else when npm already has the version. Otherwise it installs from the lockfile and runs `bun run check` with `STANDARDS_PACK_DIR` set, so the packaging tests keep the tarball they checked. It uploads that tarball as a run artifact and publishes it with `npm publish <tarball> --provenance --access public`. Publishing a tarball runs no lifecycle scripts, so nothing is built twice. Authentication is npm trusted publishing through GitHub's OIDC token; there is no npm token.
-2. **release** (`contents: write`) runs only when the tag `v<version>` is missing. It runs one command, `gh release create`, which tags the pushed commit and creates the GitHub release. No other job can write to the repository.
+1. **pack** (`contents: read`) does nothing more when npm already has the version. Otherwise it installs from the lockfile and runs `bun run check` with `STANDARDS_PACK_DIR` set, so the packaging tests keep the tarball they checked. It uploads that tarball and its `SHA256SUMS` as an artifact named for the run attempt.
+2. **publish** (`id-token: write`) downloads that artifact by ID, checks it holds only the tarball and its checksum, verifies the checksum, and runs `npm publish <tarball> --provenance --access public --ignore-scripts`. It runs no repository code: it installs a checksum-pinned Node.js itself, and a tarball publish runs no lifecycle scripts. Authentication is npm trusted publishing through GitHub's OIDC token; there is no npm token.
+3. **tag** (`contents: write`) reads npm's SLSA provenance for the version and requires that it names this repository, `.github/workflows/release.yml` on `main`, and the published tarball's digest. It then tags the commit the provenance names, whichever commit the run started from, and creates the GitHub release. An existing tag must already point to that commit. A version without provenance is never tagged automatically.
 
-When a run fails after the publish, rerun the failed jobs: npm then has the version, so publish skips and release tags it.
+Rerunning failed jobs is always safe. A rerun of publish reuses the checked artifact, and once npm has the version, publish skips and tag derives the commit from npm again.

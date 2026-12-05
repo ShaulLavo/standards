@@ -1,7 +1,11 @@
 name: Release
 
 # Publishes the package when a push to main changes package.json to a version npm doesn't have yet,
-# then tags it. Pull requests never trigger this workflow, so they gain no job.
+# then tags the commit npm's provenance names. Pull requests never trigger this workflow, so they
+# gain no job.
+#
+# Three jobs, one permission each: pack runs repository and dependency code with a read-only token;
+# publish holds the OIDC token and runs nothing from the repository; tag holds the write token.
 on:
   push:
     branches: [main]
@@ -14,26 +18,27 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+env:
+  PACKAGE: '@shaulavo/standards'
+
 jobs:
-  publish:
-    name: publish
+  pack:
+    name: pack
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
-      # npm trusted publishing exchanges this OIDC token for a one-time publish credential. There is
-      # no npm token secret.
-      id-token: write
     outputs:
       version: ${{ steps.version.outputs.version }}
-      tag-missing: ${{ steps.version.outputs.tag-missing }}
+      publish: ${{ steps.version.outputs.publish }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Check whether this version is published and tagged
+      - name: Check whether npm has this version
         id: version
         shell: bash
         run: |
@@ -44,25 +49,15 @@ jobs:
             exit 1
           fi
           status=$(curl --retry 3 --silent --show-error --output /dev/null --write-out '%{http_code}' \
-            "https://registry.npmjs.org/@shaulavo%2fstandards/$version")
+            "https://registry.npmjs.org/${PACKAGE/\//%2f}/$version")
           case "$status" in
             200) publish=false ;;
             404) publish=true ;;
             *) echo "::error::The npm registry returned HTTP $status for $version."; exit 1 ;;
           esac
-          tag_missing=false
-          git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null || tag_missing=$?
-          case "$tag_missing" in
-            false) ;;
-            2) tag_missing=true ;;
-            *) echo "::error::Could not list the tags of origin (git exit $tag_missing)."; exit 1 ;;
-          esac
-          echo "$version: publish=$publish tag-missing=$tag_missing"
-          {
-            echo "version=$version"
-            echo "publish=$publish"
-            echo "tag-missing=$tag_missing"
-          } >> "$GITHUB_OUTPUT"
+          echo "$PACKAGE@$version: publish=$publish"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
       - if: steps.version.outputs.publish == 'true'
         uses: ./actions/setup
@@ -83,8 +78,7 @@ jobs:
         run: bun run check
 
       - if: steps.version.outputs.publish == 'true'
-        name: Select the checked tarball
-        id: tarball
+        name: Record the checked tarball's checksum
         shell: bash
         env:
           PACK_DIR: ${{ runner.temp }}/pack
@@ -97,41 +91,135 @@ jobs:
             echo "::error::Expected only $name in $PACK_DIR, found: $files"
             exit 1
           fi
-          sha=$(sha256sum "$PACK_DIR/$name" | cut -d' ' -f1)
-          echo "path=$PACK_DIR/$name" >> "$GITHUB_OUTPUT"
-          echo "Publishing \`$name\`, SHA-256 \`$sha\`." >> "$GITHUB_STEP_SUMMARY"
+          cd "$PACK_DIR"
+          sha256sum "$name" > SHA256SUMS
+          echo "Checked \`$name\`, SHA-256 \`$(cut -d' ' -f1 SHA256SUMS)\`." >> "$GITHUB_STEP_SUMMARY"
 
+      # The attempt number keeps every upload's name unique, so rerunning this job never collides
+      # with an earlier upload. Publish downloads by ID, so rerunning only publish reuses this one.
       - if: steps.version.outputs.publish == 'true'
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: standards-${{ steps.version.outputs.version }}
-          path: ${{ steps.tarball.outputs.path }}
+          name: standards-${{ steps.version.outputs.version }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pack
           if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: pack
+    if: needs.pack.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      # npm trusted publishing exchanges this OIDC token for a one-time publish credential. There is
+      # no npm token secret.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.artifact-id }}
+          path: ${{ runner.temp }}/pack
+          digest-mismatch: error
+
+      # The repository's own setup action is repository code, so this job takes Node.js from the
+      # pinned setup-node instead. Trusted publishing needs the npm 11 that Node.js 24.23.0 ships.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.23.0
+          package-manager-cache: false
 
       # A tarball publish runs no lifecycle scripts, so these are the bytes check verified. The path
       # stays absolute: npm reads a relative `dir/file.tgz` as a GitHub repository.
-      - if: steps.version.outputs.publish == 'true'
-        name: Publish
+      - name: Publish the checked tarball
         shell: bash
         env:
-          TARBALL: ${{ steps.tarball.outputs.path }}
-        run: npm publish "$TARBALL" --provenance --access public --ignore-scripts
+          PACK_DIR: ${{ runner.temp }}/pack
+          VERSION: ${{ needs.pack.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="shaulavo-standards-$VERSION.tgz"
+          cd "$PACK_DIR"
+          if [ "$(ls -A)" != "$(printf '%s\n' SHA256SUMS "$name")" ] || [ "$(cut -d' ' -f3 SHA256SUMS)" != "$name" ]; then
+            echo "::error::The artifact must hold only $name and its SHA256SUMS."
+            exit 1
+          fi
+          sha256sum --check --strict SHA256SUMS
+          npm publish "$PACK_DIR/$name" --provenance --access public --ignore-scripts
 
-  # Only this job can write to the repository, and it runs nothing but the release command.
-  release:
-    name: release
-    needs: publish
-    if: needs.publish.outputs.tag-missing == 'true'
+  tag:
+    name: tag
+    needs: [pack, publish]
+    if: ${{ !cancelled() && needs.pack.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Tag and create the GitHub release
+      # npm's provenance names the commit that produced the published version, whichever commit this
+      # run started from. The registry verified that attestation's signature when it accepted the
+      # publish. A version without one is never tagged here.
+      - name: Find the commit that produced the published version
+        id: source
+        shell: bash
+        env:
+          VERSION: ${{ needs.pack.outputs.version }}
+          REPOSITORY_URL: https://github.com/${{ github.repository }}
+          WORKFLOW_PATH: .github/workflows/release.yml
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$PACKAGE@$VERSION $1"; exit 1; }
+          registry="https://registry.npmjs.org/${PACKAGE/\//%2f}/$VERSION"
+          manifest=''
+          # A version published moments ago can take a while to appear.
+          for delay in 0 10 20 30 60 120; do
+            sleep "$delay"
+            manifest=$(curl -fsS --retry 3 "$registry") && break
+          done
+          [ -n "$manifest" ] || fail "is not on the registry."
+          url=$(jq -r '.dist.attestations.url // empty' <<< "$manifest")
+          [ -n "$url" ] || fail "has no provenance attestation, so its source commit is unknown. Tag it by hand."
+          statements=$(curl -fsS --retry 3 "$url" \
+            | jq -r '.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1") | .bundle.dsseEnvelope.payload')
+          [ "$(wc -l <<< "$statements")" = 1 ] && [ -n "$statements" ] || fail "needs exactly one SLSA provenance attestation."
+          statement=$(base64 -d <<< "$statements")
+          integrity=$(jq -r '.dist.integrity' <<< "$manifest")
+          [[ "$integrity" == sha512-* ]] || fail "has no sha512 integrity."
+          digest=$(base64 -d <<< "${integrity#sha512-}" | od -An -v -tx1 | tr -d ' \n')
+          purl="pkg:npm/${PACKAGE/@/%40}@$VERSION"
+          jq -e --arg purl "$purl" --arg digest "$digest" \
+            '.subject == [{name: $purl, digest: {sha512: $digest}}]' <<< "$statement" > /dev/null \
+            || fail "has provenance for a different package or tarball."
+          jq -e --arg repo "$REPOSITORY_URL" --arg path "$WORKFLOW_PATH" \
+            '.predicate.buildDefinition.externalParameters.workflow == {ref: "refs/heads/main", repository: $repo, path: $path}' \
+            <<< "$statement" > /dev/null || fail "was not published by $WORKFLOW_PATH on main of $REPOSITORY_URL."
+          commit=$(jq -r '.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit // empty' <<< "$statement")
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "has provenance without a source commit."
+          echo "$PACKAGE@$VERSION was published from $commit."
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Tag that commit and create the GitHub release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.publish.outputs.version }}
+          TAG: v${{ needs.pack.outputs.version }}
+          COMMIT: ${{ steps.source.outputs.commit }}
         run: |
-          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "v$VERSION" --generate-notes
+          set -euo pipefail
+          # An annotated tag's peeled line names its commit; a lightweight tag has only the first.
+          refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          tagged=$(awk -v tag="refs/tags/$TAG" '$2 == tag "^{}" { peeled = $1 } $2 == tag { plain = $1 } END { print peeled ? peeled : plain }' <<< "$refs")
+          if [ -z "$tagged" ]; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --title "$TAG" --generate-notes
+            exit 0
+          fi
+          if [ "$tagged" != "$COMMIT" ]; then
+            echo "::error::$TAG points to $tagged, but npm's provenance names $COMMIT."
+            exit 1
+          fi
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<< "$releases"; then
+            echo "$TAG already points to $COMMIT and has a release."
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes

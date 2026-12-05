@@ -1,5 +1,5 @@
 {
-  "description": "a baseline path that exists but cannot be read fails instead of falling back to zero mode",
+  "description": "a regular file where the .baselines directory belongs fails instead of falling back to zero mode",
   "command": ["node", "$STANDARDS_REPO/dist/cli.js", "dupes"],
   "exitCode": 2,
   "stderr": ["cannot read .baselines/dupes.json: ENOTDIR"]
