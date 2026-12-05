@@ -115,6 +115,19 @@ describe('fixture harness', () => {
       restoreEnv('GIT_WORK_TREE', saved.tree)
     }
   })
+  test('stops and reports a process that left the process group', async () => {
+    const command = ['sh', '-c', 'setsid sleep 30 > /dev/null 2>&1 < /dev/null & echo started']
+    const dir = writeCase({ description: 'd', command, exitCode: 0, stdout: ['started'] })
+    expect((await runCase(loadCase(dir, 'c'))).problems).toEqual(['left processes running after exit'])
+  })
+
+  test('rejects a tree that is itself a symlink', () => {
+    const dir = writeCase({ description: 'd', command: ['true'], exitCode: 0 })
+    const target = mkdtempSync(join(tmpdir(), 'standards-harness-'))
+    created.push(target)
+    symlinkSync(target, join(dir, 'tree'))
+    expect(() => loadCase(dir, 'c')).toThrow('tree is a symlink')
+  })
 })
 
 function restoreEnv(name: string, value: string | undefined): void {

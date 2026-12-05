@@ -1,4 +1,5 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
@@ -22,7 +23,9 @@ export interface CaseResult {
 
 const REPO_ROOT = resolve(import.meta.dir, '../..')
 // Generous cap: a hung gate must fail the suite, but no assertion depends on speed.
-const HANG_CAP_MS = 120_000
+export const HANG_CAP_MS = 120_000
+// Every process a case starts inherits this variable, which finds descendants that left its process group.
+const MARKER = 'STANDARDS_FIXTURE_RUN'
 
 export function loadCase(dir: string, name: string): FixtureCase {
   const raw: unknown = JSON.parse(readFileSync(join(dir, 'case.json'), 'utf8'))
@@ -56,7 +59,7 @@ export async function runCase(fixture: FixtureCase, timeoutMs = HANG_CAP_MS): Pr
     const tree = join(fixture.dir, 'tree')
     if (existsSync(tree)) cpSync(tree, work, { recursive: true })
     if (!existsSync(work)) mkdirSync(work)
-    return await execute(fixture, work, caseEnv(scratch, home), timeoutMs)
+    return await execute(fixture, work, caseEnv(scratch, home, randomUUID()), timeoutMs)
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
@@ -77,15 +80,16 @@ async function execute(
     stdout: 'pipe',
     stderr: 'pipe',
   })
+  const runId = env[MARKER] ?? ''
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
-    stopProcessGroup(child.pid)
+    stopRun(child.pid, runId)
   }, timeoutMs)
   const exitCode = await child.exited
   clearTimeout(timer)
   // Stopping leftovers also closes any pipe they held, so reading output can't hang.
-  const leftover = stopProcessGroup(child.pid)
+  const leftover = stopRun(child.pid, runId)
   const [stdout, stderr] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
@@ -103,13 +107,37 @@ function abnormalExit(timedOut: boolean, signalCode: string | number | null, tim
   return []
 }
 
-/** Kills whatever is left in the case's process group and reports whether anything was. */
-function stopProcessGroup(pid: number): boolean {
+/** Kills everything the case left running and reports whether anything was. */
+function stopRun(pid: number, runId: string): boolean {
+  const group = killQuietly(-pid)
+  // A descendant can leave the process group (setsid); on Linux its inherited marker still finds it.
+  const strays = markedProcesses(runId).filter((stray) => killQuietly(stray))
+  return group || strays.length > 0
+}
+
+function killQuietly(pid: number): boolean {
   try {
-    process.kill(-pid, 'SIGKILL')
+    process.kill(pid, 'SIGKILL')
     return true
   } catch {
     return false
+  }
+}
+
+function markedProcesses(runId: string): number[] {
+  if (!existsSync('/proc')) return []
+  const needle = `${MARKER}=${runId}`
+  return readdirSync('/proc')
+    .filter((entry) => /^[0-9]+$/.test(entry))
+    .filter((entry) => readEnviron(entry).split('\0').includes(needle))
+    .map(Number)
+}
+
+function readEnviron(pid: string): string {
+  try {
+    return readFileSync(`/proc/${pid}/environ`, 'latin1')
+  } catch {
+    return ''
   }
 }
 
@@ -131,8 +159,9 @@ function missing(stream: string, expected: readonly string[], actual: string): s
  * A deliberate environment: nothing from the caller's shell leaks in, Git can't find a
  * repository above the scratch directory, and user-level tool config resolves to an empty home.
  */
-function caseEnv(scratch: string, home: string): Record<string, string> {
+function caseEnv(scratch: string, home: string, runId: string): Record<string, string> {
   return {
+    [MARKER]: runId,
     PATH: process.env.PATH ?? '/usr/bin:/bin',
     HOME: home,
     TMPDIR: scratch,
@@ -153,12 +182,17 @@ function expandCommand(command: readonly string[]): string[] {
 
 // A symlink in a copied tree could point back at the fixture and let a case modify it.
 function rejectSymlinks(dir: string, name: string): void {
-  if (!existsSync(dir)) return
+  if (!lstatExists(dir)) return
+  if (lstatSync(dir).isSymbolicLink()) throw new Error(`${name}: tree is a symlink; fixtures may not contain links`)
   for (const entry of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
     if (lstatSync(join(dir, entry)).isSymbolicLink()) {
       throw new Error(`${name}: tree/${entry} is a symlink; fixtures may not contain links`)
     }
   }
+}
+
+function lstatExists(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false }) !== undefined
 }
 
 function expectedText(value: unknown, label: string): string[] {

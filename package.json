@@ -10,7 +10,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "bun test ./tests --path-ignore-patterns 'tests/fixtures/**'",
+    "test": "bun test ./tests",
     "check": "bun run typecheck && bun run test"
   },
   "devDependencies": {

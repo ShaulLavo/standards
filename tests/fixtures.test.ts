@@ -1,6 +1,6 @@
 import { describe, test } from 'bun:test'
 import { join } from 'node:path'
-import { runCase } from './harness/case.ts'
+import { HANG_CAP_MS, runCase } from './harness/case.ts'
 import { discoverCases } from './harness/discover.ts'
 
 describe('fixture cases', () => {
@@ -12,6 +12,7 @@ describe('fixture cases', () => {
       throw new Error(
         [result.problems.join('\n'), `--- stdout ---\n${result.stdout}`, `--- stderr ---\n${result.stderr}`].join('\n'),
       )
-    })
+      // The outer limit sits above the harness's own cap, so the harness reports and cleans up first.
+    }, HANG_CAP_MS + 30_000)
   }
 })
