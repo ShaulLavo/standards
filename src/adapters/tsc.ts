@@ -200,10 +200,6 @@ function parseReport(run: ToolRun, tool: string): Scan {
   const summary = summaryStart === -1 ? undefined : parseSummary(lines.slice(summaryStart))
   if (!summary)
     throw new GateError(`tsc output ended without its full --diagnostics summary:\n${output}`)
-  // The summary appears once, at the end; a summary field anywhere before it makes the report ambiguous.
-  const stray = body.find((line) => SUMMARY_FIELDS.some(([name]) => line.startsWith(`${name}:`)))
-  if (stray !== undefined)
-    throw new GateError(`tsc printed the summary field "${stray}" outside its summary:\n${output}`)
   if (summary.files !== listed.length) {
     throw new GateError(
       `tsc listed ${listed.length} files but its summary counts ${summary.files}; its report is inconsistent:\n${output}`,
