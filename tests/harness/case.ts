@@ -1,6 +1,6 @@
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 /** One fixture case: a command run inside a scratch copy of the case's `tree/` directory. */
 export interface FixtureCase {
@@ -29,40 +29,87 @@ export function loadCase(dir: string, name: string): FixtureCase {
   if (!isRecord(raw)) throw new Error(`${name}: case.json must be an object`)
   const command = stringList(raw.command, `${name}: command`)
   if (command.length === 0) throw new Error(`${name}: command must not be empty`)
-  if (typeof raw.description !== 'string' || raw.description === '') {
+  if (typeof raw.description !== 'string' || raw.description.trim() === '') {
     throw new Error(`${name}: description is required`)
   }
-  if (!Number.isInteger(raw.exitCode)) throw new Error(`${name}: exitCode must be an integer`)
-  return {
-    name,
-    dir,
-    description: raw.description,
-    command,
-    exitCode: raw.exitCode as number,
-    stdout: stringList(raw.stdout ?? [], `${name}: stdout`),
-    stderr: stringList(raw.stderr ?? [], `${name}: stderr`),
+  const exitCode = raw.exitCode
+  if (typeof exitCode !== 'number' || !Number.isInteger(exitCode) || exitCode < 0 || exitCode > 255) {
+    throw new Error(`${name}: exitCode must be an integer from 0 to 255`)
   }
+  const stdout = expectedText(raw.stdout, `${name}: stdout`)
+  const stderr = expectedText(raw.stderr, `${name}: stderr`)
+  // A failure case must name what the gate said, or any crash would satisfy it.
+  if (exitCode !== 0 && stdout.length + stderr.length === 0) {
+    throw new Error(`${name}: a nonzero exitCode needs at least one expected diagnostic`)
+  }
+  rejectSymlinks(join(dir, 'tree'), name)
+  return { name, dir, description: raw.description, command, exitCode, stdout, stderr }
 }
 
 /** Runs the case in a scratch copy of `tree/`, so fixtures never change on disk. */
-export function runCase(fixture: FixtureCase): CaseResult {
+export async function runCase(fixture: FixtureCase, timeoutMs = HANG_CAP_MS): Promise<CaseResult> {
   const scratch = mkdtempSync(join(tmpdir(), 'standards-fixture-'))
+  const work = join(scratch, 'work')
+  const home = join(scratch, 'home')
+  mkdirSync(home)
   try {
     const tree = join(fixture.dir, 'tree')
-    if (existsSync(tree)) cpSync(tree, scratch, { recursive: true })
-    const result = Bun.spawnSync(expandCommand(fixture.command), {
-      cwd: scratch,
-      env: { ...process.env, STANDARDS_REPO: REPO_ROOT },
-      stdout: 'pipe',
-      stderr: 'pipe',
-      timeout: HANG_CAP_MS,
-    })
-    const stdout = result.stdout.toString()
-    const stderr = result.stderr.toString()
-    const exitCode = result.exitCode ?? -1
-    return { exitCode, stdout, stderr, problems: compare(fixture, exitCode, stdout, stderr) }
+    if (existsSync(tree)) cpSync(tree, work, { recursive: true })
+    if (!existsSync(work)) mkdirSync(work)
+    return await execute(fixture, work, caseEnv(scratch, home), timeoutMs)
   } finally {
     rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+async function execute(
+  fixture: FixtureCase,
+  cwd: string,
+  env: Record<string, string>,
+  timeoutMs: number,
+): Promise<CaseResult> {
+  // `detached` gives the case its own process group, so the whole tree can be stopped.
+  const child = Bun.spawn(expandCommand(fixture.command), {
+    detached: true,
+    cwd,
+    env,
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    stopProcessGroup(child.pid)
+  }, timeoutMs)
+  const exitCode = await child.exited
+  clearTimeout(timer)
+  // Stopping leftovers also closes any pipe they held, so reading output can't hang.
+  const leftover = stopProcessGroup(child.pid)
+  const [stdout, stderr] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ])
+  const abnormal = abnormalExit(timedOut, child.signalCode, timeoutMs).concat(
+    leftover && !timedOut ? ['left processes running after exit'] : [],
+  )
+  const problems = abnormal.length > 0 ? abnormal : compare(fixture, exitCode, stdout, stderr)
+  return { exitCode, stdout, stderr, problems }
+}
+
+function abnormalExit(timedOut: boolean, signalCode: string | number | null, timeoutMs: number): string[] {
+  if (timedOut) return [`timed out after ${timeoutMs} ms`]
+  if (signalCode) return [`killed by ${signalCode}`]
+  return []
+}
+
+/** Kills whatever is left in the case's process group and reports whether anything was. */
+function stopProcessGroup(pid: number): boolean {
+  try {
+    process.kill(-pid, 'SIGKILL')
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -80,9 +127,44 @@ function missing(stream: string, expected: readonly string[], actual: string): s
     .map((text) => `${stream} lacks ${JSON.stringify(text)}`)
 }
 
+/**
+ * A deliberate environment: nothing from the caller's shell leaks in, Git can't find a
+ * repository above the scratch directory, and user-level tool config resolves to an empty home.
+ */
+function caseEnv(scratch: string, home: string): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    HOME: home,
+    TMPDIR: scratch,
+    LANG: 'C.UTF-8',
+    STANDARDS_REPO: REPO_ROOT,
+    GIT_CEILING_DIRECTORIES: dirname(scratch),
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+  }
+}
+
 // `$STANDARDS_REPO` lets a case reach this checkout's sources without depending on its own location.
 function expandCommand(command: readonly string[]): string[] {
   return command.map((part) => part.replaceAll('$STANDARDS_REPO', REPO_ROOT))
+}
+
+// A symlink in a copied tree could point back at the fixture and let a case modify it.
+function rejectSymlinks(dir: string, name: string): void {
+  if (!existsSync(dir)) return
+  for (const entry of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
+    if (lstatSync(join(dir, entry)).isSymbolicLink()) {
+      throw new Error(`${name}: tree/${entry} is a symlink; fixtures may not contain links`)
+    }
+  }
+}
+
+function expectedText(value: unknown, label: string): string[] {
+  const list = stringList(value ?? [], label)
+  if (list.some((text) => text.trim() === '')) throw new Error(`${label} may not contain blank entries`)
+  return list
 }
 
 function stringList(value: unknown, label: string): string[] {

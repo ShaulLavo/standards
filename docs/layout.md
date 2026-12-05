@@ -28,4 +28,10 @@ A case is a directory holding `case.json` and an optional `tree/` directory:
 }
 ```
 
-The harness copies `tree/` into a scratch directory, runs `command` there and checks the exit code and that each listed string appears in the output. `$STANDARDS_REPO` expands to this checkout. A failing case must name the diagnostic it expects, not just a nonzero exit code.
+The harness copies `tree/` into a scratch directory, runs `command` there and checks the exit code and that each listed string appears in the output. `$STANDARDS_REPO` expands to this checkout.
+
+- A case with a nonzero `exitCode` must list at least one expected diagnostic, and expected text can't be blank.
+- A timeout (120 seconds), a death by signal, or processes left running after the command exits fail the case. The whole process group is stopped either way.
+- Commands get a fixed environment: `PATH`, an empty home directory, a scratch `TMPDIR`, and Git kept from finding any repository or user config outside the scratch directory.
+- `tree/` may not contain symlinks, and cases may not nest inside other cases.
+- `bun test` and `tsc` skip `tests/fixtures/`, so fixture files are only ever run by their case commands.
