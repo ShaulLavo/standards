@@ -1,0 +1,19 @@
+{
+  "description": "a second project flag in another spelling is rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc",
+    "-p",
+    "tsconfig.json",
+    "-P",
+    "tsconfig.loose.json"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument -P: pass one tsconfig per run"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

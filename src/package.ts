@@ -1,6 +1,8 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { basename, dirname, extname, join } from 'node:path'
+import { text } from 'node:stream/consumers'
 import { fileURLToPath } from 'node:url'
 import { GateError } from './gate.ts'
 import { isRecord, readRecord } from './files.ts'
@@ -102,34 +104,27 @@ export interface ToolRun {
 }
 
 /** Runs a JavaScript executable with the runtime that runs this CLI, so a consumer's PATH can't swap it. */
-export function runTool(
+export async function runTool(
   tool: string,
   bin: string,
   args: readonly string[],
   cwd: string,
 ): Promise<ToolRun> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [bin].concat(args), {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const stdout: Buffer[] = []
-    const stderr: Buffer[] = []
-    child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk))
-    child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk))
-    child.on('error', (error) => reject(new GateError(`cannot start ${tool}: ${error.message}.`)))
-    child.on('close', (code, signal) => {
-      if (code === null) {
-        reject(new GateError(`${tool} was killed by ${signal ?? 'a signal'}.`))
-        return
-      }
-      resolve({
-        exitCode: code,
-        stdout: Buffer.concat(stdout).toString('utf8'),
-        stderr: Buffer.concat(stderr).toString('utf8'),
-      })
-    })
+  const child = spawn(process.execPath, [bin].concat(args), {
+    cwd,
+    stdio: ['ignore', 'pipe', 'pipe'],
   })
+  // Both pipes drain while the tool runs, so a large report can't block it. `once` rejects on a spawn error.
+  const closed = once(child, 'close') as Promise<[number | null, NodeJS.Signals | null]>
+  const [[code, signal], stdout, stderr] = await Promise.all([
+    closed,
+    text(child.stdout),
+    text(child.stderr),
+  ]).catch((error: unknown) => {
+    throw new GateError(`cannot run ${tool}: ${error instanceof Error ? error.message : error}.`)
+  })
+  if (code === null) throw new GateError(`${tool} was killed by ${signal ?? 'a signal'}.`)
+  return { exitCode: code, stdout, stderr }
 }
 
 function ancestors(from: string): string[] {

@@ -1,0 +1,13 @@
+{
+  "description": "-np would skip devDependencies and hide the unused one, so it is rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "knip",
+    "-np"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument -np: production and strict modes skip devDependencies"
+  ]
+}

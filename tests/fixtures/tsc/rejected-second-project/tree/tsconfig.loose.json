@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "noCheck": true,
+    "noEmit": true,
+    "types": []
+  },
+  "include": [
+    "src"
+  ]
+}

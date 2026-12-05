@@ -42,4 +42,4 @@ The harness copies `tree/` into a scratch directory, runs `command` there and ch
 
 Cases that need a broken tool copy the built package next to fake tool packages under `tree/pkg/node_modules/`. Those fake executables are JavaScript, because Node won't run TypeScript from `node_modules`.
 
-`tests/packaging/` packs the tarball with `npm pack` and installs it into clean consumers with Bun's isolated and hoisted linkers and with npm. Each consumer also depends on another Oxlint version, so the tests prove the adapters run the pinned one.
+`tests/packaging/` packs the tarball with `npm pack` and installs it into clean consumers with Bun's isolated and hoisted linkers and with npm. Each consumer also depends on competing `oxlint`, `oxfmt` and `knip` packages whose binaries exit with a marker, so a gate that runs anything but the pinned copy fails. The oxfmt probe adds an unformatted file under `.oxfmtignore` and checks that neither `--check` nor write mode touches it.

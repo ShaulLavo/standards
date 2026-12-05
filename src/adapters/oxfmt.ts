@@ -89,8 +89,9 @@ function rejectLocalConfig(files: readonly string[]): void {
   )
 }
 
-const FINISHED = /^Finished in .+ on (\d+) files?\b/m
-const UNFORMATTED = /^Format issues found in above (\d+) files?\b/m
+// The whole summary line, so output cut part-way through it is not read as a count.
+const FINISHED = /^Finished in \S+ on (\d+) files? using \d+ threads?\.$/m
+const UNFORMATTED = /^Format issues found in above (\d+) files?\. Run without `--check` to fix\.$/m
 const NO_TARGETS = 'Expected at least one target file'
 
 function parseReport(run: ToolRun, tool: string): Scan {

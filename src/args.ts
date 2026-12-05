@@ -6,20 +6,39 @@ export interface RejectedFlags {
   readonly reason: string
 }
 
-/** Throws on the first argument that matches a rejected flag, in `--flag`, `--flag=value` or `-xvalue` form. */
-export function rejectArgs(args: readonly string[], rejected: readonly RejectedFlags[]): void {
+/**
+ * How a tool reads option names.
+ * `getopt`: case-sensitive `--name[=value]`, and `-abc` groups of single-letter flags.
+ * `tsc`: case-insensitive names behind one or two dashes, so `-noCheck`, `--nocheck` and `--NOCHECK` are one option.
+ */
+export type FlagSyntax = 'getopt' | 'tsc'
+
+/** Throws on the first argument that can invoke a rejected flag. */
+export function rejectArgs(
+  args: readonly string[],
+  rejected: readonly RejectedFlags[],
+  syntax: FlagSyntax = 'getopt',
+): void {
   for (const arg of args) {
-    const match = rejected.find((entry) => entry.flags.some((flag) => matches(arg, flag)))
+    const names = optionNames(arg, syntax)
+    const match = rejected.find((entry) =>
+      entry.flags.some((flag) => names.includes(canonical(flag, syntax))),
+    )
     if (match) throw new GateError(`rejected argument ${arg}: ${match.reason}.`)
   }
 }
 
-function matches(arg: string, flag: string): boolean {
-  if (arg === flag || arg.startsWith(`${flag}=`)) return true
-  // A short flag can carry its value directly, as in `-cfile.json`.
-  return isShort(flag) && !arg.startsWith('--') && arg.startsWith(flag)
+/** The canonical option names an argument can invoke; empty for a value or positional argument. */
+export function optionNames(arg: string, syntax: FlagSyntax): string[] {
+  if (!arg.startsWith('-') || arg === '-' || arg === '--') return []
+  if (syntax === 'tsc') return [canonical(arg, syntax)]
+  if (arg.startsWith('--')) return [arg.split('=')[0] ?? arg]
+  // A group such as `-np` sets every letter in it. A short flag's inline value (`-cfile`) is read the same
+  // way, which can reject an argument that only carries a value; pass such values as separate arguments.
+  return Array.from(arg.slice(1), (letter) => `-${letter}`)
 }
 
-function isShort(flag: string): boolean {
-  return flag.length === 2 && flag.startsWith('-') && flag !== '--'
+function canonical(flag: string, syntax: FlagSyntax): string {
+  if (syntax === 'getopt') return flag
+  return (flag.replace(/^-{1,2}/, '').split('=')[0] ?? '').toLowerCase()
 }

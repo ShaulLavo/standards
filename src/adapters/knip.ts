@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
-import { GateError, type Scan } from '../gate.ts'
+import { GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
 import { EVIDENCE_PREFIX } from '../knip-reporter.ts'
 import { binPath, ownDependency, runTool, siblingModule, type ToolRun } from '../package.ts'
@@ -21,6 +21,11 @@ export const knip: ToolAdapter = {
         '--treat-tag-hints-as-errors',
       ],
       reason: 'hints are always errors',
+    },
+    {
+      flags: ['-p', '--production', '-s', '--strict'],
+      reason:
+        'production and strict modes skip devDependencies and test files, which hides their issues',
     },
     { flags: ['--no-exit-code', '--max-issues'], reason: 'any issue fails the run' },
     { flags: ['--max-show-issues'], reason: 'issues are never hidden' },
@@ -120,8 +125,13 @@ function parseEvidence(text: string): Evidence {
   }
   if (!isRecord(value)) throw new GateError('knip printed a malformed evidence line.')
   const { processed, issues, hints, configErrors } = value
-  if (typeof processed !== 'number' || typeof issues !== 'number' || typeof hints !== 'number') {
+  if (
+    !isCount(processed) ||
+    !isCount(issues) ||
+    !isCount(hints) ||
+    typeof configErrors !== 'boolean'
+  ) {
     throw new GateError('knip printed a malformed evidence line.')
   }
-  return { processed, issues, hints, configErrors: configErrors === true }
+  return { processed, issues, hints, configErrors }
 }

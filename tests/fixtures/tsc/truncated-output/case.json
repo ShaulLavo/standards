@@ -1,5 +1,5 @@
 {
-  "description": "output without the \"Files:\" summary fails",
+  "description": "output without the --diagnostics summary fails",
   "command": [
     "node",
     "$STANDARDS_REPO/dist/cli.js",
@@ -7,6 +7,6 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "tsc output ended without its \"Files:\" summary"
+    "tsc output ended without its full --diagnostics summary"
   ]
 }

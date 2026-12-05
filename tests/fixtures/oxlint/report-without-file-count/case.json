@@ -7,6 +7,6 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "without \"diagnostics\" and \"number_of_files\""
+    "without a \"diagnostics\" list and a \"number_of_files\" count"
   ]
 }

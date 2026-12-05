@@ -20,7 +20,18 @@ export interface Scan {
   readonly report: string
 }
 
+/** A file or finding count an analyzer reported: a non-negative integer. */
+export function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
 export function verdict(command: string, scan: Scan): number {
+  // Adapters validate their own output; this guards every gate against a count no tool can report.
+  if (!isCount(scan.inputs) || !isCount(scan.findings)) {
+    throw new GateError(
+      `${scan.tool} reported ${scan.inputs} ${scan.unit} and ${scan.findings} findings, which are not counts.`,
+    )
+  }
   if (scan.report.trim() !== '')
     process.stdout.write(scan.report.endsWith('\n') ? scan.report : `${scan.report}\n`)
   if (scan.inputs === 0) {

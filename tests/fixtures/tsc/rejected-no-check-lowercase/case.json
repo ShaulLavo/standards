@@ -1,0 +1,16 @@
+{
+  "description": "tsc reads option names case-insensitively, so --nocheck is rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc",
+    "--nocheck"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --nocheck: it turns type checking off"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

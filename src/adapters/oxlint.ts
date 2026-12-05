@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
-import { GateError, type Scan } from '../gate.ts'
+import { GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
 import {
   OXLINT_CONFIG,
@@ -137,10 +137,14 @@ function parseReport(run: ToolRun, tool: string): Scan {
   const report = parseJson(run)
   const diagnostics = report.diagnostics
   const files = report.number_of_files
-  if (!Array.isArray(diagnostics) || typeof files !== 'number' || !Number.isInteger(files)) {
-    throw new GateError('oxlint printed a JSON report without "diagnostics" and "number_of_files".')
+  if (!Array.isArray(diagnostics) || !isCount(files)) {
+    throw new GateError(
+      'oxlint printed a JSON report without a "diagnostics" list and a "number_of_files" count.',
+    )
   }
-  const shown = (diagnostics as OxlintDiagnostic[]).map(render)
+  if (!diagnostics.every(isDiagnostic))
+    throw new GateError('oxlint printed a diagnostic without a message, severity and file name.')
+  const shown = diagnostics.map(render)
   // Warnings are denied, so the exit code must agree with the diagnostics list.
   if (files > 0 && (run.exitCode === 1) !== shown.length > 0) {
     throw new GateError(
@@ -163,6 +167,11 @@ function parseJson(run: ToolRun): Record<string, unknown> {
     // Reported below with the same message as a non-object value.
   }
   throw new GateError('oxlint printed a truncated or malformed JSON report.')
+}
+
+function isDiagnostic(value: unknown): value is OxlintDiagnostic {
+  if (!isRecord(value)) return false
+  return ['message', 'severity', 'filename'].every((key) => typeof value[key] === 'string')
 }
 
 function render(diagnostic: OxlintDiagnostic): string {

@@ -1,15 +1,19 @@
 import { existsSync, statSync } from 'node:fs'
 import { isAbsolute, join, sep } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
+import { optionNames } from '../args.ts'
+import { isRecord } from '../files.ts'
 import { GateError, type Scan } from '../gate.ts'
 import { binPath, findInstalled, runTool, type InstalledPackage, type ToolRun } from '../package.ts'
 import { dependsOn, workspacePackages } from '../workspace.ts'
 
 const NATIVE_PREVIEW = '@typescript/native-preview'
-const PROJECT_FLAGS = ['-p', '--project']
+const PROJECT_FLAGS = ['p', 'project']
 
 export const tsc: ToolAdapter = {
   name: 'tsc',
+  // tsc reads `-noCheck`, `--nocheck` and `--NOCHECK` as one option.
+  syntax: 'tsc',
   rejected: [
     {
       flags: ['-b', '--build'],
@@ -41,8 +45,10 @@ export const tsc: ToolAdapter = {
     rejectLooseArgs(rest)
     const config = projectConfig(cwd, project)
     const typescript = consumerTypeScript(cwd)
+    const bin = binPath(typescript, 'tsc')
+    await rejectResolvedNoCheck(bin, ['-p', config].concat(rest), cwd)
     const enforced = ['-p', config, '--pretty', 'false', '--listFiles', '--diagnostics', '--noEmit']
-    const run = await runTool('tsc', binPath(typescript, 'tsc'), enforced.concat(rest), cwd)
+    const run = await runTool('tsc', bin, enforced.concat(rest), cwd)
     return parseReport(run, `tsc ${typescript.version}`)
   },
 }
@@ -70,11 +76,50 @@ function consumerTypeScript(cwd: string): InstalledPackage {
 }
 
 function splitProject(args: readonly string[]): { project: string; rest: string[] } {
-  const index = args.findIndex((arg) => PROJECT_FLAGS.includes(arg))
+  const isProject = (arg: string): boolean =>
+    optionNames(arg, 'tsc').some((name) => PROJECT_FLAGS.includes(name))
+  const index = args.findIndex(isProject)
   if (index === -1) return { project: 'tsconfig.json', rest: args.slice() }
   const project = args[index + 1]
   if (project === undefined) throw new GateError(`${args[index]} needs a tsconfig path.`)
-  return { project, rest: args.slice(0, index).concat(args.slice(index + 2)) }
+  const rest = args.slice(0, index).concat(args.slice(index + 2))
+  const repeated = rest.find(isProject)
+  if (repeated) throw new GateError(`rejected argument ${repeated}: pass one tsconfig per run.`)
+  return { project, rest }
+}
+
+/**
+ * `noCheck` in a tsconfig, or in one it extends, turns type checking off as surely as the flag does.
+ * `--showConfig` resolves the same project and arguments the check runs with, response files included.
+ */
+async function rejectResolvedNoCheck(
+  bin: string,
+  args: readonly string[],
+  cwd: string,
+): Promise<void> {
+  const run = await runTool('tsc', bin, args.concat('--showConfig'), cwd)
+  const output = [run.stdout.trim(), run.stderr.trim()].filter((text) => text !== '').join('\n')
+  if (run.exitCode !== 0)
+    throw new GateError(`tsc --showConfig failed with exit code ${run.exitCode}:\n${output}`)
+  const options = showConfigOptions(run.stdout)
+  if (options === undefined)
+    throw new GateError(`tsc --showConfig printed no compilerOptions:\n${output}`)
+  if (options.noCheck !== undefined && options.noCheck !== false) {
+    throw new GateError(
+      'the resolved tsconfig sets noCheck, which turns type checking off. Remove it from the tsconfig chain.',
+    )
+  }
+}
+
+function showConfigOptions(text: string): Record<string, unknown> | undefined {
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (!isRecord(value) || !isRecord(value.compilerOptions)) return undefined
+  return value.compilerOptions
 }
 
 /**
@@ -83,7 +128,11 @@ function splitProject(args: readonly string[]): { project: string; rest: string[
  */
 function rejectLooseArgs(args: readonly string[]): void {
   args.forEach((arg, index) => {
-    if (arg === 'false')
+    if (arg.startsWith('@'))
+      throw new GateError(
+        `rejected argument ${arg}: response files hide arguments from review. Set options in the tsconfig.`,
+      )
+    if (arg.toLowerCase() === 'false')
       throw new GateError(
         `rejected argument ${args[index - 1] ?? ''} false: set compiler options in the tsconfig.`,
       )
@@ -109,6 +158,8 @@ function projectConfig(cwd: string, project: string): string {
 }
 
 const FILES_SUMMARY = /^Files:\s+(\d+)$/m
+// `--diagnostics` ends with the total time; output cut anywhere before it is incomplete.
+const TOTAL_TIME = /^Total time:\s+\d+(?:\.\d+)?s$/m
 const ERROR_LINE = /error TS\d+:/
 
 function parseReport(run: ToolRun, tool: string): Scan {
@@ -122,8 +173,14 @@ function parseReport(run: ToolRun, tool: string): Scan {
     .trim()
   const output = [report, run.stderr.trim()].filter((text) => text !== '').join('\n')
   if (run.exitCode > 2) throw new GateError(`tsc failed with exit code ${run.exitCode}:\n${output}`)
-  if (!FILES_SUMMARY.test(run.stdout))
-    throw new GateError(`tsc output ended without its "Files:" summary:\n${output}`)
+  const summary = FILES_SUMMARY.exec(run.stdout)
+  if (!summary || !TOTAL_TIME.test(run.stdout))
+    throw new GateError(`tsc output ended without its full --diagnostics summary:\n${output}`)
+  if (Number(summary[1]) !== listed.length) {
+    throw new GateError(
+      `tsc listed ${listed.length} files but its summary counts ${summary[1]}; its report is inconsistent:\n${output}`,
+    )
+  }
   const errors = lines.filter((line) => ERROR_LINE.test(line)).length
   if ((run.exitCode !== 0) !== errors > 0) {
     throw new GateError(

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { EXIT, GateError, verdict, type Scan } from '../gate.ts'
+import { EXIT, GateError, isCount, verdict, type Scan } from '../gate.ts'
 import { isRecord, readRecord } from '../files.ts'
 import { binPath, ownDependency, runTool, type ToolRun } from '../package.ts'
 
@@ -59,7 +59,7 @@ interface Finding {
   readonly rule: string
   readonly title: string
   readonly at: string
-  readonly notes: readonly string[]
+  readonly notes?: readonly string[]
 }
 
 function parseReport(run: ToolRun, tool: string): Scan {
@@ -72,10 +72,14 @@ function parseReport(run: ToolRun, tool: string): Scan {
   const report = parseJson(run.stdout)
   const files = report.files
   const findings = report.findings
-  if (typeof files !== 'number' || !Array.isArray(findings)) {
-    throw new GateError('unknot printed a JSON report without "files" and "findings".')
+  if (!isCount(files) || !Array.isArray(findings)) {
+    throw new GateError(
+      'unknot printed a JSON report without a "files" count and a "findings" list.',
+    )
   }
-  const shown = findings.filter(isRecord).map((finding) => render(finding as unknown as Finding))
+  if (!findings.every(isFinding))
+    throw new GateError('unknot printed a finding without a rule, title and location.')
+  const shown = findings.map(render)
   if ((run.exitCode === 1) !== shown.length > 0) {
     throw new GateError(
       `unknot exited ${run.exitCode} with ${shown.length} findings; its report is inconsistent.`,
@@ -92,6 +96,14 @@ function parseJson(text: string): Record<string, unknown> {
     // Reported below with the same message as a non-object value.
   }
   throw new GateError('unknot printed a truncated or malformed JSON report.')
+}
+
+function isFinding(value: unknown): value is Finding {
+  if (!isRecord(value)) return false
+  const notes = value.notes
+  const validNotes =
+    notes === undefined || (Array.isArray(notes) && notes.every((note) => typeof note === 'string'))
+  return validNotes && ['rule', 'title', 'at'].every((key) => typeof value[key] === 'string')
 }
 
 function render(finding: Finding): string {

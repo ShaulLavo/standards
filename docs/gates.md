@@ -10,11 +10,11 @@
 }
 ```
 
-Every gate fails closed. Exit code 1 means the gate found problems. Exit code 2 means it could not reach a trustworthy verdict: a missing or unextended config, a missing tool, a rejected argument, zero scanned inputs, or analyzer output it could not parse. A pass always reports how many inputs the analyzer itself processed.
+Every gate fails closed. Exit code 1 means the gate found problems. Exit code 2 means it could not reach a trustworthy verdict: a missing or unextended config, a missing tool, a rejected argument, zero scanned inputs, or analyzer output that is incomplete, inconsistent or malformed. A pass always reports how many inputs the analyzer itself processed.
 
 ## Tool adapters
 
-Each adapter runs the binary from this package's own dependencies, at the version this package pins, even when the project has another version installed. It passes an explicit config, so a missing config fails instead of falling back to defaults. Other native arguments pass through, except the ones listed below.
+Each adapter runs the binary from this package's own dependencies, at the version this package pins, even when the project has another version installed. It passes an explicit config, so a missing config fails instead of falling back to defaults. Other native arguments pass through, except the ones listed below. Each letter of a short-flag group such as `-np` is checked, so pass a short option's value as a separate argument.
 
 ### `standards oxlint`
 
@@ -29,7 +29,7 @@ Each adapter runs the binary from this package's own dependencies, at the versio
 - Always on: `--deny-warnings`, stale disable directives as errors, and the JSON report the adapter counts files from.
 - Rejected: `-c`/`--config`, `-A`/`--allow`, `--quiet`, `--silent`, `--max-warnings`, `--report-unused-disable-directives[-severity]`, `--disable-{unicorn,oxc,typescript}-plugin`, `--no-error-on-unmatched-pattern`, `-f`/`--format`, and the modes that don't lint (`--print-config`, `--rules`, `--init`, `--lsp`, `--debug`, `--help`, `--version`).
 
-The base preset is depth 3, no nested ternaries, no else after return, unused bindings, strict equality, import cycles and `ban-ts-comment` with descriptions. `eslint-disable` comments are ignored, so only `oxlint-disable` directives suppress anything. The React preset adds the hooks rules and the React Compiler rules. It loads the compiler plugin from this package, so the project needs no plugin dependency.
+The base preset allows three levels of nesting counting the function body (`max-depth` 2, since oxlint does not count the body itself; each nested function starts its own count), no nested ternaries, no else after return, unused bindings, strict equality, import cycles and `ban-ts-comment` with descriptions. `eslint-disable` comments are ignored, so only `oxlint-disable` directives suppress anything. The React preset adds the hooks rules and the React Compiler rules. It loads the compiler plugin from this package, so the project needs no plugin dependency.
 
 ### `standards oxfmt`
 
@@ -41,14 +41,15 @@ The base preset is depth 3, no nested ternaries, no else after return, unused bi
 
 - Config: `./knip.json` or `./knip.jsonc`. Knip has no `extends`, so the project lists its entries there.
 - Always on: configuration and tag hints are errors.
-- Rejected: `-c`/`--config`, `-D`/`--directory`, `--no-config-hints`, `--no-tag-hints`, `--no-exit-code`, `--max-issues`, `--max-show-issues`, `--include`, `--exclude`, `--dependencies`, `--exports`, `--files`, `--cycles`, `--tags`, `--reporter`, `--reporter-options`, `--preprocessor`, `--preprocessor-options`, `--watch`, `--help`, `--version`.
+- Rejected: `-c`/`--config`, `-D`/`--directory`, `-p`/`--production` and `-s`/`--strict` (they skip devDependencies and test files), `--no-config-hints`, `--no-tag-hints`, `--no-exit-code`, `--max-issues`, `--max-show-issues`, `--include`, `--exclude`, `--dependencies`, `--exports`, `--files`, `--cycles`, `--tags`, `--reporter`, `--reporter-options`, `--preprocessor`, `--preprocessor-options`, `--watch`, `--help`, `--version`.
 
 ### `standards tsc`
 
 - TypeScript stays a project devDependency so editors find it. The adapter requires TypeScript 7 or later (ts-go) and rejects a dependency on `@typescript/native-preview`.
 - Config: `-p <tsconfig>`, default `./tsconfig.json`. Shared bases live in `@shaulavo/standards/config/tsconfig/{bun,dom,nodenext}.json`; `nodenext` needs `@types/node` and `bun` needs `@types/bun`.
-- Always on: `--noEmit`. The adapter counts the project files tsc listed, not library files.
-- Rejected: `-b`/`--build`, `-w`/`--watch`, `--noCheck`, `--pretty`, `--listFilesOnly`, `--showConfig`, `--init`, `--all`, `--help`, `--version`, file arguments (tsc would ignore the tsconfig), and any option set to `false`.
+- Always on: `--noEmit`. The adapter counts the project files tsc listed, not library files, and requires the full `--diagnostics` summary with a `Files:` count that matches the listed files.
+- Preflight: the adapter resolves the project with `--showConfig` and the same arguments, and fails when `noCheck` is set anywhere in the tsconfig chain.
+- Rejected: `-b`/`--build`, `-w`/`--watch`, `--noCheck`, `--pretty`, `--listFilesOnly`, `--showConfig`, `--init`, `--all`, `--help`, `--version`, file arguments (tsc would ignore the tsconfig), `@file` response files, a second `-p`, and any option set to `false`. tsc reads option names case-insensitively after one or two dashes, so the adapter matches them the same way: `-nocheck` and `--NOCHECK` are rejected too.
 
 ## Gates with their own logic
 
