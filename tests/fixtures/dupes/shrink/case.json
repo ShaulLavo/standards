@@ -1,0 +1,15 @@
+{
+  "description": "--shrink deletes gone entries and lowers allowances, keeps extra fields, and a second run changes nothing",
+  "command": [
+    "sh",
+    "-c",
+    "export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.com && git checkout -q -b main && cp src/a.ts src/c.ts && git add -A && git commit -q -m base && git update-ref refs/remotes/origin/main HEAD && rm src/c.ts && node \"$STANDARDS_REPO/dist/cli.js\" dupes --shrink && cp .baselines/dupes.json ../once.json && node \"$STANDARDS_REPO/dist/cli.js\" dupes --shrink && cmp ../once.json .baselines/dupes.json && echo unchanged && cat .baselines/dupes.json"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "Shrank .baselines/dupes.json.",
+    "unchanged",
+    "{\n  \"$comment\": \"owned by the local validator\",\n  \"entries\": [\n    {\n      \"key\": \"883189a9807bc221\",\n      \"allowance\": 1,\n      \"reason\": \"kept until the scoring helpers merge\",\n      \"kind\": \"independent\"\n    }\n  ]\n}\n"
+  ],
+  "git": true
+}

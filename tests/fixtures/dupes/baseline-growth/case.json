@@ -1,0 +1,14 @@
+{
+  "description": "a third copy of an allowed clone fails",
+  "command": [
+    "sh",
+    "-c",
+    "export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.com && git checkout -q -b main && git add -A && git commit -q -m base && git update-ref refs/remotes/origin/main HEAD && cp src/a.ts src/c.ts && node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "883189a9807bc221: measures 2, above its allowance of 1",
+    "  at src/c.ts:1-9"
+  ],
+  "git": true
+}

@@ -11,6 +11,7 @@
     "FAIL  oxlint: missing .oxlintrc.json",
     "FAIL  knip: missing knip.json",
     "FAIL  tsc: typescript is not installed",
+    "FAIL  dupes: missing .jscpd.json",
     "FAIL  lockfile: no bun.lock or package-lock.json"
   ],
   "stderr": [

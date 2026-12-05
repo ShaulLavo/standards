@@ -1,0 +1,13 @@
+{
+  "description": "a push that creates a branch compares with HEAD^",
+  "command": [
+    "sh",
+    "-c",
+    "export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.com && git checkout -q -b main && git add -A && git commit -q -m base && cp src/a.ts src/c.ts && sed \"s/\\\"allowance\\\": 1/\\\"allowance\\\": 2/\" .baselines/dupes.json > raised && mv raised .baselines/dupes.json && git add -A && git commit -q -m grow && printf '{\"before\": \"0000000000000000000000000000000000000000\"}' > ../event.json && GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH=../event.json node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "883189a9807bc221: allowance 2 is above 1 at the comparison base"
+  ],
+  "git": true
+}

@@ -1,0 +1,41 @@
+{
+  "description": "an allowance above the one at the comparison base fails",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "long-file src/parser.ts",
+        "measure": 1700
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "long-file src/parser.ts",
+        "allowance": 1700,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaseline": {
+    "entries": [
+      {
+        "key": "long-file src/parser.ts",
+        "allowance": 1620,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "expect": {
+    "verdict": "findings",
+    "diagnostics": [
+      {
+        "code": "raised",
+        "key": "long-file src/parser.ts",
+        "message": "long-file src/parser.ts: allowance 1700 is above 1620 at the comparison base; allowances only shrink"
+      }
+    ]
+  }
+}

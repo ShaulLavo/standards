@@ -1,0 +1,6 @@
+paths:
+  .github/workflows/check.yml:
+    ignore:
+      # `$/actions/setup` is GitHub's reference to an action in the called reusable workflow's own repository
+      # and commit. actionlint 1.7.12 doesn't know the form and reads it as a remote action without a ref.
+      - 'specifying action "\$/actions/setup" in invalid format'

@@ -1,0 +1,13 @@
+{
+  "description": "a pull request checkout that isn't the merge commit fails",
+  "command": [
+    "sh",
+    "-c",
+    "export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.com && git checkout -q -b main && git add -A && git commit -q -m base && GITHUB_ACTIONS=true GITHUB_EVENT_NAME=pull_request node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "HEAD is not the pull request's merge commit"
+  ],
+  "git": true
+}

@@ -1,0 +1,54 @@
+{
+  "description": "every malformed entry is reported: not an object, empty key, zero allowance, blank reason, fractional allowance",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 1
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      "x",
+      {
+        "key": "",
+        "allowance": 0,
+        "reason": " "
+      },
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1.5,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaseline": null,
+  "expect": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "malformed",
+        "message": "baseline entry 1 must be an object"
+      },
+      {
+        "code": "malformed",
+        "message": "baseline entry 2 needs a non-empty \"key\""
+      },
+      {
+        "code": "malformed",
+        "message": "baseline entry 2 needs an \"allowance\" that is a positive integer"
+      },
+      {
+        "code": "malformed",
+        "message": "baseline entry 2 needs a non-empty \"reason\""
+      },
+      {
+        "code": "malformed",
+        "message": "baseline entry 3 needs an \"allowance\" that is a positive integer"
+      }
+    ]
+  }
+}

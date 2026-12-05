@@ -1,0 +1,41 @@
+{
+  "description": "on a full scan an allowance above the measure is stale",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 1
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 3,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 3,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "expect": {
+    "verdict": "findings",
+    "diagnostics": [
+      {
+        "code": "stale",
+        "key": "6123cf1c492ee2f7",
+        "message": "6123cf1c492ee2f7: measures 1, below its allowance of 3; lower it (--shrink does it)"
+      }
+    ]
+  }
+}

@@ -1,17 +1,26 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
 // The packed tarball, installed into clean consumers the way users install it. Each consumer also
-// depends on competing oxlint, oxfmt and knip packages whose binaries fail with a marker, so a gate
-// that runs anything but the copy this package pins fails the test.
+// depends on competing oxlint, oxfmt, knip and jscpd packages whose binaries fail with a marker, so a
+// gate that runs anything but the copy this package pins fails the test. The tarball packs the dist/
+// that `bun run check` already built, without lifecycle scripts, so checking it never builds twice.
 const REPO_ROOT = resolve(import.meta.dir, '../..')
 const INSTALL_CAP_MS = 300_000
 const scratch = mkdtempSync(join(tmpdir(), 'standards-packaging-'))
 let tarball = ''
 
-const COMPETING_TOOLS = ['oxlint', 'oxfmt', 'knip']
+const COMPETING_TOOLS = ['oxlint', 'oxfmt', 'knip', 'jscpd']
 const COMPETITOR_MARKER = 'competing binary ran'
 
 interface Consumer {
@@ -81,6 +90,7 @@ function consumerFiles(): Record<string, string> {
         '@types/bun': '1.4.4',
         '@types/node': '24.10.1',
         '@types/react': '19.2.2',
+        jscpd: `file:${competitor('jscpd')}`,
         knip: `file:${competitor('knip')}`,
         oxfmt: `file:${competitor('oxfmt')}`,
         oxlint: `file:${competitor('oxlint')}`,
@@ -88,6 +98,7 @@ function consumerFiles(): Record<string, string> {
       },
     }),
     '.gitignore': 'node_modules/\n',
+    '.jscpd.json': json({ path: ['src', 'tools'], minLines: 5, minTokens: 30 }),
     '.oxfmtignore': 'generated/\n',
     '.oxlintrc.json': json({
       extends: ['./node_modules/@shaulavo/standards/config/oxlint/react.json'],
@@ -96,7 +107,7 @@ function consumerFiles(): Record<string, string> {
       entry: ['src/main.tsx', 'tools/run.ts'],
       project: ['src/**/*.{ts,tsx}', 'tools/**/*.ts'],
       // Knip counts itself as used, so only the other competitors need ignoring.
-      ignoreDependencies: ['oxlint', 'oxfmt'],
+      ignoreDependencies: ['oxlint', 'oxfmt', 'jscpd'],
     }),
     'tsconfig.json': json({ extends: preset('bun'), include: ['src'] }),
     'tsconfig.dom.json': json({ extends: preset('dom'), include: ['src'] }),
@@ -121,7 +132,8 @@ function writeCompetitor(tool: string): void {
 }
 
 beforeAll(() => {
-  const pack = run(['npm', 'pack', '--pack-destination', scratch], REPO_ROOT)
+  if (!existsSync(join(REPO_ROOT, 'dist/cli.js'))) throw new Error('build first: bun run build')
+  const pack = run(['npm', 'pack', '--ignore-scripts', '--pack-destination', scratch], REPO_ROOT)
   if (pack.exitCode !== 0) throw new Error(`npm pack failed:\n${pack.output}`)
   const name = readdirSync(scratch).find((file) => file.endsWith('.tgz'))
   if (!name) throw new Error(`npm pack wrote no tarball:\n${pack.output}`)
@@ -131,6 +143,15 @@ beforeAll(() => {
 
 afterAll(() => {
   rmSync(scratch, { recursive: true, force: true })
+})
+
+test('publint passes on the packed tarball', () => {
+  expectRun(
+    ['node', join(REPO_ROOT, 'dist/cli.js'), 'publint', tarball],
+    REPO_ROOT,
+    0,
+    'standards publint: publint 0.3.25 checked',
+  )
 })
 
 for (const consumer of CONSUMERS) {
@@ -157,10 +178,11 @@ function checkConsumer(consumer: Consumer): void {
     expectRun([standards, 'tsc', '-p', config], dir, 0, 'tsc 7.0.2 checked')
   }
   expectRun([standards, 'knip'], dir, 0, 'knip 6.41.0 checked')
+  expectRun([standards, 'dupes'], dir, 0, 'jscpd 5.4.2 checked')
   expectRun([standards, 'structure'], dir, 0, 'unknot 0.1.2 checked')
   expectRun([standards, 'source'], dir, 0, 'no findings')
   expectRun([standards, 'suppressions'], dir, 0, 'no findings')
-  expectRun([standards, 'doctor'], dir, 0, '14 checks passed')
+  expectRun([standards, 'doctor'], dir, 0, '17 checks passed')
 }
 
 function checkOxlint(dir: string, standards: string): void {

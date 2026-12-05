@@ -1,0 +1,13 @@
+{
+  "description": "a push whose previous commit isn't fetched fails with the fetch command",
+  "command": [
+    "sh",
+    "-c",
+    "export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.com && git checkout -q -b main && git add -A && git commit -q -m base && printf '{\"before\": \"1111111111111111111111111111111111111111\"}' > ../event.json && GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH=../event.json node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "Run: git fetch --depth=1 origin 1111111111111111111111111111111111111111"
+  ],
+  "git": true
+}

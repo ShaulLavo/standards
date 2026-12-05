@@ -40,6 +40,8 @@ The harness copies `tree/` into a scratch directory, runs `command` there and ch
 - `tree/` may not contain symlinks, and cases may not nest inside other cases.
 - `bun test` and `tsc` skip `tests/fixtures/`, so fixture files are only ever run by their case commands.
 
-Cases that need a broken tool copy the built package next to fake tool packages under `tree/pkg/node_modules/`. Those fake executables are JavaScript, because Node won't run TypeScript from `node_modules`.
+Cases that need a broken tool copy the built package next to fake tool packages under `tree/pkg/node_modules/`, or link a shared one from `tests/fixtures/_fakes/`. Those fake executables are JavaScript, because Node won't run TypeScript from `node_modules`.
 
-`tests/packaging/` packs the tarball with `npm pack` and installs it into clean consumers with Bun's isolated and hoisted linkers and with npm. Each consumer also depends on competing `oxlint`, `oxfmt` and `knip` packages whose binaries exit with a marker, so a gate that runs anything but the pinned copy fails. The oxfmt probe adds an unformatted file under `.oxfmtignore` and checks that neither `--check` nor write mode touches it.
+`tests/packaging/` packs the `dist/` that `check` already built with `npm pack --ignore-scripts`, runs `standards publint` on that tarball, and installs the same tarball into clean consumers with Bun's isolated and hoisted linkers and with npm. Each consumer also depends on competing `oxlint`, `oxfmt`, `knip` and `jscpd` packages whose binaries exit with a marker, so a gate that runs anything but the pinned copy fails. The oxfmt probe adds an unformatted file under `.oxfmtignore` and checks that neither `--check` nor write mode touches it.
+
+`tests/comparison/` is the baseline comparison corpus ([baselines](baselines.md)); `tests/comparison.test.ts` runs it against the TypeScript comparison. `tests/actionlint.test.ts` downloads the pinned actionlint into a scratch cache and runs it on small repositories.

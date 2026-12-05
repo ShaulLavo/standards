@@ -1,0 +1,32 @@
+{
+  "description": "a malformed baseline at the comparison base is invalid",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 1
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaselineText": "not json",
+  "expect": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "malformed",
+        "message": "the baseline at the comparison base is not valid JSON"
+      }
+    ]
+  }
+}

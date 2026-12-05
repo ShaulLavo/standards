@@ -1,0 +1,33 @@
+{
+  "description": "a baseline that is not JSON is invalid, for the comparison and for --shrink",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 1
+      }
+    ]
+  },
+  "baselineText": "{\"entries\": [",
+  "baseBaseline": null,
+  "expect": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "malformed",
+        "message": "the baseline is not valid JSON"
+      }
+    ]
+  },
+  "shrink": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "malformed",
+        "message": "the baseline is not valid JSON"
+      }
+    ]
+  }
+}

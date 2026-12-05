@@ -1,0 +1,51 @@
+{
+  "description": "on a full scan an entry whose record is gone is stale",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 1
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1,
+        "reason": "kept until the parser split lands"
+      },
+      {
+        "key": "42b043093dc88661",
+        "allowance": 1,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1,
+        "reason": "kept until the parser split lands"
+      },
+      {
+        "key": "42b043093dc88661",
+        "allowance": 1,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "expect": {
+    "verdict": "findings",
+    "diagnostics": [
+      {
+        "code": "stale",
+        "key": "42b043093dc88661",
+        "message": "42b043093dc88661: no longer found; delete the entry (--shrink does it)"
+      }
+    ]
+  }
+}

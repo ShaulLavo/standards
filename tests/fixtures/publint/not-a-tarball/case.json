@@ -1,0 +1,13 @@
+{
+  "description": "a file that isn't a tarball fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "publint",
+    "fake.tgz"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "publint could not unpack the tarball"
+  ]
+}

@@ -1,0 +1,103 @@
+{
+  "description": "--shrink deletes gone entries and lowers allowances, keeping extra fields and order",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "long-file src/parser.ts",
+        "measure": 1620
+      },
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 2
+      }
+    ]
+  },
+  "baseline": {
+    "$comment": "clone allowances; kinds are checked by a local validator",
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 3,
+        "reason": "kept until the parser split lands",
+        "kind": "independent",
+        "plan": {
+          "issue": 12
+        }
+      },
+      {
+        "key": "42b043093dc88661",
+        "allowance": 1,
+        "reason": "kept until the parser split lands",
+        "kind": "exact"
+      },
+      {
+        "key": "long-file src/parser.ts",
+        "allowance": 1620,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaseline": {
+    "$comment": "clone allowances; kinds are checked by a local validator",
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 3,
+        "reason": "kept until the parser split lands",
+        "kind": "independent",
+        "plan": {
+          "issue": 12
+        }
+      },
+      {
+        "key": "42b043093dc88661",
+        "allowance": 1,
+        "reason": "kept until the parser split lands",
+        "kind": "exact"
+      },
+      {
+        "key": "long-file src/parser.ts",
+        "allowance": 1620,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "expect": {
+    "verdict": "findings",
+    "diagnostics": [
+      {
+        "code": "stale",
+        "key": "6123cf1c492ee2f7",
+        "message": "6123cf1c492ee2f7: measures 2, below its allowance of 3; lower it (--shrink does it)"
+      },
+      {
+        "code": "stale",
+        "key": "42b043093dc88661",
+        "message": "42b043093dc88661: no longer found; delete the entry (--shrink does it)"
+      }
+    ]
+  },
+  "shrink": {
+    "baseline": {
+      "$comment": "clone allowances; kinds are checked by a local validator",
+      "entries": [
+        {
+          "key": "6123cf1c492ee2f7",
+          "allowance": 2,
+          "reason": "kept until the parser split lands",
+          "kind": "independent",
+          "plan": {
+            "issue": 12
+          }
+        },
+        {
+          "key": "long-file src/parser.ts",
+          "allowance": 1620,
+          "reason": "kept until the parser split lands"
+        }
+      ]
+    }
+  }
+}

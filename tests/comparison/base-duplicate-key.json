@@ -1,0 +1,46 @@
+{
+  "description": "a duplicate key in the baseline at the comparison base is invalid",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 1
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1,
+        "reason": "kept until the parser split lands"
+      },
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "expect": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "duplicate-key",
+        "key": "6123cf1c492ee2f7",
+        "message": "6123cf1c492ee2f7: listed more than once in the baseline at the comparison base"
+      }
+    ]
+  }
+}

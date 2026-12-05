@@ -1,0 +1,16 @@
+{
+  "$comment": "owned by the local validator",
+  "entries": [
+    {
+      "key": "883189a9807bc221",
+      "allowance": 2,
+      "reason": "kept until the scoring helpers merge",
+      "kind": "independent"
+    },
+    {
+      "key": "0123456789abcdef",
+      "allowance": 1,
+      "reason": "kept until the scoring helpers merge"
+    }
+  ]
+}

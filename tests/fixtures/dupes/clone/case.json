@@ -1,0 +1,16 @@
+{
+  "description": "with no baseline a clone fails, keyed by its fingerprint, with its locations",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "dupes"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "883189a9807bc221: measures 1 and has no baseline entry",
+    "  at src/a.ts:1-9\n  at src/b.ts:1-9"
+  ],
+  "stderr": [
+    "standards dupes: jscpd 5.4.2 checked 2 files and found 1 problem."
+  ]
+}

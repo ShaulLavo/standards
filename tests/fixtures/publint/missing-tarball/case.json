@@ -1,0 +1,13 @@
+{
+  "description": "a tarball path that doesn't exist fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "publint",
+    "missing.tgz"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "missing.tgz does not exist"
+  ]
+}

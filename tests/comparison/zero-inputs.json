@@ -1,0 +1,19 @@
+{
+  "description": "a scan that processed zero inputs is not a pass, even with no records",
+  "scan": {
+    "inputs": 0,
+    "coverage": "full",
+    "records": []
+  },
+  "baseline": null,
+  "baseBaseline": null,
+  "expect": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "zero-inputs",
+        "message": "the scan processed zero inputs; check the paths, scope and ignore patterns"
+      }
+    ]
+  }
+}

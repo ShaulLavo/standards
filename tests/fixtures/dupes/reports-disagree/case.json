@@ -1,0 +1,15 @@
+{
+  "description": "a SARIF report and summary that count different clones fail",
+  "command": [
+    "sh",
+    "-c",
+    "mkdir -p pkg && cp -R \"$STANDARDS_REPO/dist\" \"$STANDARDS_REPO/config\" \"$STANDARDS_REPO/package.json\" pkg/ && cd project && node ../pkg/dist/cli.js dupes"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "jscpd's reports disagree: the SARIF report lists 1 clones and the summary counts 3"
+  ],
+  "links": {
+    "pkg/node_modules/jscpd": "$STANDARDS_REPO/tests/fixtures/_fakes/jscpd"
+  }
+}

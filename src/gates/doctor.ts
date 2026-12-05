@@ -7,6 +7,7 @@ import { tsc } from '../adapters/tsc.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { isRecord, readJsonc, readRecord } from '../files.ts'
 import { PACKAGE_ROOT, PACKAGE_VERSION, ownDependency, pinnedDependencies } from '../package.ts'
+import { dupesPreflight } from './dupes.ts'
 import { structurePreflight } from './structure.ts'
 
 const PACKAGE_NAME = '@shaulavo/standards'
@@ -32,6 +33,7 @@ export function doctor(cwd: string, args: readonly string[]): number {
       })),
     )
     .concat([
+      { label: 'dupes', run: dupesPreflight },
       { label: 'structure', run: structurePreflight },
       { label: 'lockfile', run: lockfileCheck },
     ])

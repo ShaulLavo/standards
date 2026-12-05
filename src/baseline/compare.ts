@@ -1,0 +1,271 @@
+/**
+ * The baseline comparison: a pure function of a validated scan, the baseline file and the baseline file at
+ * the comparison base. It does no I/O. The JSON corpus in tests/comparison/ pins its verdicts and
+ * diagnostics, and every implementation of the comparison must pass that corpus.
+ */
+
+/** `full`: the producer scanned everything its baseline covers. `partial`: complete measures for a subset of keys. */
+type Coverage = 'full' | 'partial'
+
+/** One finding: the producer's stable identity for it and its measure, such as a clone's multiplicity. */
+export interface ScanRecord {
+  readonly key: string
+  readonly measure: number
+}
+
+/** What a producer proved: how many inputs the analyzer processed, the coverage, and every record. */
+export interface ScanResult {
+  readonly inputs: number
+  readonly coverage: Coverage
+  readonly records: readonly ScanRecord[]
+}
+
+/** `invalid`: no trustworthy verdict (exit 2). `findings`: the scan or the baseline breaks the rules (exit 1). */
+type Verdict = 'pass' | 'findings' | 'invalid'
+
+type DiagnosticCode =
+  | 'zero-inputs'
+  | 'malformed'
+  | 'duplicate-key'
+  | 'partial-shrink'
+  | 'unlisted'
+  | 'over-allowance'
+  | 'not-at-base'
+  | 'raised'
+  | 'stale'
+
+export interface Diagnostic {
+  readonly code: DiagnosticCode
+  readonly key?: string
+  readonly message: string
+}
+
+export interface Comparison {
+  readonly verdict: Verdict
+  readonly diagnostics: readonly Diagnostic[]
+}
+
+/** A baseline entry. Fields other than these three belong to the consumer and are kept as they are. */
+interface Entry {
+  readonly key: string
+  readonly allowance: number
+  readonly fields: Readonly<Record<string, unknown>>
+}
+
+interface Baseline {
+  readonly fields: Readonly<Record<string, unknown>>
+  readonly entries: readonly Entry[]
+}
+
+type Parsed = { readonly baseline: Baseline } | { readonly invalid: readonly Diagnostic[] }
+
+/**
+ * Compares a scan with its baseline. `baseline` and `baseBaseline` are file contents, or null when the file
+ * is absent. With no baseline (zero mode) every record is a finding and the base is never read.
+ */
+export function compare(
+  scan: ScanResult,
+  baseline: string | null,
+  baseBaseline: string | null,
+): Comparison {
+  if (scan.inputs === 0) return invalid([zeroInputs()])
+  if (baseline === null) return judge(scan.records.map(unlisted))
+  const current = parseBaseline(baseline, '')
+  if ('invalid' in current) return invalid(current.invalid)
+  const base = baseBaseline === null ? emptyBaseline() : parseBaseline(baseBaseline, BASE)
+  if ('invalid' in base) return invalid(base.invalid)
+  const allowances = new Map(current.baseline.entries.map((entry) => [entry.key, entry.allowance]))
+  const measures = new Map(scan.records.map((record) => [record.key, record.measure]))
+  const baseAllowances = new Map(base.baseline.entries.map((entry) => [entry.key, entry.allowance]))
+  const recordProblems = scan.records.flatMap((record) => checkRecord(record, allowances))
+  const entryProblems = current.baseline.entries.flatMap((entry) =>
+    checkGrowth(entry, baseAllowances).concat(
+      scan.coverage === 'full' ? checkStale(entry, measures) : [],
+    ),
+  )
+  return judge(recordProblems.concat(entryProblems))
+}
+
+export type Shrunk = { readonly text: string } | { readonly comparison: Comparison }
+
+/**
+ * `--shrink`: deletes entries whose record is gone and lowers allowances to the measure. It never adds or
+ * raises anything, keeps every consumer-owned field and the entry order, and refuses a partial scan, whose
+ * missing keys say nothing about the code. Shrinking its own output changes nothing.
+ */
+export function shrink(scan: ScanResult, baseline: string): Shrunk {
+  if (scan.inputs === 0) return { comparison: invalid([zeroInputs()]) }
+  if (scan.coverage !== 'full') {
+    const message =
+      '--shrink needs a full-coverage scan; a partial scan cannot show which entries are stale'
+    return { comparison: invalid([{ code: 'partial-shrink', message }]) }
+  }
+  const parsed = parseBaseline(baseline, '')
+  if ('invalid' in parsed) return { comparison: invalid(parsed.invalid) }
+  const measures = new Map(scan.records.map((record) => [record.key, record.measure]))
+  const entries = parsed.baseline.entries
+    .filter((entry) => measures.has(entry.key))
+    .map((entry) => lowered(entry, measures.get(entry.key) ?? entry.allowance))
+  return { text: `${JSON.stringify({ ...parsed.baseline.fields, entries }, null, 2)}\n` }
+}
+
+const BASE = ' at the comparison base'
+
+function lowered(entry: Entry, measure: number): Readonly<Record<string, unknown>> {
+  if (measure >= entry.allowance) return entry.fields
+  return { ...entry.fields, allowance: measure }
+}
+
+function checkRecord(record: ScanRecord, allowances: ReadonlyMap<string, number>): Diagnostic[] {
+  const allowance = allowances.get(record.key)
+  if (allowance === undefined) return [unlisted(record)]
+  if (record.measure <= allowance) return []
+  return [
+    {
+      code: 'over-allowance',
+      key: record.key,
+      message: `${record.key}: measures ${record.measure}, above its allowance of ${allowance}`,
+    },
+  ]
+}
+
+function checkGrowth(entry: Entry, baseAllowances: ReadonlyMap<string, number>): Diagnostic[] {
+  const base = baseAllowances.get(entry.key)
+  if (base === undefined) {
+    return [
+      {
+        code: 'not-at-base',
+        key: entry.key,
+        message: `${entry.key}: the entry is not in the baseline${BASE}; a baseline never gains entries`,
+      },
+    ]
+  }
+  if (entry.allowance <= base) return []
+  return [
+    {
+      code: 'raised',
+      key: entry.key,
+      message: `${entry.key}: allowance ${entry.allowance} is above ${base}${BASE}; allowances only shrink`,
+    },
+  ]
+}
+
+function checkStale(entry: Entry, measures: ReadonlyMap<string, number>): Diagnostic[] {
+  const measure = measures.get(entry.key)
+  if (measure === undefined) {
+    return [
+      {
+        code: 'stale',
+        key: entry.key,
+        message: `${entry.key}: no longer found; delete the entry (--shrink does it)`,
+      },
+    ]
+  }
+  if (measure >= entry.allowance) return []
+  return [
+    {
+      code: 'stale',
+      key: entry.key,
+      message: `${entry.key}: measures ${measure}, below its allowance of ${entry.allowance}; lower it (--shrink does it)`,
+    },
+  ]
+}
+
+function unlisted(record: ScanRecord): Diagnostic {
+  return {
+    code: 'unlisted',
+    key: record.key,
+    message: `${record.key}: measures ${record.measure} and has no baseline entry`,
+  }
+}
+
+function zeroInputs(): Diagnostic {
+  return {
+    code: 'zero-inputs',
+    message: 'the scan processed zero inputs; check the paths, scope and ignore patterns',
+  }
+}
+
+function judge(diagnostics: readonly Diagnostic[]): Comparison {
+  return { verdict: diagnostics.length === 0 ? 'pass' : 'findings', diagnostics }
+}
+
+function invalid(diagnostics: readonly Diagnostic[]): Comparison {
+  return { verdict: 'invalid', diagnostics }
+}
+
+function emptyBaseline(): Parsed {
+  return { baseline: { fields: {}, entries: [] } }
+}
+
+/** Parses a baseline file and reports every problem in it, so one run lists everything to fix. */
+function parseBaseline(text: string, where: string): Parsed {
+  const value = parseJson(text)
+  if (value === NOT_JSON) return malformed(`the baseline${where} is not valid JSON`)
+  if (!isRecord(value) || !Array.isArray(value.entries)) {
+    return malformed(`the baseline${where} must be a JSON object with an "entries" list`)
+  }
+  const problems = value.entries.flatMap((item, index) => entryProblems(item, index + 1, where))
+  if (problems.length > 0) return { invalid: problems }
+  const entries = (value.entries as Record<string, unknown>[]).map((fields): Entry => ({
+    key: fields.key as string,
+    allowance: fields.allowance as number,
+    fields,
+  }))
+  const duplicates = duplicateKeys(entries).map((key): Diagnostic => ({
+    code: 'duplicate-key',
+    key,
+    message: `${key}: listed more than once in the baseline${where}`,
+  }))
+  if (duplicates.length > 0) return { invalid: duplicates }
+  return { baseline: { fields: value, entries } }
+}
+
+function entryProblems(item: unknown, position: number, where: string): Diagnostic[] {
+  const at = `baseline${where} entry ${position}`
+  if (!isRecord(item)) return [malformedDiagnostic(`${at} must be an object`)]
+  const missing = [
+    typeof item.key === 'string' && item.key !== '' ? undefined : 'a non-empty "key"',
+    isAllowance(item.allowance) ? undefined : 'an "allowance" that is a positive integer',
+    typeof item.reason === 'string' && item.reason.trim() !== ''
+      ? undefined
+      : 'a non-empty "reason"',
+  ].filter((need) => need !== undefined)
+  return missing.map((need) => malformedDiagnostic(`${at} needs ${need}`))
+}
+
+function duplicateKeys(entries: readonly Entry[]): string[] {
+  const seen = new Set<string>()
+  const repeated = new Set<string>()
+  for (const entry of entries) {
+    if (seen.has(entry.key)) repeated.add(entry.key)
+    seen.add(entry.key)
+  }
+  return Array.from(repeated)
+}
+
+const NOT_JSON = Symbol('not JSON')
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return NOT_JSON
+  }
+}
+
+function malformed(message: string): Parsed {
+  return { invalid: [malformedDiagnostic(message)] }
+}
+
+function malformedDiagnostic(message: string): Diagnostic {
+  return { code: 'malformed', message }
+}
+
+function isAllowance(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}

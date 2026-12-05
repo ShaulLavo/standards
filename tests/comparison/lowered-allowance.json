@@ -1,0 +1,35 @@
+{
+  "description": "lowering an allowance below the one at the comparison base passes",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "long-file src/parser.ts",
+        "measure": 1600
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "long-file src/parser.ts",
+        "allowance": 1600,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaseline": {
+    "entries": [
+      {
+        "key": "long-file src/parser.ts",
+        "allowance": 1620,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "expect": {
+    "verdict": "pass",
+    "diagnostics": []
+  }
+}

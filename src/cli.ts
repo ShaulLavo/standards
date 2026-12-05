@@ -5,7 +5,10 @@ import { oxfmt } from './adapters/oxfmt.ts'
 import { oxlint } from './adapters/oxlint.ts'
 import { tsc } from './adapters/tsc.ts'
 import { EXIT, GateError } from './gate.ts'
+import { actionlint } from './gates/actionlint.ts'
 import { doctor } from './gates/doctor.ts'
+import { dupes } from './gates/dupes.ts'
+import { publint } from './gates/publint.ts'
 import { source } from './gates/source.ts'
 import { structure } from './gates/structure.ts'
 import { suppressions } from './gates/suppressions.ts'
@@ -20,7 +23,10 @@ const COMMANDS: Record<string, Command> = {
   tsc: (cwd, args) => runAdapter(tsc, cwd, args),
   source,
   suppressions,
+  dupes,
   structure,
+  publint,
+  actionlint,
   doctor,
   tools,
 }
@@ -36,7 +42,10 @@ Tool adapters (native arguments pass through, except ones that weaken enforcemen
 Gates:
   source        no hand-written .js, .mjs or .cjs   [--allow <pattern>]...
   suppressions  every disable directive has a reason [--forbid <rules>]...
-  structure     Unknot with zero findings            [dir]
+  dupes         jscpd clones within the baseline     [--shrink]
+  structure     Unknot findings within the baseline  [dir] [--shrink]
+  publint       package metadata of a packed tarball <file.tgz>
+  actionlint    lint .github/workflows
   doctor        run every preflight together
   tools         native tools this package owns       [--json]
 `
