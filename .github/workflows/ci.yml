@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Install Bun from the release archive and check it against a pinned digest before running it.
+      - name: Install Bun 1.4.4
+        env:
+          BUN_VERSION: 1.4.4
+          BUN_SHA256: bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/bun-$BUN_VERSION"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/bun.zip" \
+            "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-x64.zip"
+          printf '%s  %s\n' "$BUN_SHA256" "$dir/bun.zip" | sha256sum --check --strict
+          unzip -q -j "$dir/bun.zip" bun-linux-x64/bun -d "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+      - run: bun install --frozen-lockfile
+      - run: bun run check

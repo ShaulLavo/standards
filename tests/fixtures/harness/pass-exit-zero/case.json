@@ -1,0 +1,6 @@
+{
+  "description": "a command that succeeds passes with exit code 0",
+  "command": ["bun", "-e", "console.log('ok')"],
+  "exitCode": 0,
+  "stdout": ["ok"]
+}

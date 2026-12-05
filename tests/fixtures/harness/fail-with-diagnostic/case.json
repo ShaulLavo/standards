@@ -1,0 +1,6 @@
+{
+  "description": "a failing command is matched on exit code and diagnostic text, inside a copy of tree/",
+  "command": ["bun", "-e", "const t = require('fs').readFileSync('input.txt', 'utf8').trim(); console.error('rejected: ' + t); process.exit(1)"],
+  "exitCode": 1,
+  "stderr": ["rejected: sample input"]
+}
