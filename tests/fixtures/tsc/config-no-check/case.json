@@ -1,0 +1,15 @@
+{
+  "description": "noCheck set in an extended tsconfig is rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "the resolved tsconfig sets noCheck"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

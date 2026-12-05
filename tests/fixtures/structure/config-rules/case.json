@@ -1,0 +1,12 @@
+{
+  "description": "rule settings in .unknot.json fail; they are allowances",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "structure"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    ".unknot.json sets \"rules\""
+  ]
+}

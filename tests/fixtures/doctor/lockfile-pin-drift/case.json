@@ -1,0 +1,13 @@
+{
+  "description": "doctor fails when the lockfile records other tool pins for a tarball install of standards",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "doctor"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "FAIL  lockfile: the lockfile records @tsconfig/bun missing for @shaulavo/standards"
+  ],
+  "git": true
+}

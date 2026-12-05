@@ -1,0 +1,14 @@
+{
+  "description": "a local Oxfmt config fails because the shared config would silently replace it",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    ".oxfmtrc.json would be ignored"
+  ],
+  "git": true
+}

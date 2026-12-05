@@ -1,0 +1,15 @@
+{
+  "description": "no .oxlintrc.json fails instead of falling back to defaults",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "missing .oxlintrc.json"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}

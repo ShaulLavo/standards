@@ -1,0 +1,14 @@
+{
+  "description": "a Prettier config file fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    ".prettierrc.json is a Prettier file"
+  ],
+  "git": true
+}

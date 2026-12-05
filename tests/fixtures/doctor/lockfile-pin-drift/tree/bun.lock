@@ -1,0 +1,6 @@
+{
+  "lockfileVersion": 1,
+  "packages": {
+    "@shaulavo/standards": ["@shaulavo/standards@../standards.tgz", { "dependencies": { "oxlint": "1.80.0" } }, "sha512-x"],
+  },
+}

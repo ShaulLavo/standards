@@ -1,0 +1,16 @@
+{
+  "description": "file arguments are rejected because tsc would ignore the tsconfig",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc",
+    "src/main.ts"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument src/main.ts"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

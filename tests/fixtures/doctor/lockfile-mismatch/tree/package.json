@@ -1,0 +1,7 @@
+{
+  "name": "app",
+  "private": true,
+  "devDependencies": {
+    "@shaulavo/standards": "9.9.9"
+  }
+}

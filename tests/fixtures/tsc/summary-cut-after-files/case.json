@@ -1,0 +1,12 @@
+{
+  "description": "a --diagnostics summary cut after its Files: line fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "tsc output ended without its full --diagnostics summary"
+  ]
+}

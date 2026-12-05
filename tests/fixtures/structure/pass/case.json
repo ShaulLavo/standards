@@ -1,0 +1,12 @@
+{
+  "description": "a project with no structural findings passes",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "structure"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "standards structure: unknot 0.1.2 checked 2 files, no findings."
+  ]
+}

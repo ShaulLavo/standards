@@ -1,0 +1,19 @@
+{
+  "description": "a third block nested inside a function body fails, and nested ternaries are banned",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "eslint(max-depth): Blocks are nested too deeply (3). Maximum allowed is 2.",
+    "eslint(no-nested-ternary)"
+  ],
+  "stderr": [
+    "found 3 problems"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}

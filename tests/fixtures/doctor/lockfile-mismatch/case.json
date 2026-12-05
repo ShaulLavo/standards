@@ -1,0 +1,22 @@
+{
+  "description": "doctor fails when the lockfile records another standards version",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "doctor"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "ok    oxlint: .oxlintrc.json extends the shared base preset",
+    "ok    tsc: typescript 7.0.2",
+    "FAIL  lockfile: the lockfile records @shaulavo/standards 9.9.9"
+  ],
+  "stderr": [
+    "1 of"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO",
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  },
+  "git": true
+}

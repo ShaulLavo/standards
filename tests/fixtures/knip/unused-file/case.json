@@ -1,0 +1,13 @@
+{
+  "description": "an unused file fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "knip"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "Unused files",
+    "src/orphan.ts"
+  ]
+}

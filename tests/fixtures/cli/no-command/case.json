@@ -1,0 +1,11 @@
+{
+  "description": "no command prints usage and fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "Usage: standards <command>"
+  ]
+}

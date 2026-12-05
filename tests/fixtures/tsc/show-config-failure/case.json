@@ -1,0 +1,13 @@
+{
+  "description": "a tsc --showConfig failure fails the gate",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "tsc --showConfig failed with exit code 3",
+    "cannot read tsconfig"
+  ]
+}

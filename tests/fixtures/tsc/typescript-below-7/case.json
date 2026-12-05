@@ -1,0 +1,13 @@
+{
+  "description": "TypeScript older than 7 fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "TypeScript 5.9.3 is the JavaScript compiler",
+    "requires TypeScript 7 or later"
+  ]
+}

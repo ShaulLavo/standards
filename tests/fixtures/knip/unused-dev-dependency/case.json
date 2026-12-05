@@ -1,0 +1,13 @@
+{
+  "description": "an unused devDependency is a finding",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "knip"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "Unused devDependencies (1)",
+    "unused-tool"
+  ]
+}

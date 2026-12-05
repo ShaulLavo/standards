@@ -1,0 +1,13 @@
+{
+  "description": "doctor takes no arguments",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "doctor",
+    "--fix"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --fix"
+  ]
+}

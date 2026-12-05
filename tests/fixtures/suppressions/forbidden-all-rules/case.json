@@ -1,0 +1,15 @@
+{
+  "description": "a directive without a rule list disables every rule, so it hits a forbidden rule",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "suppressions",
+    "--forbid",
+    "max-depth"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "suppresses every rule"
+  ],
+  "git": true
+}

@@ -1,0 +1,20 @@
+{
+  "description": "doctor lists every failing preflight, not only the first",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "doctor"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "ok    oxlint: 1.88.0, as pinned",
+    "FAIL  oxlint: missing .oxlintrc.json",
+    "FAIL  knip: missing knip.json",
+    "FAIL  tsc: typescript is not installed",
+    "FAIL  lockfile: no bun.lock or package-lock.json"
+  ],
+  "stderr": [
+    "checks failed"
+  ],
+  "git": true
+}

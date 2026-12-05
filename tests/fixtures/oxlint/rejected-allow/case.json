@@ -1,0 +1,17 @@
+{
+  "description": "turning a rule off on the command line is rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint",
+    "-A",
+    "no-debugger"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument -A"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}

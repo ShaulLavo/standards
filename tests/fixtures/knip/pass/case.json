@@ -1,0 +1,12 @@
+{
+  "description": "a project with no unused code passes and reports the processed file count",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "knip"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "standards knip: knip 6.41.0 checked 2 files, no findings."
+  ]
+}

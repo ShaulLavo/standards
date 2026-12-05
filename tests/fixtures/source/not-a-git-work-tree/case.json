@@ -1,0 +1,12 @@
+{
+  "description": "the gate needs a Git work tree",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "source"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "Run the gate inside a Git work tree"
+  ]
+}

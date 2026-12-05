@@ -1,0 +1,15 @@
+{
+  "description": "a forbidden rule reconfigured in the local lint config fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "suppressions",
+    "--forbid",
+    "max-depth"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "configures max-depth, which this project forbids suppressing."
+  ],
+  "git": true
+}

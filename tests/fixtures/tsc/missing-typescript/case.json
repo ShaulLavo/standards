@@ -1,0 +1,12 @@
+{
+  "description": "a project without TypeScript fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "typescript is not installed in this project"
+  ]
+}

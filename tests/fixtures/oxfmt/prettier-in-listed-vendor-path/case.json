@@ -1,0 +1,14 @@
+{
+  "description": "Prettier in a vendored path listed in .oxfmtignore is skipped",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "no findings"
+  ],
+  "git": true
+}

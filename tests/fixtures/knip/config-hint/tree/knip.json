@@ -1,0 +1,9 @@
+{
+  "entry": [
+    "src/app.ts",
+    "src/missing/**/*.ts"
+  ],
+  "project": [
+    "src/**/*.ts"
+  ]
+}

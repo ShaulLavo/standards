@@ -1,0 +1,12 @@
+{
+  "description": "a structural finding fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "structure"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "error[module-cycle]"
+  ]
+}

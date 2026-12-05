@@ -1,0 +1,13 @@
+{
+  "description": "tools only accepts --json",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tools",
+    "--yaml"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --yaml"
+  ]
+}

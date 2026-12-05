@@ -1,0 +1,14 @@
+{
+  "description": "a .prettierignore fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "packages/web/.prettierignore is a Prettier file"
+  ],
+  "git": true
+}

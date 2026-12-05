@@ -1,0 +1,6 @@
+{
+  "name": "app",
+  "prettier": {
+    "semi": false
+  }
+}

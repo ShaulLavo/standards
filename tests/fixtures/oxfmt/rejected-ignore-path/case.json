@@ -1,0 +1,16 @@
+{
+  "description": "--ignore-path is rejected; ignores live in .oxfmtignore",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check",
+    "--ignore-path",
+    "other"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --ignore-path"
+  ],
+  "git": true
+}

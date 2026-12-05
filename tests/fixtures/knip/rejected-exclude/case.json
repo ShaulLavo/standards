@@ -1,0 +1,14 @@
+{
+  "description": "narrowing issue types on the command line is rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "knip",
+    "--exclude",
+    "files"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --exclude"
+  ]
+}

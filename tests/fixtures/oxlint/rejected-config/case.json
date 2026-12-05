@@ -1,0 +1,17 @@
+{
+  "description": "an alternate config path is rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint",
+    "-c",
+    "other.json"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument -c"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}

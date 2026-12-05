@@ -1,0 +1,17 @@
+{
+  "description": "-p selects another tsconfig",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc",
+    "-p",
+    "tsconfig.tools.json"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "checked 1 file"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

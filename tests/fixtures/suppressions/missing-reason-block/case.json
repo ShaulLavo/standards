@@ -1,0 +1,13 @@
+{
+  "description": "a block directive without a reason fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "suppressions"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "src/main.tsx:1: oxlint-disable needs a reason"
+  ],
+  "git": true
+}

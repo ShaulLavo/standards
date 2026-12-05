@@ -3,18 +3,42 @@
   "version": "0.0.0",
   "description": "Shared code-quality gates, CI, project template and engineering skills",
   "license": "MIT",
-  "type": "module",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ShaulLavo/standards.git"
   },
+  "bin": {
+    "standards": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "config"
+  ],
+  "type": "module",
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json",
+    "build": "bun build src/cli.ts src/knip-reporter.ts src/react-compiler-plugin.ts --target node --format esm --external oxc-parser --external oxc-plugin-react-compiler --outdir dist",
+    "prepack": "bun run build",
     "test": "bun test ./tests",
-    "check": "bun run typecheck && bun run test"
+    "check": "bun run build && node dist/cli.js oxfmt --check && node dist/cli.js oxlint && node dist/cli.js suppressions && node dist/cli.js source --allow tests/fixtures/ && node dist/cli.js structure && node dist/cli.js knip && node dist/cli.js tsc && node dist/cli.js doctor && bun test ./tests"
+  },
+  "dependencies": {
+    "@tsconfig/bun": "1.0.12",
+    "@tsconfig/node24": "24.0.6",
+    "knip": "6.41.0",
+    "oxc-parser": "0.160.0",
+    "oxc-plugin-react-compiler": "0.2.0",
+    "oxfmt": "0.70.0",
+    "oxlint": "1.88.0",
+    "unknot": "0.1.2"
   },
   "devDependencies": {
     "@types/bun": "1.4.4",
+    "ignore": "7.0.17",
+    "jsonc-parser": "3.3.1",
+    "tinyglobby": "0.2.17",
     "typescript": "7.0.2"
+  },
+  "engines": {
+    "node": ">=22.12"
   }
 }

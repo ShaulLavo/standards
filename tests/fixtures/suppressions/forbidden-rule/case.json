@@ -1,0 +1,15 @@
+{
+  "description": "--forbid rejects suppressing a listed rule even with a reason",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "suppressions",
+    "--forbid",
+    "max-depth,no-nested-ternary"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "src/main.ts:1: oxlint-disable-next-line suppresses eslint/max-depth, which this project forbids suppressing."
+  ],
+  "git": true
+}

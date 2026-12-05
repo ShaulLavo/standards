@@ -1,0 +1,8 @@
+{
+  "name": "app",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "unused-tool": "1.0.0"
+  }
+}

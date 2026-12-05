@@ -1,0 +1,12 @@
+{
+  "description": "a Files: count that disagrees with the listed files fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "tsc listed 1 files but its summary counts 3"
+  ]
+}

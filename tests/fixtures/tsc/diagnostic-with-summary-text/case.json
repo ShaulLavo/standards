@@ -1,0 +1,18 @@
+{
+  "description": "summary-like text inside a real diagnostic is part of the finding; only the final summary block is read",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "error TS2307: Cannot find module './missing\nFiles: 3' or its corresponding type declarations."
+  ],
+  "stderr": [
+    "found 1 problem"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

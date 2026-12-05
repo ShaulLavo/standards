@@ -1,0 +1,14 @@
+{
+  "description": "a prettier dependency fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "package.json depends on prettier"
+  ],
+  "git": true
+}

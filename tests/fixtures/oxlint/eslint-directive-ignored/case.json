@@ -1,0 +1,15 @@
+{
+  "description": "eslint-disable comments do not suppress anything, so only reasoned oxlint directives work",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "eslint(no-debugger)"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}

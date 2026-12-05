@@ -1,0 +1,12 @@
+{
+  "description": "configuration hints are errors",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "knip"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "Configuration hints"
+  ]
+}

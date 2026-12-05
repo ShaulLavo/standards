@@ -1,0 +1,13 @@
+{
+  "description": "tools --json prints the native tools this package owns",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tools",
+    "--json"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "\"tools\": []"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "description": "a repository with no files fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "source"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "scanned zero files"
+  ],
+  "git": true
+}

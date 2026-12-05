@@ -1,0 +1,13 @@
+{
+  "description": "JavaScript that Git ignores, such as build output, is not scanned",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "source"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "checked 2 files, no findings"
+  ],
+  "git": true
+}

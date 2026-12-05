@@ -1,0 +1,17 @@
+{
+  "description": "a response file could carry --noCheck, so it is rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc",
+    "--strict",
+    "@args.txt"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument @args.txt: response files hide arguments"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

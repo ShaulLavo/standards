@@ -1,0 +1,6 @@
+{
+  "extends": "@shaulavo/standards/config/tsconfig/dom.json",
+  "include": [
+    "src"
+  ]
+}

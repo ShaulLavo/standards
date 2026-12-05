@@ -1,0 +1,14 @@
+{
+  "description": "a scoped Prettier plugin dependency fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "depends on @ianvs/prettier-plugin-sort-imports"
+  ],
+  "git": true
+}

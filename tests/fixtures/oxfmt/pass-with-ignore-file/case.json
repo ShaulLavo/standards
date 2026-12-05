@@ -1,0 +1,14 @@
+{
+  "description": ".oxfmtignore keeps generated files out of the shared-config check",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "standards oxfmt: oxfmt 0.70.0 checked 1 file, no findings."
+  ],
+  "git": true
+}

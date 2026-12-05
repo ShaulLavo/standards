@@ -1,0 +1,13 @@
+{
+  "description": "the Prettier scan needs a Git work tree and fails without one",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "Run the gate inside a Git work tree"
+  ]
+}
