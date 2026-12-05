@@ -1,0 +1,77 @@
+name: Check
+
+# One job that runs the caller's check command exactly once. Callers own triggers, concurrency and
+# required-check settings; this workflow owns setup.
+on:
+  workflow_call:
+    inputs:
+      toolchains:
+        description: Toolchains to install, separated by spaces or commas. Supported values are bun and node.
+        required: true
+        type: string
+      command:
+        description: The check command. It runs once.
+        required: false
+        type: string
+        default: bun run check
+      install:
+        description: The dependency install command. Empty picks one from the lockfile.
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # Depth 2 includes the comparison base of a pull request's merge commit (its first parent)
+      # and of a push to a new branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Fetch the comparison base of a push
+        if: github.event_name == 'push' && github.event.before != '' && github.event.before != '0000000000000000000000000000000000000000'
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --depth=1 origin "$BEFORE"
+
+      - uses: $/actions/setup
+        with:
+          toolchains: ${{ inputs.toolchains }}
+
+      - name: Install dependencies
+        shell: bash
+        env:
+          INSTALL: ${{ inputs.install }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INSTALL" ]; then
+            bash -euo pipefail -c "$INSTALL"
+          elif [ -f bun.lock ]; then
+            bun install --frozen-lockfile
+          elif [ -f package-lock.json ]; then
+            npm ci
+          else
+            echo "::error::No bun.lock or package-lock.json. Commit a lockfile or pass the install input."
+            exit 1
+          fi
+
+      - name: Check
+        shell: bash
+        env:
+          COMMAND: ${{ inputs.command }}
+        run: bash -euo pipefail -c "$COMMAND"
