@@ -7,6 +7,6 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "oxlint printed a diagnostic without a message, severity and file name"
+    "oxlint printed a malformed diagnostic"
   ]
 }

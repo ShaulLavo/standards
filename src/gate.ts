@@ -25,6 +25,24 @@ export function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
+/**
+ * The rule every analyzer report passes before it becomes a Scan. The adapter first validates each field it
+ * reads or prints, then the tool's exit status must agree with that count. Exit 0 means no findings, and a
+ * findings status means at least one. Anything else is an untrustworthy report.
+ */
+export function agreeingExit(
+  tool: string,
+  exitCode: number,
+  findings: number,
+  findingExits: readonly number[] = [EXIT.findings],
+): void {
+  const agrees = findings === 0 ? exitCode === 0 : findingExits.includes(exitCode)
+  if (agrees) return
+  throw new GateError(
+    `${tool} exited ${exitCode} but reported ${findings} findings; its report is inconsistent.`,
+  )
+}
+
 export function verdict(command: string, scan: Scan): number {
   // Adapters validate their own output; this guards every gate against a count no tool can report.
   if (!isCount(scan.inputs) || !isCount(scan.findings)) {

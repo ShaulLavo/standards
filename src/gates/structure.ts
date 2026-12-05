@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { EXIT, GateError, isCount, verdict, type Scan } from '../gate.ts'
+import { agreeingExit, EXIT, GateError, isCount, verdict, type Scan } from '../gate.ts'
 import { isRecord, readRecord } from '../files.ts'
 import { binPath, ownDependency, runTool, type ToolRun } from '../package.ts'
 
@@ -80,11 +80,7 @@ function parseReport(run: ToolRun, tool: string): Scan {
   if (!findings.every(isFinding))
     throw new GateError('unknot printed a finding without a rule, title and location.')
   const shown = findings.map(render)
-  if ((run.exitCode === 1) !== shown.length > 0) {
-    throw new GateError(
-      `unknot exited ${run.exitCode} with ${shown.length} findings; its report is inconsistent.`,
-    )
-  }
+  agreeingExit('unknot', run.exitCode, shown.length)
   return { tool, inputs: files, unit: 'files', findings: shown.length, report: shown.join('\n') }
 }
 

@@ -10,6 +10,7 @@ export interface RejectedFlags {
  * How a tool reads option names.
  * `getopt`: case-sensitive `--name[=value]`, and `-abc` groups of single-letter flags.
  * `tsc`: case-insensitive names behind one or two dashes, so `-noCheck`, `--nocheck` and `--NOCHECK` are one option.
+ *   tsc has no `--name=value` form; it reads `--project=x` as an unknown option, and so does this parser.
  */
 export type FlagSyntax = 'getopt' | 'tsc'
 
@@ -40,5 +41,5 @@ export function optionNames(arg: string, syntax: FlagSyntax): string[] {
 
 function canonical(flag: string, syntax: FlagSyntax): string {
   if (syntax === 'getopt') return flag
-  return (flag.replace(/^-{1,2}/, '').split('=')[0] ?? '').toLowerCase()
+  return flag.replace(/^-{1,2}/, '').toLowerCase()
 }

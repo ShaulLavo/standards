@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import ignore from 'ignore'
 import type { ToolAdapter } from '../adapter.ts'
-import { GateError, type Scan } from '../gate.ts'
+import { agreeingExit, GateError, type Scan } from '../gate.ts'
 import { listFiles, readRecord } from '../files.ts'
 import { binPath, ownDependency, presetPath, runTool, type ToolRun } from '../package.ts'
 import { dependencyNames } from '../workspace.ts'
@@ -106,13 +106,10 @@ function parseReport(run: ToolRun, tool: string): Scan {
       `oxfmt output ended without its "Finished ... on N files" summary:\n${output}`,
     )
   const unformatted = UNFORMATTED.exec(run.stdout)
-  if (run.exitCode === 1 && !unformatted) throw new GateError(`oxfmt failed:\n${output}`)
-  const findings = run.exitCode === 1 ? Number(unformatted?.[1]) : 0
-  return {
-    tool,
-    inputs: Number(finished[1]),
-    unit: 'files',
-    findings,
-    report: run.exitCode === 1 ? output : '',
-  }
+  const inputs = Number(finished[1])
+  const findings = unformatted ? Number(unformatted[1]) : 0
+  if (findings > inputs)
+    throw new GateError(`oxfmt counted ${findings} unformatted files out of ${inputs}:\n${output}`)
+  agreeingExit('oxfmt', run.exitCode, findings)
+  return { tool, inputs, unit: 'files', findings, report: findings > 0 ? output : '' }
 }

@@ -1,0 +1,17 @@
+{
+  "description": "tsc has no --option=value form, so --project=broken.json cannot hand the next argument the project",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc",
+    "--project=broken.json",
+    "clean.json"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --project=broken.json: tsc has no --option=value form"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

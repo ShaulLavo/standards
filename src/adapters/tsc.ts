@@ -3,7 +3,7 @@ import { isAbsolute, join, sep } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
 import { optionNames } from '../args.ts'
 import { isRecord } from '../files.ts'
-import { GateError, type Scan } from '../gate.ts'
+import { agreeingExit, GateError, type Scan } from '../gate.ts'
 import { binPath, findInstalled, runTool, type InstalledPackage, type ToolRun } from '../package.ts'
 import { dependsOn, workspacePackages } from '../workspace.ts'
 
@@ -128,6 +128,10 @@ function showConfigOptions(text: string): Record<string, unknown> | undefined {
  */
 function rejectLooseArgs(args: readonly string[]): void {
   args.forEach((arg, index) => {
+    if (arg.startsWith('-') && arg.includes('='))
+      throw new GateError(
+        `rejected argument ${arg}: tsc has no --option=value form. Pass the value as the next argument.`,
+      )
     if (arg.startsWith('@'))
       throw new GateError(
         `rejected argument ${arg}: response files hide arguments from review. Set options in the tsconfig.`,
@@ -157,39 +161,63 @@ function projectConfig(cwd: string, project: string): string {
   return config
 }
 
-const FILES_SUMMARY = /^Files:\s+(\d+)$/m
-// `--diagnostics` ends with the total time; output cut anywhere before it is incomplete.
-const TOTAL_TIME = /^Total time:\s+\d+(?:\.\d+)?s$/m
 const ERROR_LINE = /error TS\d+:/
+const COUNT = /^\d+$/
+const MEMORY = /^\d+K$/
+const TIME = /^\d+(?:\.\d+)?s$/
+// The `--diagnostics` summary tsc 7 prints, in order. Each field is required and must hold its kind of value.
+const SUMMARY_FIELDS: readonly (readonly [string, RegExp])[] = [
+  ['Files', COUNT],
+  ['Lines', COUNT],
+  ['Identifiers', COUNT],
+  ['Symbols', COUNT],
+  ['Types', COUNT],
+  ['Instantiations', COUNT],
+  ['Memory used', MEMORY],
+  ['Memory allocs', COUNT],
+  ['Config time', TIME],
+  ['Parse time', TIME],
+  ['Bind time', TIME],
+  ['Check time', TIME],
+  ['Emit time', TIME],
+  ['Total time', TIME],
+]
+const SUMMARY_LINE = /^([A-Z][A-Za-z ]*):\s+(\S+)$/
 
 function parseReport(run: ToolRun, tool: string): Scan {
-  const lines = run.stdout.split('\n')
+  const lines = run.stdout.trimEnd().split('\n')
+  const summaryStart = lines.findLastIndex((line) => line.startsWith('Files:'))
+  const body = summaryStart === -1 ? lines : lines.slice(0, summaryStart)
   // `--listFiles` prints absolute paths; files under node_modules are libraries and default libs, not project inputs.
-  const listed = lines.filter((line) => isAbsolute(line) && existsSync(line))
+  const listed = body.filter((line) => isAbsolute(line) && existsSync(line))
   const inputs = listed.filter((line) => !line.split(sep).includes('node_modules')).length
-  const report = lines
-    .filter((line) => !listed.includes(line) && !isStatistic(line))
+  const report = body
+    .filter((line) => !listed.includes(line))
     .join('\n')
     .trim()
   const output = [report, run.stderr.trim()].filter((text) => text !== '').join('\n')
   if (run.exitCode > 2) throw new GateError(`tsc failed with exit code ${run.exitCode}:\n${output}`)
-  const summary = FILES_SUMMARY.exec(run.stdout)
-  if (!summary || !TOTAL_TIME.test(run.stdout))
+  const summary = summaryStart === -1 ? undefined : parseSummary(lines.slice(summaryStart))
+  if (!summary)
     throw new GateError(`tsc output ended without its full --diagnostics summary:\n${output}`)
-  if (Number(summary[1]) !== listed.length) {
+  if (summary.files !== listed.length) {
     throw new GateError(
-      `tsc listed ${listed.length} files but its summary counts ${summary[1]}; its report is inconsistent:\n${output}`,
+      `tsc listed ${listed.length} files but its summary counts ${summary.files}; its report is inconsistent:\n${output}`,
     )
   }
-  const errors = lines.filter((line) => ERROR_LINE.test(line)).length
-  if ((run.exitCode !== 0) !== errors > 0) {
-    throw new GateError(
-      `tsc exited ${run.exitCode} with ${errors} errors; its report is inconsistent:\n${output}`,
-    )
-  }
+  const errors = body.filter((line) => ERROR_LINE.test(line)).length
+  // tsc exits 1 when it found errors, or 2 when it found errors but still emitted.
+  agreeingExit('tsc', run.exitCode, errors, [1, 2])
   return { tool, inputs, unit: 'files', findings: errors, report: errors > 0 ? output : '' }
 }
 
-function isStatistic(line: string): boolean {
-  return /^[A-Z][A-Za-z ]+:\s+\S+$/.test(line)
+/** The summary must be exactly the known fields, in order, each with a well-formed value. */
+function parseSummary(lines: readonly string[]): { files: number } | undefined {
+  if (lines.length !== SUMMARY_FIELDS.length) return undefined
+  const valid = SUMMARY_FIELDS.every(([name, value], index) => {
+    const match = SUMMARY_LINE.exec(lines[index] ?? '')
+    return match?.[1] === name && value.test(match[2] ?? '')
+  })
+  if (!valid) return undefined
+  return { files: Number(SUMMARY_LINE.exec(lines[0] ?? '')?.[2]) }
 }

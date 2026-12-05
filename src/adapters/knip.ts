@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
-import { GateError, isCount, type Scan } from '../gate.ts'
+import { agreeingExit, GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
 import { EVIDENCE_PREFIX } from '../knip-reporter.ts'
 import { binPath, ownDependency, runTool, siblingModule, type ToolRun } from '../package.ts'
@@ -102,11 +102,7 @@ function parseReport(run: ToolRun, tool: string): Scan {
   if (evidence.configErrors)
     throw new GateError(`knip could not load its configuration:\n${output}`)
   const findings = evidence.issues + evidence.hints
-  if ((run.exitCode === 1) !== findings > 0) {
-    throw new GateError(
-      `knip exited ${run.exitCode} but counted ${findings} issues and hints; its report is inconsistent.`,
-    )
-  }
+  agreeingExit('knip', run.exitCode, findings)
   return {
     tool,
     inputs: evidence.processed,

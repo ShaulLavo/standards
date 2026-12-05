@@ -10,7 +10,7 @@
 }
 ```
 
-Every gate fails closed. Exit code 1 means the gate found problems. Exit code 2 means it could not reach a trustworthy verdict: a missing or unextended config, a missing tool, a rejected argument, zero scanned inputs, or analyzer output that is incomplete, inconsistent or malformed. A pass always reports how many inputs the analyzer itself processed.
+Every gate fails closed. Exit code 1 means the gate found problems. Exit code 2 means it could not reach a trustworthy verdict: a missing or unextended config, a missing tool, a rejected argument, zero scanned inputs, or analyzer output that is incomplete, inconsistent or malformed. Every adapter applies one rule to a report: each field the gate reads or prints must be well formed, and the tool's exit status must agree with the finding count (0 with none, the findings status with at least one). A pass always reports how many inputs the analyzer itself processed.
 
 ## Tool adapters
 
@@ -47,9 +47,9 @@ The base preset allows three levels of nesting counting the function body (`max-
 
 - TypeScript stays a project devDependency so editors find it. The adapter requires TypeScript 7 or later (ts-go) and rejects a dependency on `@typescript/native-preview`.
 - Config: `-p <tsconfig>`, default `./tsconfig.json`. Shared bases live in `@shaulavo/standards/config/tsconfig/{bun,dom,nodenext}.json`; `nodenext` needs `@types/node` and `bun` needs `@types/bun`.
-- Always on: `--noEmit`. The adapter counts the project files tsc listed, not library files, and requires the full `--diagnostics` summary with a `Files:` count that matches the listed files.
+- Always on: `--noEmit`. The adapter counts the project files tsc listed, not library files, and requires the complete `--diagnostics` summary, every field TypeScript 7 prints in order with a well-formed value, whose `Files:` count matches the listed files. A TypeScript release that changes the summary fails closed until the adapter learns it.
 - Preflight: the adapter resolves the project with `--showConfig` and the same arguments, and fails when `noCheck` is set anywhere in the tsconfig chain.
-- Rejected: `-b`/`--build`, `-w`/`--watch`, `--noCheck`, `--pretty`, `--listFilesOnly`, `--showConfig`, `--init`, `--all`, `--help`, `--version`, file arguments (tsc would ignore the tsconfig), `@file` response files, a second `-p`, and any option set to `false`. tsc reads option names case-insensitively after one or two dashes, so the adapter matches them the same way: `-nocheck` and `--NOCHECK` are rejected too.
+- Rejected: `-b`/`--build`, `-w`/`--watch`, `--noCheck`, `--pretty`, `--listFilesOnly`, `--showConfig`, `--init`, `--all`, `--help`, `--version`, file arguments (tsc would ignore the tsconfig), `@file` response files, `--option=value` forms (tsc has none, so `--project=x` would otherwise hand the next argument the project), a second `-p`, and any option set to `false`. tsc reads option names case-insensitively after one or two dashes, so the adapter matches them the same way: `-nocheck` and `--NOCHECK` are rejected too.
 
 ## Gates with their own logic
 

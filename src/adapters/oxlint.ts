@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
-import { GateError, isCount, type Scan } from '../gate.ts'
+import { agreeingExit, GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
 import {
   OXLINT_CONFIG,
@@ -143,14 +143,12 @@ function parseReport(run: ToolRun, tool: string): Scan {
     )
   }
   if (!diagnostics.every(isDiagnostic))
-    throw new GateError('oxlint printed a diagnostic without a message, severity and file name.')
-  const shown = diagnostics.map(render)
-  // Warnings are denied, so the exit code must agree with the diagnostics list.
-  if (files > 0 && (run.exitCode === 1) !== shown.length > 0) {
     throw new GateError(
-      `oxlint exited ${run.exitCode} with ${shown.length} diagnostics; its report is inconsistent.\n${run.stderr.trim()}`,
+      'oxlint printed a malformed diagnostic: it needs a message, severity and file name, and well-formed code, help and labels.',
     )
-  }
+  const shown = diagnostics.map(render)
+  // Warnings are denied, so the exit code must agree with the diagnostics list. A scan of zero files fails in verdict.
+  if (files > 0) agreeingExit('oxlint', run.exitCode, shown.length)
   return { tool, inputs: files, unit: 'files', findings: shown.length, report: shown.join('\n') }
 }
 
@@ -169,9 +167,25 @@ function parseJson(run: ToolRun): Record<string, unknown> {
   throw new GateError('oxlint printed a truncated or malformed JSON report.')
 }
 
+/** Checks every field `render` prints, so a malformed diagnostic fails instead of printing as a finding. */
 function isDiagnostic(value: unknown): value is OxlintDiagnostic {
   if (!isRecord(value)) return false
-  return ['message', 'severity', 'filename'].every((key) => typeof value[key] === 'string')
+  const required = ['message', 'severity', 'filename'].every(
+    (key) => typeof value[key] === 'string',
+  )
+  const optional = ['code', 'help'].every(
+    (key) => value[key] === undefined || typeof value[key] === 'string',
+  )
+  return required && optional && (value.labels === undefined || isLabelList(value.labels))
+}
+
+function isLabelList(labels: unknown): boolean {
+  if (!Array.isArray(labels)) return false
+  return labels.every((label) => isRecord(label) && isRecord(label.span) && isPosition(label.span))
+}
+
+function isPosition(span: Record<string, unknown>): boolean {
+  return isCount(span.line) && span.line > 0 && isCount(span.column) && span.column > 0
 }
 
 function render(diagnostic: OxlintDiagnostic): string {
