@@ -1,0 +1,35 @@
+{
+  "description": "a partial scan still fails an entry added since the comparison base",
+  "scan": {
+    "inputs": 12,
+    "coverage": "partial",
+    "records": [
+      {
+        "key": "long-file src/parser.ts",
+        "measure": 1600
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "long-file src/parser.ts",
+        "allowance": 1600,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaseline": {
+    "entries": []
+  },
+  "expect": {
+    "verdict": "findings",
+    "diagnostics": [
+      {
+        "code": "not-at-base",
+        "key": "long-file src/parser.ts",
+        "message": "long-file src/parser.ts: the entry is not in the baseline at the comparison base; a baseline never gains entries"
+      }
+    ]
+  }
+}

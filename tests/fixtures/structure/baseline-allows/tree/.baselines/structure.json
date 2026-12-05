@@ -1,0 +1,9 @@
+{
+  "entries": [
+    {
+      "key": "module-cycle src/a <-> src/b",
+      "allowance": 2,
+      "reason": "the two modules merge in the next refactor"
+    }
+  ]
+}

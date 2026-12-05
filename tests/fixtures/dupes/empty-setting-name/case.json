@@ -1,0 +1,12 @@
+{
+  "description": "a setting with an empty name is not an allowed setting",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "dupes"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    ".jscpd.json sets \"\": standards dupes does not accept this setting"
+  ]
+}

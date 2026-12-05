@@ -1,0 +1,14 @@
+{
+  "description": "jscpd arguments are rejected; scope belongs in .jscpd.json",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "dupes",
+    "--min-tokens",
+    "500"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --min-tokens: scope and thresholds belong in .jscpd.json"
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "description": "moving a clone keeps its fingerprint and multiplicity, so it passes",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 2
+      },
+      {
+        "key": "long-file src/parser.ts",
+        "measure": 1620
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 2,
+        "reason": "kept until the parser split lands"
+      },
+      {
+        "key": "long-file src/parser.ts",
+        "allowance": 1620,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 2,
+        "reason": "kept until the parser split lands"
+      },
+      {
+        "key": "long-file src/parser.ts",
+        "allowance": 1620,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "expect": {
+    "verdict": "pass",
+    "diagnostics": []
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "description": "no baseline file and no records passes without a comparison base",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": []
+  },
+  "baseline": null,
+  "baseBaseline": null,
+  "expect": {
+    "verdict": "pass",
+    "diagnostics": []
+  }
+}

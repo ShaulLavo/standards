@@ -1,0 +1,1 @@
+{"runs": [{"results": [{"partialFingerprints": {"jscpdCloneHash/v1": "883189a9807bc221"}, "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/a.ts"}, "region": {"startLine": 1, "endLine": 9}}}], "relatedLocations": [{"physicalLocation": {"artifactLocation": {"uri": "src/b.ts"}, "region": {"startLine": 1, "endLine": 9}}}]}]}]}

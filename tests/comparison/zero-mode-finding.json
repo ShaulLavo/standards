@@ -1,0 +1,25 @@
+{
+  "description": "with no baseline file every record fails",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 1
+      }
+    ]
+  },
+  "baseline": null,
+  "baseBaseline": null,
+  "expect": {
+    "verdict": "findings",
+    "diagnostics": [
+      {
+        "code": "unlisted",
+        "key": "6123cf1c492ee2f7",
+        "message": "6123cf1c492ee2f7: measures 1 and has no baseline entry"
+      }
+    ]
+  }
+}

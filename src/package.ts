@@ -57,7 +57,6 @@ function pinnedVersion(name: string): string {
   return pin
 }
 
-/** Every pinned dependency, in manifest order. */
 /** Every pinned dependency and its exact version, in manifest order. */
 export function pinnedDependencies(): Record<string, unknown> {
   const dependencies = manifest.dependencies
@@ -104,13 +103,23 @@ export interface ToolRun {
 }
 
 /** Runs a JavaScript executable with the runtime that runs this CLI, so a consumer's PATH can't swap it. */
-export async function runTool(
+export function runTool(
   tool: string,
   bin: string,
   args: readonly string[],
   cwd: string,
 ): Promise<ToolRun> {
-  const child = spawn(process.execPath, [bin].concat(args), {
+  return runProcess(tool, process.execPath, [bin].concat(args), cwd)
+}
+
+/** Runs a program and collects its output. */
+export async function runProcess(
+  tool: string,
+  command: string,
+  args: readonly string[],
+  cwd: string,
+): Promise<ToolRun> {
+  const child = spawn(command, args, {
     cwd,
     stdio: ['ignore', 'pipe', 'pipe'],
   })

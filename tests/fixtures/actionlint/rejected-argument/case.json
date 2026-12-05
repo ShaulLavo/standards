@@ -1,0 +1,14 @@
+{
+  "description": "actionlint arguments are rejected; ignores belong in .github/actionlint.yaml",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "actionlint",
+    "-ignore",
+    "."
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument -ignore: settings and ignores belong in .github/actionlint.yaml"
+  ]
+}

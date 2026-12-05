@@ -1,0 +1,12 @@
+{
+  "description": "a project without .jscpd.json fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "dupes"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "missing .jscpd.json"
+  ]
+}

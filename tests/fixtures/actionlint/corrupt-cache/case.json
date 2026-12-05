@@ -1,0 +1,13 @@
+{
+  "description": "a cached archive that doesn't match the pinned digest fails",
+  "command": [
+    "sh",
+    "-c",
+    "mkdir -p \"$XDG_CACHE_HOME/standards\" && for p in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do echo corrupt > \"$XDG_CACHE_HOME/standards/actionlint_1.7.12_$p.tar.gz\"; done && node \"$STANDARDS_REPO/dist/cli.js\" actionlint"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "does not match the pinned sha256",
+    "Delete it and run again."
+  ]
+}

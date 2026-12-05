@@ -1,0 +1,13 @@
+{
+  "description": "baseline mode in a repository with no commit fails",
+  "command": [
+    "sh",
+    "-c",
+    "node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "this repository has no commit yet"
+  ],
+  "git": true
+}

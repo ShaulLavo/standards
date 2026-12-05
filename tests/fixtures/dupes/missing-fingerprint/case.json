@@ -1,0 +1,15 @@
+{
+  "description": "a clone without jscpd's fingerprint fails",
+  "command": [
+    "sh",
+    "-c",
+    "mkdir -p pkg && cp -R \"$STANDARDS_REPO/dist\" \"$STANDARDS_REPO/config\" \"$STANDARDS_REPO/package.json\" pkg/ && cd project && node ../pkg/dist/cli.js dupes"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "jscpd's SARIF report is malformed: a clone has no jscpdCloneHash/v1 fingerprint"
+  ],
+  "links": {
+    "pkg/node_modules/jscpd": "$STANDARDS_REPO/tests/fixtures/_fakes/jscpd"
+  }
+}

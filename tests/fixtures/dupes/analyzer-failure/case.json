@@ -1,0 +1,13 @@
+{
+  "description": "jscpd failing without a report fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "dupes"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "jscpd failed with exit code 1 and wrote no report",
+    "path does not exist: ", "/work/missing"
+  ]
+}

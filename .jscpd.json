@@ -1,0 +1,8 @@
+{
+  "path": ["src", "tests", "actions", ".github"],
+  "format": ["typescript", "yaml"],
+  "ignore": ["tests/fixtures/**"],
+  "minLines": 6,
+  "minTokens": 60,
+  "gitignore": true
+}

@@ -1,0 +1,54 @@
+{
+  "description": "a partial scan doesn't report entries it didn't measure as stale, and --shrink refuses it",
+  "scan": {
+    "inputs": 12,
+    "coverage": "partial",
+    "records": [
+      {
+        "key": "long-file src/parser.ts",
+        "measure": 1600
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "long-file src/parser.ts",
+        "allowance": 1600,
+        "reason": "kept until the parser split lands"
+      },
+      {
+        "key": "long-file src/lexer.ts",
+        "allowance": 1550,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaseline": {
+    "entries": [
+      {
+        "key": "long-file src/parser.ts",
+        "allowance": 1600,
+        "reason": "kept until the parser split lands"
+      },
+      {
+        "key": "long-file src/lexer.ts",
+        "allowance": 1550,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "expect": {
+    "verdict": "pass",
+    "diagnostics": []
+  },
+  "shrink": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "partial-shrink",
+        "message": "--shrink needs a full-coverage scan; a partial scan cannot show which entries are stale"
+      }
+    ]
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "description": "--shrink that cannot resolve the comparison base fails without touching the baseline",
+  "command": [
+    "sh",
+    "-c",
+    "export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.com && git checkout -q -b main && git add -A && git commit -q -m base && cp .baselines/dupes.json ../original.json && sed \"s/\\\"allowance\\\": 1/\\\"allowance\\\": 2/\" ../original.json > .baselines/dupes.json && cp .baselines/dupes.json ../before.json && node \"$STANDARDS_REPO/dist/cli.js\" dupes --shrink; status=$?; cmp ../before.json .baselines/dupes.json && echo intact; exit $status"
+  ],
+  "exitCode": 2,
+  "git": true,
+  "stdout": [
+    "intact"
+  ],
+  "stderr": [
+    "there is no origin/main"
+  ]
+}

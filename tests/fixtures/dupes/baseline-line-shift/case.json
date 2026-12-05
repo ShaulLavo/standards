@@ -1,0 +1,14 @@
+{
+  "description": "a clone the baseline allows still passes after its lines move",
+  "command": [
+    "sh",
+    "-c",
+    "export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.com && git checkout -q -b main && git add -A && git commit -q -m base && git update-ref refs/remotes/origin/main HEAD && printf \"\\n\\n\" | cat - src/b.ts > moved && mv moved src/b.ts && node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "1 allowed by .baselines/dupes.json",
+    "standards dupes: jscpd 5.4.2 checked 2 files, no findings."
+  ],
+  "git": true
+}

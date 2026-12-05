@@ -1,0 +1,12 @@
+{
+  "description": "a project without clones passes with no baseline and no Git history",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "dupes"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "standards dupes: jscpd 5.4.2 checked 2 files, no findings."
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "description": "baseline mode without origin/main says how to fetch it instead of comparing with HEAD",
+  "command": [
+    "sh",
+    "-c",
+    "export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.com && git checkout -q -b main && git add -A && git commit -q -m base && node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "there is no origin/main to find the comparison base with. Run: git fetch origin main"
+  ],
+  "git": true
+}

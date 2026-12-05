@@ -14,4 +14,5 @@ bun run check
 ## Docs
 
 - [Gates, adapters and the reusable workflow](docs/gates.md)
+- [Baselines](docs/baselines.md)
 - [Layout and fixture cases](docs/layout.md)

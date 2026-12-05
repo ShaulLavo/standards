@@ -7,6 +7,6 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "unknot printed a finding without a rule, title and location"
+    "unknot printed a finding without a rule, key, title and location"
   ]
 }

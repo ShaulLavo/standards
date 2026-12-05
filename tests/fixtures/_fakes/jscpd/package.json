@@ -1,0 +1,7 @@
+{
+  "name": "jscpd",
+  "version": "5.4.2",
+  "bin": {
+    "jscpd": "bin/jscpd.mjs"
+  }
+}

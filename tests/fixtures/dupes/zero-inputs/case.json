@@ -1,0 +1,12 @@
+{
+  "description": "a scope that matches no files fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "dupes"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "scanned zero files (jscpd 5.4.2)"
+  ]
+}

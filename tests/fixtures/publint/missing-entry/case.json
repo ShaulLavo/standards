@@ -1,0 +1,15 @@
+{
+  "description": "an entry point that points at a missing file fails",
+  "command": [
+    "sh",
+    "-c",
+    "tar -czf fixture-lib-1.0.0.tgz package && node \"$STANDARDS_REPO/dist/cli.js\" publint fixture-lib-1.0.0.tgz"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "error: pkg.main is ./dist/index.js but the file does not exist."
+  ],
+  "stderr": [
+    "standards publint: publint 0.3.25 checked 2 files and found 1 problem."
+  ]
+}

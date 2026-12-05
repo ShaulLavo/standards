@@ -1,0 +1,13 @@
+{
+  "description": "publint options are rejected; it takes one tarball",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "publint",
+    "--strict"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "standards publint takes one argument: the .tgz the build packed"
+  ]
+}
