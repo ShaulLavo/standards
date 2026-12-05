@@ -1,0 +1,13 @@
+{
+  "description": "Unknot flags are rejected, including the one that writes an allow file",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "structure",
+    "--update-allow"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --update-allow"
+  ]
+}

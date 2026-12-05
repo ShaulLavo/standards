@@ -1,0 +1,14 @@
+{
+  "description": "unknown arguments are rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "source",
+    "--everything"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --everything"
+  ],
+  "git": true
+}

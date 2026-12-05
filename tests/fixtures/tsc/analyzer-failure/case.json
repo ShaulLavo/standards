@@ -1,0 +1,13 @@
+{
+  "description": "a tsc crash fails with its output",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "tsc failed with exit code 3",
+    "panic: runtime error"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "description": "the base preset enforces depth 3 and bans nested ternaries",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "eslint(max-depth)",
+    "eslint(no-nested-ternary)"
+  ],
+  "stderr": [
+    "found 3 problems"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}

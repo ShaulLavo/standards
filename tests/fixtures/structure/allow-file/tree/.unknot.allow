@@ -1,0 +1,1 @@
+module-cycle src/a <-> src/b

@@ -1,0 +1,15 @@
+{
+  "description": "a missing tsconfig fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "missing tsconfig.json"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

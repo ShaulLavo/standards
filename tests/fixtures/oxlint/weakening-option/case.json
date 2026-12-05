@@ -1,0 +1,15 @@
+{
+  "description": "a local config may not override the enforced options",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "sets options.denyWarnings"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "description": "directives with reasons pass, in line and block comments",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "suppressions"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "standards suppressions: checked 1 file, no findings."
+  ],
+  "git": true
+}

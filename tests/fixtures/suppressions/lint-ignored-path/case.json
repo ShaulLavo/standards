@@ -1,0 +1,13 @@
+{
+  "description": "files the lint config ignores are not scanned, so deliberate bad inputs can live there",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "suppressions"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "standards suppressions: checked 1 file, no findings."
+  ],
+  "git": true
+}

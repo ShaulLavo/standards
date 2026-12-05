@@ -43,7 +43,10 @@ describe('fixture harness', () => {
 
   test('runs in a scratch copy and leaves the fixture tree unchanged', async () => {
     const write = ['bun', '-e', 'require("fs").writeFileSync("input.txt", "changed")']
-    const dir = writeCase({ description: 'd', command: write, exitCode: 0 }, { 'input.txt': 'original' })
+    const dir = writeCase(
+      { description: 'd', command: write, exitCode: 0 },
+      { 'input.txt': 'original' },
+    )
     expect((await runCase(loadCase(dir, 'c'))).problems).toEqual([])
     expect(readFileSync(join(dir, 'tree', 'input.txt'), 'utf8')).toBe('original')
   })
@@ -83,7 +86,9 @@ describe('fixture harness', () => {
   test('reports and stops processes left running after exit', async () => {
     const command = ['sh', '-c', 'sleep 30 & echo started']
     const dir = writeCase({ description: 'd', command, exitCode: 0, stdout: ['started'] })
-    expect((await runCase(loadCase(dir, 'c'))).problems).toEqual(['left processes running after exit'])
+    expect((await runCase(loadCase(dir, 'c'))).problems).toEqual([
+      'left processes running after exit',
+    ])
   })
 
   test('rejects a case nested inside another case', () => {
@@ -97,7 +102,10 @@ describe('fixture harness', () => {
   })
 
   test('rejects symlinks in a fixture tree', () => {
-    const dir = writeCase({ description: 'd', command: ['true'], exitCode: 0 }, { 'input.txt': 'x' })
+    const dir = writeCase(
+      { description: 'd', command: ['true'], exitCode: 0 },
+      { 'input.txt': 'x' },
+    )
     symlinkSync('input.txt', join(dir, 'tree', 'link.txt'))
     expect(() => loadCase(dir, 'c')).toThrow('fixtures may not contain links')
   })
@@ -108,7 +116,12 @@ describe('fixture harness', () => {
     process.env.GIT_WORK_TREE = join(import.meta.dir, '../..')
     try {
       const command = ['git', 'rev-parse', '--git-dir']
-      const dir = writeCase({ description: 'd', command, exitCode: 128, stderr: ['not a git repository'] })
+      const dir = writeCase({
+        description: 'd',
+        command,
+        exitCode: 128,
+        stderr: ['not a git repository'],
+      })
       expect((await runCase(loadCase(dir, 'c'))).problems).toEqual([])
     } finally {
       restoreEnv('GIT_DIR', saved.dir)
@@ -116,13 +129,22 @@ describe('fixture harness', () => {
     }
   })
   // The marker search reads /proc, so this cleanup path exists only on Linux.
-  test.skipIf(process.platform !== 'linux')('stops and reports a process that left the process group', async () => {
-    // The child writes `ready` only after setsid, so the parent can't exit before it has left the group.
-    const escape = 'setsid sh -c "echo > ready; exec sleep 30" > /dev/null 2>&1 < /dev/null &'
-    const command = ['sh', '-c', `${escape} while [ ! -f ready ]; do sleep 0.05; done; echo started`]
-    const dir = writeCase({ description: 'd', command, exitCode: 0, stdout: ['started'] })
-    expect((await runCase(loadCase(dir, 'c'))).problems).toEqual(['left processes running after exit'])
-  })
+  test.skipIf(process.platform !== 'linux')(
+    'stops and reports a process that left the process group',
+    async () => {
+      // The child writes `ready` only after setsid, so the parent can't exit before it has left the group.
+      const escape = 'setsid sh -c "echo > ready; exec sleep 30" > /dev/null 2>&1 < /dev/null &'
+      const command = [
+        'sh',
+        '-c',
+        `${escape} while [ ! -f ready ]; do sleep 0.05; done; echo started`,
+      ]
+      const dir = writeCase({ description: 'd', command, exitCode: 0, stdout: ['started'] })
+      expect((await runCase(loadCase(dir, 'c'))).problems).toEqual([
+        'left processes running after exit',
+      ])
+    },
+  )
 
   test('rejects a tree that is itself a symlink', () => {
     const dir = writeCase({ description: 'd', command: ['true'], exitCode: 0 })
@@ -130,6 +152,39 @@ describe('fixture harness', () => {
     created.push(target)
     symlinkSync(target, join(dir, 'tree'))
     expect(() => loadCase(dir, 'c')).toThrow('tree is a symlink')
+  })
+
+  test('creates links into this checkout and a Git repository before the command', async () => {
+    const check = ['sh', '-c', 'test -f linked/package.json && git rev-parse --is-inside-work-tree']
+    const dir = writeCase({
+      description: 'd',
+      command: check,
+      exitCode: 0,
+      stdout: ['true'],
+      links: { linked: '$STANDARDS_REPO' },
+      git: true,
+    })
+    expect((await runCase(loadCase(dir, 'c'))).problems).toEqual([])
+  })
+
+  test('rejects a link that leaves this checkout', () => {
+    const dir = writeCase({
+      description: 'd',
+      command: echoFails,
+      exitCode: 0,
+      links: { x: '/etc' },
+    })
+    expect(() => loadCase(dir, 'c')).toThrow('must target $STANDARDS_REPO')
+  })
+
+  test('rejects a link path outside the tree', () => {
+    const dir = writeCase({
+      description: 'd',
+      command: echoFails,
+      exitCode: 0,
+      links: { '../x': '$STANDARDS_REPO' },
+    })
+    expect(() => loadCase(dir, 'c')).toThrow('must be a relative path inside the tree')
   })
 })
 

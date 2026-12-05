@@ -1,0 +1,15 @@
+{
+  "description": "the React preset loads the React Compiler plugin and passes a clean component",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "oxlint 1.88.0 checked 1 file, no findings"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}

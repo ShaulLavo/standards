@@ -1,0 +1,15 @@
+{
+  "description": "a disable directive that suppresses nothing fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "Unused oxlint-disable directive"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}

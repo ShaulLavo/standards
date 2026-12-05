@@ -1,0 +1,15 @@
+{
+  "description": "the superseded @typescript/native-preview channel fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "@typescript/native-preview (tsgo), which is superseded"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

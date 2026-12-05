@@ -1,0 +1,17 @@
+{
+  "description": "turning a compiler check off on the command line is rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc",
+    "--strict",
+    "false"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --strict false"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "description": "the React Compiler rules report setState during render",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "oxc-react-compiler(set-state-in-render)"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}

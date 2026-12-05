@@ -1,0 +1,13 @@
+{
+  "description": "directive text inside a string literal is not a directive",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "suppressions"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "no findings"
+  ],
+  "git": true
+}

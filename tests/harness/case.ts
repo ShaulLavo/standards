@@ -1,7 +1,18 @@
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path'
 
 /** One fixture case: a command run inside a scratch copy of the case's `tree/` directory. */
 export interface FixtureCase {
@@ -12,6 +23,10 @@ export interface FixtureCase {
   readonly exitCode: number
   readonly stdout: readonly string[]
   readonly stderr: readonly string[]
+  /** Symlinks to create in the scratch tree, path to target, before the command runs. */
+  readonly links: Readonly<Record<string, string>>
+  /** Whether to initialize a Git repository in the scratch tree first. */
+  readonly git: boolean
 }
 
 export interface CaseResult {
@@ -36,7 +51,12 @@ export function loadCase(dir: string, name: string): FixtureCase {
     throw new Error(`${name}: description is required`)
   }
   const exitCode = raw.exitCode
-  if (typeof exitCode !== 'number' || !Number.isInteger(exitCode) || exitCode < 0 || exitCode > 255) {
+  if (
+    typeof exitCode !== 'number' ||
+    !Number.isInteger(exitCode) ||
+    exitCode < 0 ||
+    exitCode > 255
+  ) {
     throw new Error(`${name}: exitCode must be an integer from 0 to 255`)
   }
   const stdout = expectedText(raw.stdout, `${name}: stdout`)
@@ -46,7 +66,20 @@ export function loadCase(dir: string, name: string): FixtureCase {
     throw new Error(`${name}: a nonzero exitCode needs at least one expected diagnostic`)
   }
   rejectSymlinks(join(dir, 'tree'), name)
-  return { name, dir, description: raw.description, command, exitCode, stdout, stderr }
+  const links = linkSpecs(raw.links, name)
+  if (raw.git !== undefined && typeof raw.git !== 'boolean')
+    throw new Error(`${name}: git must be a boolean`)
+  return {
+    name,
+    dir,
+    description: raw.description,
+    command,
+    exitCode,
+    stdout,
+    stderr,
+    links,
+    git: raw.git === true,
+  }
 }
 
 /** Runs the case in a scratch copy of `tree/`, so fixtures never change on disk. */
@@ -59,10 +92,40 @@ export async function runCase(fixture: FixtureCase, timeoutMs = HANG_CAP_MS): Pr
     const tree = join(fixture.dir, 'tree')
     if (existsSync(tree)) cpSync(tree, work, { recursive: true })
     if (!existsSync(work)) mkdirSync(work)
-    return await execute(fixture, work, caseEnv(scratch, home, randomUUID()), timeoutMs)
+    const env = caseEnv(scratch, home, randomUUID())
+    prepare(fixture, work, env)
+    return await execute(fixture, work, env, timeoutMs)
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
+}
+
+function prepare(fixture: FixtureCase, work: string, env: Record<string, string>): void {
+  for (const [path, target] of Object.entries(fixture.links)) {
+    mkdirSync(dirname(join(work, path)), { recursive: true })
+    symlinkSync(expand(target), join(work, path))
+  }
+  if (!fixture.git) return
+  const init = spawnSync('git', ['init', '-q'], { cwd: work, env, encoding: 'utf8' })
+  if (init.status !== 0) throw new Error(`${fixture.name}: git init failed: ${init.stderr}`)
+}
+
+/**
+ * A link stands in for an installed package, such as `node_modules/@shaulavo/standards` pointing at this
+ * checkout. Links are made in the scratch copy only, and their targets must stay inside this checkout.
+ */
+function linkSpecs(value: unknown, name: string): Record<string, string> {
+  if (value === undefined) return {}
+  if (!isRecord(value)) throw new Error(`${name}: links must map paths to targets`)
+  for (const [path, target] of Object.entries(value)) {
+    if (isAbsolute(path) || normalize(path).split(sep).includes('..')) {
+      throw new Error(`${name}: link ${path} must be a relative path inside the tree`)
+    }
+    if (typeof target !== 'string' || !(expand(target) + sep).startsWith(REPO_ROOT + sep)) {
+      throw new Error(`${name}: link ${path} must target $STANDARDS_REPO or a path inside it`)
+    }
+  }
+  return value as Record<string, string>
 }
 
 async function execute(
@@ -101,7 +164,11 @@ async function execute(
   return { exitCode, stdout, stderr, problems }
 }
 
-function abnormalExit(timedOut: boolean, signalCode: string | number | null, timeoutMs: number): string[] {
+function abnormalExit(
+  timedOut: boolean,
+  signalCode: string | number | null,
+  timeoutMs: number,
+): string[] {
   if (timedOut) return [`timed out after ${timeoutMs} ms`]
   if (signalCode) return [`killed by ${signalCode}`]
   return []
@@ -177,13 +244,18 @@ function caseEnv(scratch: string, home: string, runId: string): Record<string, s
 
 // `$STANDARDS_REPO` lets a case reach this checkout's sources without depending on its own location.
 function expandCommand(command: readonly string[]): string[] {
-  return command.map((part) => part.replaceAll('$STANDARDS_REPO', REPO_ROOT))
+  return command.map(expand)
+}
+
+function expand(text: string): string {
+  return text.replaceAll('$STANDARDS_REPO', REPO_ROOT)
 }
 
 // A symlink in a copied tree could point back at the fixture and let a case modify it.
 function rejectSymlinks(dir: string, name: string): void {
   if (!lstatExists(dir)) return
-  if (lstatSync(dir).isSymbolicLink()) throw new Error(`${name}: tree is a symlink; fixtures may not contain links`)
+  if (lstatSync(dir).isSymbolicLink())
+    throw new Error(`${name}: tree is a symlink; fixtures may not contain links`)
   for (const entry of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
     if (lstatSync(join(dir, entry)).isSymbolicLink()) {
       throw new Error(`${name}: tree/${entry} is a symlink; fixtures may not contain links`)
@@ -197,7 +269,8 @@ function lstatExists(path: string): boolean {
 
 function expectedText(value: unknown, label: string): string[] {
   const list = stringList(value ?? [], label)
-  if (list.some((text) => text.trim() === '')) throw new Error(`${label} may not contain blank entries`)
+  if (list.some((text) => text.trim() === ''))
+    throw new Error(`${label} may not contain blank entries`)
   return list
 }
 

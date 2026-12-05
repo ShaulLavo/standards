@@ -1,0 +1,15 @@
+{
+  "description": "a project that type-checks passes and reports its own files, not library files",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "standards tsc: tsc 7.0.2 checked 1 file, no findings."
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

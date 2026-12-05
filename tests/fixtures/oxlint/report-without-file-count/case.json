@@ -1,0 +1,12 @@
+{
+  "description": "a JSON report without its file count fails",
+  "command": [
+    "sh",
+    "-c",
+    "mkdir -p pkg && cp -R \"$STANDARDS_REPO/dist\" \"$STANDARDS_REPO/config\" \"$STANDARDS_REPO/package.json\" pkg/ && cd project && node ../pkg/dist/cli.js oxlint"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "without \"diagnostics\" and \"number_of_files\""
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "description": "--allow exempts generated and fixture paths",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "source",
+    "--allow",
+    "generated/",
+    "--allow",
+    "tests/fixtures/**/*.mjs"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "checked 3 files, no findings"
+  ],
+  "git": true
+}

@@ -1,0 +1,13 @@
+{
+  "description": "--no-exit-code is rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "knip",
+    "--no-exit-code"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --no-exit-code"
+  ]
+}

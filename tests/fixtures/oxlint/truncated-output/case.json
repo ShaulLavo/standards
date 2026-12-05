@@ -1,0 +1,12 @@
+{
+  "description": "a truncated JSON report fails instead of passing",
+  "command": [
+    "sh",
+    "-c",
+    "mkdir -p pkg && cp -R \"$STANDARDS_REPO/dist\" \"$STANDARDS_REPO/config\" \"$STANDARDS_REPO/package.json\" pkg/ && cd project && node ../pkg/dist/cli.js oxlint"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "truncated or malformed JSON report"
+  ]
+}

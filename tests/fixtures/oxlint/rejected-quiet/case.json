@@ -1,0 +1,16 @@
+{
+  "description": "--quiet is rejected because it hides diagnostics",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint",
+    "--quiet"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --quiet"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}

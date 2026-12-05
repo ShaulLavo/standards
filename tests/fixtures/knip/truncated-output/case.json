@@ -1,0 +1,12 @@
+{
+  "description": "output without the evidence line fails",
+  "command": [
+    "sh",
+    "-c",
+    "mkdir -p pkg && cp -R \"$STANDARDS_REPO/dist\" \"$STANDARDS_REPO/config\" \"$STANDARDS_REPO/package.json\" pkg/ && cd project && node ../pkg/dist/cli.js knip"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "knip output ended before its evidence line"
+  ]
+}

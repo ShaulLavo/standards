@@ -1,0 +1,6 @@
+{
+  "lockfileVersion": 1,
+  "packages": {
+    "@shaulavo/standards": ["@shaulavo/standards@9.9.9", "", {}, "sha512-x"],
+  },
+}

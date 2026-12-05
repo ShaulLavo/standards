@@ -1,0 +1,13 @@
+{
+  "description": "a directive without a reason fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "suppressions"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "src/main.ts:2: oxlint-disable-next-line needs a reason after \" -- \"."
+  ],
+  "git": true
+}

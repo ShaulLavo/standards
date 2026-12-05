@@ -1,0 +1,16 @@
+{
+  "description": "--noCheck is rejected",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc",
+    "--noCheck"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --noCheck"
+  ],
+  "links": {
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

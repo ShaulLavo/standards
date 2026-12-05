@@ -1,0 +1,14 @@
+{
+  "description": "a run where every file is ignored fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "scanned zero files (oxfmt 0.70.0)"
+  ],
+  "git": true
+}

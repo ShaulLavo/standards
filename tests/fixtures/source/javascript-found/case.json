@@ -1,0 +1,18 @@
+{
+  "description": "hand-written .js, .mjs and .cjs files fail",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "source"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "src/legacy.js: hand-written code must be TypeScript",
+    "scripts/run.mjs",
+    "tools/old.cjs"
+  ],
+  "stderr": [
+    "found 3 problems"
+  ],
+  "git": true
+}

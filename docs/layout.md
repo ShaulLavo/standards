@@ -2,18 +2,18 @@
 
 Each directory has one owner. Directories appear as their first content lands.
 
-| Path | Contents |
-| --- | --- |
-| `src/` | The `standards` CLI: per-tool adapters and the gates that need their own logic. |
-| `config/` | Shared Oxlint, Oxfmt and tsconfig presets that consumers extend. |
-| `go/` | The `checkgate` Go module: baseline comparison and the golangci-lint pin. |
+| Path                          | Contents                                                                                       |
+| ----------------------------- | ---------------------------------------------------------------------------------------------- |
+| `src/`                        | The `standards` CLI: per-tool adapters and the gates that need their own logic.                |
+| `config/`                     | Shared Oxlint, Oxfmt and tsconfig presets that consumers extend.                               |
+| `go/`                         | The `checkgate` Go module: baseline comparison and the golangci-lint pin.                      |
 | `.github/workflows/check.yml` | The reusable workflow. It sets up the requested toolchains and runs the caller's `check` once. |
-| `actions/setup/` | Composite action that installs toolchains and native tools and restores caches. |
-| `template/`, `copier.yml` | Copier template for new projects. |
-| `renovate/` | Renovate preset that groups standards updates. |
-| `skills/` | Portable agent skills. |
-| `tests/fixtures/` | Pass and fail cases for every gate, run by the fixture harness. |
-| `tests/comparison/` | One JSON corpus that both the TypeScript and the Go baseline comparisons must pass. |
+| `actions/setup/`              | Composite action that installs toolchains and native tools and restores caches.                |
+| `template/`, `copier.yml`     | Copier template for new projects.                                                              |
+| `renovate/`                   | Renovate preset that groups standards updates.                                                 |
+| `skills/`                     | Portable agent skills.                                                                         |
+| `tests/fixtures/`             | Pass and fail cases for every gate, run by the fixture harness.                                |
+| `tests/comparison/`           | One JSON corpus that both the TypeScript and the Go baseline comparisons must pass.            |
 
 ## Fixture cases
 
@@ -22,16 +22,24 @@ A case is a directory holding `case.json` and an optional `tree/` directory:
 ```json
 {
   "description": "what the case proves",
-  "command": ["bun", "$STANDARDS_REPO/src/cli.ts", "dupes"],
-  "exitCode": 1,
-  "stderr": ["expected diagnostic text"]
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 2,
+  "stderr": ["expected diagnostic text"],
+  "links": { "node_modules/@shaulavo/standards": "$STANDARDS_REPO" },
+  "git": true
 }
 ```
 
-The harness copies `tree/` into a scratch directory, runs `command` there and checks the exit code and that each listed string appears in the output. `$STANDARDS_REPO` expands to this checkout.
+The harness copies `tree/` into a scratch directory, runs `command` there and checks the exit code and that each listed string appears in the output. `$STANDARDS_REPO` expands to this checkout. Cases run the built CLI, so `bun run check` builds first.
 
 - A case with a nonzero `exitCode` must list at least one expected diagnostic, and expected text can't be blank.
+- `links` creates symlinks in the scratch copy before the command runs, standing in for an installed package. Targets must stay inside this checkout.
+- `git: true` initializes a Git repository in the scratch copy, for gates that list files with Git.
 - A timeout (120 seconds), a death by signal, or processes left running after the command exits fail the case. The whole process group is stopped either way.
 - Commands get a fixed environment: `PATH`, an empty home directory, a scratch `TMPDIR`, and Git kept from finding any repository or user config outside the scratch directory.
 - `tree/` may not contain symlinks, and cases may not nest inside other cases.
 - `bun test` and `tsc` skip `tests/fixtures/`, so fixture files are only ever run by their case commands.
+
+Cases that need a broken tool copy the built package next to fake tool packages under `tree/pkg/node_modules/`. Those fake executables are JavaScript, because Node won't run TypeScript from `node_modules`.
+
+`tests/packaging/` packs the tarball with `npm pack` and installs it into clean consumers with Bun's isolated and hoisted linkers and with npm. Each consumer also depends on another Oxlint version, so the tests prove the adapters run the pinned one.

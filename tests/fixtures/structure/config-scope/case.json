@@ -1,0 +1,12 @@
+{
+  "description": ".unknot.json may select scope",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "structure"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "no findings"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "description": "--list-different is rejected because it prints no file count",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--list-different"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "rejected argument --list-different"
+  ],
+  "git": true
+}

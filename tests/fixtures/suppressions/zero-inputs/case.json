@@ -1,0 +1,13 @@
+{
+  "description": "a repository with no JavaScript or TypeScript files fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "suppressions"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "scanned zero files"
+  ],
+  "git": true
+}

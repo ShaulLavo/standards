@@ -1,0 +1,14 @@
+{
+  "description": "a prettier key in package.json fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "package.json has a \"prettier\" key"
+  ],
+  "git": true
+}

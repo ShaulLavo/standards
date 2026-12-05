@@ -1,0 +1,73 @@
+# Gates
+
+`standards` runs every TypeScript gate from one pinned package. Install it as an exact devDependency and call the gates from your `check` script:
+
+```json
+{
+  "scripts": {
+    "check": "standards oxfmt --check && standards oxlint && standards suppressions && standards source && standards structure && standards knip && standards tsc"
+  }
+}
+```
+
+Every gate fails closed. Exit code 1 means the gate found problems. Exit code 2 means it could not reach a trustworthy verdict: a missing or unextended config, a missing tool, a rejected argument, zero scanned inputs, or analyzer output it could not parse. A pass always reports how many inputs the analyzer itself processed.
+
+## Tool adapters
+
+Each adapter runs the binary from this package's own dependencies, at the version this package pins, even when the project has another version installed. It passes an explicit config, so a missing config fails instead of falling back to defaults. Other native arguments pass through, except the ones listed below.
+
+### `standards oxlint`
+
+- Config: `./.oxlintrc.json`. It must extend the shared base, and a project where any workspace package depends on `react` must extend the React preset instead:
+
+  ```json
+  { "extends": ["./node_modules/@shaulavo/standards/config/oxlint/react.json"] }
+  ```
+
+  A React workspace package with its own `.oxlintrc.json` must reach `react.json` too. Local configs may add globs, ignores and overrides, but not the enforced `options` (`denyWarnings`, `maxWarnings`, `reportUnusedDisableDirectives`, `respectEslintDisableDirectives`).
+
+- Always on: `--deny-warnings`, stale disable directives as errors, and the JSON report the adapter counts files from.
+- Rejected: `-c`/`--config`, `-A`/`--allow`, `--quiet`, `--silent`, `--max-warnings`, `--report-unused-disable-directives[-severity]`, `--disable-{unicorn,oxc,typescript}-plugin`, `--no-error-on-unmatched-pattern`, `-f`/`--format`, and the modes that don't lint (`--print-config`, `--rules`, `--init`, `--lsp`, `--debug`, `--help`, `--version`).
+
+The base preset is depth 3, no nested ternaries, no else after return, unused bindings, strict equality, import cycles and `ban-ts-comment` with descriptions. `eslint-disable` comments are ignored, so only `oxlint-disable` directives suppress anything. The React preset adds the hooks rules and the React Compiler rules. It loads the compiler plugin from this package, so the project needs no plugin dependency.
+
+### `standards oxfmt`
+
+- Config: the shared style (no semicolons, single quotes, width 100). Projects list ignored paths in `./.oxfmtignore`, in `.gitignore` syntax; the adapter passes it and `.gitignore` as ignore files.
+- Preflight: Oxfmt is the only formatter. A `prettier`, `prettier-plugin-*`, `@*/prettier-plugin-*`, `@prettier/*` or `eslint-plugin-prettier` dependency, a `prettier` key in a `package.json`, any `.prettierrc*`, `prettier.config.*` or `.prettierignore`, and any local `.oxfmtrc*` or `oxfmt.config.*` fail. Paths listed in `.oxfmtignore`, such as vendored code and fixtures, are skipped. The scan lists files with Git, so it needs a Git work tree.
+- Rejected: `-c`/`--config`, `--ignore-path`, `--no-error-on-unmatched-pattern`, `--list-different`, `--init`, `--migrate`, `--lsp`, `--stdin-filepath`, `--help`, `--version`.
+
+### `standards knip`
+
+- Config: `./knip.json` or `./knip.jsonc`. Knip has no `extends`, so the project lists its entries there.
+- Always on: configuration and tag hints are errors.
+- Rejected: `-c`/`--config`, `-D`/`--directory`, `--no-config-hints`, `--no-tag-hints`, `--no-exit-code`, `--max-issues`, `--max-show-issues`, `--include`, `--exclude`, `--dependencies`, `--exports`, `--files`, `--cycles`, `--tags`, `--reporter`, `--reporter-options`, `--preprocessor`, `--preprocessor-options`, `--watch`, `--help`, `--version`.
+
+### `standards tsc`
+
+- TypeScript stays a project devDependency so editors find it. The adapter requires TypeScript 7 or later (ts-go) and rejects a dependency on `@typescript/native-preview`.
+- Config: `-p <tsconfig>`, default `./tsconfig.json`. Shared bases live in `@shaulavo/standards/config/tsconfig/{bun,dom,nodenext}.json`; `nodenext` needs `@types/node` and `bun` needs `@types/bun`.
+- Always on: `--noEmit`. The adapter counts the project files tsc listed, not library files.
+- Rejected: `-b`/`--build`, `-w`/`--watch`, `--noCheck`, `--pretty`, `--listFilesOnly`, `--showConfig`, `--init`, `--all`, `--help`, `--version`, file arguments (tsc would ignore the tsconfig), and any option set to `false`.
+
+## Gates with their own logic
+
+- `standards source [--allow <pattern>]...` fails on any tracked or untracked `.js`, `.mjs` or `.cjs` file outside the allowed patterns (`.gitignore` syntax). Ignored build output is never scanned.
+- `standards suppressions [--forbid <rules>]...` requires a `-- reason` on every `oxlint-disable*` and `eslint-disable*` directive. `--forbid` takes comma-separated rule names and also fails a directive that disables every rule, or a local lint config that reconfigures a forbidden rule. Files the local `.oxlintrc.json` ignores are skipped.
+- `standards structure [dir]` runs Unknot with its default rules and requires zero findings. `.unknot.allow` fails, and `.unknot.json` may only set `projects` and `ignore`. It accepts no flags.
+- `standards doctor` runs every preflight together, checks each pinned tool resolves at its pinned version, and checks the lockfile records the installed standards version and its pins. It summarizes; each gate still checks itself.
+- `standards tools --json` lists the native tools this package owns, for the setup action.
+
+## CI
+
+Call the reusable workflow by full SHA. It sets up the toolchains, installs dependencies from the lockfile and runs your check command once:
+
+```yaml
+jobs:
+  check:
+    uses: ShaulLavo/standards/.github/workflows/check.yml@<sha> # v0.x.y
+    with:
+      toolchains: bun node
+```
+
+Jobs that already build can run `uses: ShaulLavo/standards/actions/setup@<sha>` and the gate commands as steps instead.

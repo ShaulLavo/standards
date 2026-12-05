@@ -1,0 +1,12 @@
+{
+  "description": "no knip.json fails instead of falling back to defaults",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "knip"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "missing knip.json"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "description": "an unknown command fails with usage",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "lint"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "unknown command \"lint\"",
+    "Usage: standards"
+  ]
+}

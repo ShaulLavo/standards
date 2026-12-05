@@ -1,0 +1,12 @@
+{
+  "description": ".unknot.allow is an exemption file and fails",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "structure"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    ".unknot.allow is an exemption file"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "description": "a clean file passes and the summary names the pinned version and the scanned count",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "standards oxlint: oxlint 1.88.0 checked 1 file, no findings."
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  }
+}
