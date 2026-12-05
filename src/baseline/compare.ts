@@ -14,6 +14,11 @@ export interface ScanRecord {
 }
 
 /** What a producer proved: how many inputs the analyzer processed, the coverage, and every record. */
+declare const validated: unique symbol
+
+/** A ScanResult that passed `validateScan`. Only that function makes one. */
+export type ValidScan = ScanResult & { readonly [validated]: true }
+
 export interface ScanResult {
   readonly inputs: number
   readonly coverage: Coverage
@@ -66,12 +71,10 @@ type Parsed = { readonly baseline: Baseline } | { readonly invalid: readonly Dia
  * is absent. With no baseline (zero mode) every record is a finding and the base is never read.
  */
 export function compare(
-  scan: ScanResult,
+  scan: ValidScan,
   baseline: string | null,
   baseBaseline: string | null,
 ): Comparison {
-  const scanned = scanProblems(scan)
-  if (scanned.length > 0) return invalid(scanned)
   if (baseline === null) return judge(scan.records.map(unlisted))
   const current = parseBaseline(baseline, '')
   if ('invalid' in current) return invalid(current.invalid)
@@ -96,9 +99,7 @@ export type Shrunk = { readonly text: string } | { readonly comparison: Comparis
  * raises anything, keeps every consumer-owned field and the entry order, and refuses a partial scan, whose
  * missing keys say nothing about the code. Shrinking its own output changes nothing.
  */
-export function shrink(scan: ScanResult, baseline: string): Shrunk {
-  const scanned = scanProblems(scan)
-  if (scanned.length > 0) return { comparison: invalid(scanned) }
+export function shrink(scan: ValidScan, baseline: string): Shrunk {
   if (scan.coverage !== 'full') {
     const message =
       '--shrink needs a full-coverage scan; a partial scan cannot show which entries are stale'
@@ -184,11 +185,17 @@ function unlisted(record: ScanRecord): Diagnostic {
 }
 
 /**
- * The scan is the boundary between a producer and the comparison, so its contract is checked here once for
- * every producer: an input count, a known coverage, and records with a non-empty key, a positive integer
- * measure and no key twice.
+ * The scan is the boundary between a producer and the comparison, so its contract is checked here, once,
+ * for every producer: an input count above zero, a known coverage, and records with a non-empty key, a
+ * positive integer measure and no key twice. `compare` and `shrink` take only the scan this returns.
  */
-export function scanProblems(scan: ScanResult): Diagnostic[] {
+export function validateScan(scan: ScanResult): { scan: ValidScan } | { invalid: Diagnostic[] } {
+  const problems = scanProblems(scan)
+  if (problems.length > 0) return { invalid: problems }
+  return { scan: scan as ValidScan }
+}
+
+function scanProblems(scan: ScanResult): Diagnostic[] {
   const shape = [
     isCount(scan.inputs) ? undefined : 'the scan needs an "inputs" count',
     scan.coverage === 'full' || scan.coverage === 'partial'

@@ -1,0 +1,12 @@
+{
+  "description": "a baseline that exists but cannot be read fails instead of falling back to zero mode",
+  "command": [
+    "sh",
+    "-c",
+    "chmod 000 .baselines; node \"$STANDARDS_REPO/dist/cli.js\" dupes; status=$?; chmod 755 .baselines; exit $status"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "cannot read .baselines/dupes.json: EACCES"
+  ]
+}

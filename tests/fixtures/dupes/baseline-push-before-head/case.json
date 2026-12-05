@@ -1,0 +1,13 @@
+{
+  "description": "a push event whose before is HEAD itself fails instead of comparing the tree with itself",
+  "command": [
+    "sh",
+    "-c",
+    "export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.com && git checkout -q -b main && mv .baselines/dupes.json ../dupes.json && git add -A && git commit -q -m first && mkdir -p .baselines && mv ../dupes.json .baselines/ && git add -A && git commit -q -m allow && echo \"// note\" >> src/greet.ts && git add -A && git commit -q -m third && printf '{\"before\": \"%s\"}' \"$(git rev-parse HEAD)\" > ../event.json && GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH=../event.json GITHUB_SHA=\"$(git rev-parse HEAD)\" node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 2,
+  "git": true,
+  "stderr": [
+    "the push event's before is HEAD itself"
+  ]
+}

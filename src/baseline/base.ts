@@ -79,6 +79,12 @@ function pushBase(cwd: string, head: string, env: Env): string {
     throw new GateError(`HEAD is ${head}, not the pushed commit ${after}. Check out GITHUB_SHA.`)
   const before = eventCommit(eventPayload(env).before, "the push event's before")
   if (/^0+$/.test(before)) return newBranchBase(cwd)
+  // Git counts a commit as its own ancestor, so a push from HEAD to HEAD would compare a tree with itself.
+  if (before === head) {
+    throw new GateError(
+      `the push event's before is HEAD itself (${head}), so the comparison base is unknown.`,
+    )
+  }
   if (git(cwd, ['merge-base', '--is-ancestor', before, 'HEAD']) !== undefined) return before
   throw new GateError(
     `the push's previous commit ${before} is not a fetched ancestor of HEAD. Fetch it and the pushed history: git fetch --no-tags origin ${before} && git fetch --no-tags --unshallow origin. A force push has no comparison base; push new commits instead.`,

@@ -1,8 +1,16 @@
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { relative } from 'node:path'
 import { GateError, verdict } from '../gate.ts'
+import { isRecord } from '../files.ts'
 import { readAtBase } from './base.ts'
-import { compare, scanProblems, shrink, type Diagnostic, type ScanResult } from './compare.ts'
+import {
+  compare,
+  shrink,
+  validateScan,
+  type Diagnostic,
+  type ScanResult,
+  type ValidScan,
+} from './compare.ts'
 
 /** A producer's validated result, plus what the gate prints about each record. */
 export interface Produced {
@@ -30,12 +38,10 @@ export function judgeBaseline(
   baselinePath: string,
   shrinking: boolean,
 ): number {
-  const { scan } = produced
   const display = relative(cwd, baselinePath) || baselinePath
-  const problems = scanProblems(scan)
-  if (problems.some((item) => item.code === 'zero-inputs'))
-    return verdict(produced.command, scanOf(produced, [], ''))
-  if (problems.length > 0) throw new GateError(invalidMessage('the scan', problems))
+  const checked = validateScan(produced.scan)
+  if ('invalid' in checked) return rejectScan(produced, checked.invalid)
+  const { scan } = checked
   const text = readBaseline(baselinePath, display)
   const current = shrinking && text !== null ? shrunk(scan, text, display) : text
   const base = current === null ? null : readAtBase(cwd, baselinePath)
@@ -48,16 +54,24 @@ export function judgeBaseline(
   return verdict(produced.command, scanOf(produced, result.diagnostics, report.join('\n')))
 }
 
+/** The baseline text, or null only when no file exists at the path. Any other read failure fails closed. */
 function readBaseline(path: string, display: string): string | null {
-  if (!existsSync(path)) return null
   try {
     return readFileSync(path, 'utf8')
   } catch (error) {
+    if (isRecord(error) && error.code === 'ENOENT') return null
     throw new GateError(`cannot read ${display}: ${errorMessage(error)}.`)
   }
 }
 
-function shrunk(scan: ScanResult, text: string, display: string): string {
+/** Zero inputs fail with the shared zero-input verdict; any other scan problem means exit 2. */
+function rejectScan(produced: Produced, problems: readonly Diagnostic[]): number {
+  if (problems.some((item) => item.code === 'zero-inputs'))
+    return verdict(produced.command, scanOf(produced, [], ''))
+  throw new GateError(invalidMessage('the scan', problems))
+}
+
+function shrunk(scan: ValidScan, text: string, display: string): string {
   const result = shrink(scan, text)
   if ('comparison' in result)
     throw new GateError(invalidMessage(display, result.comparison.diagnostics))

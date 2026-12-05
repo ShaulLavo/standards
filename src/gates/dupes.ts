@@ -109,7 +109,7 @@ async function scanDupes(cwd: string): Promise<Produced> {
       '--no-tips',
     ]
     const run = await runTool('jscpd', binPath(tool, 'jscpd'), enforced.concat(flags), cwd)
-    return parseReports(run, output, cwd, `jscpd ${tool.version}`)
+    return parseReports(run, output, cwd, tool.version)
   } finally {
     rmSync(output, { recursive: true, force: true })
   }
@@ -120,7 +120,7 @@ interface Clone {
   readonly locations: readonly string[]
 }
 
-function parseReports(run: ToolRun, output: string, cwd: string, tool: string): Produced {
+function parseReports(run: ToolRun, output: string, cwd: string, version: string): Produced {
   const sarifPath = join(output, `${REPORT}.sarif`)
   const jsonPath = join(output, `${REPORT}.json`)
   if (!existsSync(sarifPath) || !existsSync(jsonPath)) {
@@ -129,7 +129,7 @@ function parseReports(run: ToolRun, output: string, cwd: string, tool: string): 
       `jscpd failed with exit code ${run.exitCode} and wrote no report:\n${printed}`,
     )
   }
-  rejectUnexpectedOutput(run)
+  rejectUnexpectedOutput(run, version)
   const summary = summaryOf(readReport(jsonPath))
   const clones = clonesOf(readReport(sarifPath), cwd)
   if (clones.length !== summary.clones) {
@@ -141,7 +141,7 @@ function parseReports(run: ToolRun, output: string, cwd: string, tool: string): 
   const records = groupClones(clones)
   return {
     command: 'dupes',
-    tool,
+    tool: `jscpd ${version}`,
     unit: 'files',
     scan: {
       inputs: summary.sources,
@@ -165,10 +165,25 @@ const EXPECTED_OUTPUT = [
   /^Warning: jscpd analyzed no files/,
 ]
 
-function rejectUnexpectedOutput(run: ToolRun): void {
+/**
+ * Advisories a jscpd release prints about a setting that still runs the analysis, by exact text. Keyed to
+ * the version, so a jscpd update allows none until each one is read and listed again.
+ */
+const ADVISORIES: Readonly<Record<string, readonly string[]>> = {
+  '5.4.2': [
+    // `similarity: 1` runs the similar-function search; only jscpd 5.4.0 and older turned it off.
+    'Warning: --similarity 1 reports functions with the same structure; up to jscpd 5.4.0 a ratio of 1 turned the search off, so leave the option out to keep it off',
+  ],
+}
+
+function rejectUnexpectedOutput(run: ToolRun, version: string): void {
+  const advisories = ADVISORIES[version] ?? []
   const lines = (run.stdout + '\n' + run.stderr).split('\n').map((line) => line.trim())
   const unexpected = lines.filter(
-    (line) => line !== '' && !EXPECTED_OUTPUT.some((pattern) => pattern.test(line)),
+    (line) =>
+      line !== '' &&
+      !advisories.includes(line) &&
+      !EXPECTED_OUTPUT.some((pattern) => pattern.test(line)),
   )
   if (unexpected.length === 0) return
   throw new GateError(`jscpd reported a problem with this run:\n${unexpected.join('\n')}`)

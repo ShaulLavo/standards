@@ -1,7 +1,14 @@
 import { expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { compare, shrink, type Comparison, type ScanResult } from '../src/baseline/compare.ts'
+import {
+  compare,
+  shrink,
+  validateScan,
+  type Comparison,
+  type ScanResult,
+  type ValidScan,
+} from '../src/baseline/compare.ts'
 
 // Runs the shared comparison corpus (tests/comparison/README.md) against the TypeScript comparison.
 const CORPUS = join(import.meta.dir, 'comparison')
@@ -59,16 +66,24 @@ test('the corpus has cases', () => {
 for (const file of files.toSorted()) {
   const corpusCase = loadCase(file)
   test(`${file}: ${corpusCase.description}`, () => {
-    expect(compare(corpusCase.scan, corpusCase.baseline, corpusCase.baseBaseline)).toEqual(
+    // The scan is validated once at the boundary; an invalid scan is the comparison's invalid verdict.
+    const checked = validateScan(corpusCase.scan)
+    if ('invalid' in checked) {
+      const refusal: Comparison = { verdict: 'invalid', diagnostics: checked.invalid }
+      expect(refusal).toEqual(corpusCase.expect)
+      if (corpusCase.shrink !== undefined) expect(refusal as unknown).toEqual(corpusCase.shrink)
+      return
+    }
+    expect(compare(checked.scan, corpusCase.baseline, corpusCase.baseBaseline)).toEqual(
       corpusCase.expect,
     )
     if (corpusCase.shrink === undefined) return
     if (corpusCase.baseline === null) throw new Error(`${file}: shrink needs a baseline`)
-    checkShrink(corpusCase.scan, corpusCase.baseline, corpusCase.shrink)
+    checkShrink(checked.scan, corpusCase.baseline, corpusCase.shrink)
   })
 }
 
-function checkShrink(scan: ScanResult, baseline: string, expected: NonNullable<Case['shrink']>) {
+function checkShrink(scan: ValidScan, baseline: string, expected: NonNullable<Case['shrink']>) {
   const result = shrink(scan, baseline)
   if ('verdict' in expected) {
     expect(result).toEqual({ comparison: expected })
