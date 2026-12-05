@@ -1,0 +1,55 @@
+{
+  "description": "a scan that lists a key twice is invalid before any comparison, for --shrink too",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 1
+      },
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 1
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1,
+        "reason": "kept until the scoring helpers merge"
+      }
+    ]
+  },
+  "baseBaseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1,
+        "reason": "kept until the scoring helpers merge"
+      }
+    ]
+  },
+  "expect": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "duplicate-record",
+        "key": "6123cf1c492ee2f7",
+        "message": "6123cf1c492ee2f7: the scan lists it more than once"
+      }
+    ]
+  },
+  "shrink": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "duplicate-record",
+        "key": "6123cf1c492ee2f7",
+        "message": "6123cf1c492ee2f7: the scan lists it more than once"
+      }
+    ]
+  }
+}

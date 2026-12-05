@@ -38,10 +38,12 @@ Every entry needs a non-empty `key`, a positive integer `allowance` and a non-em
 
 Baseline mode reads the baseline file as it was at the comparison base. Zero mode never reads Git history.
 
-- Pull request (`GITHUB_EVENT_NAME=pull_request`): the first parent of the checked-out merge commit, so check out the merge commit with `fetch-depth: 2`.
-- Push: the event's `before` commit, or `HEAD^` when the push created the branch.
+- Pull request (`GITHUB_EVENT_NAME=pull_request`): the first parent of the synthetic merge commit. `HEAD` must be `GITHUB_SHA`, and its second parent the event's `pull_request.head.sha`, so a checkout of the branch itself is never read as the merge.
+- Push: the event's `before` commit, which must be a full commit ID and a fetched ancestor of `HEAD` (which must be `GITHUB_SHA`). Only the all-zero ID, a push that created the branch, uses `HEAD^`. A force push has no comparison base and fails.
 - Anywhere else, including local runs: the merge base of `HEAD` and `origin/main`. On an up-to-date `main` that is `HEAD` itself.
 
-When the base can't be resolved, the gate fails and prints the fetch command that would fix it. It never compares with `HEAD` instead. The reusable workflow fetches what each case needs.
+When the base can't be resolved or proven, the gate fails with exit 2 and prints the fetch command that would fix it. It never picks another commit. The reusable workflow checks out with `fetch-depth: 2` and, on a push, fetches `before` and deepens the pushed history until it connects. A job that runs the gates as steps after the setup action must do the same itself.
+
+`--shrink` computes the new file in memory and replaces it, atomically, only after the comparison against the base reached a verdict. A run that exits 2 leaves the file as it was.
 
 The comparison is one pure function of the scan, the baseline and the baseline at the base. `tests/comparison/` holds its JSON corpus, which every implementation must pass.

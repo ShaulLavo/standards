@@ -1,0 +1,13 @@
+{
+  "description": "a setting value jscpd ignores fails instead of falling back to its default",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "dupes"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "jscpd reported a problem with this run:",
+    "invalid value for 'mode': bogus"
+  ]
+}

@@ -110,12 +110,10 @@ function parseReport(run: ToolRun, tool: string): Produced {
 }
 
 function produced(tool: string, files: number, findings: readonly Finding[]): Produced {
-  const details = new Map<string, string>()
-  for (const finding of findings) {
-    const key = `${finding.rule} ${finding.key}`
-    if (details.has(key)) throw new GateError(`unknot reported "${key}" more than once.`)
-    details.set(key, render(finding))
-  }
+  // A repeated key fails at the comparison boundary; the details map only labels records.
+  const details = new Map(
+    findings.map((finding) => [`${finding.rule} ${finding.key}`, render(finding)]),
+  )
   const records = findings.map((finding) => ({
     key: `${finding.rule} ${finding.key}`,
     measure: measureOf(finding),

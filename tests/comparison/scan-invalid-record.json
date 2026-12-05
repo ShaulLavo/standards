@@ -1,0 +1,69 @@
+{
+  "description": "a record without a key or a positive integer measure is invalid, for --shrink too",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 0
+      },
+      {
+        "key": "",
+        "measure": 1.5
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1,
+        "reason": "kept until the scoring helpers merge"
+      }
+    ]
+  },
+  "baseBaseline": {
+    "entries": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1,
+        "reason": "kept until the scoring helpers merge"
+      }
+    ]
+  },
+  "expect": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "invalid-scan",
+        "message": "scan record 1 needs a \"measure\" that is a positive integer"
+      },
+      {
+        "code": "invalid-scan",
+        "message": "scan record 2 needs a non-empty \"key\""
+      },
+      {
+        "code": "invalid-scan",
+        "message": "scan record 2 needs a \"measure\" that is a positive integer"
+      }
+    ]
+  },
+  "shrink": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "invalid-scan",
+        "message": "scan record 1 needs a \"measure\" that is a positive integer"
+      },
+      {
+        "code": "invalid-scan",
+        "message": "scan record 2 needs a non-empty \"key\""
+      },
+      {
+        "code": "invalid-scan",
+        "message": "scan record 2 needs a \"measure\" that is a positive integer"
+      }
+    ]
+  }
+}

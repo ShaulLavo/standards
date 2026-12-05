@@ -86,7 +86,7 @@ export function dupesPreflight(cwd: string): string {
   if (!existsSync(path))
     throw new GateError(`missing ${CONFIG} in ${cwd}. It sets the scope and thresholds.`)
   const setting = Object.keys(readRecord(path)).find((key) => !ALLOWED_SETTINGS.has(key))
-  if (setting) {
+  if (setting !== undefined) {
     const reason = SETTING_REASONS[setting] ?? 'standards dupes does not accept this setting'
     throw new GateError(`${CONFIG} sets "${setting}": ${reason}.`)
   }
@@ -99,7 +99,15 @@ async function scanDupes(cwd: string): Promise<Produced> {
   const output = mkdtempSync(join(tmpdir(), 'standards-jscpd-'))
   try {
     const enforced = ['-c', join(cwd, CONFIG), '-r', 'sarif,json', '-o', output]
-    const flags = ['--report-name', REPORT, '--absolute', '--exit-code', '1', '--no-colors']
+    const flags = [
+      '--report-name',
+      REPORT,
+      '--absolute',
+      '--exit-code',
+      '1',
+      '--no-colors',
+      '--no-tips',
+    ]
     const run = await runTool('jscpd', binPath(tool, 'jscpd'), enforced.concat(flags), cwd)
     return parseReports(run, output, cwd, `jscpd ${tool.version}`)
   } finally {
@@ -121,6 +129,7 @@ function parseReports(run: ToolRun, output: string, cwd: string, tool: string): 
       `jscpd failed with exit code ${run.exitCode} and wrote no report:\n${printed}`,
     )
   }
+  rejectUnexpectedOutput(run)
   const summary = summaryOf(readReport(jsonPath))
   const clones = clonesOf(readReport(sarifPath), cwd)
   if (clones.length !== summary.clones) {
@@ -141,6 +150,28 @@ function parseReports(run: ToolRun, output: string, cwd: string, tool: string): 
     },
     details: new Map(records.map((group) => [group.record.key, group.detail])),
   }
+}
+
+/**
+ * The lines a clean jscpd run prints. jscpd reports configuration problems, and settings that switch an
+ * analysis off, as warnings while still writing a clean report, so any other line makes the run untrustworthy.
+ */
+const EXPECTED_OUTPUT = [
+  /^Using config from /,
+  /^(SARIF|JSON) report saved to /,
+  /^Duplications detection: /,
+  /^time: /,
+  // A scan with no files: the summary's zero source count fails it with the zero-input diagnostic.
+  /^Warning: jscpd analyzed no files/,
+]
+
+function rejectUnexpectedOutput(run: ToolRun): void {
+  const lines = (run.stdout + '\n' + run.stderr).split('\n').map((line) => line.trim())
+  const unexpected = lines.filter(
+    (line) => line !== '' && !EXPECTED_OUTPUT.some((pattern) => pattern.test(line)),
+  )
+  if (unexpected.length === 0) return
+  throw new GateError(`jscpd reported a problem with this run:\n${unexpected.join('\n')}`)
 }
 
 function readReport(path: string): Record<string, unknown> {

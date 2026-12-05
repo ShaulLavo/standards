@@ -24,6 +24,8 @@ export interface ScanResult {
 type Verdict = 'pass' | 'findings' | 'invalid'
 
 type DiagnosticCode =
+  | 'invalid-scan'
+  | 'duplicate-record'
   | 'zero-inputs'
   | 'malformed'
   | 'duplicate-key'
@@ -68,7 +70,8 @@ export function compare(
   baseline: string | null,
   baseBaseline: string | null,
 ): Comparison {
-  if (scan.inputs === 0) return invalid([zeroInputs()])
+  const scanned = scanProblems(scan)
+  if (scanned.length > 0) return invalid(scanned)
   if (baseline === null) return judge(scan.records.map(unlisted))
   const current = parseBaseline(baseline, '')
   if ('invalid' in current) return invalid(current.invalid)
@@ -94,7 +97,8 @@ export type Shrunk = { readonly text: string } | { readonly comparison: Comparis
  * missing keys say nothing about the code. Shrinking its own output changes nothing.
  */
 export function shrink(scan: ScanResult, baseline: string): Shrunk {
-  if (scan.inputs === 0) return { comparison: invalid([zeroInputs()]) }
+  const scanned = scanProblems(scan)
+  if (scanned.length > 0) return { comparison: invalid(scanned) }
   if (scan.coverage !== 'full') {
     const message =
       '--shrink needs a full-coverage scan; a partial scan cannot show which entries are stale'
@@ -179,11 +183,47 @@ function unlisted(record: ScanRecord): Diagnostic {
   }
 }
 
-function zeroInputs(): Diagnostic {
-  return {
-    code: 'zero-inputs',
-    message: 'the scan processed zero inputs; check the paths, scope and ignore patterns',
+/**
+ * The scan is the boundary between a producer and the comparison, so its contract is checked here once for
+ * every producer: an input count, a known coverage, and records with a non-empty key, a positive integer
+ * measure and no key twice.
+ */
+export function scanProblems(scan: ScanResult): Diagnostic[] {
+  const shape = [
+    isCount(scan.inputs) ? undefined : 'the scan needs an "inputs" count',
+    scan.coverage === 'full' || scan.coverage === 'partial'
+      ? undefined
+      : 'the scan needs a "coverage" of "full" or "partial"',
+    Array.isArray(scan.records) ? undefined : 'the scan needs a "records" list',
+  ]
+    .filter((message) => message !== undefined)
+    .map((message): Diagnostic => ({ code: 'invalid-scan', message }))
+  if (shape.length > 0) return shape
+  if (scan.inputs === 0) {
+    const message = 'the scan processed zero inputs; check the paths, scope and ignore patterns'
+    return [{ code: 'zero-inputs', message }]
   }
+  const records = scan.records.flatMap((record, index) => recordProblems(record, index + 1))
+  if (records.length > 0) return records
+  return duplicateKeys(scan.records).map((key) => ({
+    code: 'duplicate-record',
+    key,
+    message: `${key}: the scan lists it more than once`,
+  }))
+}
+
+function recordProblems(record: unknown, position: number): Diagnostic[] {
+  const at = `scan record ${position}`
+  if (!isRecord(record)) return [{ code: 'invalid-scan', message: `${at} must be an object` }]
+  const missing = [
+    typeof record.key === 'string' && record.key !== '' ? undefined : 'a non-empty "key"',
+    isAllowance(record.measure) ? undefined : 'a "measure" that is a positive integer',
+  ].filter((need) => need !== undefined)
+  return missing.map((need) => ({ code: 'invalid-scan', message: `${at} needs ${need}` }))
+}
+
+function isCount(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
 function judge(diagnostics: readonly Diagnostic[]): Comparison {
@@ -234,7 +274,7 @@ function entryProblems(item: unknown, position: number, where: string): Diagnost
   return missing.map((need) => malformedDiagnostic(`${at} needs ${need}`))
 }
 
-function duplicateKeys(entries: readonly Entry[]): string[] {
+function duplicateKeys(entries: readonly { readonly key: string }[]): string[] {
   const seen = new Set<string>()
   const repeated = new Set<string>()
   for (const entry of entries) {
@@ -262,6 +302,7 @@ function malformedDiagnostic(message: string): Diagnostic {
   return { code: 'malformed', message }
 }
 
+/** A positive integer: every allowance and every measure. */
 function isAllowance(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }

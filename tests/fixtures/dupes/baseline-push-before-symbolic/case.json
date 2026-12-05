@@ -1,0 +1,13 @@
+{
+  "description": "a push event whose before is a symbolic name fails instead of resolving it",
+  "command": [
+    "sh",
+    "-c",
+    "export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.com && git checkout -q -b main && git add -A && git commit -q -m base && cp src/a.ts src/c.ts && sed \"s/\\\"allowance\\\": 1/\\\"allowance\\\": 2/\" .baselines/dupes.json > raised && mv raised .baselines/dupes.json && git add -A && git commit -q -m grow && printf '{\"before\": \"HEAD\"}' > ../event.json && GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH=../event.json GITHUB_SHA=\"$(git rev-parse HEAD)\" node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 2,
+  "git": true,
+  "stderr": [
+    "the push event's before is \"HEAD\", not a full commit ID"
+  ]
+}

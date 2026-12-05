@@ -47,7 +47,18 @@ jobs:
         run: |
           set -euo pipefail
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --depth=1 origin "$BEFORE"
+          fetch() { git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags "$@"; }
+          # Only baseline mode reads this commit; when it can't be fetched, that gate says so.
+          if ! fetch --depth=1 origin "$BEFORE"; then
+            echo "::warning::Could not fetch $BEFORE, the commit before this push."
+            exit 0
+          fi
+          # The baseline gates require the commit before the push to be an ancestor of HEAD, so deepen
+          # the pushed history until it connects. A force push never connects, and the gate reports it.
+          for depth in 10 100 1000; do
+            if git merge-base --is-ancestor "$BEFORE" HEAD; then break; fi
+            fetch --depth="$depth" origin "$GITHUB_SHA" || break
+          done
 
       - uses: $/actions/setup
         with:

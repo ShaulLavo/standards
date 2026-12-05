@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { relative } from 'node:path'
 import { GateError } from '../gate.ts'
-import { readRecord } from '../files.ts'
+import { isRecord, readRecord } from '../files.ts'
 
 type Env = Readonly<Record<string, string | undefined>>
 
@@ -29,52 +29,85 @@ export function readAtBase(cwd: string, file: string, env: Env = process.env): s
 }
 
 function resolveBase(cwd: string, env: Env): string {
-  if (git(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD']) === undefined) {
+  const head = git(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD'])
+  if (head === undefined) {
     throw new GateError(
       'baseline mode compares against Git history, and this repository has no commit yet.',
     )
   }
   const event = env.GITHUB_ACTIONS === 'true' ? env.GITHUB_EVENT_NAME : undefined
-  if (event === 'pull_request') return pullRequestBase(cwd)
-  if (event === 'push') return pushBase(cwd, env)
+  if (event === 'pull_request') return pullRequestBase(cwd, head, env)
+  if (event === 'push') return pushBase(cwd, head, env)
   return localBase(cwd)
 }
 
-function pullRequestBase(cwd: string): string {
-  const parents = (git(cwd, ['rev-list', '--parents', '-n', '1', 'HEAD']) ?? '').split(' ').slice(1)
-  const first = parents[0]
-  if (parents.length >= 2 && first !== undefined) return first
-  throw new GateError(
-    "HEAD is not the pull request's merge commit with both parents fetched. Check out the merge commit (actions/checkout's default) with fetch-depth: 2.",
-  )
-}
+// A full commit ID, SHA-1 or SHA-256. Anything shorter or symbolic could name another commit.
+const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+const FETCH_PULL_REQUEST =
+  "Check out the pull request's merge commit (actions/checkout's default) with fetch-depth: 2."
 
-function pushBase(cwd: string, env: Env): string {
-  const before = pushedFrom(env)
-  if (before === undefined) {
-    const parent = git(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD^'])
-    if (parent !== undefined) return parent
+/**
+ * The synthetic merge commit's first parent. HEAD must be that merge commit (GITHUB_SHA) and its second
+ * parent the pull request's head, so a checkout of the branch itself, even a merge, is never read as one.
+ */
+function pullRequestBase(cwd: string, head: string, env: Env): string {
+  const merge = eventCommit(env.GITHUB_SHA, 'GITHUB_SHA')
+  if (head !== merge) {
     throw new GateError(
-      'this push created a branch, so the comparison base is HEAD^, which is not fetched. Check out with fetch-depth: 2.',
+      `HEAD is ${head}, not the pull request's merge commit ${merge}. ${FETCH_PULL_REQUEST}`,
     )
   }
-  if (git(cwd, ['cat-file', '-e', `${before}^{commit}`]) !== undefined) return before
+  const pullRequest = eventPayload(env).pull_request
+  const branchHead =
+    isRecord(pullRequest) && isRecord(pullRequest.head) ? pullRequest.head.sha : undefined
+  const expected = eventCommit(branchHead, "the event's pull_request.head.sha")
+  const parents = (git(cwd, ['rev-list', '--parents', '-n', '1', 'HEAD']) ?? '').split(' ').slice(1)
+  const [first, second] = parents
+  if (parents.length === 2 && first !== undefined && second === expected) return first
   throw new GateError(
-    `the comparison base of this push, ${before}, is not fetched. Run: git fetch --depth=1 origin ${before}`,
+    `HEAD ${head} is not a fetched merge of the pull request's head ${expected}. ${FETCH_PULL_REQUEST}`,
   )
 }
 
-/** The commit a push started from, or undefined for a push that created the branch. */
-function pushedFrom(env: Env): string | undefined {
+/**
+ * The commit before the push, which must be a fetched ancestor of HEAD; HEAD^ when the push created the
+ * branch. A force push has no such commit, so it fails rather than comparing with some other commit.
+ */
+function pushBase(cwd: string, head: string, env: Env): string {
+  const after = eventCommit(env.GITHUB_SHA, 'GITHUB_SHA')
+  if (head !== after)
+    throw new GateError(`HEAD is ${head}, not the pushed commit ${after}. Check out GITHUB_SHA.`)
+  const before = eventCommit(eventPayload(env).before, "the push event's before")
+  if (/^0+$/.test(before)) return newBranchBase(cwd)
+  if (git(cwd, ['merge-base', '--is-ancestor', before, 'HEAD']) !== undefined) return before
+  throw new GateError(
+    `the push's previous commit ${before} is not a fetched ancestor of HEAD. Fetch it and the pushed history: git fetch --no-tags origin ${before} && git fetch --no-tags --unshallow origin. A force push has no comparison base; push new commits instead.`,
+  )
+}
+
+function newBranchBase(cwd: string): string {
+  const parent = git(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD^'])
+  if (parent !== undefined) return parent
+  throw new GateError(
+    'this push created a branch, so the comparison base is HEAD^, which is not fetched. Check out with fetch-depth: 2.',
+  )
+}
+
+function eventCommit(value: unknown, name: string): string {
+  if (typeof value === 'string' && COMMIT_ID.test(value)) return value
+  throw new GateError(
+    `${name} is ${JSON.stringify(value) ?? 'missing'}, not a full commit ID, so the comparison base is unknown.`,
+  )
+}
+
+function eventPayload(env: Env): Record<string, unknown> {
   const path = env.GITHUB_EVENT_PATH
   if (path === undefined || !existsSync(path)) {
     throw new GateError(
-      'GITHUB_EVENT_PATH does not name the push event, so the comparison base is unknown.',
+      'GITHUB_EVENT_PATH does not name the event payload, so the comparison base is unknown.',
     )
   }
-  const before = readRecord(path).before
-  if (typeof before !== 'string' || /^0+$/.test(before)) return undefined
-  return before
+  return readRecord(path)
 }
 
 function localBase(cwd: string): string {

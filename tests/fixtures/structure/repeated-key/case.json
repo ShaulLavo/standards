@@ -1,5 +1,5 @@
 {
-  "description": "the same rule and key twice fails",
+  "description": "the same rule and key twice fails at the comparison boundary",
   "command": [
     "sh",
     "-c",
@@ -7,6 +7,7 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "unknot reported \"long-file src/main.ts\" more than once"
+    "cannot compare with the scan:",
+    "long-file src/main.ts: the scan lists it more than once"
   ]
 }
