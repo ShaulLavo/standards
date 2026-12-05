@@ -115,8 +115,11 @@ describe('fixture harness', () => {
       restoreEnv('GIT_WORK_TREE', saved.tree)
     }
   })
-  test('stops and reports a process that left the process group', async () => {
-    const command = ['sh', '-c', 'setsid sleep 30 > /dev/null 2>&1 < /dev/null & echo started']
+  // The marker search reads /proc, so this cleanup path exists only on Linux.
+  test.skipIf(process.platform !== 'linux')('stops and reports a process that left the process group', async () => {
+    // The child writes `ready` only after setsid, so the parent can't exit before it has left the group.
+    const escape = 'setsid sh -c "echo > ready; exec sleep 30" > /dev/null 2>&1 < /dev/null &'
+    const command = ['sh', '-c', `${escape} while [ ! -f ready ]; do sleep 0.05; done; echo started`]
     const dir = writeCase({ description: 'd', command, exitCode: 0, stdout: ['started'] })
     expect((await runCase(loadCase(dir, 'c'))).problems).toEqual(['left processes running after exit'])
   })
