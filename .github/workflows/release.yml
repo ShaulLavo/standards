@@ -1,0 +1,137 @@
+name: Release
+
+# Publishes the package when a push to main changes package.json to a version npm doesn't have yet,
+# then tags it. Pull requests never trigger this workflow, so they gain no job.
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # npm trusted publishing exchanges this OIDC token for a one-time publish credential. There is
+      # no npm token secret.
+      id-token: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag-missing: ${{ steps.version.outputs.tag-missing }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check whether this version is published and tagged
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version package.json)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json version '$version' is not a release version."
+            exit 1
+          fi
+          status=$(curl --retry 3 --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            "https://registry.npmjs.org/@shaulavo%2fstandards/$version")
+          case "$status" in
+            200) publish=false ;;
+            404) publish=true ;;
+            *) echo "::error::The npm registry returned HTTP $status for $version."; exit 1 ;;
+          esac
+          tag_missing=false
+          git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null || tag_missing=$?
+          case "$tag_missing" in
+            false) ;;
+            2) tag_missing=true ;;
+            *) echo "::error::Could not list the tags of origin (git exit $tag_missing)."; exit 1 ;;
+          esac
+          echo "$version: publish=$publish tag-missing=$tag_missing"
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "tag-missing=$tag_missing"
+          } >> "$GITHUB_OUTPUT"
+
+      - if: steps.version.outputs.publish == 'true'
+        uses: ./actions/setup
+        with:
+          toolchains: bun node
+
+      - if: steps.version.outputs.publish == 'true'
+        name: Install dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
+
+      # The packaging tests pack the dist/ that check built, check that tarball and keep it here.
+      - if: steps.version.outputs.publish == 'true'
+        name: Check
+        shell: bash
+        env:
+          STANDARDS_PACK_DIR: ${{ runner.temp }}/pack
+        run: bun run check
+
+      - if: steps.version.outputs.publish == 'true'
+        name: Select the checked tarball
+        id: tarball
+        shell: bash
+        env:
+          PACK_DIR: ${{ runner.temp }}/pack
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="shaulavo-standards-$VERSION.tgz"
+          files=$(ls -A "$PACK_DIR")
+          if [ "$files" != "$name" ]; then
+            echo "::error::Expected only $name in $PACK_DIR, found: $files"
+            exit 1
+          fi
+          sha=$(sha256sum "$PACK_DIR/$name" | cut -d' ' -f1)
+          echo "path=$PACK_DIR/$name" >> "$GITHUB_OUTPUT"
+          echo "Publishing \`$name\`, SHA-256 \`$sha\`." >> "$GITHUB_STEP_SUMMARY"
+
+      - if: steps.version.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: standards-${{ steps.version.outputs.version }}
+          path: ${{ steps.tarball.outputs.path }}
+          if-no-files-found: error
+
+      # A tarball publish runs no lifecycle scripts, so these are the bytes check verified. The path
+      # stays absolute: npm reads a relative `dir/file.tgz` as a GitHub repository.
+      - if: steps.version.outputs.publish == 'true'
+        name: Publish
+        shell: bash
+        env:
+          TARBALL: ${{ steps.tarball.outputs.path }}
+        run: npm publish "$TARBALL" --provenance --access public --ignore-scripts
+
+  # Only this job can write to the repository, and it runs nothing but the release command.
+  release:
+    name: release
+    needs: publish
+    if: needs.publish.outputs.tag-missing == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Tag and create the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "v$VERSION" --generate-notes
