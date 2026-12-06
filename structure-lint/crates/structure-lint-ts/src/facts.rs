@@ -230,6 +230,12 @@ pub struct StateMutationSite {
 }
 
 #[derive(Debug, Clone)]
+pub enum DefaultTypeExport {
+    Local(String),
+    AnonymousClass(FxHashSet<String>),
+}
+
+#[derive(Debug, Clone)]
 pub struct FileFacts {
     pub abs_path: PathBuf,
     pub rel_path: String,
@@ -251,6 +257,8 @@ pub struct FileFacts {
     /// Export names explicitly marked type-only (`export type { a as b }`).
     pub type_only_local_exports: FxHashSet<String>,
     pub default_export_local: Option<String>,
+    /// Type-space default export (`export default class`, `export default interface`, or bare `export default Ident`).
+    pub default_type_export: Option<DefaultTypeExport>,
     pub classes: Vec<ClassDeclInfo>,
     pub interfaces: FxHashMap<String, InterfaceDeclInfo>,
     pub type_shapes: Vec<TypeShapeInfo>,

@@ -551,6 +551,7 @@ fn is_runtime_import_edge(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TypeBinding {
     Internal(usize, String),
+    InlineMembers(FxHashSet<String>),
     ExternalOrUnavailable,
     Unbound,
 }
@@ -720,9 +721,16 @@ impl<'a> SymbolIndex<'a> {
         }
         let f = &self.facts[file_idx];
         if export_name == "default"
-            && let Some(local) = &f.default_export_local
+            && let Some(default_exp) = &f.default_type_export
         {
-            return self.resolve_exported_local_type(file_idx, local, visited);
+            return match default_exp {
+                crate::facts::DefaultTypeExport::Local(local) => {
+                    self.resolve_exported_local_type(file_idx, local, visited)
+                }
+                crate::facts::DefaultTypeExport::AnonymousClass(members) => {
+                    TypeBinding::InlineMembers(members.clone())
+                }
+            };
         }
         if let Some(local) = f.local_exports.get(export_name) {
             return self.resolve_exported_local_type(file_idx, local, visited);
@@ -770,6 +778,7 @@ impl<'a> SymbolIndex<'a> {
         for &star_target in &self.export_all_map[file_idx] {
             match self.resolve_export_type_inner(star_target, export_name, visited) {
                 TypeBinding::Internal(df, dn) => return TypeBinding::Internal(df, dn),
+                TypeBinding::InlineMembers(members) => return TypeBinding::InlineMembers(members),
                 TypeBinding::ExternalOrUnavailable => saw_external = true,
                 TypeBinding::Unbound => {}
             }
@@ -814,10 +823,13 @@ impl<'a> SymbolIndex<'a> {
         out: &mut FxHashSet<String>,
         visited: &mut FxHashSet<(usize, String)>,
     ) {
-        let TypeBinding::Internal(df, dn) = self.resolve_local_type(file_idx, name) else {
-            return;
-        };
-        self.collect_resolved_contract_members(df, &dn, out, visited);
+        match self.resolve_local_type(file_idx, name) {
+            TypeBinding::Internal(df, dn) => {
+                self.collect_resolved_contract_members(df, &dn, out, visited);
+            }
+            TypeBinding::InlineMembers(members) => out.extend(members),
+            TypeBinding::ExternalOrUnavailable | TypeBinding::Unbound => {}
+        }
     }
 
     fn collect_resolved_contract_members(
@@ -861,6 +873,10 @@ impl<'a> SymbolIndex<'a> {
         match self.resolve_local_type(df, &util.name) {
             TypeBinding::Internal(target_file, target_name) => {
                 self.collect_resolved_contract_members(target_file, &target_name, out, visited);
+                return;
+            }
+            TypeBinding::InlineMembers(members) => {
+                out.extend(members);
                 return;
             }
             TypeBinding::ExternalOrUnavailable => return,

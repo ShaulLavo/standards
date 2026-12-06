@@ -1830,6 +1830,7 @@ interface Readonly<T> {
 type ShadowedEmpty = Readonly<BaseSession>;
 
 export class ShadowEmptyImpl implements ShadowedEmpty {
+  public _phantom?: BaseSession;
   constructor(private readonly backend: Backend) {}
   open(id: string) { return this.backend.open(id); }
   close(id: string) { return this.backend.close(id); }
@@ -1943,6 +1944,7 @@ import type { Readonly } from 'external-types';
 type ExternalShadowed = Readonly<BaseSession & { count: number }>;
 
 export class ExternalShadowImpl implements ExternalShadowed {
+  public _phantom?: BaseSession & { count: number };
   public count = 0;
   constructor(private readonly backend: Backend) {}
   open(id: string) { return this.backend.open(id); }
@@ -2028,6 +2030,7 @@ import type { Readonly } from './barrel_default_class_conflict';
 type NamedOverDefault = Readonly<BaseSession & { count: number }>;
 
 export class DefaultClassNamedConsumer implements NamedOverDefault {
+  public _phantom?: BaseSession & { count: number };
   public count = 0;
   constructor(private readonly backend: Backend) {}
   open(id: string) { return this.backend.open(id); }
@@ -2053,6 +2056,7 @@ import type Readonly from './default_empty_iface';
 type DefaultIfaceShadowed = Readonly<BaseSession & { count: number }>;
 
 export class DefaultIfaceConsumer implements DefaultIfaceShadowed {
+  public _phantom?: BaseSession & { count: number };
   public count = 0;
   constructor(private readonly backend: Backend) {}
   open(id: string) { return this.backend.open(id); }
@@ -2120,6 +2124,65 @@ export class NsImportConsumer implements UnshadowedByNsImport {
 }
 "#,
             ),
+            // Anonymous `export default class<T> {}` binds in type space and shadows built-in `Readonly`.
+            (
+                "src/default_anon_class.ts",
+                r#"export default class<T> {
+  public _phantom?: T;
+}
+"#,
+            ),
+            (
+                "src/default_anon_consumer.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+import type Readonly from './default_anon_class';
+
+type AnonClassShadowed = Readonly<BaseSession & { count: number }>;
+
+export class DefaultAnonClassConsumer implements AnonClassShadowed {
+  public _phantom?: BaseSession & { count: number };
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Value-only `export default numberFrom(Marker)` must NOT bind Marker's type as default export.
+            (
+                "src/default_value_expr.ts",
+                r#"class Marker {
+  public tag = 'marker';
+  open(id: string) { return id; }
+  close(id: string) { return id; }
+  stat(id: string) { return id; }
+}
+function numberFrom(_cls: typeof Marker): number {
+  return 1;
+}
+export default numberFrom(Marker);
+"#,
+            ),
+            (
+                "src/default_value_expr_consumer.ts",
+                r#"import { Backend } from './backend';
+import type { Empty } from './models';
+import Readonly from './default_value_expr';
+
+export const _useVal = Readonly;
+type ValueExprAlias = Readonly<Empty>;
+
+export class DefaultValueExprConsumer implements ValueExprAlias {
+  public tag = 'ok';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
             (
                 "src/external_writer_extra.ts",
                 r#"import { ExternalShadowImpl } from './shadow_external_readonly';
@@ -2129,6 +2192,8 @@ import { DefaultClassNamedConsumer } from './default_class_consumer';
 import { DefaultIfaceConsumer } from './default_iface_consumer';
 import { NsExportConsumer } from './ns_export_consumer';
 import { NsImportConsumer } from './ns_import_consumer';
+import { DefaultAnonClassConsumer } from './default_anon_consumer';
+import { DefaultValueExprConsumer } from './default_value_expr_consumer';
 
 export function rewriteExtra(
   ext: ExternalShadowImpl,
@@ -2138,6 +2203,8 @@ export function rewriteExtra(
   defIface: DefaultIfaceConsumer,
   nsExp: NsExportConsumer,
   nsImp: NsImportConsumer,
+  defAnon: DefaultAnonClassConsumer,
+  defValExpr: DefaultValueExprConsumer,
 ) {
   ext.count = 1;
   val.tag = 'changed';
@@ -2146,6 +2213,8 @@ export function rewriteExtra(
   defIface.count = 4;
   nsExp.tag = 'changed';
   nsImp.tag = 'changed';
+  defAnon.count = 5;
+  defValExpr.tag = 'changed';
 }
 "#,
             ),
@@ -2211,6 +2280,16 @@ export function rewriteExtra(
     assert!(
         shallow_keys.contains(&"src/default_iface_consumer.ts"),
         "export default interface imported as Readonly must shadow built-in: {shallow_keys:?}"
+    );
+    // Anonymous `export default class<T> {}` imported as `Readonly` must shadow built-in.
+    assert!(
+        shallow_keys.contains(&"src/default_anon_consumer.ts"),
+        "anonymous export default class imported as Readonly must shadow built-in: {shallow_keys:?}"
+    );
+    // Value-only `export default numberFrom(Marker)` must NOT inherit Marker's members.
+    assert!(
+        shallow_keys.contains(&"src/default_value_expr_consumer.ts"),
+        "value-only default call expression must not bind argument class in type space: {shallow_keys:?}"
     );
     // Qualified `Models.Contract` and generic `<T>` must NOT collide with local `Contract` or `T`.
     assert!(
@@ -2280,6 +2359,14 @@ export function rewriteExtra(
     assert!(
         field_leaks.contains(&"src/default_iface_consumer.ts#DefaultIfaceConsumer.count"),
         "export default interface imported as Readonly must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/default_anon_consumer.ts#DefaultAnonClassConsumer.count"),
+        "anonymous export default class must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/default_value_expr_consumer.ts#DefaultValueExprConsumer.tag"),
+        "value-only default call expression must not suppress field-leak: {field_leaks:?}"
     );
     assert!(
         field_leaks.contains(&"src/qualified_collision.ts#QualifiedCollision.count"),

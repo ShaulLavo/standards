@@ -123,6 +123,7 @@ pub fn extract_file(
         local_exports: FxHashMap::default(),
         type_only_local_exports: FxHashSet::default(),
         default_export_local: None,
+        default_type_export: None,
         classes: Vec::new(),
         interfaces: FxHashMap::default(),
         type_shapes: Vec::new(),
@@ -444,21 +445,66 @@ fn record_export_default(
             record_function_facts(&name, func, source, lines, semantic, true, facts);
         }
         ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-            if let Some(id) = &class.id {
-                facts.default_export_local = Some(id.name.to_string());
-            }
-            record_class(class, source, lines, semantic, false, facts);
+            record_default_class(class, source, lines, semantic, facts);
         }
         ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
-            let name = iface.id.name.to_string();
-            let line = lines.line_of(iface.span.start);
-            facts.default_export_local = Some(name.clone());
-            record_local_decl(&name, DeclKind::Interface, line, false, facts);
-            if !iface.declare {
-                record_interface(iface, source, literal_spans, line, facts);
-            }
+            record_default_interface(iface, source, literal_spans, lines, facts);
         }
         _ => record_export_default_expr(&exp.declaration, lines, semantic, facts),
+    }
+}
+
+fn record_default_class(
+    class: &Class<'_>,
+    source: &str,
+    lines: &LineIndex,
+    semantic: &Semantic<'_>,
+    facts: &mut FileFacts,
+) {
+    if let Some(id) = &class.id {
+        let name = id.name.to_string();
+        facts.default_export_local = Some(name.clone());
+        facts.default_type_export = Some(crate::facts::DefaultTypeExport::Local(name));
+        record_class(class, source, lines, semantic, false, facts);
+        return;
+    }
+    let members = collect_anonymous_class_members(class);
+    facts.default_type_export = Some(crate::facts::DefaultTypeExport::AnonymousClass(members));
+}
+
+fn collect_anonymous_class_members(class: &Class<'_>) -> FxHashSet<String> {
+    let mut members = FxHashSet::default();
+    for el in &class.body.body {
+        if let Some(name) = anonymous_class_element_name(el) {
+            members.insert(name);
+        }
+    }
+    members
+}
+
+fn anonymous_class_element_name(el: &ClassElement<'_>) -> Option<String> {
+    match el {
+        ClassElement::MethodDefinition(m) => property_key_name(&m.key),
+        ClassElement::PropertyDefinition(p) => property_key_name(&p.key),
+        ClassElement::AccessorProperty(p) => property_key_name(&p.key),
+        _ => None,
+    }
+}
+
+fn record_default_interface(
+    iface: &TSInterfaceDeclaration<'_>,
+    source: &str,
+    literal_spans: &[(usize, usize)],
+    lines: &LineIndex,
+    facts: &mut FileFacts,
+) {
+    let name = iface.id.name.to_string();
+    let line = lines.line_of(iface.span.start);
+    facts.default_export_local = Some(name.clone());
+    facts.default_type_export = Some(crate::facts::DefaultTypeExport::Local(name.clone()));
+    record_local_decl(&name, DeclKind::Interface, line, false, facts);
+    if !iface.declare {
+        record_interface(iface, source, literal_spans, line, facts);
     }
 }
 
@@ -471,6 +517,10 @@ fn record_export_default_expr(
     let Some(expr) = decl.as_expression() else {
         return;
     };
+    if let Expression::Identifier(id) = expr.without_parentheses() {
+        facts.default_type_export =
+            Some(crate::facts::DefaultTypeExport::Local(id.name.to_string()));
+    }
     if let Some(ident) = wrapped_component_ident(expr) {
         facts.default_export_local = Some(ident.clone());
         facts
