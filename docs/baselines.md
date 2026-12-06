@@ -2,10 +2,10 @@
 
 `standards dupes` and `standards structure` run in zero mode by default: any finding fails. A repository with existing debt records it in a baseline file, and the gate then fails on anything the file doesn't allow.
 
-| Gate        | Baseline file                     | Key                                                              | Measure                                                                                |
-| ----------- | --------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `dupes`     | `.baselines/dupes.json`           | jscpd's clone fingerprint (`jscpdCloneHash/v1`)                  | clone pairs sharing that fingerprint                                                   |
-| `structure` | `<dir>/.baselines/structure.json` | the rule and Unknot's own key, such as `long-file src/parser.ts` | the rule's measured value, such as the line count; 1 for rules that only mark presence |
+| Gate        | Baseline file                     | Key                                                                      | Measure                                                                                |
+| ----------- | --------------------------------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| `dupes`     | `.baselines/dupes.json`           | jscpd's clone fingerprint (`jscpdCloneHash/v1`)                          | clone pairs sharing that fingerprint                                                   |
+| `structure` | `<dir>/.baselines/structure.json` | the rule and structure-lint's own key, such as `long-file src/parser.ts` | the rule's measured value, such as the line count; 1 for rules that only mark presence |
 
 Keys depend on content, not position, so moving code without changing it keeps its key and measure.
 

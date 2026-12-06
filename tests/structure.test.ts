@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { judgeBaseline } from '../src/baseline/gate.ts'
-import { parseReport } from '../src/gates/structure.ts'
+import { parseReport, structurePreflight } from '../src/gates/structure.ts'
 import { isolatedPath } from './harness/case.ts'
 
 // `standards structure` against the real pinned `structure-lint` release. The first run downloads
@@ -326,6 +326,20 @@ test.each([
     'finding missing a valid',
   ],
   [
+    'finding with empty key',
+    1,
+    validReport({ findings: [{ ...VALID_FINDING, key: '' }] }),
+    '',
+    'finding missing a valid',
+  ],
+  [
+    'finding with whitespace-only key',
+    1,
+    validReport({ findings: [{ ...VALID_FINDING, key: '   ' }] }),
+    '',
+    'finding missing a valid',
+  ],
+  [
     'finding with zero measure',
     1,
     validReport({ findings: [{ ...VALID_FINDING, measure: 0 }] }),
@@ -408,4 +422,30 @@ test('repeated finding keys fail closed at judgeBaseline without touching an exi
     'the scan lists it more than once',
   )
   expect(readFileSync(join(dir, '.baselines/structure.json'), 'utf8')).toBe(baseline)
+})
+
+test('blank finding key fails closed before judgeBaseline --shrink and leaves baseline unchanged', () => {
+  const dir = join(scratch, 'blank-key-shrink')
+  const baseline = `${JSON.stringify({ entries: [{ key: 'long-file src/a.ts', allowance: 1600, reason: 'existing file' }] }, null, 2)}\n`
+  writeFiles(dir, { '.baselines/structure.json': baseline })
+  initGitRepo(dir)
+  const runShrink = () => {
+    const produced = parseReport(
+      {
+        exitCode: 1,
+        stdout: validReport({ findings: [{ ...VALID_FINDING, key: '' }] }),
+        stderr: '',
+      },
+      'structure-lint 0.1.0',
+    )
+    return judgeBaseline(produced, dir, join(dir, '.baselines/structure.json'), true)
+  }
+  expect(runShrink).toThrow('finding missing a valid')
+  expect(readFileSync(join(dir, '.baselines/structure.json'), 'utf8')).toBe(baseline)
+})
+
+test('structurePreflight rejects an empty unknown TOML key', () => {
+  const dir = join(scratch, 'empty-toml-key')
+  writeFiles(dir, { 'structure-lint.toml': '"" = 1\n' })
+  expect(() => structurePreflight(dir)).toThrow('structure-lint.toml sets ""')
 })

@@ -60,7 +60,7 @@ Gates:
   source        no hand-written .js, .mjs or .cjs   [--allow <pattern>]...
   suppressions  every disable directive has a reason [--forbid <rules>]...
   dupes         jscpd clones within the baseline     [--shrink]
-  structure     Unknot findings within the baseline  [dir] [--shrink]
+  structure     structure-lint findings within the baseline  [dir] [--shrink]
   publint       package metadata of a packed tarball <file.tgz>
   actionlint    lint .github/workflows
   codequality   complexity scorecard via pinned cccc [--base <ref>] [--report-dir <dir>]

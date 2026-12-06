@@ -73,7 +73,7 @@ export function structurePreflight(dir: string): string {
     return `structure-lint ${tool.version} (${tool.platform}), default rules, no exemption files`
   }
   const key = Object.keys(readTomlRecord(config)).find((name) => !SCOPE_KEYS.has(name))
-  if (key) {
+  if (key !== undefined) {
     throw new GateError(
       `${CONFIG_FILE} sets "${key}". It may only select scope ("projects", "ignore").`,
     )
@@ -303,14 +303,18 @@ function isStringList(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === 'string')
 }
 
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== ''
+}
+
 function isFinding(value: unknown): value is Finding {
   if (!isRecord(value)) return false
   const validNotes = value.notes === undefined || isStringList(value.notes)
   const validBody = value.body === undefined || isStringList(value.body)
   const validMeasure =
     typeof value.measure === 'number' && Number.isSafeInteger(value.measure) && value.measure > 0
-  const validStrings = ['rule', 'language', 'key', 'unit', 'title', 'at'].every(
-    (key) => typeof value[key] === 'string',
+  const validStrings = ['rule', 'language', 'key', 'unit', 'title', 'at'].every((field) =>
+    isNonBlankString(value[field]),
   )
   return validNotes && validBody && validMeasure && validStrings
 }
