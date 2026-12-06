@@ -27,10 +27,17 @@ fn invalid_args_and_config_fail_closed_with_exit_2() {
     assert_eq!(bad_rule.status.code(), Some(2));
 
     let dir = tempdir().unwrap();
-    std::fs::write(dir.path().join(".unknot.json"), r#"{"unknown": 1}"#).unwrap();
+    std::fs::write(dir.path().join("structure-lint.toml"), "unknown = 1\n").unwrap();
     let bad_cfg = bin().arg(dir.path()).output().unwrap();
     assert_eq!(bad_cfg.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_cfg.stderr).contains("unknown config key"));
+
+    let unimplemented_rule = bin()
+        .args([dir.path().to_str().unwrap(), "--rule", "tangle"])
+        .output()
+        .unwrap();
+    assert_eq!(unimplemented_rule.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unimplemented_rule.stderr).contains("unknown rule"));
 }
 
 #[test]

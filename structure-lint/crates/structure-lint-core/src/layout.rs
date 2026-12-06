@@ -32,7 +32,7 @@ pub fn run_wide_directories(model: &Model, config: &Config) -> Vec<Finding> {
             })
             .or_insert_with(|| file.rel_path.clone());
 
-        // For Go, files inside one package are governed by `go/wide-package`;
+        // For Go, files inside one package are governed by `go/wide-package` (added in S4);
         // `wide-directory` counts child sub-packages (subdirectories) only.
         let mut child = file.rel_path.as_str();
         let mut is_file_entry = true;
@@ -112,40 +112,6 @@ pub fn run_long_files(model: &Model, config: &Config) -> Vec<Finding> {
     out
 }
 
-pub fn run_go_wide_packages(model: &Model, config: &Config) -> Vec<Finding> {
-    let max = usize::try_from(config.rule_limit("go/wide-package", "max")).expect("fits in usize");
-    let mut packages: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for file in &model.files {
-        if file.language != Language::Go {
-            continue;
-        }
-        let dir = dir_of(&file.rel_path).to_string();
-        packages.entry(dir).or_default().push(file.rel_path.clone());
-    }
-    let mut out = Vec::new();
-    for (dir, mut files) in packages {
-        if files.len() <= max {
-            continue;
-        }
-        files.sort();
-        out.push(Finding {
-            rule: "go/wide-package".to_string(),
-            language: Language::Go,
-            key: dir.clone(),
-            measure: u32::try_from(files.len()).expect("file count fits in u32"),
-            unit: "files".to_string(),
-            title: format!(
-                "`{dir}/` is a wide Go package: it holds {} files, more than {max}",
-                files.len()
-            ),
-            at: files[0].clone(),
-            notes: Vec::new(),
-            body: Vec::new(),
-        });
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,13 +119,10 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn wide_directory_exempts_ui_and_separates_go_packages() {
+    fn wide_directory_exempts_ui_and_ignores_go_package_files() {
         let mut model = Model::new(PathBuf::from("/repo"));
-        let config = Config::parse_json(
-            r#"{"rules": {"wide-directory": {"max": 2}, "go/wide-package": {"max": 2}}}"#,
-            ".unknot.json",
-        )
-        .unwrap();
+        let config =
+            Config::parse_toml("[rules.wide-directory]\nmax = 2\n", "structure-lint.toml").unwrap();
 
         for i in 0..3 {
             model.add_file(
@@ -182,11 +145,6 @@ mod tests {
         assert_eq!(wide_dirs[0].key, "src/misc");
         assert_eq!(wide_dirs[0].language, Language::Ts);
         assert_eq!(wide_dirs[0].measure, 3);
-
-        let wide_pkgs = run_go_wide_packages(&model, &config);
-        assert_eq!(wide_pkgs.len(), 1);
-        assert_eq!(wide_pkgs[0].key, "internal/store");
-        assert_eq!(wide_pkgs[0].measure, 3);
     }
 
     #[test]

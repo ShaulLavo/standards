@@ -1,5 +1,4 @@
 use crate::rules::Language;
-use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -35,7 +34,9 @@ pub struct FileInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeInfo {
     pub id: NodeId,
-    /// Canonical logical module key (e.g. folder path for TS/Zig, `crate::target::mod` for Rust).
+    /// Target scope for multi-target builds (e.g. `lib` vs `bin:shell-runtime` in Rust; empty otherwise).
+    pub target: String,
+    /// Canonical logical module key (e.g. folder path for TS/Zig, `crate::mod` for Rust).
     pub key: String,
     pub language: Language,
     pub file: Option<FileId>,
@@ -87,8 +88,6 @@ pub struct Model {
     pub unresolved_imports: Vec<UnresolvedImport>,
     pub external_unresolved: u32,
     pub opaque_includes: u32,
-    /// Extra directory entries (e.g. non-code subdirectories or Go sub-packages) counted per dir.
-    pub extra_dir_entries: IndexMap<String, Vec<String>>,
     /// Findings produced directly by language-specific rules before core normalization.
     pub language_findings: Vec<Finding>,
 }
@@ -103,7 +102,6 @@ impl Model {
             unresolved_imports: Vec::new(),
             external_unresolved: 0,
             opaque_includes: 0,
-            extra_dir_entries: IndexMap::new(),
             language_findings: Vec::new(),
         }
     }
@@ -132,9 +130,20 @@ impl Model {
         language: Language,
         file: Option<FileId>,
     ) -> NodeId {
+        self.add_scoped_node("", key, language, file)
+    }
+
+    pub fn add_scoped_node(
+        &mut self,
+        target: impl Into<String>,
+        key: impl Into<String>,
+        language: Language,
+        file: Option<FileId>,
+    ) -> NodeId {
         let id = NodeId(u32::try_from(self.nodes.len()).expect("node count fits in u32"));
         self.nodes.push(NodeInfo {
             id,
+            target: target.into(),
             key: key.into(),
             language,
             file,

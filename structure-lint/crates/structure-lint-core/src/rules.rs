@@ -71,10 +71,9 @@ impl RuleSpec {
 const TS_RUST_ZIG: &[Language] = &[Language::Ts, Language::Rust, Language::Zig];
 const RUST_ZIG: &[Language] = &[Language::Rust, Language::Zig];
 const ALL_LANGS: &[Language] = &[Language::Ts, Language::Rust, Language::Go, Language::Zig];
-const TS_ONLY: &[Language] = &[Language::Ts];
-const RUST_ONLY: &[Language] = &[Language::Rust];
-const GO_ONLY: &[Language] = &[Language::Go];
 
+/// Rules implemented and runnable in the current build.
+/// Frontend-specific rules are added alongside their owning language slice.
 pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "module-cycle",
@@ -91,69 +90,6 @@ pub const RULES: &[RuleSpec] = &[
         options: &[],
         summary: "Files import each other in a loop no module cycle explains.",
         fix: "Extract the shared responsibility into a lower file, or merge the two files if they form one concept.",
-    },
-    RuleSpec {
-        id: "tangle",
-        unit: "pair",
-        languages: ALL_LANGS,
-        options: &[],
-        summary: "Two types in different files depend on each other in value or method-call positions.",
-        fix: "Let one owner coordinate both types, or invert one side through a callback or trait/interface.",
-    },
-    RuleSpec {
-        id: "field-leak",
-        unit: "files",
-        languages: ALL_LANGS,
-        options: &[RuleOptionSpec {
-            name: "minUsers",
-            default_value: 1,
-        }],
-        summary: "Another file mutates a public field or collection owned by a type with behavior.",
-        fix: "Expose a method expressing the caller's intent instead of mutating internal fields from outside.",
-    },
-    RuleSpec {
-        id: "shared-state",
-        unit: "files",
-        languages: ALL_LANGS,
-        options: &[RuleOptionSpec {
-            name: "minWriters",
-            default_value: 2,
-        }],
-        summary: "Module-level mutable state is modified by two or more other files.",
-        fix: "Keep the state private to its owning module and expose narrow operations over it.",
-    },
-    RuleSpec {
-        id: "shallow-module",
-        unit: "forwards",
-        languages: ALL_LANGS,
-        options: &[RuleOptionSpec {
-            name: "minForwards",
-            default_value: 3,
-        }],
-        summary: "A file or type consists mostly of pass-through wrappers that forward arguments directly to another module.",
-        fix: "Call the underlying target directly, or give the wrapper real abstraction work.",
-    },
-    RuleSpec {
-        id: "wide-injection",
-        unit: "collaborators",
-        languages: ALL_LANGS,
-        options: &[RuleOptionSpec {
-            name: "max",
-            default_value: 9,
-        }],
-        summary: "A type depends on too many injected collaborators through its constructor or fields.",
-        fix: "Group collaborators by responsibility and split the type along cohesive boundaries.",
-    },
-    RuleSpec {
-        id: "duplicate-type",
-        unit: "copies",
-        languages: ALL_LANGS,
-        options: &[RuleOptionSpec {
-            name: "minMembers",
-            default_value: 4,
-        }],
-        summary: "A type with the same name and normalized member shape is declared multiple times in the same package.",
-        fix: "Keep one canonical declaration in the owning module and import it everywhere else.",
     },
     RuleSpec {
         id: "wide-directory",
@@ -176,55 +112,6 @@ pub const RULES: &[RuleSpec] = &[
         }],
         summary: "A source file exceeds the maximum count of non-data, non-test code lines.",
         fix: "Extract distinct concepts behind small interfaces rather than splitting at arbitrary line numbers.",
-    },
-    RuleSpec {
-        id: "prop-drilling",
-        unit: "hops",
-        languages: TS_ONLY,
-        options: &[RuleOptionSpec {
-            name: "minComponents",
-            default_value: 3,
-        }],
-        summary: "A JSX prop passes untouched through multiple components across files.",
-        fix: "Compose via children from the owning component, or read the value from context or a store.",
-    },
-    RuleSpec {
-        id: "wide-component",
-        unit: "hooks",
-        languages: TS_ONLY,
-        options: &[RuleOptionSpec {
-            name: "max",
-            default_value: 15,
-        }],
-        summary: "A component or custom hook declares too many state hooks and effects together.",
-        fix: "Group related state and effects into focused hooks or child components.",
-    },
-    RuleSpec {
-        id: "forward-ref",
-        unit: "occurrences",
-        languages: TS_ONLY,
-        options: &[],
-        summary: "NestJS or Angular forwardRef() defers a cross-file dependency cycle.",
-        fix: "Extract shared state into a lower provider or invert one direction with an event.",
-    },
-    RuleSpec {
-        id: "rust/arc-mutex-leak",
-        unit: "sites",
-        languages: RUST_ONLY,
-        options: &[],
-        summary: "A public field or public function signature exposes Arc<Mutex<T>>, Arc<RwLock<T>>, or Rc<RefCell<T>> across module boundaries.",
-        fix: "Keep synchronization primitives private and expose domain methods on the owning type.",
-    },
-    RuleSpec {
-        id: "go/wide-package",
-        unit: "files",
-        languages: GO_ONLY,
-        options: &[RuleOptionSpec {
-            name: "max",
-            default_value: 80,
-        }],
-        summary: "A single Go package holds too many non-test source files in the active build profile.",
-        fix: "Split cohesive subsystems into dedicated internal packages with narrow exported APIs.",
     },
 ];
 
@@ -287,6 +174,7 @@ mod tests {
             assert!(!rule.languages.is_empty());
         }
         assert!(find_rule("unknown-rule").is_none());
+        assert!(find_rule("tangle").is_none());
     }
 
     #[test]

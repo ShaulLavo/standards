@@ -124,7 +124,8 @@ impl IgnoreFilter {
     pub fn build(patterns: &[String]) -> Result<Self, DiscoverError> {
         let mut builder = GlobSetBuilder::new();
         for pattern in patterns {
-            let glob = Glob::new(pattern).map_err(|source| DiscoverError::Glob {
+            let trimmed = pattern.trim_end_matches('/');
+            let glob = Glob::new(trimmed).map_err(|source| DiscoverError::Glob {
                 pattern: pattern.clone(),
                 source,
             })?;
@@ -137,8 +138,20 @@ impl IgnoreFilter {
         Ok(Self { globs })
     }
 
+    /// Matches `rel_posix` as well as every ancestor directory prefix so a configured directory
+    /// ignore (e.g. `"scripts/ignored"`) excludes descendants identically in walks and import closure.
     pub fn is_ignored(&self, rel_posix: &str) -> bool {
-        self.globs.is_match(rel_posix)
+        if self.globs.is_match(rel_posix) {
+            return true;
+        }
+        let mut end = rel_posix.len();
+        while let Some(slash) = rel_posix[..end].rfind('/') {
+            if self.globs.is_match(&rel_posix[..slash]) {
+                return true;
+            }
+            end = slash;
+        }
+        false
     }
 }
 
@@ -275,7 +288,7 @@ pub fn has_generated_header(path: &Path) -> bool {
 }
 
 pub fn has_generated_header_str(prefix: &str) -> bool {
-    for raw_line in prefix.lines().take(12) {
+    for raw_line in prefix.lines() {
         let trimmed = raw_line.trim_start_matches(|c: char| {
             c.is_whitespace() || matches!(c, '/' | '*' | '#' | '!' | '-')
         });
@@ -298,15 +311,22 @@ pub fn has_generated_header_str(prefix: &str) -> bool {
     false
 }
 
-/// Walks `root` deterministically, skipping ignored and non-product directories before descending.
+/// Walks `root` deterministically without consulting host-global Git excludes,
+/// `.git/info/exclude`, or parent `.gitignore` files outside `root`.
 pub fn walk_product_files(
     root: &Path,
     filter: &IgnoreFilter,
 ) -> Result<Vec<(String, PathBuf)>, DiscoverError> {
     let mut builder = WalkBuilder::new(root);
     builder
-        .standard_filters(true)
+        .standard_filters(false)
         .hidden(true)
+        .git_ignore(true)
+        .require_git(false)
+        .parents(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
         .sort_by_file_path(|a, b| a.cmp(b));
 
     let filter_clone = filter.clone();
@@ -358,7 +378,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn generated_header_detection_matches_common_markers() {
+    fn generated_header_detection_matches_common_markers_across_entire_prefix() {
         assert!(has_generated_header_str(
             "// @generated\nexport const x = 1;"
         ));
@@ -369,14 +389,20 @@ mod tests {
             "/* Auto-generated file */\nfn main() {}"
         ));
         assert!(has_generated_header_str("// Vendored from upstream\n"));
+        // Line 13 inside the 500-byte prefix must still be detected.
+        let line13 = format!("{}// DO NOT EDIT\nexport const y = 2;\n", "//\n".repeat(12));
+        assert!(line13.len() < HEADER_BYTES);
+        assert!(has_generated_header_str(&line13));
         assert!(!has_generated_header_str(
             "// Normal helper for generating reports\nexport function run() {}"
         ));
     }
 
     #[test]
-    fn excludes_tests_fixtures_generated_and_keeps_product_code() {
-        let filter = IgnoreFilter::build(&["scripts/ignored/**".to_string()]).expect("valid glob");
+    fn excludes_tests_fixtures_generated_and_exact_directory_ignores() {
+        let filter =
+            IgnoreFilter::build(&["scripts/ignored/**".to_string(), "custom/dir".to_string()])
+                .expect("valid glob");
         assert!(is_excluded_rel_path("src/foo.test.ts", &filter));
         assert!(is_excluded_rel_path("pkg/bar_test.go", &filter));
         assert!(is_excluded_rel_path(
@@ -385,6 +411,8 @@ mod tests {
         ));
         assert!(is_excluded_rel_path("src/api.generated.ts", &filter));
         assert!(is_excluded_rel_path("scripts/ignored/a.ts", &filter));
+        // Exact directory ignore must also reject descendants for shared import-closure checks.
+        assert!(is_excluded_rel_path("custom/dir/nested/file.ts", &filter));
         assert!(is_excluded_rel_path("examples/demo/main.ts", &filter));
         assert!(!is_excluded_rel_path("src/commands/test.ts", &filter));
         assert!(!is_excluded_rel_path("src/examples/renderer.ts", &filter));
@@ -392,8 +420,10 @@ mod tests {
     }
 
     #[test]
-    fn walk_skips_fixture_and_generated_files_deterministically() {
+    fn walk_ignores_git_info_exclude_and_skips_fixture_and_generated_files() {
         let dir = tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join(".git/info")).unwrap();
+        fs::write(dir.path().join(".git/info/exclude"), "src/b.ts\n").unwrap();
         fs::create_dir_all(dir.path().join("src")).unwrap();
         fs::create_dir_all(dir.path().join("tests/fixtures/sub")).unwrap();
         fs::write(dir.path().join("src/b.ts"), "export const b = 1;\n").unwrap();
@@ -412,6 +442,7 @@ mod tests {
         let filter = IgnoreFilter::build(&[]).unwrap();
         let files = walk_product_files(dir.path(), &filter).unwrap();
         let names: Vec<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
+        // `.git/info/exclude` must NOT hide `src/b.ts`.
         assert_eq!(names, vec!["src/a.ts", "src/b.ts"]);
     }
 }

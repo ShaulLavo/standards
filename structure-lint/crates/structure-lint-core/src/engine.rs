@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::graph::{run_import_cycles, run_module_cycles};
-use crate::layout::{run_go_wide_packages, run_long_files, run_wide_directories};
+use crate::layout::{run_long_files, run_wide_directories};
 use crate::model::{Finding, Model};
 use crate::report::JsonReport;
 use crate::rules::{Language, find_rule};
@@ -51,9 +51,6 @@ pub fn evaluate(model: &Model, config: &Config, rule_filter: &[String]) -> ScanO
     }
     if active("long-file") {
         findings.extend(run_long_files(model, config));
-    }
-    if active("go/wide-package") {
-        findings.extend(run_go_wide_packages(model, config));
     }
     for finding in &model.language_findings {
         if active(&finding.rule) {
