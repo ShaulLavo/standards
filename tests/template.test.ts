@@ -937,7 +937,7 @@ describe('Copier template rendering (no Git history)', () => {
         env,
       )
       expect(readFileSync(join(plainGoPinned, '.github/workflows/ci.yml'), 'utf8')).toContain(
-        'ShaulLavo/standards/.github/workflows/check.yml@3f94705bf28ff02c59f1b07382fa16b788ad8302 # v0.2.0',
+        'ShaulLavo/standards/.github/workflows/check.yml@3f94705bf28ff02c59f1b07382fa16b788ad8302 # v0.2.1',
       )
 
       // An explicit standards_workflow_sha override may target an older release that predates `comment`.
