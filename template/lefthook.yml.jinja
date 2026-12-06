@@ -14,7 +14,7 @@ pre-commit:
 {%- if 'go' in languages %}
     gofmt:
       glob: '*.go'
-      run: test -z "$(gofmt -l {staged_files})"
+      run: out=$(gofmt -l {staged_files}) && test -z "$out"
 {%- endif %}
 
 pre-push:
