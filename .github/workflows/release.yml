@@ -129,8 +129,11 @@ jobs:
           node-version: 24.23.0
           package-manager-cache: false
 
-      # A tarball publish runs no lifecycle scripts, so these are the bytes check verified. The path
-      # stays absolute: npm reads a relative `dir/file.tgz` as a GitHub repository.
+      # A tarball publish runs no lifecycle scripts, so these are the bytes check verified. npm reads the
+      # packed package.json before the OIDC exchange, and its publishConfig could pick another registry,
+      # so the manifest is checked without running anything from the tarball. The working directory
+      # holds only the tarball and SHA256SUMS, so no .npmrc can steer npm either. The path stays
+      # absolute: npm reads a relative `dir/file.tgz` as a GitHub repository.
       - name: Publish the checked tarball
         shell: bash
         env:
@@ -138,14 +141,25 @@ jobs:
           VERSION: ${{ needs.pack.outputs.version }}
         run: |
           set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
           name="shaulavo-standards-$VERSION.tgz"
           cd "$PACK_DIR"
-          if [ "$(ls -A)" != "$(printf '%s\n' SHA256SUMS "$name")" ] || [ "$(cut -d' ' -f3 SHA256SUMS)" != "$name" ]; then
-            echo "::error::The artifact must hold only $name and its SHA256SUMS."
-            exit 1
-          fi
+          [ "$(ls -A)" = "$(printf '%s\n' SHA256SUMS "$name")" ] && [ "$(cut -d' ' -f3 SHA256SUMS)" = "$name" ] \
+            || fail "The artifact must hold only $name and its SHA256SUMS."
           sha256sum --check --strict SHA256SUMS
-          npm publish "$PACK_DIR/$name" --provenance --access public --ignore-scripts
+          entries=$(tar -tzf "$name")
+          if grep -Evx 'package/([^/]+/)*[^/]+' <<< "$entries" || grep -Eq '(^|/)\.\.?(/|$)' <<< "$entries"; then
+            fail "$name has unexpected archive paths."
+          fi
+          [ "$(grep -cFx package/package.json <<< "$entries")" = 1 ] \
+            || fail "$name must hold exactly one package/package.json."
+          [[ "$(tar -tvzf "$name" package/package.json)" == -* ]] \
+            || fail "package/package.json in $name must be a regular file."
+          tar -xzOf "$name" package/package.json \
+            | jq -e --arg name "$PACKAGE" --arg version "$VERSION" \
+              'type == "object" and .name == $name and .version == $version and (has("publishConfig") | not)' > /dev/null \
+            || fail "$name must be $PACKAGE@$VERSION without publishConfig."
+          npm publish "$PACK_DIR/$name" --registry https://registry.npmjs.org/ --provenance --access public --ignore-scripts
 
   tag:
     name: tag
@@ -198,6 +212,10 @@ jobs:
           echo "$PACKAGE@$VERSION was published from $commit."
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
+      # The tag is created first, create-only, at the attested commit, and every later step requires it
+      # to point there. The release is created against that existing tag (--verify-tag) and still
+      # names the commit (--target), so if the tag vanished in between, GitHub recreates it at the
+      # attested commit and never at the default branch tip. An existing tag is never moved.
       - name: Tag that commit and create the GitHub release
         shell: bash
         env:
@@ -206,20 +224,35 @@ jobs:
           COMMIT: ${{ steps.source.outputs.commit }}
         run: |
           set -euo pipefail
-          # An annotated tag's peeled line names its commit; a lightweight tag has only the first.
-          refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG" "refs/tags/$TAG^{}")
-          tagged=$(awk -v tag="refs/tags/$TAG" '$2 == tag "^{}" { peeled = $1 } $2 == tag { plain = $1 } END { print peeled ? peeled : plain }' <<< "$refs")
-          if [ -z "$tagged" ]; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --title "$TAG" --generate-notes
-            exit 0
+          repo="repos/$GITHUB_REPOSITORY"
+          fail() { echo "::error::$1"; exit 1; }
+          # The commit the tag names, following an annotated tag to its target.
+          tagged() {
+            local object type sha
+            object=$(gh api "$repo/git/ref/tags/$TAG" \
+              | jq -er --arg ref "refs/tags/$TAG" 'select(type == "object" and .ref == $ref) | "\(.object.type) \(.object.sha)"') || return 1
+            read -r type sha <<< "$object"
+            while [ "$type" = tag ]; do
+              object=$(gh api "$repo/git/tags/$sha" \
+                | jq -er '"\(.object.type) \(.object.sha)"') || return 1
+              read -r type sha <<< "$object"
+            done
+            [ "$type" = commit ] || return 1
+            echo "$sha"
+          }
+          require_tag() {
+            local found
+            found=$(tagged) || fail "Could not read $TAG as a tag of a commit."
+            [ "$found" = "$COMMIT" ] || fail "$TAG points to $found, but npm's provenance names $COMMIT."
+          }
+          # Fails when the tag already exists; require_tag then decides whether that tag is acceptable.
+          gh api -X POST "$repo/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$COMMIT" > /dev/null \
+            || echo "Did not create $TAG; checking the existing tag."
+          require_tag
+          releases=$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')
+          if ! grep -Fxq "$TAG" <<< "$releases"; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --target "$COMMIT" \
+              --title "$TAG" --generate-notes
           fi
-          if [ "$tagged" != "$COMMIT" ]; then
-            echo "::error::$TAG points to $tagged, but npm's provenance names $COMMIT."
-            exit 1
-          fi
-          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
-          if grep -Fxq "$TAG" <<< "$releases"; then
-            echo "$TAG already points to $COMMIT and has a release."
-            exit 0
-          fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes
+          require_tag
+          echo "$TAG points to $COMMIT and has a release."
