@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::model::{Finding, Model, dir_of};
+use crate::model::{Finding, Model, dir_of, scoped_key};
 use crate::rules::Language;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,7 +71,7 @@ pub fn run_wide_directories(model: &Model, config: &Config) -> Vec<Finding> {
             out.push(Finding {
                 rule: "wide-directory".to_string(),
                 language,
-                key: dir.clone(),
+                key: scoped_key(language, "", dir.clone()),
                 measure: u32::try_from(entries.len()).expect("entry count fits in u32"),
                 unit: "entries".to_string(),
                 title: format!(
@@ -145,6 +145,23 @@ mod tests {
         assert_eq!(wide_dirs[0].key, "src/misc");
         assert_eq!(wide_dirs[0].language, Language::Ts);
         assert_eq!(wide_dirs[0].measure, 3);
+    }
+
+    #[test]
+    fn wide_directory_keys_are_disambiguated_across_languages() {
+        let mut model = Model::new(PathBuf::from("/repo"));
+        let config =
+            Config::parse_toml("[rules.wide-directory]\nmax = 2\n", "structure-lint.toml").unwrap();
+        for i in 0..3 {
+            model.add_file(format!("scripts/t{i}.ts"), Language::Ts, PackageId(0), 10);
+            model.add_file(format!("scripts/z{i}.zig"), Language::Zig, PackageId(1), 10);
+        }
+        let mut keys: Vec<String> = run_wide_directories(&model, &config)
+            .into_iter()
+            .map(|f| f.key)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["[zig] scripts", "scripts"]);
     }
 
     #[test]

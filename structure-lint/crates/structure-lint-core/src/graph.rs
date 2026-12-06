@@ -1,4 +1,4 @@
-use crate::model::{EdgeKind, FileId, Finding, Model, plural};
+use crate::model::{EdgeKind, FileId, Finding, Model, plural, scoped_key};
 use crate::rules::{Language, find_rule};
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::DiGraph;
@@ -31,13 +31,6 @@ fn is_nested_module(language: Language, a: &str, b: &str) -> bool {
                 || b.starts_with(&format!("{a}/"))
         }
     }
-}
-
-fn scoped_key(target: &str, raw_key: String) -> String {
-    if target.is_empty() {
-        return raw_key;
-    }
-    format!("[{target}] {raw_key}")
 }
 
 fn internal_edges<'a, K: Ord + std::hash::Hash>(
@@ -240,7 +233,7 @@ fn build_module_cycle_finding(
     Finding {
         rule: "module-cycle".to_string(),
         language,
-        key: scoped_key(target, comp.join(SEPARATOR)),
+        key: scoped_key(language, target, comp.join(SEPARATOR)),
         measure,
         unit: "edges".to_string(),
         title,
@@ -416,62 +409,41 @@ fn import_cycles_for_target(model: &Model, language: Language, target: &str) -> 
         }
     }
 
-    let mut by_key: BTreeMap<String, Finding> = BTreeMap::new();
+    let mut findings = Vec::new();
     for comp in compute_sccs(&all_vertices, &adj) {
         if unique_physical_files(&comp).len() < 2 {
             continue;
         }
-        if has_explaining_module_cycle(language, &comp, &adj) {
-            emit_nested_import_cycles(language, target, &comp, &adj, &edge_lines, &mut by_key);
-            continue;
+        let remaining = unexplained_edges_for_comp(language, &comp, &adj);
+        let comp_set: BTreeSet<ScopedFileKey> = comp.iter().cloned().collect();
+        for inner in compute_sccs(&comp_set, &remaining) {
+            if unique_physical_files(&inner).len() < 2 {
+                continue;
+            }
+            findings.push(build_import_cycle_finding(
+                language,
+                target,
+                inner,
+                &remaining,
+                &edge_lines,
+            ));
         }
-        let finding = build_import_cycle_finding(language, target, comp, &adj, &edge_lines);
-        insert_canonical_finding(&mut by_key, finding);
     }
-    by_key.into_values().collect()
+    findings
 }
 
-fn emit_nested_import_cycles(
-    language: Language,
-    target: &str,
-    comp: &[ScopedFileKey],
-    adj: &BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>>,
-    edge_lines: &BTreeMap<(ScopedFileKey, ScopedFileKey), u32>,
-    by_key: &mut BTreeMap<String, Finding>,
-) {
-    let near_adj = filter_nested_edges(language, comp, adj);
-    let comp_set: BTreeSet<ScopedFileKey> = comp.iter().cloned().collect();
-    for inner in compute_sccs(&comp_set, &near_adj) {
-        if unique_physical_files(&inner).len() < 2 {
-            continue;
-        }
-        let finding = build_import_cycle_finding(language, target, inner, &near_adj, edge_lines);
-        insert_canonical_finding(by_key, finding);
-    }
-}
-
-fn insert_canonical_finding(by_key: &mut BTreeMap<String, Finding>, finding: Finding) {
-    let replace = match by_key.get(&finding.key) {
-        None => true,
-        Some(existing) => {
-            (finding.notes.len(), &finding.at, &finding.notes)
-                < (existing.notes.len(), &existing.at, &existing.notes)
-        }
-    };
-    if replace {
-        by_key.insert(finding.key.clone(), finding);
-    }
-}
-
-fn has_explaining_module_cycle(
+/// Removes only the edges inside `comp` that are already explained by a reported `module-cycle` SCC
+/// (non-nested edges whose endpoints belong to the same module-level SCC). Unexplained cross-file
+/// edges remain intact even when an unrelated same-file module cycle shares vertices with `comp`.
+fn unexplained_edges_for_comp(
     language: Language,
     comp: &[ScopedFileKey],
     adj: &BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>>,
-) -> bool {
+) -> BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>> {
+    let edges = internal_edges(comp, adj);
     let mut mod_nodes: BTreeSet<String> = BTreeSet::new();
     let mut mod_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
-    for (from, to) in internal_edges(comp, adj) {
+    for &(from, to) in &edges {
         if is_nested_module(language, &from.0, &to.0) {
             continue;
         }
@@ -482,22 +454,49 @@ fn has_explaining_module_cycle(
             .or_default()
             .insert(to.0.clone());
     }
-    !compute_sccs(&mod_nodes, &mod_adj).is_empty()
-}
 
-fn filter_nested_edges(
-    language: Language,
-    comp: &[ScopedFileKey],
-    adj: &BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>>,
-) -> BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>> {
-    let mut near: BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>> = BTreeMap::new();
-
-    for (from, to) in internal_edges(comp, adj) {
-        if is_nested_module(language, &from.0, &to.0) {
-            near.entry(from.clone()).or_default().insert(to.clone());
+    let mut mod_scc_id: FxHashMap<String, usize> = FxHashMap::default();
+    for (scc_idx, mod_comp) in compute_sccs(&mod_nodes, &mod_adj).into_iter().enumerate() {
+        for module_name in mod_comp {
+            mod_scc_id.insert(module_name, scc_idx);
         }
     }
-    near
+
+    let mut remaining: BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>> = BTreeMap::new();
+    for (from, to) in edges {
+        let explained = !is_nested_module(language, &from.0, &to.0)
+            && mod_scc_id
+                .get(&from.0)
+                .is_some_and(|id| mod_scc_id.get(&to.0) == Some(id));
+        if !explained {
+            remaining
+                .entry(from.clone())
+                .or_default()
+                .insert(to.clone());
+        }
+    }
+    remaining
+}
+
+fn format_import_cycle_key(language: Language, target: &str, comp: &[ScopedFileKey]) -> String {
+    if language == Language::Rust || !target.is_empty() {
+        let mut vertices: Vec<(&str, &str)> = comp
+            .iter()
+            .map(|(module_key, rel_path)| (rel_path.as_str(), module_key.as_str()))
+            .collect();
+        vertices.sort();
+        let raw = vertices
+            .into_iter()
+            .map(|(rel_path, module_key)| format!("{rel_path} ({module_key})"))
+            .collect::<Vec<_>>()
+            .join(SEPARATOR);
+        return scoped_key(language, target, raw);
+    }
+    scoped_key(
+        language,
+        target,
+        unique_physical_files(comp).join(SEPARATOR),
+    )
 }
 
 fn build_import_cycle_finding(
@@ -545,7 +544,7 @@ fn build_import_cycle_finding(
     Finding {
         rule: "import-cycle".to_string(),
         language,
-        key: scoped_key(target, unique_files.join(SEPARATOR)),
+        key: format_import_cycle_key(language, target, &comp),
         measure: u32::try_from(unique_files.len()).expect("cycle size fits in u32"),
         unit: "files".to_string(),
         title: format!(
@@ -579,34 +578,52 @@ fn shortest_cross_file_loop(
     best.unwrap_or_else(|| comp.to_vec())
 }
 
+type BfsState<'a> = (&'a ScopedFileKey, bool);
+
 fn bfs_shortest_cross_file_cycle_from(
     start: &ScopedFileKey,
     inside: &FxHashSet<&ScopedFileKey>,
     adj: &BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>>,
 ) -> Option<Vec<ScopedFileKey>> {
-    let mut prev: FxHashMap<(&ScopedFileKey, bool), (&ScopedFileKey, bool)> = FxHashMap::default();
-    let mut queue: VecDeque<(&ScopedFileKey, bool)> = VecDeque::new();
+    let mut prev: FxHashMap<BfsState<'_>, BfsState<'_>> = FxHashMap::default();
+    let mut queue: VecDeque<BfsState<'_>> = VecDeque::new();
     queue.push_back((start, false));
 
-    while let Some((v, crossed)) = queue.pop_front() {
-        let Some(neighbors) = adj.get(v) else {
+    while let Some(state) = queue.pop_front() {
+        let Some(neighbors) = adj.get(state.0) else {
             continue;
         };
-        for w in neighbors {
-            if !inside.contains(w) {
-                continue;
-            }
-            let next_crossed = crossed || w.1 != start.1;
-            if w == start && next_crossed {
-                return Some(reconstruct_cross_file_cycle(start, (v, crossed), &prev));
-            }
-            if w == start {
-                continue;
-            }
-            if let std::collections::hash_map::Entry::Vacant(slot) = prev.entry((w, next_crossed)) {
-                slot.insert((v, crossed));
-                queue.push_back((w, next_crossed));
-            }
+        if let Some(cycle) =
+            expand_bfs_neighbors(start, state, neighbors, inside, &mut prev, &mut queue)
+        {
+            return Some(cycle);
+        }
+    }
+    None
+}
+
+fn expand_bfs_neighbors<'a>(
+    start: &'a ScopedFileKey,
+    state: BfsState<'a>,
+    neighbors: &'a BTreeSet<ScopedFileKey>,
+    inside: &FxHashSet<&ScopedFileKey>,
+    prev: &mut FxHashMap<BfsState<'a>, BfsState<'a>>,
+    queue: &mut VecDeque<BfsState<'a>>,
+) -> Option<Vec<ScopedFileKey>> {
+    for w in neighbors {
+        if !inside.contains(w) {
+            continue;
+        }
+        let next_crossed = state.1 || w.1 != start.1;
+        if w == start && next_crossed {
+            return Some(reconstruct_cross_file_cycle(start, state, prev));
+        }
+        if w == start {
+            continue;
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = prev.entry((w, next_crossed)) {
+            slot.insert(state);
+            queue.push_back((w, next_crossed));
         }
     }
     None
@@ -871,7 +888,7 @@ mod tests {
         let findings = run_import_cycles(&model);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].language, Language::Zig);
-        assert_eq!(findings[0].key, "scripts/a.zig <-> scripts/b.zig");
+        assert_eq!(findings[0].key, "[zig] scripts/a.zig <-> scripts/b.zig");
         assert_eq!(findings[0].measure, 2);
     }
 
@@ -921,7 +938,10 @@ mod tests {
         assert!(run_module_cycles(&model).is_empty());
         let imports = run_import_cycles(&model);
         assert_eq!(imports.len(), 1);
-        assert_eq!(imports[0].key, "[lib] src/a.rs <-> src/b.rs");
+        assert_eq!(
+            imports[0].key,
+            "[rust:lib] src/a.rs (crate::a) <-> src/a.rs (crate::a::child) <-> src/b.rs (crate::b)"
+        );
         assert_eq!(imports[0].measure, 2);
         assert!(
             imports[0]
@@ -931,6 +951,161 @@ mod tests {
             "notes must witness the cross-file loop: {:?}",
             imports[0].notes
         );
+    }
+
+    #[test]
+    fn same_file_module_cycle_does_not_hide_separate_cross_file_import_cycle() {
+        let mut model = Model::new(PathBuf::from("/repo"));
+        let fa = model.add_file("src/a.rs", Language::Rust, PackageId(0), 30);
+        let fb = model.add_file("src/b.rs", Language::Rust, PackageId(0), 20);
+        let fsub = model.add_file("src/a/sub.rs", Language::Rust, PackageId(0), 20);
+
+        let na = model.add_scoped_node("lib", "crate::a", Language::Rust, Some(fa));
+        let nb = model.add_scoped_node("lib", "crate::b", Language::Rust, Some(fb));
+        let nsub = model.add_scoped_node("lib", "crate::a::sub", Language::Rust, Some(fsub));
+        let nx = model.add_scoped_node("lib", "crate::a::x", Language::Rust, Some(fa));
+        let ny = model.add_scoped_node("lib", "crate::a::y", Language::Rust, Some(fa));
+
+        // Cross-file import cycle: a -> b -> a::sub -> a
+        for (ff, tf, fn_, tn, line) in [
+            (fa, fb, na, nb, 1),
+            (fb, fsub, nb, nsub, 2),
+            (fsub, fa, nsub, na, 3),
+            // Same-file links connecting an unrelated module cycle x <-> y to a.
+            (fa, fa, na, nx, 4),
+            (fa, fa, nx, na, 5),
+            (fa, fa, nx, ny, 6),
+            (fa, fa, ny, nx, 7),
+        ] {
+            model.add_edge(ImportEdge {
+                from_file: ff,
+                to_file: tf,
+                from_node: fn_,
+                to_node: tn,
+                kind: EdgeKind::Runtime,
+                line,
+            });
+        }
+
+        let mods = run_module_cycles(&model);
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].key, "[rust:lib] crate::a::x <-> crate::a::y");
+
+        let imports = run_import_cycles(&model);
+        assert_eq!(imports.len(), 1, "cross-file cycle must not be hidden");
+        assert_eq!(imports[0].measure, 3);
+        assert!(
+            imports[0]
+                .notes
+                .iter()
+                .any(|n| n == "src/a.rs imports src/b.rs"),
+            "notes must witness the cross-file loop: {:?}",
+            imports[0].notes
+        );
+    }
+
+    #[test]
+    fn distinct_import_sccs_over_same_files_in_one_target_emit_separate_findings() {
+        let mut model = Model::new(PathBuf::from("/repo"));
+        let fa = model.add_file("src/a.rs", Language::Rust, PackageId(0), 20);
+        let fb = model.add_file("src/b.rs", Language::Rust, PackageId(0), 20);
+        let fc = model.add_file("src/c.rs", Language::Rust, PackageId(0), 20);
+
+        // Two independent nested-bridge SCCs across the same three physical files in `lib`:
+        // SCC 1: root::a -> root::a::b -> root::a::b::c -> root::a
+        // SCC 2: other::a -> other::a::c -> other::a::c::b -> other::a
+        let m1 = model.add_scoped_node("lib", "crate::m", Language::Rust, Some(fa));
+        let m2 = model.add_scoped_node("lib", "crate::m::b", Language::Rust, Some(fb));
+        let m3 = model.add_scoped_node("lib", "crate::m::b::c", Language::Rust, Some(fc));
+        let n1 = model.add_scoped_node("lib", "crate::n", Language::Rust, Some(fa));
+        let n2 = model.add_scoped_node("lib", "crate::n::c", Language::Rust, Some(fc));
+        let n3 = model.add_scoped_node("lib", "crate::n::c::b", Language::Rust, Some(fb));
+
+        for (ff, tf, fn_, tn, line) in [
+            (fa, fb, m1, m2, 1),
+            (fb, fc, m2, m3, 2),
+            (fc, fa, m3, m1, 3),
+            (fa, fc, n1, n2, 10),
+            (fc, fb, n2, n3, 11),
+            (fb, fa, n3, n1, 12),
+        ] {
+            model.add_edge(ImportEdge {
+                from_file: ff,
+                to_file: tf,
+                from_node: fn_,
+                to_node: tn,
+                kind: EdgeKind::Runtime,
+                line,
+            });
+        }
+
+        let mut imports = run_import_cycles(&model);
+        imports.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(
+            imports.len(),
+            2,
+            "distinct SCCs must not collapse into one finding"
+        );
+        assert_ne!(imports[0].key, imports[1].key);
+        assert_eq!(imports[0].measure, 3);
+        assert_eq!(imports[1].measure, 3);
+    }
+
+    #[test]
+    fn ts_and_zig_module_cycles_on_same_paths_emit_distinct_keys() {
+        let mut model = Model::new(PathBuf::from("/repo"));
+        let ta = model.add_file("src/a/x.ts", Language::Ts, PackageId(0), 10);
+        let tb = model.add_file("src/b/y.ts", Language::Ts, PackageId(0), 10);
+        let nta = model.add_node("src/a", Language::Ts, None);
+        let ntb = model.add_node("src/b", Language::Ts, None);
+        model.add_edge(ImportEdge {
+            from_file: ta,
+            to_file: tb,
+            from_node: nta,
+            to_node: ntb,
+            kind: EdgeKind::Runtime,
+            line: 1,
+        });
+        model.add_edge(ImportEdge {
+            from_file: tb,
+            to_file: ta,
+            from_node: ntb,
+            to_node: nta,
+            kind: EdgeKind::Runtime,
+            line: 2,
+        });
+
+        let za = model.add_file("src/a/x.zig", Language::Zig, PackageId(1), 10);
+        let zb = model.add_file("src/b/y.zig", Language::Zig, PackageId(1), 10);
+        let nza = model.add_node("src/a", Language::Zig, None);
+        let nzb = model.add_node("src/b", Language::Zig, None);
+        model.add_edge(ImportEdge {
+            from_file: za,
+            to_file: zb,
+            from_node: nza,
+            to_node: nzb,
+            kind: EdgeKind::Runtime,
+            line: 1,
+        });
+        model.add_edge(ImportEdge {
+            from_file: zb,
+            to_file: za,
+            from_node: nzb,
+            to_node: nza,
+            kind: EdgeKind::Runtime,
+            line: 2,
+        });
+
+        let outcome = crate::engine::evaluate(&model, &crate::config::Config::default(), &[]);
+        let mut keys: Vec<String> = outcome
+            .report
+            .findings
+            .into_iter()
+            .filter(|f| f.rule == "module-cycle")
+            .map(|f| f.key)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["[zig] src/a <-> src/b", "src/a <-> src/b"]);
     }
 
     #[test]
@@ -1014,8 +1189,8 @@ mod tests {
         assert_eq!(
             mod_keys,
             vec![
-                "[bin:tool] crate::a <-> crate::b",
-                "[lib] crate::a <-> crate::b",
+                "[rust:bin:tool] crate::a <-> crate::b",
+                "[rust:lib] crate::a <-> crate::b",
             ]
         );
 
@@ -1027,8 +1202,8 @@ mod tests {
         assert_eq!(
             imp_keys,
             vec![
-                "[bin:tool] src/a.rs <-> src/a/sub.rs",
-                "[lib] src/a.rs <-> src/a/sub.rs",
+                "[rust:bin:tool] src/a.rs (crate::a) <-> src/a/sub.rs (crate::a::sub)",
+                "[rust:lib] src/a.rs (crate::a) <-> src/a/sub.rs (crate::a::sub)",
             ]
         );
     }

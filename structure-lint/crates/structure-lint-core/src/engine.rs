@@ -58,7 +58,9 @@ pub fn evaluate(model: &Model, config: &Config, rule_filter: &[String]) -> ScanO
         }
     }
 
-    // Defensive check: every finding must reference a registered rule and matching canonical unit.
+    // Defensive check: every finding must reference a registered rule, matching canonical unit,
+    // positive measure, and globally unique `(rule, key)` baseline identity.
+    let mut seen_identities: BTreeSet<(&str, &str)> = BTreeSet::new();
     for finding in &findings {
         let spec = find_rule(&finding.rule)
             .unwrap_or_else(|| panic!("unregistered rule emitted: {}", finding.rule));
@@ -77,6 +79,12 @@ pub fn evaluate(model: &Model, config: &Config, rule_filter: &[String]) -> ScanO
             finding.measure > 0,
             "finding measure must be positive for rule {}",
             finding.rule
+        );
+        assert!(
+            seen_identities.insert((finding.rule.as_str(), finding.key.as_str())),
+            "duplicate baseline identity emitted: {} {}",
+            finding.rule,
+            finding.key
         );
     }
 

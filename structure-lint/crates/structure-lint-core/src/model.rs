@@ -186,3 +186,14 @@ pub fn plural(count: usize, singular: &str, plural_word: &str) -> String {
         format!("{count} {plural_word}")
     }
 }
+
+/// Formats an unambiguous finding key across languages and build targets.
+/// Unscoped TypeScript keys stay bare (`src/a <-> src/b`) for baseline compatibility;
+/// all other languages or non-empty targets include an explicit `[lang]` or `[lang:target]` prefix.
+pub fn scoped_key(language: Language, target: &str, raw_key: String) -> String {
+    match (language, target.is_empty()) {
+        (Language::Ts, true) => raw_key,
+        (_, true) => format!("[{}] {raw_key}", language.as_str()),
+        (_, false) => format!("[{}:{target}] {raw_key}", language.as_str()),
+    }
+}
