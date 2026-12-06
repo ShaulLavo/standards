@@ -183,18 +183,26 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$PACKAGE@$VERSION $1"; exit 1; }
+          fetch_with_retry() {
+            local target="$1"
+            local body=''
+            for delay in 0 10 20 30 60 120; do
+              sleep "$delay"
+              if body=$(curl --proto '=https' -fsS --retry 3 "$target") && [ -n "$body" ]; then
+                printf '%s' "$body"
+                return 0
+              fi
+            done
+            return 1
+          }
           registry="https://registry.npmjs.org/${PACKAGE/\//%2f}/$VERSION"
-          manifest=''
-          # A version published moments ago can take a while to appear.
-          for delay in 0 10 20 30 60 120; do
-            sleep "$delay"
-            manifest=$(curl -fsS --retry 3 "$registry") && break
-          done
-          [ -n "$manifest" ] || fail "is not on the registry."
+          # A version published moments ago can take a while to appear, and its attestations
+          # endpoint can lag behind the version manifest.
+          manifest=$(fetch_with_retry "$registry") || fail "is not on the registry."
           url=$(jq -r '.dist.attestations.url // empty' <<< "$manifest")
           [ -n "$url" ] || fail "has no provenance attestation, so its source commit is unknown. Tag it by hand."
-          statements=$(curl -fsS --retry 3 "$url" \
-            | jq -r '.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1") | .bundle.dsseEnvelope.payload')
+          attestations=$(fetch_with_retry "$url") || fail "attestations endpoint did not become available."
+          statements=$(jq -r '.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1") | .bundle.dsseEnvelope.payload' <<< "$attestations")
           [ "$(wc -l <<< "$statements")" = 1 ] && [ -n "$statements" ] || fail "needs exactly one SLSA provenance attestation."
           statement=$(base64 -d <<< "$statements")
           integrity=$(jq -r '.dist.integrity' <<< "$manifest")
