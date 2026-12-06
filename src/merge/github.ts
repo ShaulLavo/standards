@@ -1,13 +1,72 @@
 import { isRecord } from '../files.ts'
 import { GateError } from '../gate.ts'
 import { runProcess, type ToolRun } from '../package.ts'
-import { latestApprovalSha, parsePullRequest, type RawMergeInputs } from './guard.ts'
+import { parsePullRequest, type ParsedMergeContext } from './guard.ts'
+import {
+  candidateAuthorLogins,
+  parseCandidateVerdicts,
+  resolveVerdicts,
+  type VerdictResolution,
+} from './verdicts.ts'
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 const PROTECTION_ABSENT_MESSAGES = new Set([
   'Branch not protected',
   'Required status checks not enabled',
 ])
+
+const ROLLUP_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup {
+              state
+              contexts(first: 100, after: $endCursor) {
+                pageInfo {
+                  hasNextPage
+                  endCursor
+                }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    databaseId
+                    name
+                    status
+                    conclusion
+                    startedAt
+                    completedAt
+                    isRequired(pullRequestNumber: $pr)
+                    checkSuite {
+                      databaseId
+                      app {
+                        databaseId
+                      }
+                      workflowRun {
+                        workflow {
+                          databaseId
+                        }
+                      }
+                    }
+                  }
+                  ... on StatusContext {
+                    id
+                    context
+                    state
+                    createdAt
+                    isRequired(pullRequestNumber: $pr)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`
 
 /** Validates an explicit or resolved `owner/repo` string. */
 export function validateRepo(repo: string): string {
@@ -37,43 +96,70 @@ export async function resolveRepo(cwd: string, explicitRepo: string | undefined)
   return validateRepo(parsed.nameWithOwner)
 }
 
-/** Fetches every GitHub API payload needed to evaluate the merge guard for one PR. */
-export async function fetchMergeInputs(
+/** Fetches every GitHub API payload needed to evaluate the merge guard once, without re-parsing PR or verdicts. */
+export async function fetchMergeContext(
   cwd: string,
   repo: string,
   prNumber: number,
-): Promise<RawMergeInputs> {
+): Promise<ParsedMergeContext> {
   const pullRequest = await ghApiJson(cwd, `repos/${repo}/pulls/${prNumber}`)
   const parsedPr = parsePullRequest(pullRequest)
   if (!parsedPr.ok) {
     throw new GateError(`malformed pull request response:\n  ${parsedPr.errors.join('\n  ')}`)
   }
-  const { head, base } = parsedPr.pr
-  const encodedBase = encodeURIComponent(base)
-  const [reviews, comments, branchProtectionChecks, branchRules, checkRuns, commitStatus] =
+  const { pr } = parsedPr
+  const encodedBase = encodeURIComponent(pr.base)
+  const [owner = '', name = ''] = repo.split('/')
+  const [reviews, comments, branchProtectionChecks, branchRules, statusCheckRollup] =
     await Promise.all([
       ghApiPaginatedArray(cwd, `repos/${repo}/pulls/${prNumber}/reviews?per_page=100`),
       ghApiPaginatedArray(cwd, `repos/${repo}/issues/${prNumber}/comments?per_page=100`),
       fetchBranchProtectionChecks(cwd, repo, encodedBase),
       ghApiPaginatedArray(cwd, `repos/${repo}/rules/branches/${encodedBase}?per_page=100`),
-      ghApiPaginatedPages(cwd, `repos/${repo}/commits/${head}/check-runs?per_page=100`),
-      ghApiPaginatedPages(cwd, `repos/${repo}/commits/${head}/status?per_page=100`),
+      fetchStatusCheckRollup(cwd, owner, name, prNumber),
     ])
-  const approvedSha = latestApprovalSha(reviews, comments)
-  const compare =
-    approvedSha !== undefined && approvedSha !== head
-      ? await fetchCompare(cwd, repo, approvedSha, head)
+
+  const verdictResult = await resolveFetchedVerdicts(cwd, repo, reviews, comments, pr.head)
+  const approvedSha =
+    verdictResult.ok && verdictResult.outcome.kind === 'approved'
+      ? verdictResult.outcome.sha
       : undefined
+  const compare =
+    approvedSha !== undefined && approvedSha !== pr.head
+      ? await fetchCompare(cwd, repo, approvedSha, pr.head)
+      : undefined
+
   return {
-    pullRequest,
-    reviews,
-    comments,
+    pr,
+    verdictResult,
     branchProtectionChecks,
     branchRules,
-    checkRuns,
-    commitStatus,
+    statusCheckRollup,
     compare,
   }
+}
+
+async function resolveFetchedVerdicts(
+  cwd: string,
+  repo: string,
+  reviews: unknown,
+  comments: unknown,
+  head: string,
+): Promise<VerdictResolution> {
+  const candidateResult = parseCandidateVerdicts(reviews, comments)
+  if (!candidateResult.ok) return candidateResult
+  const logins = candidateAuthorLogins(candidateResult.candidates)
+  const permissionEntries = await Promise.all(
+    logins.map(async (login): Promise<[string, unknown]> => {
+      const payload = await ghApiJson(
+        cwd,
+        `repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`,
+      )
+      return [login.toLowerCase(), payload]
+    }),
+  )
+  const authorPermissions = Object.fromEntries(permissionEntries)
+  return resolveVerdicts(candidateResult.candidates, authorPermissions, head)
 }
 
 /** Exact `gh` argument list for squash-merging a verified PR at `head`. */
@@ -95,6 +181,38 @@ export async function executeMerge(cwd: string, args: readonly string[]): Promis
     throw new GateError(`gh pr merge failed (exit ${run.exitCode}): ${describeFailure(run)}`)
   }
   return run.stdout
+}
+
+async function fetchStatusCheckRollup(
+  cwd: string,
+  owner: string,
+  name: string,
+  prNumber: number,
+): Promise<unknown[]> {
+  const run = await runGh(cwd, [
+    'api',
+    'graphql',
+    '--paginate',
+    '--slurp',
+    '-F',
+    `owner=${owner}`,
+    '-F',
+    `name=${name}`,
+    '-F',
+    `pr=${prNumber}`,
+    '-f',
+    `query=${ROLLUP_QUERY}`,
+  ])
+  if (run.exitCode !== 0) {
+    throw new GateError(
+      `gh api graphql statusCheckRollup failed (exit ${run.exitCode}): ${describeFailure(run)}`,
+    )
+  }
+  const pages = parseJson(run.stdout, 'gh api graphql statusCheckRollup')
+  if (!Array.isArray(pages) || pages.length === 0) {
+    throw new GateError('gh api graphql statusCheckRollup returned an empty or malformed payload.')
+  }
+  return pages
 }
 
 async function fetchBranchProtectionChecks(
@@ -134,32 +252,16 @@ async function ghApiJson(cwd: string, endpoint: string): Promise<unknown> {
   return parseJson(run.stdout, `gh api ${endpoint}`)
 }
 
-async function ghApiSlurp(cwd: string, endpoint: string): Promise<unknown[]> {
+async function ghApiPaginatedArray(cwd: string, endpoint: string): Promise<unknown[]> {
   const run = await runGh(cwd, ['api', '--paginate', '--slurp', endpoint])
   if (run.exitCode !== 0) {
     throw new GateError(`gh api ${endpoint} failed (exit ${run.exitCode}): ${describeFailure(run)}`)
   }
   const pages = parseJson(run.stdout, `gh api ${endpoint}`)
-  if (!Array.isArray(pages)) {
-    throw new GateError(`gh api ${endpoint} returned a malformed paginated payload.`)
-  }
-  return pages
-}
-
-async function ghApiPaginatedArray(cwd: string, endpoint: string): Promise<unknown[]> {
-  const pages = await ghApiSlurp(cwd, endpoint)
-  if (!pages.every(Array.isArray)) {
+  if (!Array.isArray(pages) || !pages.every(Array.isArray)) {
     throw new GateError(`gh api ${endpoint} returned a malformed paginated array payload.`)
   }
   return pages.flat()
-}
-
-async function ghApiPaginatedPages(cwd: string, endpoint: string): Promise<unknown[]> {
-  const pages = await ghApiSlurp(cwd, endpoint)
-  if (pages.length === 0) {
-    throw new GateError(`gh api ${endpoint} returned an empty paginated payload.`)
-  }
-  return pages
 }
 
 function runGh(cwd: string, args: readonly string[]): Promise<ToolRun> {

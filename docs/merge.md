@@ -6,22 +6,26 @@ When `--repo` is omitted, the command resolves `<owner>/<repo>` from the current
 
 ## Rules
 
-A pull request merges only when all four conditions hold:
+A pull request merges only when all five conditions hold:
 
 1. **Open and ready.** The pull request is `open` and not a draft.
-2. **Valid writer approval.** All submitted, non-dismissed pull request reviews and issue comments are ordered chronologically by `submitted_at` / `created_at`. Only authors with write access (`author_association` of `OWNER`, `MEMBER` or `COLLABORATOR`) count as reviewers.
-   - Standalone verdict lines outside fenced code blocks, indented code blocks and blockquotes match `(?:Verdict:\s*)?APPROVE @ ([0-9a-f]{40})` or `(?:Verdict:\s*)?CHANGES REQUESTED @ ([0-9a-f]{40})`.
-   - A writer's GitHub review with `state: "CHANGES_REQUESTED"` also counts as a `CHANGES REQUESTED` verdict even without a text verdict line.
-   - The latest writer verdict must be an approval. A later `CHANGES REQUESTED` voids an earlier approval, and approvals from non-writers are ignored.
+2. **Valid writer approval.** All submitted, non-dismissed pull request reviews and issue comments are lexed as CommonMark (`marked`).
+   - Only a visible, top-level verdict paragraph whose sole inline content is `(?:Verdict:\s*)?APPROVE @ ([0-9a-f]{40})` or `(?:Verdict:\s*)?CHANGES REQUESTED @ ([0-9a-f]{40})` counts as a text verdict. Text inside blockquotes (including lazy continuations), code blocks, HTML comments, `<details>` blocks, lists, or mixed inline markup is ignored.
+   - A review with `state: "CHANGES_REQUESTED"` also counts as a `CHANGES REQUESTED` verdict even without a text verdict paragraph.
+   - If a single review or comment body contains conflicting verdicts (disagreeing kinds or SHAs), it is treated as an ambiguous veto rather than guessing.
+   - Effective write access is verified per unique candidate verdict author via `GET /repos/{owner}/{repo}/collaborators/{username}/permission`. Only authors with `admin`, `maintain` or `write` permission count as writers; `read`, `triage` and `none` are ignored even when `author_association` is `MEMBER` or `COLLABORATOR`.
+   - Ordering is fail-closed across edits and ties: a veto (`CHANGES REQUESTED` or ambiguous body) takes effect up to its `updated_at`, while an approval requires a fresh `created_at` strictly after every veto's `updated_at`. If the newest approval timestamp group contains a veto or approvals for different SHAs, or if an older approval comment was edited at or after the newest timestamp with a different SHA (or after a veto), the guard refuses and requires a fresh verdict.
 3. **Head matches what was reviewed.** Either `head` equals the approved SHA, or GitHub's compare API (`compare/{approvedSha}...{head}`) confirms that the approved SHA is an ancestor of `head` (`status: "ahead"`, `behind_by: 0`, not truncated) and every changed file since approval is Markdown (`*.md`, checking both `filename` and `previous_filename` on renames).
-4. **Required checks pass on `head`.** Required status checks are collected from both classic branch protection (`branches/{base}/protection/required_status_checks`) and active branch rulesets (`rules/branches/{base}`). Every required check must pass on `head`:
-   - Check runs (`commits/{head}/check-runs`, paginated): the latest run matching the check name (and `app_id` / `integration_id` when required) must have `status: "completed"` and `conclusion: "success"`.
-   - Commit statuses (`commits/{head}/status`, paginated, when no specific app ID is required): the latest status for that context must have `state: "success"`.
+4. **No merge queue on the base branch.** Active branch rulesets (`rules/branches/{base}`) must not contain a `merge_queue` rule. On a merge-queue branch, `gh pr merge` enqueues the PR rather than squash-merging `head` immediately, so this guard cannot enforce the verdict at actual merge time.
+5. **Required checks pass on `head`.** Required status checks are collected from classic branch protection (`branches/{base}/protection/required_status_checks`) and active branch rulesets (`rules/branches/{base}`), and verified against paginated GraphQL `statusCheckRollup` contexts pinned to `commit.oid === head` (including `isRequired(pullRequestNumber)` on both `CheckRun` and `StatusContext`):
+   - Every configured required context must have a passing `isRequired: true` result on `head` (either a `CheckRun` with `status: "COMPLETED"` and `conclusion: "SUCCESS"`, or a `StatusContext` with `state: "SUCCESS"`, which also covers app-pinned required commit statuses).
+   - Any `isRequired: true` check run or commit status on `head` that is failing, pending, neutral, skipped or otherwise non-success refuses.
+   - Check runs are ordered by newest check suite (`checkSuite.databaseId`), then newest run ID within that suite. A passing `CheckRun` from an older check suite cannot satisfy a required check when a newer check suite for the same app/workflow family on `head` failed, is pending, or did not report a passing run.
 
 ## Exit codes and fail-closed checks
 
 - **Exit 0**: every rule holds; in normal mode `gh pr merge` printed and succeeded (in `--dry-run`, the command was printed only).
 - **Exit 1**: one or more merge-guard rules failed. Each refusal names the failed condition, the head SHA, and the relevant approved SHA, offending files, or check contexts.
-- **Exit 2**: invalid arguments, `gh` failure, unreadable branch protection or rulesets, zero required status checks configured on the base branch, or malformed or truncated GitHub API responses (including GitHub compare's 250-commit / 300-file truncation limits or incomplete check-run pagination).
+- **Exit 2**: invalid arguments, `gh` failure, unreadable collaborator permissions or branch protection/rulesets, unrecognized permission level, zero required status checks configured on the base branch, GraphQL errors, commit OID mismatch, or malformed or truncated GitHub API responses (including GitHub compare's 250-commit / 300-file truncation limits or truncated `statusCheckRollup` pagination).
 
 Classic branch protection returning HTTP 404 with `Branch not protected` or `Required status checks not enabled` is accepted when active branch rulesets still define required status checks. Any other HTTP error fails closed with exit 2.

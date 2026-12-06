@@ -1,12 +1,12 @@
 import { EXIT, GateError } from '../gate.ts'
 import {
   executeMerge,
-  fetchMergeInputs,
+  fetchMergeContext,
   mergeCommandArgs,
   resolveRepo,
   validateRepo,
 } from '../merge/github.ts'
-import { evaluateMerge } from '../merge/guard.ts'
+import { evaluateParsedMerge } from '../merge/guard.ts'
 
 interface MergeOptions {
   readonly pr: number
@@ -18,14 +18,14 @@ const PR_NUMBER = /^[1-9]\d*$/
 
 /**
  * `standards merge <pr> [--repo <owner/repo>] [--dry-run]`:
- * Verifies PR state, writer approval, head ancestry/Markdown-only delta, and required status checks
- * before squash-merging with `gh pr merge --squash --match-head-commit <head>`.
+ * Verifies PR state, writer approval, head ancestry/Markdown-only delta, merge-queue absence,
+ * and required status checks before squash-merging with `gh pr merge --squash --match-head-commit <head>`.
  */
 export async function merge(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseArgs(args)
   const repo = await resolveRepo(cwd, options.repo)
-  const inputs = await fetchMergeInputs(cwd, repo, options.pr)
-  const decision = evaluateMerge(inputs)
+  const context = await fetchMergeContext(cwd, repo, options.pr)
+  const decision = evaluateParsedMerge(context)
 
   if (decision.verdict === 'invalid') {
     throw new GateError(`cannot verify PR #${options.pr}:\n  ${decision.errors.join('\n  ')}`)

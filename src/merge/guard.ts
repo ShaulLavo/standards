@@ -1,6 +1,6 @@
 import { isRecord } from '../files.ts'
 import { evaluateChecks } from './checks.ts'
-import { parseVerdicts, type ParsedVerdict } from './verdicts.ts'
+import { parseCandidateVerdicts, resolveVerdicts, type VerdictResolution } from './verdicts.ts'
 
 export interface PullRequest {
   readonly number?: number
@@ -17,6 +17,8 @@ export interface RawMergeInputs {
   readonly reviews: unknown
   /** GET /repos/{owner}/{repo}/issues/{pr}/comments (flattened across pages) */
   readonly comments: unknown
+  /** Map of candidate verdict author login -> GET /repos/{owner}/{repo}/collaborators/{username}/permission */
+  readonly authorPermissions?: unknown
   /**
    * GET /repos/{owner}/{repo}/branches/{base}/protection/required_status_checks,
    * or null only when GitHub returned 404 "Branch not protected" / "Required status checks not enabled".
@@ -24,14 +26,21 @@ export interface RawMergeInputs {
   readonly branchProtectionChecks: unknown
   /** GET /repos/{owner}/{repo}/rules/branches/{base} (flattened across pages) */
   readonly branchRules: unknown
-  /** GET /repos/{owner}/{repo}/commits/{head}/check-runs (single page or array of pages) */
-  readonly checkRuns: unknown
-  /** GET /repos/{owner}/{repo}/commits/{head}/status (single page or array of pages) */
-  readonly commitStatus: unknown
+  /** Paginated GraphQL pullRequest.commits(last: 1) statusCheckRollup response (single page or array of pages) */
+  readonly statusCheckRollup: unknown
   /**
    * GET /repos/{owner}/{repo}/compare/{approvedSha}...{head},
-   * required when the latest writer verdict is an approval at a SHA different from head.
+   * required when the resolved writer verdict is an approval at a SHA different from head.
    */
+  readonly compare?: unknown
+}
+
+export interface ParsedMergeContext {
+  readonly pr: PullRequest
+  readonly verdictResult: VerdictResolution
+  readonly branchProtectionChecks: unknown
+  readonly branchRules: unknown
+  readonly statusCheckRollup: unknown
   readonly compare?: unknown
 }
 
@@ -68,8 +77,9 @@ export function parsePullRequest(
   const errors: string[] = []
   const state = typeof raw.state === 'string' && raw.state !== '' ? raw.state : undefined
   if (state === undefined) errors.push('pull request response is missing a string "state"')
-  if (typeof raw.draft !== 'boolean')
+  if (typeof raw.draft !== 'boolean') {
     errors.push('pull request response is missing a boolean "draft"')
+  }
   const head = isRecord(raw.head) && typeof raw.head.sha === 'string' ? raw.head.sha : undefined
   if (head === undefined || !FULL_SHA.test(head)) {
     errors.push('pull request response is missing a 40-character hex "head.sha"')
@@ -86,29 +96,34 @@ export function parsePullRequest(
   return { ok: true, pr: { number, state, draft: raw.draft as boolean, head, base } }
 }
 
-/** Returns the latest writer approval SHA when reviews/comments parse cleanly and end in an approval. */
-export function latestApprovalSha(rawReviews: unknown, rawComments: unknown): string | undefined {
-  const parsed = parseVerdicts(rawReviews, rawComments)
-  if (!parsed.ok) return undefined
-  const latest = parsed.summary.latestWriter
-  if (latest?.kind !== 'approve') return undefined
-  return latest.sha
-}
-
-/** Pure merge-guard decision engine over recorded or fetched GitHub API JSON payloads. */
+/** Pure merge-guard decision engine over recorded GitHub API JSON payloads. */
 export function evaluateMerge(inputs: RawMergeInputs): MergeDecision {
   const prResult = parsePullRequest(inputs.pullRequest)
   if (!prResult.ok) return { verdict: 'invalid', errors: prResult.errors }
   const { pr } = prResult
+  const candidateResult = parseCandidateVerdicts(inputs.reviews, inputs.comments)
+  const verdictResult: VerdictResolution = candidateResult.ok
+    ? resolveVerdicts(candidateResult.candidates, inputs.authorPermissions, pr.head)
+    : candidateResult
+  return evaluateParsedMerge({
+    pr,
+    verdictResult,
+    branchProtectionChecks: inputs.branchProtectionChecks,
+    branchRules: inputs.branchRules,
+    statusCheckRollup: inputs.statusCheckRollup,
+    compare: inputs.compare,
+  })
+}
 
-  const verdictResult = parseVerdicts(inputs.reviews, inputs.comments)
+/** Evaluates a merge decision using already-parsed PR and verdict resolution, avoiding double parsing. */
+export function evaluateParsedMerge(context: ParsedMergeContext): MergeDecision {
+  const { pr, verdictResult } = context
   const checksResult = evaluateChecks({
     base: pr.base,
     head: pr.head,
-    branchProtectionChecks: inputs.branchProtectionChecks,
-    branchRules: inputs.branchRules,
-    checkRuns: inputs.checkRuns,
-    commitStatus: inputs.commitStatus,
+    branchProtectionChecks: context.branchProtectionChecks,
+    branchRules: context.branchRules,
+    statusCheckRollup: context.statusCheckRollup,
   })
 
   const errors: string[] = []
@@ -116,12 +131,12 @@ export function evaluateMerge(inputs: RawMergeInputs): MergeDecision {
   if (!checksResult.ok) errors.push(...checksResult.errors)
 
   const approvedSha =
-    verdictResult.ok && verdictResult.summary.latestWriter?.kind === 'approve'
-      ? verdictResult.summary.latestWriter.sha
+    verdictResult.ok && verdictResult.outcome.kind === 'approved'
+      ? verdictResult.outcome.sha
       : undefined
   const compareOutcome =
     approvedSha !== undefined && approvedSha !== pr.head
-      ? checkCompare(inputs.compare, approvedSha, pr.head)
+      ? checkCompare(context.compare, approvedSha, pr.head)
       : { ok: true as const, refusals: [] as readonly string[] }
   if (!compareOutcome.ok) errors.push(...compareOutcome.errors)
 
@@ -131,12 +146,7 @@ export function evaluateMerge(inputs: RawMergeInputs): MergeDecision {
 
   const reasons: string[] = []
   collectPrStateRefusals(pr, reasons)
-  collectVerdictRefusals(
-    verdictResult.summary.latestWriter,
-    verdictResult.summary.ignoredNonWriterApprovals,
-    pr.head,
-    reasons,
-  )
+  if (verdictResult.outcome.kind === 'refused') reasons.push(verdictResult.outcome.reason)
   reasons.push(...compareOutcome.refusals)
   reasons.push(...checksResult.refusals)
 
@@ -156,35 +166,6 @@ function collectPrStateRefusals(pr: PullRequest, reasons: string[]): void {
   const label = pr.number === undefined ? 'PR' : `PR #${pr.number}`
   if (pr.state !== 'open') reasons.push(`${label} is ${pr.state}, not open (head ${pr.head})`)
   if (pr.draft) reasons.push(`${label} is a draft (head ${pr.head})`)
-}
-
-function collectVerdictRefusals(
-  latest: ParsedVerdict | undefined,
-  nonWriterApprovals: readonly ParsedVerdict[],
-  head: string,
-  reasons: string[],
-): void {
-  if (latest === undefined) {
-    if (nonWriterApprovals.length > 0) {
-      const ignored = nonWriterApprovals
-        .map((entry) => `${entry.author} (${entry.association}) @ ${entry.sha ?? 'unknown'}`)
-        .join(', ')
-      reasons.push(
-        `no valid approval from a writer (OWNER, MEMBER, or COLLABORATOR); ignored non-writer approval(s): ${ignored} (head ${head})`,
-      )
-      return
-    }
-    reasons.push(
-      `no valid approval from a writer (OWNER, MEMBER, or COLLABORATOR) found (head ${head})`,
-    )
-    return
-  }
-  if (latest.kind === 'changes-requested') {
-    const at = latest.sha === undefined ? '' : ` @ ${latest.sha}`
-    reasons.push(
-      `latest writer verdict is CHANGES REQUESTED${at} by ${latest.author} (${latest.association}) at ${latest.timestamp} (head ${head})`,
-    )
-  }
 }
 
 type CompareOutcome =

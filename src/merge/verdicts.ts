@@ -1,140 +1,361 @@
+import { Lexer, type Token } from 'marked'
 import { isRecord } from '../files.ts'
 
-type VerdictKind = 'approve' | 'changes-requested'
+type CandidateKind = 'approve' | 'changes-requested' | 'ambiguous'
 
-export interface ParsedVerdict {
-  readonly kind: VerdictKind
+export interface CandidateVerdict {
+  readonly kind: CandidateKind
   readonly sha?: string
-  readonly author: string
+  readonly detail?: string
+  readonly author: string | null
   readonly association: string
-  readonly timestamp: string
-  readonly timestampMs: number
+  readonly createdAt: string
+  readonly createdAtMs: number
+  readonly updatedAt: string
+  readonly updatedAtMs: number
   readonly source: 'review' | 'comment'
   readonly id: number
-  readonly lineIndex: number
 }
 
-interface VerdictSummary {
-  readonly latestWriter: ParsedVerdict | undefined
-  readonly ignoredNonWriterApprovals: readonly ParsedVerdict[]
-}
-
-export type VerdictParseResult =
-  | { readonly ok: true; readonly summary: VerdictSummary }
+export type CandidateParseResult =
+  | { readonly ok: true; readonly candidates: readonly CandidateVerdict[] }
   | { readonly ok: false; readonly errors: readonly string[] }
 
-const WRITER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
+type VerdictOutcome =
+  | { readonly kind: 'approved'; readonly sha: string }
+  | { readonly kind: 'refused'; readonly reason: string }
+
+export type VerdictResolution =
+  | { readonly ok: true; readonly outcome: VerdictOutcome }
+  | { readonly ok: false; readonly errors: readonly string[] }
+
+const WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write'])
+const NON_WRITE_PERMISSIONS = new Set(['read', 'triage', 'none'])
 const SKIPPED_REVIEW_STATES = new Set(['PENDING', 'DISMISSED'])
 const FULL_SHA = /^[0-9a-f]{40}$/
 const VERDICT_LINE = /^(?:Verdict:\s*)?(APPROVE|CHANGES REQUESTED) @ ([0-9a-f]{40})$/
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/
-const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/
-const INDENTED_CODE = /^(?: {4}|\t)/
-const BLOCKQUOTE = /^ {0,3}>/
+const DETAILS_OPEN = /<details\b/gi
+const DETAILS_CLOSE = /<\/details\s*>/gi
 
 interface BodyVerdict {
-  readonly kind: VerdictKind
+  readonly kind: 'approve' | 'changes-requested'
   readonly sha: string
-  readonly lineIndex: number
 }
 
-interface FenceState {
-  readonly char: '`' | '~'
-  readonly length: number
+interface VerifiedVerdict extends CandidateVerdict {
+  readonly permission: string
 }
 
 /**
- * Parses GitHub PR reviews and issue comments into chronological verdict events.
- * Only authors with write access (OWNER, MEMBER, COLLABORATOR) count as reviewers.
+ * Parses GitHub PR reviews and issue comments into candidate verdict entries.
+ * Only visible top-level CommonMark verdict paragraphs (and native CHANGES_REQUESTED reviews) produce candidates.
  */
-export function parseVerdicts(rawReviews: unknown, rawComments: unknown): VerdictParseResult {
+export function parseCandidateVerdicts(
+  rawReviews: unknown,
+  rawComments: unknown,
+): CandidateParseResult {
   const errors: string[] = []
-  const events: ParsedVerdict[] = []
-  collectReviews(rawReviews, events, errors)
-  collectComments(rawComments, events, errors)
+  const candidates: CandidateVerdict[] = []
+  collectReviews(rawReviews, candidates, errors)
+  collectComments(rawComments, candidates, errors)
   if (errors.length > 0) return { ok: false, errors }
-  const writerEvents = events.filter((event) => WRITER_ASSOCIATIONS.has(event.association))
-  writerEvents.sort(compareVerdicts)
-  const ignoredNonWriterApprovals = events
-    .filter((event) => !WRITER_ASSOCIATIONS.has(event.association) && event.kind === 'approve')
-    .toSorted(compareVerdicts)
-  return {
-    ok: true,
-    summary: {
-      latestWriter: writerEvents.at(-1),
-      ignoredNonWriterApprovals,
-    },
-  }
+  return { ok: true, candidates }
 }
 
-/** Extracts standalone verdict lines outside fenced code blocks, indented code and blockquotes. */
+/** Returns unique candidate author logins that need effective repository permission checks. */
+export function candidateAuthorLogins(candidates: readonly CandidateVerdict[]): string[] {
+  const seen = new Map<string, string>()
+  for (const candidate of candidates) {
+    if (candidate.author === null) continue
+    const key = candidate.author.toLowerCase()
+    if (!seen.has(key)) seen.set(key, candidate.author)
+  }
+  return Array.from(seen.values())
+}
+
+/**
+ * Evaluates candidate verdicts using each candidate author's effective repository permission,
+ * enforcing fail-closed edit windows and same-second timestamp groups.
+ */
+export function resolveVerdicts(
+  candidates: readonly CandidateVerdict[],
+  rawAuthorPermissions: unknown,
+  head: string,
+): VerdictResolution {
+  const checked = classifyByPermission(candidates, rawAuthorPermissions)
+  if (!checked.ok) return checked
+  const { writers, ignoredApprovals } = checked
+  if (writers.length === 0) {
+    return {
+      ok: true,
+      outcome: { kind: 'refused', reason: noWriterApprovalReason(ignoredApprovals, head) },
+    }
+  }
+  return { ok: true, outcome: evaluateWriterVerdicts(writers, head) }
+}
+
+function classifyByPermission(
+  candidates: readonly CandidateVerdict[],
+  rawPermissions: unknown,
+):
+  | {
+      readonly ok: true
+      readonly writers: readonly VerifiedVerdict[]
+      readonly ignoredApprovals: readonly VerifiedVerdict[]
+    }
+  | { readonly ok: false; readonly errors: readonly string[] } {
+  const errors: string[] = []
+  const permissionMap = buildPermissionLookup(rawPermissions, candidates.length > 0, errors)
+  if (errors.length > 0) return { ok: false, errors }
+  const writers: VerifiedVerdict[] = []
+  const ignoredApprovals: VerifiedVerdict[] = []
+  for (const candidate of candidates) {
+    const permission = lookupAuthorPermission(candidate.author, permissionMap, errors)
+    if (permission === undefined) continue
+    const verified: VerifiedVerdict = { ...candidate, permission }
+    if (WRITE_PERMISSIONS.has(permission)) {
+      writers.push(verified)
+      continue
+    }
+    if (candidate.kind === 'approve') ignoredApprovals.push(verified)
+  }
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, writers, ignoredApprovals }
+}
+
+function buildPermissionLookup(
+  raw: unknown,
+  needed: boolean,
+  errors: string[],
+): ReadonlyMap<string, unknown> {
+  if (!needed && (raw === undefined || raw === null)) return new Map()
+  if (!isRecord(raw)) {
+    errors.push('author permissions response map must be a JSON object')
+    return new Map()
+  }
+  const map = new Map<string, unknown>()
+  for (const [login, value] of Object.entries(raw)) {
+    map.set(login.toLowerCase(), value)
+  }
+  return map
+}
+
+function lookupAuthorPermission(
+  author: string | null,
+  permissionMap: ReadonlyMap<string, unknown>,
+  errors: string[],
+): string | undefined {
+  if (author === null) return 'none'
+  const key = author.toLowerCase()
+  if (!permissionMap.has(key)) {
+    errors.push(`missing effective repository permission for verdict author "${author}"`)
+    return undefined
+  }
+  const entry = permissionMap.get(key)
+  if (!isRecord(entry) || typeof entry.permission !== 'string') {
+    errors.push(`malformed repository permission response for verdict author "${author}"`)
+    return undefined
+  }
+  const level = entry.permission
+  if (WRITE_PERMISSIONS.has(level) || NON_WRITE_PERMISSIONS.has(level)) return level
+  errors.push(`unrecognized repository permission "${level}" for verdict author "${author}"`)
+  return undefined
+}
+
+function evaluateWriterVerdicts(writers: readonly VerifiedVerdict[], head: string): VerdictOutcome {
+  const approvals = writers.filter((entry) => entry.kind === 'approve')
+  const vetoes = writers.filter((entry) => entry.kind !== 'approve')
+  const latestVetoMs = maxNumber(vetoes.map((entry) => entry.updatedAtMs))
+  const latestApproveCreatedMs = maxNumber(approvals.map((entry) => entry.createdAtMs))
+
+  if (approvals.length === 0 || latestApproveCreatedMs <= latestVetoMs) {
+    return {
+      kind: 'refused',
+      reason: vetoRefusalReason(writers, latestVetoMs, latestApproveCreatedMs, head),
+    }
+  }
+
+  const newestGroup = writers.filter((entry) => entry.createdAtMs === latestApproveCreatedMs)
+  const groupProblem = checkNewestGroup(newestGroup, latestApproveCreatedMs, head)
+  if (groupProblem !== undefined) return { kind: 'refused', reason: groupProblem }
+
+  const approvedSha = newestGroup[0]?.sha
+  if (approvedSha === undefined) {
+    return {
+      kind: 'refused',
+      reason: `latest writer approval is missing a commit SHA (head ${head})`,
+    }
+  }
+
+  const editedConflict = approvals.find(
+    (entry) =>
+      entry.createdAtMs < latestApproveCreatedMs &&
+      entry.updatedAtMs >= latestApproveCreatedMs &&
+      entry.sha !== approvedSha,
+  )
+  if (editedConflict !== undefined) {
+    return {
+      kind: 'refused',
+      reason: `edited approval in ${formatEntry(editedConflict)} (updated ${editedConflict.updatedAt}) makes the latest approved SHA ambiguous; post a fresh verdict (head ${head})`,
+    }
+  }
+  return { kind: 'approved', sha: approvedSha }
+}
+
+function checkNewestGroup(
+  group: readonly VerifiedVerdict[],
+  timestampMs: number,
+  head: string,
+): string | undefined {
+  const nonApprove = group.find((entry) => entry.kind !== 'approve')
+  if (nonApprove !== undefined) {
+    const iso = new Date(timestampMs).toISOString()
+    return `same-second tie at ${iso} includes ${describeVeto(nonApprove)}; post a fresh verdict (head ${head})`
+  }
+  const shas = Array.from(
+    new Set(group.map((entry) => entry.sha).filter((sha) => sha !== undefined)),
+  )
+  if (shas.length > 1) {
+    const iso = new Date(timestampMs).toISOString()
+    return `same-second tie at ${iso} contains approvals for multiple SHAs (${shas.join(', ')}); post a fresh verdict (head ${head})`
+  }
+  return undefined
+}
+
+function vetoRefusalReason(
+  writers: readonly VerifiedVerdict[],
+  latestVetoMs: number,
+  latestApproveCreatedMs: number,
+  head: string,
+): string {
+  const newestVetoes = writers.filter(
+    (entry) => entry.kind !== 'approve' && entry.updatedAtMs === latestVetoMs,
+  )
+  const veto = newestVetoes[0]
+  if (veto === undefined) {
+    return `no valid approval from a writer (permission write, maintain, or admin) found (head ${head})`
+  }
+  const editedApproveAfterVeto = writers.find(
+    (entry) =>
+      entry.kind === 'approve' &&
+      entry.createdAtMs <= latestVetoMs &&
+      entry.updatedAtMs > latestVetoMs,
+  )
+  if (editedApproveAfterVeto !== undefined) {
+    return `ambiguous verdict order: ${formatEntry(editedApproveAfterVeto)} was edited at ${editedApproveAfterVeto.updatedAt} after ${describeVeto(veto)}; post a fresh verdict (head ${head})`
+  }
+  if (latestApproveCreatedMs === latestVetoMs) {
+    return `same-second tie at ${veto.updatedAt} includes ${describeVeto(veto)} alongside an approval; post a fresh verdict (head ${head})`
+  }
+  const editNote =
+    veto.updatedAtMs > veto.createdAtMs
+      ? ` (edited at ${veto.updatedAt}, created ${veto.createdAt})`
+      : ` at ${veto.createdAt}`
+  return `latest writer verdict is ${describeVeto(veto)}${editNote} (head ${head})`
+}
+
+function describeVeto(entry: VerifiedVerdict): string {
+  if (entry.kind === 'ambiguous') {
+    return `ambiguous conflicting verdicts in ${formatEntry(entry)} (${entry.detail ?? 'conflicting verdicts'})`
+  }
+  const at = entry.sha === undefined ? '' : ` @ ${entry.sha}`
+  return `CHANGES REQUESTED${at} by ${entry.author ?? 'unknown'} (${entry.permission})`
+}
+
+function formatEntry(entry: VerifiedVerdict): string {
+  return `${entry.source} #${entry.id} by ${entry.author ?? 'unknown'} (${entry.permission})`
+}
+
+function noWriterApprovalReason(ignored: readonly VerifiedVerdict[], head: string): string {
+  if (ignored.length === 0) {
+    return `no valid approval from a writer (permission write, maintain, or admin) found (head ${head})`
+  }
+  const listed = ignored
+    .map(
+      (entry) =>
+        `${entry.author ?? 'unknown'} (${entry.association}, permission=${entry.permission}) @ ${entry.sha ?? 'unknown'}`,
+    )
+    .join(', ')
+  return `no valid approval from a writer (permission write, maintain, or admin); ignored approval(s) from non-writer(s): ${listed} (head ${head})`
+}
+
+/** Extracts visible top-level CommonMark verdict paragraphs from a review or comment body. */
 function extractBodyVerdicts(body: string): BodyVerdict[] {
+  const tokens = Lexer.lex(body, { gfm: true })
   const verdicts: BodyVerdict[] = []
-  let fence: FenceState | null = null
-  const lines = body.split(/\r?\n/)
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-    const line = lines[lineIndex] ?? ''
-    if (fence !== null) {
-      fence = closesFence(line, fence) ? null : fence
+  let detailsDepth = 0
+  for (const token of tokens) {
+    if (token.type === 'html') {
+      detailsDepth = updateDetailsDepth(detailsDepth, token.raw)
       continue
     }
-    const opened = opensFence(line)
-    if (opened !== null) {
-      fence = opened
-      continue
-    }
-    const verdict = matchVerdictLine(line, lineIndex)
-    if (verdict !== null) verdicts.push(verdict)
+    if (detailsDepth > 0) continue
+    const found = verdictFromParagraph(token)
+    if (found !== null) verdicts.push(found)
   }
   return verdicts
 }
 
-function opensFence(line: string): FenceState | null {
-  const match = FENCE_OPEN.exec(line)
-  if (!match) return null
-  const marker = match[1] ?? ''
-  const rest = match[2] ?? ''
-  const char = marker[0]
-  if (char !== '`' && char !== '~') return null
-  // Per CommonMark, a backtick code fence info string cannot contain backticks.
-  if (char === '`' && rest.includes('`')) return null
-  return { char, length: marker.length }
+function updateDetailsDepth(depth: number, rawHtml: string): number {
+  const opens = rawHtml.match(DETAILS_OPEN)?.length ?? 0
+  const closes = rawHtml.match(DETAILS_CLOSE)?.length ?? 0
+  return Math.max(0, depth + opens - closes)
 }
 
-function closesFence(line: string, fence: FenceState): boolean {
-  const match = FENCE_CLOSE.exec(line)
-  if (!match) return false
-  const marker = match[1] ?? ''
-  return marker[0] === fence.char && marker.length >= fence.length
-}
-
-function matchVerdictLine(line: string, lineIndex: number): BodyVerdict | null {
-  if (INDENTED_CODE.test(line) || BLOCKQUOTE.test(line)) return null
-  const match = VERDICT_LINE.exec(line.trim())
+function verdictFromParagraph(token: Token): BodyVerdict | null {
+  if (token.type !== 'paragraph') return null
+  if (!('tokens' in token) || !Array.isArray(token.tokens) || token.tokens.length !== 1) return null
+  const sole = token.tokens[0]
+  if (sole === undefined || sole.type !== 'text' || typeof sole.text !== 'string') return null
+  const match = VERDICT_LINE.exec(sole.text.trim())
   if (!match) return null
-  const label = match[1]
-  const sha = match[2] ?? ''
   return {
-    kind: label === 'APPROVE' ? 'approve' : 'changes-requested',
-    sha,
-    lineIndex,
+    kind: match[1] === 'APPROVE' ? 'approve' : 'changes-requested',
+    sha: match[2] ?? '',
   }
 }
 
-function collectReviews(raw: unknown, events: ParsedVerdict[], errors: string[]): void {
+function summarizeBodyVerdicts(
+  verdicts: readonly BodyVerdict[],
+): { readonly kind: CandidateKind; readonly sha?: string; readonly detail?: string } | null {
+  const unique = deduplicateBodyVerdicts(verdicts)
+  if (unique.length === 0) return null
+  if (unique.length === 1) {
+    const sole = unique[0]
+    return sole === undefined ? null : { kind: sole.kind, sha: sole.sha }
+  }
+  const detail = unique
+    .map((entry) => `${entry.kind === 'approve' ? 'APPROVE' : 'CHANGES REQUESTED'} @ ${entry.sha}`)
+    .join('; ')
+  return { kind: 'ambiguous', detail }
+}
+
+function deduplicateBodyVerdicts(verdicts: readonly BodyVerdict[]): BodyVerdict[] {
+  const seen = new Set<string>()
+  const unique: BodyVerdict[] = []
+  for (const entry of verdicts) {
+    const key = `${entry.kind}\0${entry.sha}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    unique.push(entry)
+  }
+  return unique
+}
+
+function collectReviews(raw: unknown, out: CandidateVerdict[], errors: string[]): void {
   if (!Array.isArray(raw)) {
     errors.push('pull request reviews response must be a JSON array')
     return
   }
   for (let index = 0; index < raw.length; index += 1) {
-    parseOneReview(raw[index], index + 1, events, errors)
+    parseOneReview(raw[index], index + 1, out, errors)
   }
 }
 
 function parseOneReview(
   item: unknown,
   position: number,
-  events: ParsedVerdict[],
+  out: CandidateVerdict[],
   errors: string[],
 ): void {
   const label = `review ${position}`
@@ -153,60 +374,64 @@ function parseOneReview(
   const author = authorLogin(item.user, `${label}.user`, errors)
   const commitId = optionalStringField(item.commit_id, `${label}.commit_id`, errors)
   if (state === undefined || SKIPPED_REVIEW_STATES.has(state)) return
-  const timestamp = timestampField(item.submitted_at, `${label}.submitted_at`, errors)
+  const created = timestampField(item.submitted_at, `${label}.submitted_at`, errors)
+  const updated = optionalUpdatedField(item.updated_at, created, `${label}.updated_at`, errors)
   if (
     id === undefined ||
     association === undefined ||
     body === undefined ||
-    timestamp === undefined
-  )
+    created === undefined ||
+    updated === undefined
+  ) {
     return
+  }
+  const bodyVerdicts = extractBodyVerdicts(body)
   if (state === 'CHANGES_REQUESTED') {
-    const bodyVerdicts = extractBodyVerdicts(body)
     const explicit = bodyVerdicts.findLast((entry) => entry.kind === 'changes-requested')
     const sha = explicit?.sha ?? (FULL_SHA.test(commitId ?? '') ? commitId : undefined)
-    events.push({
+    out.push({
       kind: 'changes-requested',
       sha,
       author,
       association,
-      timestamp: timestamp.raw,
-      timestampMs: timestamp.ms,
+      createdAt: created.raw,
+      createdAtMs: created.ms,
+      updatedAt: updated.raw,
+      updatedAtMs: updated.ms,
       source: 'review',
       id,
-      lineIndex: explicit?.lineIndex ?? 0,
     })
     return
   }
-  for (const found of extractBodyVerdicts(body)) {
-    events.push({
-      kind: found.kind,
-      sha: found.sha,
-      author,
-      association,
-      timestamp: timestamp.raw,
-      timestampMs: timestamp.ms,
-      source: 'review',
-      id,
-      lineIndex: found.lineIndex,
-    })
-  }
+  const summarized = summarizeBodyVerdicts(bodyVerdicts)
+  if (summarized === null) return
+  out.push({
+    ...summarized,
+    author,
+    association,
+    createdAt: created.raw,
+    createdAtMs: created.ms,
+    updatedAt: updated.raw,
+    updatedAtMs: updated.ms,
+    source: 'review',
+    id,
+  })
 }
 
-function collectComments(raw: unknown, events: ParsedVerdict[], errors: string[]): void {
+function collectComments(raw: unknown, out: CandidateVerdict[], errors: string[]): void {
   if (!Array.isArray(raw)) {
     errors.push('issue comments response must be a JSON array')
     return
   }
   for (let index = 0; index < raw.length; index += 1) {
-    parseOneComment(raw[index], index + 1, events, errors)
+    parseOneComment(raw[index], index + 1, out, errors)
   }
 }
 
 function parseOneComment(
   item: unknown,
   position: number,
-  events: ParsedVerdict[],
+  out: CandidateVerdict[],
   errors: string[],
 ): void {
   const label = `comment ${position}`
@@ -222,38 +447,38 @@ function parseOneComment(
   )
   const body = optionalStringField(item.body, `${label}.body`, errors)
   const author = authorLogin(item.user, `${label}.user`, errors)
-  const timestamp = timestampField(item.created_at, `${label}.created_at`, errors)
+  const created = timestampField(item.created_at, `${label}.created_at`, errors)
+  const updated = optionalUpdatedField(item.updated_at, created, `${label}.updated_at`, errors)
   if (
     id === undefined ||
     association === undefined ||
     body === undefined ||
-    timestamp === undefined
-  )
+    created === undefined ||
+    updated === undefined
+  ) {
     return
-  for (const found of extractBodyVerdicts(body)) {
-    events.push({
-      kind: found.kind,
-      sha: found.sha,
-      author,
-      association,
-      timestamp: timestamp.raw,
-      timestampMs: timestamp.ms,
-      source: 'comment',
-      id,
-      lineIndex: found.lineIndex,
-    })
   }
+  const summarized = summarizeBodyVerdicts(extractBodyVerdicts(body))
+  if (summarized === null) return
+  out.push({
+    ...summarized,
+    author,
+    association,
+    createdAt: created.raw,
+    createdAtMs: created.ms,
+    updatedAt: updated.raw,
+    updatedAtMs: updated.ms,
+    source: 'comment',
+    id,
+  })
 }
 
-function compareVerdicts(a: ParsedVerdict, b: ParsedVerdict): number {
-  if (a.timestampMs !== b.timestampMs) return a.timestampMs - b.timestampMs
-  if (a.source === b.source) {
-    if (a.id !== b.id) return a.id - b.id
-    return a.lineIndex - b.lineIndex
+function maxNumber(values: readonly number[]): number {
+  let max = Number.NEGATIVE_INFINITY
+  for (const value of values) {
+    if (value > max) max = value
   }
-  // On an exact-second tie across review and comment, changes-requested wins (fail closed).
-  if (a.kind !== b.kind) return a.kind === 'approve' ? -1 : 1
-  return a.source === 'comment' ? -1 : 1
+  return max
 }
 
 function safeIntField(value: unknown, label: string, errors: string[]): number | undefined {
@@ -275,14 +500,14 @@ function optionalStringField(value: unknown, label: string, errors: string[]): s
   return undefined
 }
 
-function authorLogin(value: unknown, label: string, errors: string[]): string {
-  if (value === null || value === undefined) return 'unknown'
+function authorLogin(value: unknown, label: string, errors: string[]): string | null {
+  if (value === null || value === undefined) return null
   if (!isRecord(value)) {
     errors.push(`${label} must be an object or null`)
-    return 'unknown'
+    return null
   }
   if (typeof value.login === 'string' && value.login.trim() !== '') return value.login
-  return 'unknown'
+  return null
 }
 
 function timestampField(
@@ -300,4 +525,20 @@ function timestampField(
     return undefined
   }
   return { raw: value, ms }
+}
+
+function optionalUpdatedField(
+  value: unknown,
+  created: { readonly raw: string; readonly ms: number } | undefined,
+  label: string,
+  errors: string[],
+): { readonly raw: string; readonly ms: number } | undefined {
+  if (value === null || value === undefined) return created
+  const parsed = timestampField(value, label, errors)
+  if (parsed === undefined || created === undefined) return parsed
+  if (parsed.ms < created.ms) {
+    errors.push(`${label} (${parsed.raw}) precedes creation timestamp (${created.raw})`)
+    return undefined
+  }
+  return parsed
 }

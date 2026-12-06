@@ -27,29 +27,58 @@
       }
     ],
     "comments": [],
+    "authorPermissions": {
+      "maintainer": { "permission": "admin" },
+      "collab": { "permission": "write" },
+      "reviewer": { "permission": "maintain" },
+      "readonly-member": { "permission": "read" },
+      "outsider": { "permission": "none" }
+    },
     "branchProtectionChecks": {
       "strict": false,
       "contexts": ["check / check"],
       "checks": [{ "context": "check / check", "app_id": 15368 }]
     },
     "branchRules": [],
-    "checkRuns": {
-      "total_count": 1,
-      "check_runs": [
-        {
-          "id": 5001,
-          "name": "check / check",
-          "status": "completed",
-          "conclusion": "success",
-          "started_at": "2026-12-06T09:50:00Z",
-          "completed_at": "2026-12-06T09:55:00Z",
-          "app": { "id": 15368 }
+    "statusCheckRollup": {
+      "data": {
+        "repository": {
+          "pullRequest": {
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "oid": "1111111111111111111111111111111111111111",
+                    "statusCheckRollup": {
+                      "state": "SUCCESS",
+                      "contexts": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": "MQ" },
+                        "nodes": [
+                          {
+                            "__typename": "CheckRun",
+                            "databaseId": 5001,
+                            "name": "check / check",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "startedAt": "2026-12-06T09:50:00Z",
+                            "completedAt": "2026-12-06T09:55:00Z",
+                            "isRequired": true,
+                            "checkSuite": {
+                              "databaseId": 9001,
+                              "app": { "databaseId": 15368 },
+                              "workflowRun": { "workflow": { "databaseId": 701 } }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
         }
-      ]
-    },
-    "commitStatus": {
-      "state": "pending",
-      "statuses": []
+      }
     }
   },
   "cases": [
@@ -72,6 +101,7 @@
             "id": 201,
             "author_association": "COLLABORATOR",
             "created_at": "2026-12-06T10:05:00Z",
+            "updated_at": "2026-12-06T10:05:00Z",
             "user": { "login": "collab" },
             "body": "APPROVE @ 1111111111111111111111111111111111111111"
           }
@@ -93,6 +123,7 @@
           "head": { "sha": "2222222222222222222222222222222222222222" },
           "base": { "ref": "main" }
         },
+        "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
           "status": "ahead",
           "ahead_by": 2,
@@ -129,6 +160,7 @@
           "head": { "sha": "2222222222222222222222222222222222222222" },
           "base": { "ref": "main" }
         },
+        "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
           "status": "ahead",
           "ahead_by": 1,
@@ -162,6 +194,7 @@
           "head": { "sha": "2222222222222222222222222222222222222222" },
           "base": { "ref": "main" }
         },
+        "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
           "status": "ahead",
           "ahead_by": 1,
@@ -180,7 +213,31 @@
       }
     },
     {
-      "name": "approval from a non-writer refuses and names the ignored association",
+      "name": "approval from a read-only org MEMBER refuses despite MEMBER association",
+      "overrides": {
+        "reviews": [],
+        "comments": [
+          {
+            "id": 202,
+            "author_association": "MEMBER",
+            "created_at": "2026-12-06T10:00:00Z",
+            "updated_at": "2026-12-06T10:00:00Z",
+            "user": { "login": "readonly-member" },
+            "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": [
+          "no valid approval from a writer",
+          "readonly-member (MEMBER, permission=read)",
+          "1111111111111111111111111111111111111111"
+        ]
+      }
+    },
+    {
+      "name": "approval from a non-writer contributor refuses",
       "overrides": {
         "reviews": [],
         "comments": [
@@ -188,6 +245,7 @@
             "id": 202,
             "author_association": "CONTRIBUTOR",
             "created_at": "2026-12-06T10:00:00Z",
+            "updated_at": "2026-12-06T10:00:00Z",
             "user": { "login": "outsider" },
             "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
           }
@@ -197,7 +255,7 @@
         "verdict": "refuse",
         "contains": [
           "no valid approval from a writer",
-          "outsider (CONTRIBUTOR)",
+          "outsider (CONTRIBUTOR, permission=none)",
           "1111111111111111111111111111111111111111"
         ]
       }
@@ -210,6 +268,7 @@
             "id": 203,
             "author_association": "MEMBER",
             "created_at": "2026-12-06T10:10:00Z",
+            "updated_at": "2026-12-06T10:10:00Z",
             "user": { "login": "reviewer" },
             "body": "Found a regression.\n\nVerdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111"
           }
@@ -219,7 +278,7 @@
         "verdict": "refuse",
         "contains": [
           "CHANGES REQUESTED",
-          "reviewer (MEMBER)",
+          "reviewer (maintain)",
           "1111111111111111111111111111111111111111"
         ]
       }
@@ -242,7 +301,7 @@
             "author_association": "COLLABORATOR",
             "submitted_at": "2026-12-06T10:15:00Z",
             "commit_id": "1111111111111111111111111111111111111111",
-            "user": { "login": "reviewer" },
+            "user": { "login": "collab" },
             "body": "Please add error handling."
           }
         ]
@@ -251,13 +310,13 @@
         "verdict": "refuse",
         "contains": [
           "CHANGES REQUESTED",
-          "reviewer (COLLABORATOR)",
+          "collab (write)",
           "1111111111111111111111111111111111111111"
         ]
       }
     },
     {
-      "name": "quoted, fenced and indented verdict text does not count as approval",
+      "name": "lazy blockquote continuation does not count as approval",
       "overrides": {
         "reviews": [],
         "comments": [
@@ -265,14 +324,150 @@
             "id": 204,
             "author_association": "OWNER",
             "created_at": "2026-12-06T10:00:00Z",
+            "updated_at": "2026-12-06T10:00:00Z",
             "user": { "login": "maintainer" },
-            "body": "> Verdict: APPROVE @ 1111111111111111111111111111111111111111\n\n```text\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n```\n\n~~~\nAPPROVE @ 1111111111111111111111111111111111111111\n~~~\n\n````\n```\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n```\n````\n\n    Verdict: APPROVE @ 1111111111111111111111111111111111111111\n\nMentioning `Verdict: APPROVE @ 1111111111111111111111111111111111111111` inline.\n"
+            "body": "> quoted line\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
           }
         ]
       },
       "expect": {
         "verdict": "refuse",
         "contains": ["no valid approval from a writer"]
+      }
+    },
+    {
+      "name": "hidden HTML comment, details, code fences, and indented code do not count as approval",
+      "overrides": {
+        "reviews": [],
+        "comments": [
+          {
+            "id": 205,
+            "author_association": "OWNER",
+            "created_at": "2026-12-06T10:00:00Z",
+            "updated_at": "2026-12-06T10:00:00Z",
+            "user": { "login": "maintainer" },
+            "body": "<!--\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n-->\n\nPrefix <!--\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n-->\n\n<details>\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n\n</details>\n\n```text\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n```\n\n    Verdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["no valid approval from a writer"]
+      }
+    },
+    {
+      "name": "conflicting verdicts in a single comment body refuse as ambiguous",
+      "overrides": {
+        "reviews": [],
+        "comments": [
+          {
+            "id": 206,
+            "author_association": "OWNER",
+            "created_at": "2026-12-06T10:00:00Z",
+            "updated_at": "2026-12-06T10:00:00Z",
+            "user": { "login": "maintainer" },
+            "body": "Verdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["ambiguous conflicting verdicts", "comment #206"]
+      }
+    },
+    {
+      "name": "editing an older comment to add CHANGES REQUESTED after an approval refuses",
+      "overrides": {
+        "reviews": [
+          {
+            "id": 101,
+            "state": "COMMENTED",
+            "author_association": "OWNER",
+            "submitted_at": "2026-12-06T10:05:00Z",
+            "user": { "login": "maintainer" },
+            "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+          }
+        ],
+        "comments": [
+          {
+            "id": 207,
+            "author_association": "OWNER",
+            "created_at": "2026-12-06T10:00:00Z",
+            "updated_at": "2026-12-06T10:10:00Z",
+            "user": { "login": "maintainer" },
+            "body": "Verdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["CHANGES REQUESTED", "edited at 2026-12-06T10:10:00Z"]
+      }
+    },
+    {
+      "name": "editing an older approval comment after a CHANGES REQUESTED refuses as ambiguous",
+      "overrides": {
+        "reviews": [
+          {
+            "id": 102,
+            "state": "COMMENTED",
+            "author_association": "OWNER",
+            "submitted_at": "2026-12-06T10:05:00Z",
+            "user": { "login": "maintainer" },
+            "body": "Verdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111"
+          }
+        ],
+        "comments": [
+          {
+            "id": 208,
+            "author_association": "OWNER",
+            "created_at": "2026-12-06T10:00:00Z",
+            "updated_at": "2026-12-06T10:10:00Z",
+            "user": { "login": "maintainer" },
+            "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["ambiguous verdict order", "post a fresh verdict"]
+      }
+    },
+    {
+      "name": "same-second tie with both APPROVE and CHANGES REQUESTED across reviews and comments refuses",
+      "overrides": {
+        "reviews": [
+          {
+            "id": 101,
+            "state": "COMMENTED",
+            "author_association": "OWNER",
+            "submitted_at": "2026-12-06T10:05:00Z",
+            "user": { "login": "maintainer" },
+            "body": "Verdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111"
+          },
+          {
+            "id": 102,
+            "state": "COMMENTED",
+            "author_association": "OWNER",
+            "submitted_at": "2026-12-06T10:05:00Z",
+            "user": { "login": "maintainer" },
+            "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+          }
+        ],
+        "comments": [
+          {
+            "id": 209,
+            "author_association": "COLLABORATOR",
+            "created_at": "2026-12-06T10:05:00Z",
+            "updated_at": "2026-12-06T10:05:00Z",
+            "user": { "login": "collab" },
+            "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["same-second tie", "CHANGES REQUESTED", "post a fresh verdict"]
       }
     },
     {
@@ -301,6 +496,7 @@
           "head": { "sha": "2222222222222222222222222222222222222222" },
           "base": { "ref": "main" }
         },
+        "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
           "status": "diverged",
           "ahead_by": 1,
@@ -331,6 +527,7 @@
           "head": { "sha": "2222222222222222222222222222222222222222" },
           "base": { "ref": "main" }
         },
+        "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
           "status": "404",
           "message": "No common ancestor between 1111111111111111111111111111111111111111 and 2222222222222222222222222222222222222222."
@@ -339,6 +536,21 @@
       "expect": {
         "verdict": "refuse",
         "contains": ["is not an ancestor of head", "No common ancestor"]
+      }
+    },
+    {
+      "name": "merge queue rule on base branch refuses",
+      "overrides": {
+        "branchRules": [
+          {
+            "type": "merge_queue",
+            "parameters": { "merge_method": "SQUASH" }
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["uses a merge queue", "cannot enforce the verdict at actual merge time"]
       }
     },
     {
@@ -353,77 +565,181 @@
             { "context": "missing-job", "app_id": 15368 }
           ]
         },
-        "checkRuns": {
-          "total_count": 4,
-          "check_runs": [
-            {
-              "id": 1,
-              "name": "failed-job",
-              "status": "completed",
-              "conclusion": "failure",
-              "app": { "id": 15368 }
-            },
-            {
-              "id": 2,
-              "name": "pending-job",
-              "status": "in_progress",
-              "conclusion": null,
-              "app": { "id": 15368 }
-            },
-            {
-              "id": 3,
-              "name": "neutral-job",
-              "status": "completed",
-              "conclusion": "neutral",
-              "app": { "id": 15368 }
-            },
-            {
-              "id": 4,
-              "name": "skipped-job",
-              "status": "completed",
-              "conclusion": "skipped",
-              "app": { "id": 15368 }
+        "rollupNodes": [
+          {
+            "__typename": "CheckRun",
+            "databaseId": 1,
+            "name": "failed-job",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "isRequired": true,
+            "checkSuite": {
+              "databaseId": 9001,
+              "app": { "databaseId": 15368 },
+              "workflowRun": { "workflow": { "databaseId": 701 } }
             }
-          ]
-        }
+          },
+          {
+            "__typename": "CheckRun",
+            "databaseId": 2,
+            "name": "pending-job",
+            "status": "IN_PROGRESS",
+            "conclusion": null,
+            "isRequired": true,
+            "checkSuite": {
+              "databaseId": 9001,
+              "app": { "databaseId": 15368 },
+              "workflowRun": { "workflow": { "databaseId": 701 } }
+            }
+          },
+          {
+            "__typename": "CheckRun",
+            "databaseId": 3,
+            "name": "neutral-job",
+            "status": "COMPLETED",
+            "conclusion": "NEUTRAL",
+            "isRequired": true,
+            "checkSuite": {
+              "databaseId": 9001,
+              "app": { "databaseId": 15368 },
+              "workflowRun": { "workflow": { "databaseId": 701 } }
+            }
+          },
+          {
+            "__typename": "CheckRun",
+            "databaseId": 4,
+            "name": "skipped-job",
+            "status": "COMPLETED",
+            "conclusion": "SKIPPED",
+            "isRequired": true,
+            "checkSuite": {
+              "databaseId": 9001,
+              "app": { "databaseId": 15368 },
+              "workflowRun": { "workflow": { "databaseId": 701 } }
+            }
+          }
+        ]
       },
       "expect": {
         "verdict": "refuse",
         "contains": [
-          "\"failed-job\" (app_id 15368) concluded \"failure\"",
-          "\"pending-job\" (app_id 15368) is in_progress",
-          "\"neutral-job\" (app_id 15368) concluded \"neutral\"",
-          "\"skipped-job\" (app_id 15368) concluded \"skipped\"",
+          "\"failed-job\" (app_id 15368) concluded \"FAILURE\"",
+          "\"pending-job\" (app_id 15368) is IN_PROGRESS",
+          "\"neutral-job\" (app_id 15368) concluded \"NEUTRAL\"",
+          "\"skipped-job\" (app_id 15368) concluded \"SKIPPED\"",
           "\"missing-job\" (app_id 15368) is missing"
         ]
       }
     },
     {
-      "name": "rerun that succeeds after an earlier failure allows merge",
+      "name": "stale successful check suite cannot satisfy a required check when a newer suite failed",
       "overrides": {
-        "checkRuns": {
-          "total_count": 2,
-          "check_runs": [
-            {
-              "id": 5001,
-              "name": "check / check",
-              "status": "completed",
-              "conclusion": "failure",
-              "started_at": "2026-12-06T09:40:00Z",
-              "completed_at": "2026-12-06T09:45:00Z",
-              "app": { "id": 15368 }
-            },
-            {
-              "id": 5002,
-              "name": "check / check",
-              "status": "completed",
-              "conclusion": "success",
-              "started_at": "2026-12-06T09:50:00Z",
-              "completed_at": "2026-12-06T09:55:00Z",
-              "app": { "id": 15368 }
+        "rollupNodes": [
+          {
+            "__typename": "CheckRun",
+            "databaseId": 5001,
+            "name": "check / check",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-06T09:50:00Z",
+            "completedAt": "2026-12-06T09:58:00Z",
+            "isRequired": true,
+            "checkSuite": {
+              "databaseId": 9001,
+              "app": { "databaseId": 15368 },
+              "workflowRun": { "workflow": { "databaseId": 701 } }
             }
-          ]
-        }
+          },
+          {
+            "__typename": "CheckRun",
+            "databaseId": 5002,
+            "name": "check / check",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "startedAt": "2026-12-06T09:52:00Z",
+            "completedAt": "2026-12-06T09:55:00Z",
+            "isRequired": true,
+            "checkSuite": {
+              "databaseId": 9002,
+              "app": { "databaseId": 15368 },
+              "workflowRun": { "workflow": { "databaseId": 701 } }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["\"check / check\" (app_id 15368) concluded \"FAILURE\"", "check suite 9002"]
+      }
+    },
+    {
+      "name": "stale successful check suite refuses when a newer suite for the same workflow has not reported the check",
+      "overrides": {
+        "rollupNodes": [
+          {
+            "__typename": "CheckRun",
+            "databaseId": 5001,
+            "name": "check / check",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "isRequired": true,
+            "checkSuite": {
+              "databaseId": 9001,
+              "app": { "databaseId": 15368 },
+              "workflowRun": { "workflow": { "databaseId": 701 } }
+            }
+          },
+          {
+            "__typename": "CheckRun",
+            "databaseId": 5002,
+            "name": "setup",
+            "status": "IN_PROGRESS",
+            "conclusion": null,
+            "isRequired": false,
+            "checkSuite": {
+              "databaseId": 9002,
+              "app": { "databaseId": 15368 },
+              "workflowRun": { "workflow": { "databaseId": 701 } }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["stale check suite 9001", "newer check suite 9002"]
+      }
+    },
+    {
+      "name": "rerun that succeeds in the latest suite allows merge",
+      "overrides": {
+        "rollupNodes": [
+          {
+            "__typename": "CheckRun",
+            "databaseId": 5001,
+            "name": "check / check",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "isRequired": true,
+            "checkSuite": {
+              "databaseId": 9001,
+              "app": { "databaseId": 15368 },
+              "workflowRun": { "workflow": { "databaseId": 701 } }
+            }
+          },
+          {
+            "__typename": "CheckRun",
+            "databaseId": 5002,
+            "name": "check / check",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "isRequired": true,
+            "checkSuite": {
+              "databaseId": 9001,
+              "app": { "databaseId": 15368 },
+              "workflowRun": { "workflow": { "databaseId": 701 } }
+            }
+          }
+        ]
       },
       "expect": {
         "verdict": "allow",
@@ -432,39 +748,31 @@
       }
     },
     {
-      "name": "newer in-progress rerun after an earlier success refuses",
+      "name": "app-pinned required commit status (StatusContext with isRequired=true) passes",
       "overrides": {
-        "checkRuns": {
-          "total_count": 2,
-          "check_runs": [
-            {
-              "id": 5001,
-              "name": "check / check",
-              "status": "completed",
-              "conclusion": "success",
-              "started_at": "2026-12-06T09:50:00Z",
-              "completed_at": "2026-12-06T09:55:00Z",
-              "app": { "id": 15368 }
-            },
-            {
-              "id": 5002,
-              "name": "check / check",
-              "status": "in_progress",
-              "conclusion": null,
-              "started_at": "2026-12-06T09:52:00Z",
-              "completed_at": null,
-              "app": { "id": 15368 }
-            }
-          ]
-        }
+        "branchProtectionChecks": {
+          "checks": [{ "context": "ci/external-app", "app_id": 44444 }]
+        },
+        "rollupNodes": [
+          {
+            "__typename": "StatusContext",
+            "id": "SC_1",
+            "context": "ci/external-app",
+            "state": "SUCCESS",
+            "createdAt": "2026-12-06T09:55:00Z",
+            "isRequired": true
+          }
+        ]
       },
       "expect": {
-        "verdict": "refuse",
-        "contains": ["\"check / check\" (app_id 15368) is in_progress"]
+        "verdict": "allow",
+        "head": "1111111111111111111111111111111111111111",
+        "approvedSha": "1111111111111111111111111111111111111111",
+        "requiredChecks": ["\"ci/external-app\" (app_id 44444)"]
       }
     },
     {
-      "name": "required checks combined from branch protection, rulesets, and commit status pass",
+      "name": "required checks combined from branch protection and rulesets across rollup pages pass",
       "overrides": {
         "branchProtectionChecks": {
           "checks": [
@@ -480,43 +788,92 @@
             }
           }
         ],
-        "checkRuns": [
+        "statusCheckRollup": [
           {
-            "total_count": 2,
-            "check_runs": [
-              {
-                "id": 10,
-                "name": "check / check",
-                "status": "completed",
-                "conclusion": "success",
-                "app": { "id": 15368 }
+            "data": {
+              "repository": {
+                "pullRequest": {
+                  "commits": {
+                    "nodes": [
+                      {
+                        "commit": {
+                          "oid": "1111111111111111111111111111111111111111",
+                          "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                              "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                              "nodes": [
+                                {
+                                  "__typename": "CheckRun",
+                                  "databaseId": 10,
+                                  "name": "check / check",
+                                  "status": "COMPLETED",
+                                  "conclusion": "SUCCESS",
+                                  "isRequired": true,
+                                  "checkSuite": {
+                                    "databaseId": 9001,
+                                    "app": { "databaseId": 15368 },
+                                    "workflowRun": { "workflow": { "databaseId": 701 } }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
               }
-            ]
+            }
           },
           {
-            "total_count": 2,
-            "check_runs": [
-              {
-                "id": 11,
-                "name": "ruleset-check",
-                "status": "completed",
-                "conclusion": "success",
-                "app": { "id": 22222 }
+            "data": {
+              "repository": {
+                "pullRequest": {
+                  "commits": {
+                    "nodes": [
+                      {
+                        "commit": {
+                          "oid": "1111111111111111111111111111111111111111",
+                          "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                              "pageInfo": { "hasNextPage": false, "endCursor": "c2" },
+                              "nodes": [
+                                {
+                                  "__typename": "CheckRun",
+                                  "databaseId": 11,
+                                  "name": "ruleset-check",
+                                  "status": "COMPLETED",
+                                  "conclusion": "SUCCESS",
+                                  "isRequired": true,
+                                  "checkSuite": {
+                                    "databaseId": 9005,
+                                    "app": { "databaseId": 22222 },
+                                    "workflowRun": null
+                                  }
+                                },
+                                {
+                                  "__typename": "StatusContext",
+                                  "id": "SC_2",
+                                  "context": "external-status",
+                                  "state": "SUCCESS",
+                                  "createdAt": "2026-12-06T09:56:00Z",
+                                  "isRequired": true
+                                }
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
               }
-            ]
-          }
-        ],
-        "commitStatus": {
-          "state": "success",
-          "statuses": [
-            {
-              "id": 1,
-              "context": "external-status",
-              "state": "success",
-              "updated_at": "2026-12-06T09:56:00Z"
             }
-          ]
-        }
+          }
+        ]
       },
       "expect": {
         "verdict": "allow",
@@ -560,6 +917,7 @@
           "head": { "sha": "2222222222222222222222222222222222222222" },
           "base": { "ref": "main" }
         },
+        "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
           "status": "ahead",
           "ahead_by": 260,
@@ -575,13 +933,35 @@
       }
     },
     {
-      "name": "malformed API payload fails closed as invalid",
+      "name": "truncated statusCheckRollup pagination fails closed as invalid",
       "overrides": {
-        "checkRuns": { "total_count": 2, "check_runs": [] }
+        "rollupHasNextPage": true
       },
       "expect": {
         "verdict": "invalid",
-        "contains": ["incomplete (0 of 2 check runs returned)"]
+        "contains": ["truncated (hasNextPage is true)"]
+      }
+    },
+    {
+      "name": "statusCheckRollup commit OID mismatch fails closed as invalid",
+      "overrides": {
+        "rollupHead": "3333333333333333333333333333333333333333"
+      },
+      "expect": {
+        "verdict": "invalid",
+        "contains": ["does not match PR head"]
+      }
+    },
+    {
+      "name": "unrecognized effective permission fails closed as invalid",
+      "overrides": {
+        "authorPermissions": {
+          "maintainer": { "permission": "mystery" }
+        }
+      },
+      "expect": {
+        "verdict": "invalid",
+        "contains": ["unrecognized repository permission \"mystery\""]
       }
     },
     {

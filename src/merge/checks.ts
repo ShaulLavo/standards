@@ -5,22 +5,28 @@ interface RequiredCheck {
   readonly appId: number | null
 }
 
-interface ParsedCheckRun {
+interface RollupCheckRun {
   readonly id: number
   readonly name: string
   readonly status: string
   readonly conclusion: string | null
-  readonly startedMs: number | null
-  readonly completedMs: number | null
+  readonly isRequired: boolean
+  readonly suiteId: number
   readonly appId: number | null
+  readonly workflowId: number | null
 }
 
-interface ParsedStatus {
+interface RollupStatusContext {
   readonly context: string
   readonly state: string
-  readonly timeMs: number | null
-  readonly id: number
+  readonly isRequired: boolean
+  readonly createdAtMs: number | null
   readonly order: number
+}
+
+interface ParsedRollup {
+  readonly checkRuns: readonly RollupCheckRun[]
+  readonly statusContexts: readonly RollupStatusContext[]
 }
 
 export type ChecksEvaluation =
@@ -32,21 +38,23 @@ export type ChecksEvaluation =
   | { readonly ok: false; readonly errors: readonly string[] }
 
 /**
- * Validates required checks (from classic branch protection and rulesets) together with
- * paginated check runs and commit statuses, then checks every required check passed on `head`.
+ * Validates branch protection, branch rulesets (including merge-queue detection), and paginated
+ * GraphQL `statusCheckRollup` pages pinned to `head`, then enforces required check pass criteria.
  */
 export function evaluateChecks(inputs: {
   readonly base: string
   readonly head: string
   readonly branchProtectionChecks: unknown
   readonly branchRules: unknown
-  readonly checkRuns: unknown
-  readonly commitStatus: unknown
+  readonly statusCheckRollup: unknown
 }): ChecksEvaluation {
   const errors: string[] = []
-  const required = collectRequiredChecks(inputs.branchProtectionChecks, inputs.branchRules, errors)
-  const runs = parseCheckRuns(inputs.checkRuns, inputs.head, errors)
-  const statuses = parseCommitStatuses(inputs.commitStatus, inputs.head, errors)
+  const { required, hasMergeQueue } = collectBranchPolicies(
+    inputs.branchProtectionChecks,
+    inputs.branchRules,
+    errors,
+  )
+  const rollup = parseStatusCheckRollup(inputs.statusCheckRollup, inputs.head, errors)
   if (errors.length > 0) return { ok: false, errors }
   if (required.length === 0) {
     return {
@@ -56,21 +64,27 @@ export function evaluateChecks(inputs: {
       ],
     }
   }
-  const refusals = required.flatMap((check) =>
-    verifyRequiredCheck(check, runs, statuses, inputs.head),
-  )
+  const refusals: string[] = []
+  if (hasMergeQueue) {
+    refusals.push(
+      `branch "${inputs.base}" uses a merge queue; gh pr merge would enqueue the PR instead of squash-merging head ${inputs.head} immediately, so the merge guard cannot enforce the verdict at actual merge time`,
+    )
+  }
+  const latestSuiteByFamily = computeLatestSuites(rollup.checkRuns)
+  const checkProblems = verifyAllChecks(required, rollup, latestSuiteByFamily, inputs.head)
+  refusals.push(...checkProblems)
   return { ok: true, requiredChecks: required.map(formatCheckLabel), refusals }
 }
 
-function collectRequiredChecks(
+function collectBranchPolicies(
   protection: unknown,
   rules: unknown,
   errors: string[],
-): RequiredCheck[] {
+): { readonly required: readonly RequiredCheck[]; readonly hasMergeQueue: boolean } {
   const found: RequiredCheck[] = []
   parseBranchProtection(protection, found, errors)
-  parseBranchRules(rules, found, errors)
-  return deduplicateRequired(found)
+  const hasMergeQueue = parseBranchRules(rules, found, errors)
+  return { required: deduplicateRequired(found), hasMergeQueue }
 }
 
 function parseBranchProtection(raw: unknown, out: RequiredCheck[], errors: string[]): void {
@@ -132,14 +146,16 @@ function parseProtectionContexts(
   }
 }
 
-function parseBranchRules(raw: unknown, out: RequiredCheck[], errors: string[]): void {
+function parseBranchRules(raw: unknown, out: RequiredCheck[], errors: string[]): boolean {
   if (!Array.isArray(raw)) {
     errors.push('branch rulesets response must be a JSON array')
-    return
+    return false
   }
+  let hasMergeQueue = false
   for (let index = 0; index < raw.length; index += 1) {
-    parseOneBranchRule(raw[index], index, out, errors)
+    if (parseOneBranchRule(raw[index], index, out, errors)) hasMergeQueue = true
   }
+  return hasMergeQueue
 }
 
 function parseOneBranchRule(
@@ -147,17 +163,18 @@ function parseOneBranchRule(
   index: number,
   out: RequiredCheck[],
   errors: string[],
-): void {
+): boolean {
   const label = `branch rules[${index}]`
   if (!isRecord(rule)) {
     errors.push(`${label} must be an object`)
-    return
+    return false
   }
   const type = nonEmptyString(rule.type, `${label}.type`, errors)
-  if (type !== 'required_status_checks') return
+  if (type === 'merge_queue') return true
+  if (type !== 'required_status_checks') return false
   if (!isRecord(rule.parameters) || !Array.isArray(rule.parameters.required_status_checks)) {
     errors.push(`${label}.parameters.required_status_checks must be an array`)
-    return
+    return false
   }
   const checks = rule.parameters.required_status_checks
   for (let checkIndex = 0; checkIndex < checks.length; checkIndex += 1) {
@@ -168,6 +185,7 @@ function parseOneBranchRule(
       errors,
     )
   }
+  return false
 }
 
 function parseRulesetCheck(
@@ -198,195 +216,401 @@ function deduplicateRequired(checks: readonly RequiredCheck[]): RequiredCheck[] 
   return unique
 }
 
-function parseCheckRuns(raw: unknown, head: string, errors: string[]): ParsedCheckRun[] {
-  const pages = normalizePages(raw, 'check-runs', errors)
-  if (pages === undefined) return []
-  const runs: ParsedCheckRun[] = []
-  let maxTotal = 0
+function parseStatusCheckRollup(raw: unknown, head: string, errors: string[]): ParsedRollup {
+  const pages = normalizePages(raw, 'statusCheckRollup', errors)
+  if (pages === undefined) return { checkRuns: [], statusContexts: [] }
+  const checkRuns: RollupCheckRun[] = []
+  const statusContexts: RollupStatusContext[] = []
+  let lastHasNextPage = false
   for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
-    const pageTotal = parseCheckRunsPage(pages[pageIndex], pageIndex + 1, runs, errors)
-    if (pageTotal > maxTotal) maxTotal = pageTotal
-  }
-  if (errors.length === 0 && runs.length < maxTotal) {
-    errors.push(
-      `check-runs response for ${head} is incomplete (${runs.length} of ${maxTotal} check runs returned)`,
+    lastHasNextPage = parseRollupPage(
+      pages[pageIndex],
+      pageIndex + 1,
+      head,
+      checkRuns,
+      statusContexts,
+      errors,
     )
   }
-  return runs
+  if (errors.length === 0 && lastHasNextPage) {
+    errors.push(
+      `statusCheckRollup contexts response for ${head} is truncated (hasNextPage is true)`,
+    )
+  }
+  return { checkRuns, statusContexts }
 }
 
-function parseCheckRunsPage(
+function parseRollupPage(
   page: unknown,
   pageNumber: number,
-  runs: ParsedCheckRun[],
+  head: string,
+  checkRuns: RollupCheckRun[],
+  statusContexts: RollupStatusContext[],
   errors: string[],
-): number {
-  const label = `check-runs page ${pageNumber}`
+): boolean {
+  const label = `statusCheckRollup page ${pageNumber}`
   if (!isRecord(page)) {
     errors.push(`${label} must be an object`)
-    return 0
+    return false
   }
-  const total = nonNegInt(page.total_count, `${label}.total_count`, errors) ?? 0
-  if (!Array.isArray(page.check_runs)) {
-    errors.push(`${label}.check_runs must be an array`)
-    return total
+  if (Array.isArray(page.errors) && page.errors.length > 0) {
+    errors.push(`${label} returned GraphQL errors`)
+    return false
   }
-  for (let index = 0; index < page.check_runs.length; index += 1) {
-    const parsed = parseOneCheckRun(page.check_runs[index], `${label}.check_runs[${index}]`, errors)
-    if (parsed !== undefined) runs.push(parsed)
+  const commit = extractRollupCommit(page, label, errors)
+  if (commit === undefined) return false
+  if (commit.oid !== head) {
+    errors.push(`${label} commit ${commit.oid} does not match PR head ${head}`)
+    return false
   }
-  return total
+  if (commit.rollup === null) return false
+  return parseRollupContexts(commit.rollup, label, checkRuns, statusContexts, errors)
 }
 
-function parseOneCheckRun(
-  item: unknown,
+function extractRollupCommit(
+  page: Record<string, unknown>,
   label: string,
   errors: string[],
-): ParsedCheckRun | undefined {
-  if (!isRecord(item)) {
-    errors.push(`${label} must be an object`)
+): { readonly oid: string; readonly rollup: Record<string, unknown> | null } | undefined {
+  const data = isRecord(page.data) ? page.data : undefined
+  const repo = isRecord(data?.repository) ? data.repository : undefined
+  const pr = isRecord(repo?.pullRequest) ? repo.pullRequest : undefined
+  const commits = isRecord(pr?.commits) ? pr.commits : undefined
+  const nodes = Array.isArray(commits?.nodes) ? commits.nodes : undefined
+  const first = nodes !== undefined && nodes.length > 0 && isRecord(nodes[0]) ? nodes[0] : undefined
+  const commit = isRecord(first?.commit) ? first.commit : undefined
+  if (commit === undefined || typeof commit.oid !== 'string') {
+    errors.push(`${label} is missing pullRequest.commits.nodes[0].commit.oid`)
     return undefined
   }
-  const id = safeInt(item.id, `${label}.id`, errors)
-  const name = nonEmptyString(item.name, `${label}.name`, errors)
-  const status = nonEmptyString(item.status, `${label}.status`, errors)
-  const conclusion = nullableString(item.conclusion, `${label}.conclusion`, errors)
-  const completedMs = optionalTimestamp(item.completed_at, `${label}.completed_at`, errors)
-  const startedMs = optionalTimestamp(item.started_at, `${label}.started_at`, errors)
-  const appId = parseCheckRunAppId(item.app, `${label}.app`, errors)
+  if (commit.statusCheckRollup === null) return { oid: commit.oid, rollup: null }
+  if (!isRecord(commit.statusCheckRollup)) {
+    errors.push(`${label}.commit.statusCheckRollup must be an object or null`)
+    return undefined
+  }
+  return { oid: commit.oid, rollup: commit.statusCheckRollup }
+}
+
+function parseRollupContexts(
+  rollup: Record<string, unknown>,
+  label: string,
+  checkRuns: RollupCheckRun[],
+  statusContexts: RollupStatusContext[],
+  errors: string[],
+): boolean {
+  const contexts = isRecord(rollup.contexts) ? rollup.contexts : undefined
+  const pageInfo = isRecord(contexts?.pageInfo) ? contexts.pageInfo : undefined
+  const nodes = Array.isArray(contexts?.nodes) ? contexts.nodes : undefined
+  if (pageInfo === undefined || typeof pageInfo.hasNextPage !== 'boolean' || nodes === undefined) {
+    errors.push(`${label}.statusCheckRollup.contexts must include pageInfo.hasNextPage and nodes`)
+    return false
+  }
+  for (let index = 0; index < nodes.length; index += 1) {
+    parseRollupNode(
+      nodes[index],
+      `${label}.contexts.nodes[${index}]`,
+      checkRuns,
+      statusContexts,
+      errors,
+    )
+  }
+  return pageInfo.hasNextPage
+}
+
+function parseRollupNode(
+  node: unknown,
+  label: string,
+  checkRuns: RollupCheckRun[],
+  statusContexts: RollupStatusContext[],
+  errors: string[],
+): void {
+  if (!isRecord(node) || typeof node.__typename !== 'string') {
+    errors.push(`${label} must be an object with __typename`)
+    return
+  }
+  if (node.__typename === 'CheckRun') {
+    const parsed = parseRollupCheckRun(node, label, errors)
+    if (parsed !== undefined) checkRuns.push(parsed)
+    return
+  }
+  if (node.__typename === 'StatusContext') {
+    const parsed = parseRollupStatusContext(node, label, statusContexts.length, errors)
+    if (parsed !== undefined) statusContexts.push(parsed)
+    return
+  }
+  errors.push(`${label} has unsupported __typename "${node.__typename}"`)
+}
+
+function parseRollupCheckRun(
+  node: Record<string, unknown>,
+  label: string,
+  errors: string[],
+): RollupCheckRun | undefined {
+  const id = positiveInt(node.databaseId, `${label}.databaseId`, errors)
+  const name = nonEmptyString(node.name, `${label}.name`, errors)
+  const status = nonEmptyString(node.status, `${label}.status`, errors)
+  const conclusion = nullableString(node.conclusion, `${label}.conclusion`, errors)
+  const isRequired = booleanField(node.isRequired, `${label}.isRequired`, errors)
+  const suite = parseCheckSuite(node.checkSuite, `${label}.checkSuite`, errors)
   if (
     id === undefined ||
     name === undefined ||
     status === undefined ||
     conclusion === undefined ||
-    completedMs === undefined ||
-    startedMs === undefined ||
-    appId === undefined
+    isRequired === undefined ||
+    suite === undefined
   ) {
     return undefined
   }
   return {
     id,
     name,
-    status,
-    conclusion,
-    startedMs,
-    completedMs,
-    appId,
+    status: status.toUpperCase(),
+    conclusion: conclusion === null ? null : conclusion.toUpperCase(),
+    isRequired,
+    suiteId: suite.suiteId,
+    appId: suite.appId,
+    workflowId: suite.workflowId,
   }
 }
 
-function parseCommitStatuses(raw: unknown, head: string, errors: string[]): ParsedStatus[] {
-  const pages = normalizePages(raw, 'commit status', errors)
-  if (pages === undefined) return []
-  const statuses: ParsedStatus[] = []
-  let maxTotal = 0
-  for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
-    const pageTotal = parseCommitStatusPage(pages[pageIndex], pageIndex + 1, statuses, errors)
-    if (pageTotal > maxTotal) maxTotal = pageTotal
-  }
-  if (errors.length === 0 && statuses.length < maxTotal) {
-    errors.push(
-      `commit status response for ${head} is incomplete (${statuses.length} of ${maxTotal} statuses returned)`,
-    )
-  }
-  return statuses
-}
-
-function parseCommitStatusPage(
-  page: unknown,
-  pageNumber: number,
-  statuses: ParsedStatus[],
+function parseCheckSuite(
+  raw: unknown,
+  label: string,
   errors: string[],
-): number {
-  const label = `commit status page ${pageNumber}`
-  if (!isRecord(page)) {
+):
+  | { readonly suiteId: number; readonly appId: number | null; readonly workflowId: number | null }
+  | undefined {
+  if (!isRecord(raw)) {
     errors.push(`${label} must be an object`)
-    return 0
+    return undefined
   }
-  nonEmptyString(page.state, `${label}.state`, errors)
-  const total =
-    page.total_count === undefined
-      ? 0
-      : (nonNegInt(page.total_count, `${label}.total_count`, errors) ?? 0)
-  if (!Array.isArray(page.statuses)) {
-    errors.push(`${label}.statuses must be an array`)
-    return total
-  }
-  for (let index = 0; index < page.statuses.length; index += 1) {
-    const parsed = parseOneStatus(
-      page.statuses[index],
-      `${label}.statuses[${index}]`,
-      statuses.length,
-      errors,
-    )
-    if (parsed !== undefined) statuses.push(parsed)
-  }
-  return total
+  const suiteId = positiveInt(raw.databaseId, `${label}.databaseId`, errors)
+  const appId = parseSuiteAppId(raw.app, `${label}.app`, errors)
+  const workflowId = parseSuiteWorkflowId(raw.workflowRun, `${label}.workflowRun`, errors)
+  if (suiteId === undefined || appId === undefined || workflowId === undefined) return undefined
+  return { suiteId, appId, workflowId }
 }
 
-function parseOneStatus(
-  item: unknown,
+function parseSuiteAppId(raw: unknown, label: string, errors: string[]): number | null | undefined {
+  if (raw === null || raw === undefined) return null
+  if (!isRecord(raw)) {
+    errors.push(`${label} must be an object or null`)
+    return undefined
+  }
+  return parseAppId(raw.databaseId, `${label}.databaseId`, errors)
+}
+
+function parseSuiteWorkflowId(
+  raw: unknown,
+  label: string,
+  errors: string[],
+): number | null | undefined {
+  if (raw === null || raw === undefined) return null
+  if (!isRecord(raw)) {
+    errors.push(`${label} must be an object or null`)
+    return undefined
+  }
+  if (raw.workflow === null || raw.workflow === undefined) return null
+  if (!isRecord(raw.workflow)) {
+    errors.push(`${label}.workflow must be an object or null`)
+    return undefined
+  }
+  return parseAppId(raw.workflow.databaseId, `${label}.workflow.databaseId`, errors)
+}
+
+function parseRollupStatusContext(
+  node: Record<string, unknown>,
   label: string,
   order: number,
   errors: string[],
-): ParsedStatus | undefined {
-  if (!isRecord(item)) {
-    errors.push(`${label} must be an object`)
-    return undefined
-  }
-  const context = nonEmptyString(item.context, `${label}.context`, errors)
-  const state = nonEmptyString(item.state, `${label}.state`, errors)
-  const updatedMs = optionalTimestamp(item.updated_at, `${label}.updated_at`, errors)
-  const createdMs = optionalTimestamp(item.created_at, `${label}.created_at`, errors)
-  const id = item.id === undefined ? 0 : safeInt(item.id, `${label}.id`, errors)
+): RollupStatusContext | undefined {
+  const context = nonEmptyString(node.context, `${label}.context`, errors)
+  const state = nonEmptyString(node.state, `${label}.state`, errors)
+  const isRequired = booleanField(node.isRequired, `${label}.isRequired`, errors)
+  const createdAtMs = optionalTimestamp(node.createdAt, `${label}.createdAt`, errors)
   if (
     context === undefined ||
     state === undefined ||
-    updatedMs === undefined ||
-    createdMs === undefined ||
-    id === undefined
+    isRequired === undefined ||
+    createdAtMs === undefined
   ) {
     return undefined
   }
-  return { context, state, timeMs: updatedMs ?? createdMs, id, order }
+  return { context, state: state.toUpperCase(), isRequired, createdAtMs, order }
 }
 
-function verifyRequiredCheck(
-  required: RequiredCheck,
-  runs: readonly ParsedCheckRun[],
-  statuses: readonly ParsedStatus[],
+function suiteFamilyKey(run: RollupCheckRun): string | null {
+  if (run.appId === null) return null
+  return `${run.appId}:${run.workflowId ?? 'app'}`
+}
+
+function computeLatestSuites(runs: readonly RollupCheckRun[]): ReadonlyMap<string, number> {
+  const latest = new Map<string, number>()
+  for (const run of runs) {
+    const family = suiteFamilyKey(run)
+    if (family === null) continue
+    const existing = latest.get(family)
+    if (existing === undefined || run.suiteId > existing) latest.set(family, run.suiteId)
+  }
+  return latest
+}
+
+function isRunFromLatestSuite(
+  run: RollupCheckRun,
+  latestSuites: ReadonlyMap<string, number>,
+): boolean {
+  const family = suiteFamilyKey(run)
+  if (family === null) return true
+  return latestSuites.get(family) === run.suiteId
+}
+
+function verifyAllChecks(
+  configured: readonly RequiredCheck[],
+  rollup: ParsedRollup,
+  latestSuites: ReadonlyMap<string, number>,
   head: string,
 ): string[] {
+  const problems: string[] = []
+  const seen = new Set<string>()
+  const checkedRunIds = new Set<number>()
+  const checkedStatusContexts = new Set<string>()
+  const addProblem = (message: string): void => {
+    if (seen.has(message)) return
+    seen.add(message)
+    problems.push(message)
+  }
+  for (const required of configured) {
+    const found = verifyConfiguredCheck(
+      required,
+      rollup,
+      latestSuites,
+      head,
+      checkedRunIds,
+      checkedStatusContexts,
+    )
+    for (const message of found) addProblem(message)
+  }
+  const extra = verifyRequiredRollupNodes(
+    rollup,
+    latestSuites,
+    head,
+    checkedRunIds,
+    checkedStatusContexts,
+  )
+  for (const message of extra) addProblem(message)
+  return problems
+}
+
+function verifyConfiguredCheck(
+  required: RequiredCheck,
+  rollup: ParsedRollup,
+  latestSuites: ReadonlyMap<string, number>,
+  head: string,
+  checkedRunIds: Set<number>,
+  checkedStatusContexts: Set<string>,
+): string[] {
   const label = formatCheckLabel(required)
-  const matchingRuns = runs.filter(
+  const matchingRuns = rollup.checkRuns.filter(
     (run) =>
       run.name === required.context && (required.appId === null || run.appId === required.appId),
   )
-  const matchingStatuses =
-    required.appId === null ? statuses.filter((status) => status.context === required.context) : []
+  const matchingStatuses = rollup.statusContexts.filter(
+    (status) => status.context === required.context && status.isRequired,
+  )
   const latestRun = latestCheckRun(matchingRuns)
-  const latestStatus = latestCommitStatus(matchingStatuses)
+  const latestStatus = latestStatusContext(matchingStatuses)
   if (latestRun === undefined && latestStatus === undefined) {
-    return [missingCheckMessage(required, label, runs, head)]
+    return [missingCheckMessage(required, label, rollup.checkRuns, head)]
   }
   const problems: string[] = []
   if (latestRun !== undefined) {
-    const runProblem = checkRunProblem(label, latestRun, head)
+    checkedRunIds.add(latestRun.id)
+    const runProblem = checkRunProblem(label, latestRun, latestSuites, head)
     if (runProblem !== undefined) problems.push(runProblem)
   }
-  if (latestStatus !== undefined && latestStatus.state !== 'success') {
-    problems.push(
-      `required check ${label} has commit status "${latestStatus.state}" (expected "success") on head ${head}`,
-    )
+  if (latestStatus !== undefined) {
+    checkedStatusContexts.add(latestStatus.context)
+    if (latestStatus.state !== 'SUCCESS') {
+      problems.push(
+        `required check ${label} has commit status "${latestStatus.state}" (expected "SUCCESS") on head ${head}`,
+      )
+    }
   }
   return problems
+}
+
+function verifyRequiredRollupNodes(
+  rollup: ParsedRollup,
+  latestSuites: ReadonlyMap<string, number>,
+  head: string,
+  checkedRunIds: ReadonlySet<number>,
+  checkedStatusContexts: ReadonlySet<string>,
+): string[] {
+  const problems: string[] = []
+  const requiredRunKeys = new Set<string>()
+  for (const run of rollup.checkRuns) {
+    if (!run.isRequired) continue
+    requiredRunKeys.add(`${run.name}\0${run.appId ?? ''}`)
+  }
+  for (const key of requiredRunKeys) {
+    const [name = '', appText = ''] = key.split('\0')
+    const appId = appText === '' ? null : Number(appText)
+    const matching = rollup.checkRuns.filter((run) => run.name === name && run.appId === appId)
+    const latest = latestCheckRun(matching)
+    if (latest === undefined || checkedRunIds.has(latest.id)) continue
+    const problem = checkRunProblem(
+      formatCheckLabel({ context: name, appId }),
+      latest,
+      latestSuites,
+      head,
+    )
+    if (problem !== undefined) problems.push(problem)
+  }
+  const requiredStatusNames = new Set(
+    rollup.statusContexts.filter((status) => status.isRequired).map((status) => status.context),
+  )
+  for (const context of requiredStatusNames) {
+    if (checkedStatusContexts.has(context)) continue
+    const matching = rollup.statusContexts.filter(
+      (status) => status.context === context && status.isRequired,
+    )
+    const latest = latestStatusContext(matching)
+    if (latest !== undefined && latest.state !== 'SUCCESS') {
+      problems.push(
+        `required check "${context}" has commit status "${latest.state}" (expected "SUCCESS") on head ${head}`,
+      )
+    }
+  }
+  return problems
+}
+
+function checkRunProblem(
+  label: string,
+  run: RollupCheckRun,
+  latestSuites: ReadonlyMap<string, number>,
+  head: string,
+): string | undefined {
+  if (!isRunFromLatestSuite(run, latestSuites)) {
+    const newerSuite = latestSuites.get(suiteFamilyKey(run) ?? '')
+    return `required check ${label} only passed in stale check suite ${run.suiteId}; newer check suite ${newerSuite} has not reported a passing run on head ${head}`
+  }
+  if (!run.isRequired) {
+    return `required check ${label} is not marked required on PR head ${head} (check suite ${run.suiteId})`
+  }
+  if (run.status !== 'COMPLETED') {
+    return `required check ${label} is ${run.status} (not COMPLETED) in check suite ${run.suiteId} on head ${head}`
+  }
+  if (run.conclusion !== 'SUCCESS') {
+    return `required check ${label} concluded "${run.conclusion ?? 'none'}" (expected "SUCCESS") in check suite ${run.suiteId} on head ${head}`
+  }
+  return undefined
 }
 
 function missingCheckMessage(
   required: RequiredCheck,
   label: string,
-  runs: readonly ParsedCheckRun[],
+  runs: readonly RollupCheckRun[],
   head: string,
 ): string {
   if (required.appId === null) return `required check ${label} is missing on head ${head}`
@@ -401,51 +625,34 @@ function missingCheckMessage(
   return `required check ${label} is missing on head ${head} (found matching name only from app_id ${otherApps.join(', ')})`
 }
 
-function checkRunProblem(label: string, run: ParsedCheckRun, head: string): string | undefined {
-  if (run.status !== 'completed') {
-    return `required check ${label} is ${run.status} (not completed) on head ${head}`
-  }
-  if (run.conclusion !== 'success') {
-    return `required check ${label} concluded "${run.conclusion ?? 'none'}" (expected "success") on head ${head}`
-  }
-  return undefined
-}
-
-function latestCheckRun(runs: readonly ParsedCheckRun[]): ParsedCheckRun | undefined {
-  let latest: ParsedCheckRun | undefined
+function latestCheckRun(runs: readonly RollupCheckRun[]): RollupCheckRun | undefined {
+  let latest: RollupCheckRun | undefined
   for (const run of runs) {
     if (latest === undefined || compareCheckRuns(run, latest) > 0) latest = run
   }
   return latest
 }
 
-function compareCheckRuns(a: ParsedCheckRun, b: ParsedCheckRun): number {
-  const bothCompleted = a.status === 'completed' && b.status === 'completed'
-  if (
-    bothCompleted &&
-    a.completedMs !== null &&
-    b.completedMs !== null &&
-    a.completedMs !== b.completedMs
-  ) {
-    return a.completedMs - b.completedMs
-  }
-  if (a.startedMs !== null && b.startedMs !== null && a.startedMs !== b.startedMs) {
-    return a.startedMs - b.startedMs
-  }
+/** Orders CheckRuns by newest check suite first, then newest CheckRun ID within the same suite. */
+function compareCheckRuns(a: RollupCheckRun, b: RollupCheckRun): number {
+  if (a.suiteId !== b.suiteId) return a.suiteId - b.suiteId
   return a.id - b.id
 }
 
-function latestCommitStatus(statuses: readonly ParsedStatus[]): ParsedStatus | undefined {
-  let latest: ParsedStatus | undefined
+function latestStatusContext(
+  statuses: readonly RollupStatusContext[],
+): RollupStatusContext | undefined {
+  let latest: RollupStatusContext | undefined
   for (const status of statuses) {
     if (latest === undefined || compareStatuses(status, latest) > 0) latest = status
   }
   return latest
 }
 
-function compareStatuses(a: ParsedStatus, b: ParsedStatus): number {
-  if (a.timeMs !== null && b.timeMs !== null && a.timeMs !== b.timeMs) return a.timeMs - b.timeMs
-  if (a.id !== b.id) return a.id - b.id
+function compareStatuses(a: RollupStatusContext, b: RollupStatusContext): number {
+  if (a.createdAtMs !== null && b.createdAtMs !== null && a.createdAtMs !== b.createdAtMs) {
+    return a.createdAtMs - b.createdAtMs
+  }
   return a.order - b.order
 }
 
@@ -465,25 +672,11 @@ function normalizePages(raw: unknown, label: string, errors: string[]): unknown[
   return undefined
 }
 
-/** GitHub uses null, undefined, or <= 0 (e.g. -1) to mean "any source / app". */
 function parseAppId(value: unknown, label: string, errors: string[]): number | null | undefined {
   if (value === null || value === undefined) return null
   if (typeof value === 'number' && Number.isSafeInteger(value)) return value > 0 ? value : null
   errors.push(`${label} must be an integer or null`)
   return undefined
-}
-
-function parseCheckRunAppId(
-  app: unknown,
-  label: string,
-  errors: string[],
-): number | null | undefined {
-  if (app === null || app === undefined) return null
-  if (!isRecord(app)) {
-    errors.push(`${label} must be an object or null`)
-    return undefined
-  }
-  return parseAppId(app.id, `${label}.id`, errors)
 }
 
 function nonEmptyString(value: unknown, label: string, errors: string[]): string | undefined {
@@ -503,15 +696,15 @@ function nullableString(
   return undefined
 }
 
-function safeInt(value: unknown, label: string, errors: string[]): number | undefined {
-  if (typeof value === 'number' && Number.isSafeInteger(value)) return value
-  errors.push(`${label} must be an integer`)
+function booleanField(value: unknown, label: string, errors: string[]): boolean | undefined {
+  if (typeof value === 'boolean') return value
+  errors.push(`${label} must be a boolean`)
   return undefined
 }
 
-function nonNegInt(value: unknown, label: string, errors: string[]): number | undefined {
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value
-  errors.push(`${label} must be a non-negative integer`)
+function positiveInt(value: unknown, label: string, errors: string[]): number | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value
+  errors.push(`${label} must be a positive integer`)
   return undefined
 }
 
