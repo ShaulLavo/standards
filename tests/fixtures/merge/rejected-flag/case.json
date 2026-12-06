@@ -1,0 +1,6 @@
+{
+  "description": "unknown flags are rejected",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "merge", "42", "--force"],
+  "exitCode": 2,
+  "stderr": ["rejected argument --force"]
+}

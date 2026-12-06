@@ -1,0 +1,6 @@
+{
+  "description": "invalid --repo value fails closed",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "merge", "42", "--repo", "../bad"],
+  "exitCode": 2,
+  "stderr": ["invalid repository \"../bad\""]
+}

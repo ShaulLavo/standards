@@ -8,6 +8,7 @@ import { EXIT, GateError } from './gate.ts'
 import { actionlint } from './gates/actionlint.ts'
 import { doctor } from './gates/doctor.ts'
 import { dupes } from './gates/dupes.ts'
+import { merge } from './gates/merge.ts'
 import { publint } from './gates/publint.ts'
 import { source } from './gates/source.ts'
 import { structure } from './gates/structure.ts'
@@ -28,6 +29,7 @@ const COMMANDS: Record<string, Command> = {
   publint,
   actionlint,
   doctor,
+  merge,
   tools,
 }
 
@@ -47,6 +49,7 @@ Gates:
   publint       package metadata of a packed tarball <file.tgz>
   actionlint    lint .github/workflows
   doctor        run every preflight together
+  merge         verify approval and checks, then squash-merge  <pr> [--repo <owner/repo>] [--dry-run]
   tools         native tools this package owns       [--json]
 `
 

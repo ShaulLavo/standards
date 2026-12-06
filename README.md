@@ -15,4 +15,5 @@ bun run check
 
 - [Gates, adapters and the reusable workflow](docs/gates.md)
 - [Baselines](docs/baselines.md)
+- [Merge guard](docs/merge.md)
 - [Layout and fixture cases](docs/layout.md)

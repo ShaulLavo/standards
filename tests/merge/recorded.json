@@ -1,0 +1,599 @@
+{
+  "shas": {
+    "approved": "1111111111111111111111111111111111111111",
+    "head": "2222222222222222222222222222222222222222",
+    "other": "3333333333333333333333333333333333333333"
+  },
+  "defaults": {
+    "pullRequest": {
+      "number": 42,
+      "state": "open",
+      "draft": false,
+      "head": {
+        "sha": "1111111111111111111111111111111111111111"
+      },
+      "base": {
+        "ref": "main"
+      }
+    },
+    "reviews": [
+      {
+        "id": 101,
+        "state": "COMMENTED",
+        "author_association": "OWNER",
+        "submitted_at": "2026-12-06T10:00:00Z",
+        "user": { "login": "maintainer" },
+        "body": "Looks good.\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+      }
+    ],
+    "comments": [],
+    "branchProtectionChecks": {
+      "strict": false,
+      "contexts": ["check / check"],
+      "checks": [{ "context": "check / check", "app_id": 15368 }]
+    },
+    "branchRules": [],
+    "checkRuns": {
+      "total_count": 1,
+      "check_runs": [
+        {
+          "id": 5001,
+          "name": "check / check",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-06T09:50:00Z",
+          "completed_at": "2026-12-06T09:55:00Z",
+          "app": { "id": 15368 }
+        }
+      ]
+    },
+    "commitStatus": {
+      "state": "pending",
+      "statuses": []
+    }
+  },
+  "cases": [
+    {
+      "name": "approval at head allows merge",
+      "overrides": {},
+      "expect": {
+        "verdict": "allow",
+        "head": "1111111111111111111111111111111111111111",
+        "approvedSha": "1111111111111111111111111111111111111111",
+        "requiredChecks": ["\"check / check\" (app_id 15368)"]
+      }
+    },
+    {
+      "name": "approval without Verdict prefix in comment allows merge",
+      "overrides": {
+        "reviews": [],
+        "comments": [
+          {
+            "id": 201,
+            "author_association": "COLLABORATOR",
+            "created_at": "2026-12-06T10:05:00Z",
+            "user": { "login": "collab" },
+            "body": "APPROVE @ 1111111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "allow",
+        "head": "1111111111111111111111111111111111111111",
+        "approvedSha": "1111111111111111111111111111111111111111"
+      }
+    },
+    {
+      "name": "approval followed by Markdown-only commits and Markdown rename allows merge",
+      "overrides": {
+        "pullRequest": {
+          "number": 42,
+          "state": "open",
+          "draft": false,
+          "head": { "sha": "2222222222222222222222222222222222222222" },
+          "base": { "ref": "main" }
+        },
+        "compare": {
+          "status": "ahead",
+          "ahead_by": 2,
+          "behind_by": 0,
+          "total_commits": 2,
+          "merge_base_commit": { "sha": "1111111111111111111111111111111111111111" },
+          "commits": [
+            { "sha": "3333333333333333333333333333333333333333" },
+            { "sha": "2222222222222222222222222222222222222222" }
+          ],
+          "files": [
+            { "filename": "README.md", "status": "modified" },
+            {
+              "filename": "docs/new-guide.md",
+              "previous_filename": "docs/old-guide.md",
+              "status": "renamed"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "verdict": "allow",
+        "head": "2222222222222222222222222222222222222222",
+        "approvedSha": "1111111111111111111111111111111111111111"
+      }
+    },
+    {
+      "name": "code commit after approval refuses with SHAs and file name",
+      "overrides": {
+        "pullRequest": {
+          "number": 42,
+          "state": "open",
+          "draft": false,
+          "head": { "sha": "2222222222222222222222222222222222222222" },
+          "base": { "ref": "main" }
+        },
+        "compare": {
+          "status": "ahead",
+          "ahead_by": 1,
+          "behind_by": 0,
+          "total_commits": 1,
+          "merge_base_commit": { "sha": "1111111111111111111111111111111111111111" },
+          "commits": [{ "sha": "2222222222222222222222222222222222222222" }],
+          "files": [
+            { "filename": "README.md", "status": "modified" },
+            { "filename": "src/index.ts", "status": "modified" }
+          ]
+        }
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": [
+          "non-Markdown files changed",
+          "1111111111111111111111111111111111111111",
+          "2222222222222222222222222222222222222222",
+          "src/index.ts"
+        ]
+      }
+    },
+    {
+      "name": "renaming a code file to Markdown after approval refuses",
+      "overrides": {
+        "pullRequest": {
+          "number": 42,
+          "state": "open",
+          "draft": false,
+          "head": { "sha": "2222222222222222222222222222222222222222" },
+          "base": { "ref": "main" }
+        },
+        "compare": {
+          "status": "ahead",
+          "ahead_by": 1,
+          "behind_by": 0,
+          "total_commits": 1,
+          "merge_base_commit": { "sha": "1111111111111111111111111111111111111111" },
+          "commits": [{ "sha": "2222222222222222222222222222222222222222" }],
+          "files": [
+            { "filename": "docs/app.md", "previous_filename": "src/app.ts", "status": "renamed" }
+          ]
+        }
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["non-Markdown files changed", "src/app.ts -> docs/app.md"]
+      }
+    },
+    {
+      "name": "approval from a non-writer refuses and names the ignored association",
+      "overrides": {
+        "reviews": [],
+        "comments": [
+          {
+            "id": 202,
+            "author_association": "CONTRIBUTOR",
+            "created_at": "2026-12-06T10:00:00Z",
+            "user": { "login": "outsider" },
+            "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": [
+          "no valid approval from a writer",
+          "outsider (CONTRIBUTOR)",
+          "1111111111111111111111111111111111111111"
+        ]
+      }
+    },
+    {
+      "name": "later CHANGES REQUESTED comment from a writer voids earlier approval",
+      "overrides": {
+        "comments": [
+          {
+            "id": 203,
+            "author_association": "MEMBER",
+            "created_at": "2026-12-06T10:10:00Z",
+            "user": { "login": "reviewer" },
+            "body": "Found a regression.\n\nVerdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": [
+          "CHANGES REQUESTED",
+          "reviewer (MEMBER)",
+          "1111111111111111111111111111111111111111"
+        ]
+      }
+    },
+    {
+      "name": "later native CHANGES_REQUESTED review without text verdict voids earlier approval",
+      "overrides": {
+        "reviews": [
+          {
+            "id": 101,
+            "state": "COMMENTED",
+            "author_association": "OWNER",
+            "submitted_at": "2026-12-06T10:00:00Z",
+            "user": { "login": "maintainer" },
+            "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+          },
+          {
+            "id": 102,
+            "state": "CHANGES_REQUESTED",
+            "author_association": "COLLABORATOR",
+            "submitted_at": "2026-12-06T10:15:00Z",
+            "commit_id": "1111111111111111111111111111111111111111",
+            "user": { "login": "reviewer" },
+            "body": "Please add error handling."
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": [
+          "CHANGES REQUESTED",
+          "reviewer (COLLABORATOR)",
+          "1111111111111111111111111111111111111111"
+        ]
+      }
+    },
+    {
+      "name": "quoted, fenced and indented verdict text does not count as approval",
+      "overrides": {
+        "reviews": [],
+        "comments": [
+          {
+            "id": 204,
+            "author_association": "OWNER",
+            "created_at": "2026-12-06T10:00:00Z",
+            "user": { "login": "maintainer" },
+            "body": "> Verdict: APPROVE @ 1111111111111111111111111111111111111111\n\n```text\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n```\n\n~~~\nAPPROVE @ 1111111111111111111111111111111111111111\n~~~\n\n````\n```\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n```\n````\n\n    Verdict: APPROVE @ 1111111111111111111111111111111111111111\n\nMentioning `Verdict: APPROVE @ 1111111111111111111111111111111111111111` inline.\n"
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["no valid approval from a writer"]
+      }
+    },
+    {
+      "name": "closed or draft PR refuses",
+      "overrides": {
+        "pullRequest": {
+          "number": 42,
+          "state": "closed",
+          "draft": true,
+          "head": { "sha": "1111111111111111111111111111111111111111" },
+          "base": { "ref": "main" }
+        }
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["PR #42 is closed, not open", "PR #42 is a draft"]
+      }
+    },
+    {
+      "name": "non-ancestor approved SHA (diverged) refuses",
+      "overrides": {
+        "pullRequest": {
+          "number": 42,
+          "state": "open",
+          "draft": false,
+          "head": { "sha": "2222222222222222222222222222222222222222" },
+          "base": { "ref": "main" }
+        },
+        "compare": {
+          "status": "diverged",
+          "ahead_by": 1,
+          "behind_by": 1,
+          "total_commits": 1,
+          "merge_base_commit": { "sha": "3333333333333333333333333333333333333333" },
+          "commits": [{ "sha": "2222222222222222222222222222222222222222" }],
+          "files": [{ "filename": "README.md", "status": "modified" }]
+        }
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": [
+          "is not an ancestor of head",
+          "diverged",
+          "1111111111111111111111111111111111111111",
+          "2222222222222222222222222222222222222222"
+        ]
+      }
+    },
+    {
+      "name": "non-ancestor approved SHA (compare 404 no common ancestor) refuses",
+      "overrides": {
+        "pullRequest": {
+          "number": 42,
+          "state": "open",
+          "draft": false,
+          "head": { "sha": "2222222222222222222222222222222222222222" },
+          "base": { "ref": "main" }
+        },
+        "compare": {
+          "status": "404",
+          "message": "No common ancestor between 1111111111111111111111111111111111111111 and 2222222222222222222222222222222222222222."
+        }
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["is not an ancestor of head", "No common ancestor"]
+      }
+    },
+    {
+      "name": "red, pending, neutral, skipped and missing required checks refuse",
+      "overrides": {
+        "branchProtectionChecks": {
+          "checks": [
+            { "context": "failed-job", "app_id": 15368 },
+            { "context": "pending-job", "app_id": 15368 },
+            { "context": "neutral-job", "app_id": 15368 },
+            { "context": "skipped-job", "app_id": 15368 },
+            { "context": "missing-job", "app_id": 15368 }
+          ]
+        },
+        "checkRuns": {
+          "total_count": 4,
+          "check_runs": [
+            {
+              "id": 1,
+              "name": "failed-job",
+              "status": "completed",
+              "conclusion": "failure",
+              "app": { "id": 15368 }
+            },
+            {
+              "id": 2,
+              "name": "pending-job",
+              "status": "in_progress",
+              "conclusion": null,
+              "app": { "id": 15368 }
+            },
+            {
+              "id": 3,
+              "name": "neutral-job",
+              "status": "completed",
+              "conclusion": "neutral",
+              "app": { "id": 15368 }
+            },
+            {
+              "id": 4,
+              "name": "skipped-job",
+              "status": "completed",
+              "conclusion": "skipped",
+              "app": { "id": 15368 }
+            }
+          ]
+        }
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": [
+          "\"failed-job\" (app_id 15368) concluded \"failure\"",
+          "\"pending-job\" (app_id 15368) is in_progress",
+          "\"neutral-job\" (app_id 15368) concluded \"neutral\"",
+          "\"skipped-job\" (app_id 15368) concluded \"skipped\"",
+          "\"missing-job\" (app_id 15368) is missing"
+        ]
+      }
+    },
+    {
+      "name": "rerun that succeeds after an earlier failure allows merge",
+      "overrides": {
+        "checkRuns": {
+          "total_count": 2,
+          "check_runs": [
+            {
+              "id": 5001,
+              "name": "check / check",
+              "status": "completed",
+              "conclusion": "failure",
+              "started_at": "2026-12-06T09:40:00Z",
+              "completed_at": "2026-12-06T09:45:00Z",
+              "app": { "id": 15368 }
+            },
+            {
+              "id": 5002,
+              "name": "check / check",
+              "status": "completed",
+              "conclusion": "success",
+              "started_at": "2026-12-06T09:50:00Z",
+              "completed_at": "2026-12-06T09:55:00Z",
+              "app": { "id": 15368 }
+            }
+          ]
+        }
+      },
+      "expect": {
+        "verdict": "allow",
+        "head": "1111111111111111111111111111111111111111",
+        "approvedSha": "1111111111111111111111111111111111111111"
+      }
+    },
+    {
+      "name": "newer in-progress rerun after an earlier success refuses",
+      "overrides": {
+        "checkRuns": {
+          "total_count": 2,
+          "check_runs": [
+            {
+              "id": 5001,
+              "name": "check / check",
+              "status": "completed",
+              "conclusion": "success",
+              "started_at": "2026-12-06T09:50:00Z",
+              "completed_at": "2026-12-06T09:55:00Z",
+              "app": { "id": 15368 }
+            },
+            {
+              "id": 5002,
+              "name": "check / check",
+              "status": "in_progress",
+              "conclusion": null,
+              "started_at": "2026-12-06T09:52:00Z",
+              "completed_at": null,
+              "app": { "id": 15368 }
+            }
+          ]
+        }
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["\"check / check\" (app_id 15368) is in_progress"]
+      }
+    },
+    {
+      "name": "required checks combined from branch protection, rulesets, and commit status pass",
+      "overrides": {
+        "branchProtectionChecks": {
+          "checks": [
+            { "context": "check / check", "app_id": 15368 },
+            { "context": "external-status", "app_id": -1 }
+          ]
+        },
+        "branchRules": [
+          {
+            "type": "required_status_checks",
+            "parameters": {
+              "required_status_checks": [{ "context": "ruleset-check", "integration_id": 22222 }]
+            }
+          }
+        ],
+        "checkRuns": [
+          {
+            "total_count": 2,
+            "check_runs": [
+              {
+                "id": 10,
+                "name": "check / check",
+                "status": "completed",
+                "conclusion": "success",
+                "app": { "id": 15368 }
+              }
+            ]
+          },
+          {
+            "total_count": 2,
+            "check_runs": [
+              {
+                "id": 11,
+                "name": "ruleset-check",
+                "status": "completed",
+                "conclusion": "success",
+                "app": { "id": 22222 }
+              }
+            ]
+          }
+        ],
+        "commitStatus": {
+          "state": "success",
+          "statuses": [
+            {
+              "id": 1,
+              "context": "external-status",
+              "state": "success",
+              "updated_at": "2026-12-06T09:56:00Z"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "verdict": "allow",
+        "head": "1111111111111111111111111111111111111111",
+        "approvedSha": "1111111111111111111111111111111111111111",
+        "requiredChecks": [
+          "\"check / check\" (app_id 15368)",
+          "\"external-status\"",
+          "\"ruleset-check\" (app_id 22222)"
+        ]
+      }
+    },
+    {
+      "name": "wrong app_id on ruleset required check refuses",
+      "overrides": {
+        "branchProtectionChecks": null,
+        "branchRules": [
+          {
+            "type": "required_status_checks",
+            "parameters": {
+              "required_status_checks": [{ "context": "check / check", "integration_id": 99999 }]
+            }
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": [
+          "\"check / check\" (app_id 99999) is missing",
+          "found matching name only from app_id 15368"
+        ]
+      }
+    },
+    {
+      "name": "truncated compare response (250-commit cap) fails closed as invalid",
+      "overrides": {
+        "pullRequest": {
+          "number": 42,
+          "state": "open",
+          "draft": false,
+          "head": { "sha": "2222222222222222222222222222222222222222" },
+          "base": { "ref": "main" }
+        },
+        "compare": {
+          "status": "ahead",
+          "ahead_by": 260,
+          "behind_by": 0,
+          "total_commits": 260,
+          "commits": [{ "sha": "2222222222222222222222222222222222222222" }],
+          "files": [{ "filename": "README.md", "status": "modified" }]
+        }
+      },
+      "expect": {
+        "verdict": "invalid",
+        "contains": ["truncated", "250 commits"]
+      }
+    },
+    {
+      "name": "malformed API payload fails closed as invalid",
+      "overrides": {
+        "checkRuns": { "total_count": 2, "check_runs": [] }
+      },
+      "expect": {
+        "verdict": "invalid",
+        "contains": ["incomplete (0 of 2 check runs returned)"]
+      }
+    },
+    {
+      "name": "no required checks in branch protection or rulesets fails closed as invalid",
+      "overrides": {
+        "branchProtectionChecks": null,
+        "branchRules": []
+      },
+      "expect": {
+        "verdict": "invalid",
+        "contains": ["no required status checks are configured on branch \"main\""]
+      }
+    }
+  ]
+}

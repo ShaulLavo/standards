@@ -1,0 +1,6 @@
+{
+  "description": "missing pull request number fails closed",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "merge"],
+  "exitCode": 2,
+  "stderr": ["missing <pr>"]
+}
