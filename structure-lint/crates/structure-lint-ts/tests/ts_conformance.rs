@@ -2183,6 +2183,99 @@ export class DefaultValueExprConsumer implements ValueExprAlias {
 }
 "#,
             ),
+            // Anonymous default class static members must NOT suppress instance findings.
+            (
+                "src/default_anon_static.ts",
+                r#"export default class<T> {
+  public _phantom?: T;
+  static tag = '';
+  static open(id: string) { return id; }
+  static close(id: string) { return id; }
+  static stat(id: string) { return id; }
+}
+"#,
+            ),
+            (
+                "src/default_anon_static_consumer.ts",
+                r#"import { Backend } from './backend';
+import type Readonly from './default_anon_static';
+
+type AnonStaticAlias = Readonly<Record<never, never>>;
+
+export class DefaultAnonStaticConsumer implements AnonStaticAlias {
+  public _phantom?: Record<never, never>;
+  public tag = 'inst';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // `export * from './other'; export default 1;` must NOT forward other's default class.
+            (
+                "src/star_default_source.ts",
+                r#"export default class DefaultSource<T> {
+  public _phantom?: T;
+  public tag = 'src';
+  open(id: string) { return id; }
+  close(id: string) { return id; }
+  stat(id: string) { return id; }
+}
+"#,
+            ),
+            (
+                "src/star_default_barrel.ts",
+                r#"export * from './star_default_source';
+export default 1;
+"#,
+            ),
+            (
+                "src/star_default_consumer.ts",
+                r#"import { Backend } from './backend';
+import Readonly from './star_default_barrel';
+
+export const _useBarrelDefault = Readonly;
+type StarDefaultAlias = Readonly<Record<never, never>>;
+
+export class StarDefaultConsumer implements StarDefaultAlias {
+  public tag = 'inst';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Parenthesized `export default (Marker);` exports a value, not Marker's type binding.
+            (
+                "src/default_paren_expr.ts",
+                r#"class Marker {
+  public tag = 'marker';
+  open(id: string) { return id; }
+  close(id: string) { return id; }
+  stat(id: string) { return id; }
+}
+export default (Marker);
+"#,
+            ),
+            (
+                "src/default_paren_consumer.ts",
+                r#"import { Backend } from './backend';
+import Readonly from './default_paren_expr';
+
+export const _useParenDefault = Readonly;
+type ParenDefaultAlias = Readonly<Record<never, never>>;
+
+export class DefaultParenConsumer implements ParenDefaultAlias {
+  public tag = 'inst';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
             (
                 "src/external_writer_extra.ts",
                 r#"import { ExternalShadowImpl } from './shadow_external_readonly';
@@ -2194,6 +2287,9 @@ import { NsExportConsumer } from './ns_export_consumer';
 import { NsImportConsumer } from './ns_import_consumer';
 import { DefaultAnonClassConsumer } from './default_anon_consumer';
 import { DefaultValueExprConsumer } from './default_value_expr_consumer';
+import { DefaultAnonStaticConsumer } from './default_anon_static_consumer';
+import { StarDefaultConsumer } from './star_default_consumer';
+import { DefaultParenConsumer } from './default_paren_consumer';
 
 export function rewriteExtra(
   ext: ExternalShadowImpl,
@@ -2205,6 +2301,9 @@ export function rewriteExtra(
   nsImp: NsImportConsumer,
   defAnon: DefaultAnonClassConsumer,
   defValExpr: DefaultValueExprConsumer,
+  defAnonStatic: DefaultAnonStaticConsumer,
+  starDef: StarDefaultConsumer,
+  defParen: DefaultParenConsumer,
 ) {
   ext.count = 1;
   val.tag = 'changed';
@@ -2215,6 +2314,9 @@ export function rewriteExtra(
   nsImp.tag = 'changed';
   defAnon.count = 5;
   defValExpr.tag = 'changed';
+  defAnonStatic.tag = 'changed';
+  starDef.tag = 'changed';
+  defParen.tag = 'changed';
 }
 "#,
             ),
@@ -2290,6 +2392,21 @@ export function rewriteExtra(
     assert!(
         shallow_keys.contains(&"src/default_value_expr_consumer.ts"),
         "value-only default call expression must not bind argument class in type space: {shallow_keys:?}"
+    );
+    // Static members of anonymous default class must NOT suppress instance shallow-module findings.
+    assert!(
+        shallow_keys.contains(&"src/default_anon_static_consumer.ts"),
+        "static members of anonymous default class must not suppress instance shallow-module: {shallow_keys:?}"
+    );
+    // `export * from` must NOT forward default export in type space.
+    assert!(
+        shallow_keys.contains(&"src/star_default_consumer.ts"),
+        "export * must not forward default class in type space: {shallow_keys:?}"
+    );
+    // Parenthesized `export default (Marker)` must NOT bind Marker in type space.
+    assert!(
+        shallow_keys.contains(&"src/default_paren_consumer.ts"),
+        "parenthesized export default (Marker) must not bind Marker in type space: {shallow_keys:?}"
     );
     // Qualified `Models.Contract` and generic `<T>` must NOT collide with local `Contract` or `T`.
     assert!(
@@ -2367,6 +2484,18 @@ export function rewriteExtra(
     assert!(
         field_leaks.contains(&"src/default_value_expr_consumer.ts#DefaultValueExprConsumer.tag"),
         "value-only default call expression must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/default_anon_static_consumer.ts#DefaultAnonStaticConsumer.tag"),
+        "static members of anonymous default class must not suppress instance field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/star_default_consumer.ts#StarDefaultConsumer.tag"),
+        "export * must not forward default class to suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/default_paren_consumer.ts#DefaultParenConsumer.tag"),
+        "parenthesized export default (Marker) must not suppress field-leak: {field_leaks:?}"
     );
     assert!(
         field_leaks.contains(&"src/qualified_collision.ts#QualifiedCollision.count"),

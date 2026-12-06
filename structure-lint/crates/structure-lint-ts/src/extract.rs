@@ -484,11 +484,32 @@ fn collect_anonymous_class_members(class: &Class<'_>) -> FxHashSet<String> {
 
 fn anonymous_class_element_name(el: &ClassElement<'_>) -> Option<String> {
     match el {
-        ClassElement::MethodDefinition(m) => property_key_name(&m.key),
-        ClassElement::PropertyDefinition(p) => property_key_name(&p.key),
-        ClassElement::AccessorProperty(p) => property_key_name(&p.key),
+        ClassElement::MethodDefinition(m)
+            if !m.r#static
+                && m.kind != MethodDefinitionKind::Constructor
+                && !is_non_public_accessibility(m.accessibility) =>
+        {
+            property_key_name(&m.key)
+        }
+        ClassElement::PropertyDefinition(p)
+            if !p.r#static && !is_non_public_accessibility(p.accessibility) =>
+        {
+            property_key_name(&p.key)
+        }
+        ClassElement::AccessorProperty(p)
+            if !p.r#static && !is_non_public_accessibility(p.accessibility) =>
+        {
+            property_key_name(&p.key)
+        }
         _ => None,
     }
+}
+
+fn is_non_public_accessibility(acc: Option<TSAccessibility>) -> bool {
+    matches!(
+        acc,
+        Some(TSAccessibility::Private | TSAccessibility::Protected)
+    )
 }
 
 fn record_default_interface(
@@ -517,7 +538,7 @@ fn record_export_default_expr(
     let Some(expr) = decl.as_expression() else {
         return;
     };
-    if let Expression::Identifier(id) = expr.without_parentheses() {
+    if let Expression::Identifier(id) = expr {
         facts.default_type_export =
             Some(crate::facts::DefaultTypeExport::Local(id.name.to_string()));
     }

@@ -672,6 +672,9 @@ impl<'a> SymbolIndex<'a> {
         if let Some((tf, tn)) = self.reexport_map[file_idx].get(export_name) {
             return self.resolve_export_inner(*tf, tn, visited);
         }
+        if export_name == "default" {
+            return None;
+        }
         for &star_target in &self.export_all_map[file_idx] {
             if let Some(hit) = self.resolve_export_inner(star_target, export_name, visited) {
                 return Some(hit);
@@ -723,14 +726,7 @@ impl<'a> SymbolIndex<'a> {
         if export_name == "default"
             && let Some(default_exp) = &f.default_type_export
         {
-            return match default_exp {
-                crate::facts::DefaultTypeExport::Local(local) => {
-                    self.resolve_exported_local_type(file_idx, local, visited)
-                }
-                crate::facts::DefaultTypeExport::AnonymousClass(members) => {
-                    TypeBinding::InlineMembers(members.clone())
-                }
-            };
+            return self.resolve_default_type_export(file_idx, default_exp, visited);
         }
         if let Some(local) = f.local_exports.get(export_name) {
             return self.resolve_exported_local_type(file_idx, local, visited);
@@ -744,7 +740,26 @@ impl<'a> SymbolIndex<'a> {
         if self.external_reexport_names[file_idx].contains(export_name) {
             return TypeBinding::ExternalOrUnavailable;
         }
+        if export_name == "default" {
+            return TypeBinding::Unbound;
+        }
         self.resolve_export_all_type(file_idx, export_name, visited)
+    }
+
+    fn resolve_default_type_export(
+        &self,
+        file_idx: usize,
+        default_exp: &crate::facts::DefaultTypeExport,
+        visited: &mut FxHashSet<(usize, String)>,
+    ) -> TypeBinding {
+        match default_exp {
+            crate::facts::DefaultTypeExport::Local(local) => {
+                self.resolve_exported_local_type(file_idx, local, visited)
+            }
+            crate::facts::DefaultTypeExport::AnonymousClass(members) => {
+                TypeBinding::InlineMembers(members.clone())
+            }
+        }
     }
 
     fn resolve_exported_local_type(
@@ -852,14 +867,7 @@ impl<'a> SymbolIndex<'a> {
             }
         }
         if let Some(cls) = self.find_class(df, dn) {
-            for f in &cls.public_mutable_fields {
-                out.insert(f.name.clone());
-            }
-            for m in &cls.method_forwards {
-                if let Some(mn) = &m.method_name {
-                    out.insert(mn.clone());
-                }
-            }
+            collect_class_contract_members(cls, out);
         }
     }
 
@@ -890,6 +898,15 @@ impl<'a> SymbolIndex<'a> {
             self.collect_utility_contract(df, nested, out, visited);
         }
     }
+}
+
+fn collect_class_contract_members(cls: &ClassDeclInfo, out: &mut FxHashSet<String>) {
+    out.extend(cls.public_mutable_fields.iter().map(|f| f.name.clone()));
+    out.extend(
+        cls.method_forwards
+            .iter()
+            .filter_map(|m| m.method_name.clone()),
+    );
 }
 
 fn record_resolved_import(
