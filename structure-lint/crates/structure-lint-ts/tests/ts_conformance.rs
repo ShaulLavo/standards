@@ -2276,11 +2276,16 @@ export class DefaultParenConsumer implements ParenDefaultAlias {
 }
 "#,
             ),
-            // Anonymous default class public constructor parameter property IS a contract field.
+            // Anonymous default class public and override-only constructor parameter properties ARE contract fields.
             (
                 "src/default_anon_ctor_prop.ts",
-                r#"export default class {
-  constructor(public tag: string) {}
+                r#"class Base {
+  protected overridden = 'base';
+}
+export default class extends Base {
+  constructor(public tag: string, override overridden: string) {
+    super();
+  }
 }
 "#,
             ),
@@ -2292,8 +2297,10 @@ type AnonCtorAlias = AnonCtorContract;
 
 export class DefaultAnonCtorConsumer implements AnonCtorAlias {
   public tag = 'ok';
+  public overridden = 'ok';
   public bump() {
     this.tag = 'bumped';
+    this.overridden = 'bumped';
   }
 }
 "#,
@@ -2342,6 +2349,7 @@ export function rewriteExtra(
   starDef.tag = 'changed';
   defParen.tag = 'changed';
   defAnonCtor.tag = 'changed';
+  defAnonCtor.overridden = 'changed';
 }
 "#,
             ),
@@ -2489,6 +2497,11 @@ export function rewriteExtra(
     assert!(
         !field_leaks.contains(&"src/default_anon_ctor_consumer.ts#DefaultAnonCtorConsumer.tag"),
         "anonymous default class public constructor parameter property must exempt field-leak: {field_leaks:?}"
+    );
+    assert!(
+        !field_leaks
+            .contains(&"src/default_anon_ctor_consumer.ts#DefaultAnonCtorConsumer.overridden"),
+        "anonymous default class override-only constructor parameter property must exempt field-leak: {field_leaks:?}"
     );
     assert!(
         field_leaks.contains(&"src/shadow_external_readonly.ts#ExternalShadowImpl.count"),

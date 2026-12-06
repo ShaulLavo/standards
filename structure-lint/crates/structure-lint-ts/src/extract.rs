@@ -204,45 +204,65 @@ fn extract_top_level(
 ) {
     let metadata_used = collect_decorator_metadata_type_names(program);
     for stmt in &program.body {
-        match stmt {
-            Statement::ImportDeclaration(imp) => {
-                facts.is_module = true;
-                record_import(imp, lines, semantic, &metadata_used, facts);
-            }
-            Statement::ExportDeclaration(exp) => {
-                facts.is_module = true;
-                record_declaration(
-                    &exp.declaration,
-                    source,
-                    lines,
-                    semantic,
-                    literal_spans,
-                    Some(true),
-                    facts,
-                );
-            }
-            Statement::ExportNamedDeclaration(exp) => {
-                facts.is_module = true;
-                record_export_named(exp, facts);
-            }
-            Statement::ExportFromDeclaration(exp) => {
-                facts.is_module = true;
-                record_export_from(exp, lines, facts);
-            }
-            Statement::ExportAllDeclaration(exp) => {
-                facts.is_module = true;
-                record_export_all(exp, lines, facts);
-            }
-            Statement::ExportDefaultDeclaration(exp) => {
-                facts.is_module = true;
-                record_export_default(exp, source, lines, semantic, literal_spans, facts);
-            }
-            Statement::TSImportEqualsDeclaration(imp_eq) => {
-                facts.is_module = true;
-                record_ts_import_equals(imp_eq, lines, semantic, &metadata_used, facts);
-            }
-            _ => record_non_module_statement(stmt, source, lines, semantic, literal_spans, facts),
+        record_top_level_statement(
+            stmt,
+            source,
+            lines,
+            semantic,
+            literal_spans,
+            &metadata_used,
+            facts,
+        );
+    }
+}
+
+fn record_top_level_statement(
+    stmt: &Statement<'_>,
+    source: &str,
+    lines: &LineIndex,
+    semantic: &Semantic<'_>,
+    literal_spans: &[(usize, usize)],
+    metadata_used: &FxHashSet<String>,
+    facts: &mut FileFacts,
+) {
+    match stmt {
+        Statement::ImportDeclaration(imp) => {
+            facts.is_module = true;
+            record_import(imp, lines, semantic, metadata_used, facts);
         }
+        Statement::ExportDeclaration(exp) => {
+            facts.is_module = true;
+            record_declaration(
+                &exp.declaration,
+                source,
+                lines,
+                semantic,
+                literal_spans,
+                Some(true),
+                facts,
+            );
+        }
+        Statement::ExportNamedDeclaration(exp) => {
+            facts.is_module = true;
+            record_export_named(exp, facts);
+        }
+        Statement::ExportFromDeclaration(exp) => {
+            facts.is_module = true;
+            record_export_from(exp, lines, facts);
+        }
+        Statement::ExportAllDeclaration(exp) => {
+            facts.is_module = true;
+            record_export_all(exp, lines, facts);
+        }
+        Statement::ExportDefaultDeclaration(exp) => {
+            facts.is_module = true;
+            record_export_default(exp, source, lines, semantic, literal_spans, facts);
+        }
+        Statement::TSImportEqualsDeclaration(imp_eq) => {
+            facts.is_module = true;
+            record_ts_import_equals(imp_eq, lines, semantic, metadata_used, facts);
+        }
+        _ => record_non_module_statement(stmt, source, lines, semantic, literal_spans, facts),
     }
 }
 
@@ -527,8 +547,7 @@ fn collect_public_ctor_param_properties(
     members: &mut FxHashSet<String>,
 ) {
     for param in params {
-        let is_prop = param.accessibility.is_some() || param.readonly;
-        if !is_prop || is_non_public_accessibility(param.accessibility) {
+        if !param.has_modifier() || is_non_public_accessibility(param.accessibility) {
             continue;
         }
         if let Some(name) = binding_ident_name(&param.pattern) {
@@ -1317,28 +1336,22 @@ fn record_single_signature(
     members: &mut FxHashSet<String>,
     all_callable: &mut bool,
 ) {
+    if let Some(name) = signature_member_name(sig) {
+        members.insert(name);
+    }
+    if !is_callable_signature(sig) {
+        *all_callable = false;
+    }
+}
+
+fn is_callable_signature(sig: &TSSignature<'_>) -> bool {
     match sig {
-        TSSignature::TSCallSignatureDeclaration(_) => {}
-        TSSignature::TSMethodSignature(m) => {
-            if let Some(n) = property_key_name(&m.key) {
-                members.insert(n);
-            }
-        }
-        TSSignature::TSPropertySignature(p) => {
-            if let Some(n) = property_key_name(&p.key) {
-                members.insert(n);
-            }
-            let callable_prop = p
-                .type_annotation
-                .as_ref()
-                .is_some_and(|ta| is_callable_ts_type(&ta.type_annotation));
-            if !callable_prop {
-                *all_callable = false;
-            }
-        }
-        _ => {
-            *all_callable = false;
-        }
+        TSSignature::TSCallSignatureDeclaration(_) | TSSignature::TSMethodSignature(_) => true,
+        TSSignature::TSPropertySignature(p) => p
+            .type_annotation
+            .as_ref()
+            .is_some_and(|ta| is_callable_ts_type(&ta.type_annotation)),
+        _ => false,
     }
 }
 

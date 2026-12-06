@@ -795,7 +795,7 @@ impl<'a> SymbolIndex<'a> {
                 TypeBinding::Internal(df, dn) => return TypeBinding::Internal(df, dn),
                 TypeBinding::InlineMembers(members) => return TypeBinding::InlineMembers(members),
                 TypeBinding::ExternalOrUnavailable => saw_external = true,
-                TypeBinding::Unbound => {}
+                TypeBinding::Unbound => (),
             }
         }
         if saw_external {
