@@ -1,0 +1,14 @@
+import { expect, test } from 'bun:test'
+import { formatGreeting, parseCliArgs, runCli } from '../src/cli.js'
+
+test('parses CLI flags and target', () => {
+  expect(parseCliArgs(['--loud', 'standards'])).toEqual({ target: 'standards', loud: true })
+  expect(parseCliArgs([])).toEqual({ target: 'world', loud: false })
+})
+
+test('formats CLI output', () => {
+  expect(formatGreeting('cli')).toBe('Hello, cli!')
+  expect(runCli(['standards'])).toBe('Hello, standards!')
+  expect(runCli(['--loud', 'standards'])).toBe('HELLO, STANDARDS!')
+  expect(runCli([])).toBe('Hello, world!')
+})

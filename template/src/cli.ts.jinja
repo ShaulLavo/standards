@@ -1,0 +1,21 @@
+export interface CliOptions {
+  readonly target: string
+  readonly loud: boolean
+}
+
+export function parseCliArgs(args: readonly string[]): CliOptions {
+  const loud = args.includes('--loud')
+  const target = args.find((arg) => arg !== '--loud') ?? 'world'
+  return { target, loud }
+}
+
+export function formatGreeting(name: string, loud = false): string {
+  const trimmed = name.trim()
+  const greeting = trimmed === '' ? 'Hello, world!' : `Hello, ${trimmed}!`
+  return loud ? greeting.toUpperCase() : greeting
+}
+
+export function runCli(args: readonly string[]): string {
+  const { target, loud } = parseCliArgs(args)
+  return formatGreeting(target, loud)
+}

@@ -1,0 +1,81 @@
+import { afterAll, expect, test } from 'bun:test'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+
+const REPO_ROOT = resolve(import.meta.dir, '..')
+const scratch = mkdtempSync(join(tmpdir(), 'pack-smoke-'))
+const INSTALL_CAP_MS = 120_000
+
+afterAll(() => {
+  rmSync(scratch, { recursive: true, force: true })
+})
+
+function run(command: readonly string[], cwd: string): { exitCode: number; output: string } {
+  const result = Bun.spawnSync(command.slice(), { cwd, stdout: 'pipe', stderr: 'pipe' })
+  return { exitCode: result.exitCode, output: result.stdout.toString() + result.stderr.toString() }
+}
+
+test(
+  'packed tarball passes publint and works in a clean isolated consumer',
+  () => {
+    if (!existsSync(join(REPO_ROOT, 'dist/index.js'))) {
+      throw new Error('build first: bun run build')
+    }
+    const packDir = join(scratch, 'pack')
+    mkdirSync(packDir, { recursive: true })
+    const pack = run(['npm', 'pack', '--ignore-scripts', '--pack-destination', packDir], REPO_ROOT)
+    expect(pack.exitCode).toBe(0)
+    const archive = readdirSync(packDir).find((file) => file.endsWith('.tgz'))
+    expect(archive).toBeDefined()
+    const tarball = join(packDir, archive ?? '')
+
+    const standards = join(REPO_ROOT, 'node_modules/.bin/standards')
+    const lint = run([standards, 'publint', tarball], REPO_ROOT)
+    expect({
+      exitCode: lint.exitCode,
+      checked: lint.output.includes('standards publint:'),
+      output: lint.output,
+    }).toMatchObject({ exitCode: 0, checked: true })
+
+    const consumer = join(scratch, 'consumer')
+    mkdirSync(consumer, { recursive: true })
+    writeFileSync(
+      join(consumer, 'package.json'),
+      `${JSON.stringify(
+        {
+          name: 'consumer',
+          private: true,
+          type: 'module',
+          dependencies: {
+            '{{ name }}': `file:${tarball}`,
+{%- if react %}
+            react: '19.2.0',
+{%- endif %}
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    )
+    const install = run(['bun', 'install', '--linker', 'isolated'], consumer)
+    expect({ exitCode: install.exitCode, output: install.output }).toMatchObject({ exitCode: 0 })
+{%- if react %}
+    const code =
+      "import { Greeting } from '{{ name }}'; const el = Greeting({ name: 'consumer' }); if (el.type !== 'span') process.exit(1); console.log(el.type)"
+    const smoke = run(['bun', '-e', code], consumer)
+    expect({ exitCode: smoke.exitCode, output: smoke.output.trim() }).toEqual({
+      exitCode: 0,
+      output: 'span',
+    })
+{%- else %}
+    const code = "import { greet } from '{{ name }}'; console.log(greet('consumer'))"
+    const smoke = run(['{% if ts_runtime == 'nodenext' %}node{% else %}bun{% endif %}', '-e', code], consumer)
+    expect({ exitCode: smoke.exitCode, output: smoke.output.trim() }).toEqual({
+      exitCode: 0,
+      output: 'Hello, consumer!',
+    })
+{%- endif %}
+  },
+  INSTALL_CAP_MS,
+)

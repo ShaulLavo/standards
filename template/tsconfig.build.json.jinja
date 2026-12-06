@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "declaration": true,
+{%- if ts_runtime != 'nodenext' %}
+    "emitDeclarationOnly": true,
+{%- endif %}
+    "noEmit": false,
+    "outDir": "dist",
+    "rootDir": "src"{% if ts_runtime == 'nodenext' %},
+    "types": ["node"]{% elif ts_runtime == 'dom' %},
+    "types": []{% endif %}
+  },
+  "include": ["src"]
+}

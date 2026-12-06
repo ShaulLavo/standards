@@ -7,6 +7,7 @@ import { tsc } from '../adapters/tsc.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { isRecord, readJsonc, readRecord } from '../files.ts'
 import { PACKAGE_ROOT, PACKAGE_VERSION, ownDependency, pinnedDependencies } from '../package.ts'
+import { CONTRACT_CHECKS } from './contract.ts'
 import { dupesPreflight } from './dupes.ts'
 import { structurePreflight } from './structure.ts'
 
@@ -37,6 +38,7 @@ export function doctor(cwd: string, args: readonly string[]): number {
       { label: 'structure', run: structurePreflight },
       { label: 'lockfile', run: lockfileCheck },
     ])
+    .concat(CONTRACT_CHECKS)
   const results = checks.map((check) => outcome(check, cwd))
   process.stdout.write(`${results.map((result) => result.line).join('\n')}\n`)
   const failed = results.filter((result) => !result.ok).length

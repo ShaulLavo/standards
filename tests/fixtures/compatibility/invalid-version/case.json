@@ -1,0 +1,7 @@
+{
+  "description": "invalid semver minVersion in .standards.json fails closed with exit 2",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "source"],
+  "exitCode": 2,
+  "stderr": ["invalid minVersion \"not-a-version\""],
+  "git": true
+}

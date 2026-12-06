@@ -1,10 +1,4 @@
 {
-  "compilerOptions": {
-    "strict": true,
-    "noEmit": true,
-    "types": []
-  },
-  "include": [
-    "src"
-  ]
+  "extends": "@shaulavo/standards/config/tsconfig/bun.json",
+  "include": ["src"]
 }

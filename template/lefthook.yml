@@ -1,0 +1,16 @@
+no_auto_install: true
+
+pre-commit:
+  parallel: true
+  commands:
+    format:
+      glob: '*.{ts,tsx,json,jsonc,md,yml,yaml}'
+      run: bunx standards oxfmt --check {staged_files}
+    lint:
+      glob: '*.{ts,tsx}'
+      run: bunx standards oxlint {staged_files}
+
+pre-push:
+  commands:
+    fast-gates:
+      run: bunx standards oxfmt --check && bunx standards oxlint && bunx standards suppressions && bunx standards source && bunx standards tsc

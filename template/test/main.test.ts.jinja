@@ -1,0 +1,15 @@
+import { expect, test } from 'bun:test'
+import { createServiceStatus, statusMessage } from '../src/main.js'
+
+test('formats status message', () => {
+  expect(statusMessage('api')).toBe('api: ok')
+  expect(statusMessage('')).toBe('app: ok')
+})
+
+test('reports degraded service state', () => {
+  expect(createServiceStatus('worker', false)).toEqual({
+    service: 'worker',
+    healthy: false,
+    message: 'worker: degraded',
+  })
+})

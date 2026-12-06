@@ -1,6 +1,6 @@
 {
   "name": "@shaulavo/standards",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Shared code-quality gates, CI, project template and engineering skills",
   "license": "MIT",
   "repository": {
@@ -35,12 +35,17 @@
   },
   "devDependencies": {
     "@types/bun": "1.4.4",
+    "@types/semver": "7.8.0",
+    "@types/validate-npm-package-name": "^4.0.2",
     "htmlparser2": "12.0.0",
     "ignore": "7.0.17",
     "jsonc-parser": "3.3.1",
     "marked": "18.4.0",
+    "semver": "7.8.6",
     "tinyglobby": "0.2.17",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "validate-npm-package-name": "^8.0.0",
+    "yaml": "2.9.1"
   },
   "engines": {
     "node": ">=22.12"

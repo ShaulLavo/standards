@@ -1,0 +1,10 @@
+{
+  "description": "any standards command fails closed when installed package is older than .standards.json minVersion",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "source"],
+  "exitCode": 2,
+  "stderr": [
+    "requires @shaulavo/standards >= 9.0.0",
+    "Update @shaulavo/standards to 9.0.0 or later."
+  ],
+  "git": true
+}

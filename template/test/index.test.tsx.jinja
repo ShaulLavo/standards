@@ -1,0 +1,12 @@
+import { expect, test } from 'bun:test'
+import { formatGreetingLabel, Greeting } from '../src/index.js'
+
+test('formats greeting labels with defaults', () => {
+  expect(formatGreetingLabel('standards')).toBe('Hello, standards!')
+  expect(formatGreetingLabel('  ', 'Hi')).toBe('Hi, world!')
+})
+
+test('renders a greeting element', () => {
+  const element = Greeting({ name: 'standards' })
+  expect(element.type).toBe('span')
+})

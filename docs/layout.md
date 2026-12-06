@@ -10,8 +10,8 @@ Each directory has one owner. Directories appear as their first content lands.
 | `.github/workflows/check.yml`   | The reusable workflow. It sets up the requested toolchains and runs the caller's `check` once. |
 | `.github/workflows/release.yml` | Publishes a new `package.json` version to npm and tags it ([CI](ci.md#releasing)).             |
 | `actions/setup/`                | Composite action that installs toolchains and native tools and restores caches.                |
-| `template/`, `copier.yml`       | Copier template for new projects.                                                              |
-| `renovate/`                     | Renovate preset that groups standards updates.                                                 |
+| `template/`, `copier.yml`       | Task-free Copier template for new projects and managed configs.                                |
+| `renovate/`                     | Renovate preset that groups standards and internal package updates.                            |
 | `skills/`                       | Portable agent skills.                                                                         |
 | `tests/fixtures/`               | Pass and fail cases for every gate, run by the fixture harness.                                |
 | `tests/comparison/`             | One JSON corpus that both the TypeScript and the Go baseline comparisons must pass.            |

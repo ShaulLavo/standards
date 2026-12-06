@@ -1,0 +1,3 @@
+{
+  "extends": ["github>ShaulLavo/standards//renovate/default"]
+}

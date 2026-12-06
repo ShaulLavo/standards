@@ -1,0 +1,17 @@
+import { useState, type ReactElement } from 'react'
+
+export interface AppProps {
+  readonly initialCount?: number
+}
+
+export function App({ initialCount = 0 }: AppProps = {}): ReactElement {
+  const [count, setCount] = useState(initialCount)
+  return (
+    <main>
+      <p>Count: {count}</p>
+      <button type='button' onClick={() => setCount((value) => value + 1)}>
+        Increment
+      </button>
+    </main>
+  )
+}

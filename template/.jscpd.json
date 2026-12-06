@@ -1,0 +1,6 @@
+{
+  "path": ["src", "test"],
+  "minLines": 6,
+  "minTokens": 60,
+  "gitignore": true
+}

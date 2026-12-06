@@ -1,0 +1,16 @@
+{
+  "description": "doctor reports every repo-contract violation with its docs/repo-contract.md anchor",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "doctor"],
+  "exitCode": 1,
+  "stdout": [
+    "FAIL  check-script: package.json has no \"check\" script (docs/repo-contract.md#entry-points).",
+    "FAIL  agents-doc: CLAUDE.md must be a symlink pointing to AGENTS.md (docs/repo-contract.md#entry-points).",
+    "FAIL  owned-tools: direct dependencies duplicate tools owned by @shaulavo/standards: package.json (oxlint, oxfmt, knip, unknot)",
+    "docs/repo-contract.md#shared-config",
+    "FAIL  tsconfig-preset: tsconfig.json must extend a @shaulavo/standards/config/tsconfig/* preset (docs/repo-contract.md#shared-config).",
+    "FAIL  workflow-pins: workflow actions must be pinned by full 40-hex SHA with a version comment: .github/workflows/ci.yml:7 (actions/checkout@v4: not pinned to a full 40-hex SHA) (docs/repo-contract.md#ci).",
+    "FAIL  renovate: missing renovate.json extending \"github>ShaulLavo/standards//renovate/default\" (docs/repo-contract.md#staying-current)."
+  ],
+  "stderr": ["checks failed"],
+  "git": true
+}

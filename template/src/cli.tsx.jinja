@@ -1,0 +1,22 @@
+import type { ReactElement } from 'react'
+
+export interface BannerProps {
+  readonly title: string
+  readonly subtitle?: string
+}
+
+export function formatBannerTitle(title: string): string {
+  const trimmed = title.trim()
+  return trimmed === '' ? 'cli' : trimmed
+}
+
+export function Banner({ title, subtitle }: BannerProps): ReactElement {
+  const heading = formatBannerTitle(title)
+  const caption = subtitle?.trim() ?? ''
+  return (
+    <section>
+      <h1>{heading}</h1>
+      {caption === '' ? null : <p>{caption}</p>}
+    </section>
+  )
+}

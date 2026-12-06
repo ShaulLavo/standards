@@ -1,0 +1,12 @@
+import { expect, test } from 'bun:test'
+import { Banner, formatBannerTitle } from '../src/cli.js'
+
+test('formats banner titles with fallback', () => {
+  expect(formatBannerTitle('  standards  ')).toBe('standards')
+  expect(formatBannerTitle('   ')).toBe('cli')
+})
+
+test('renders banner element with optional subtitle', () => {
+  const element = Banner({ title: 'cli', subtitle: 'ready' })
+  expect(element.type).toBe('section')
+})

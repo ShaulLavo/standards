@@ -1,0 +1,7 @@
+{
+  "description": "standards commands pass when installed package equals .standards.json minVersion",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "source"],
+  "exitCode": 0,
+  "stdout": ["standards source: checked 2 files, no findings."],
+  "git": true
+}

@@ -196,6 +196,45 @@ describe('fixture harness', () => {
     expect(() => loadCase(dir, 'c')).toThrow('must be a relative path inside the tree')
   })
 
+  test('rejects chained symlink escapes through a $STANDARDS_REPO directory link', async () => {
+    const parentEscape = writeCase({
+      description: 'd',
+      command: ['true'],
+      exitCode: 0,
+      links: {
+        repo: '$STANDARDS_REPO',
+        'repo/escaped-link': 'AGENTS.md',
+      },
+    })
+    await expect(runCase(loadCase(parentEscape, 'c'))).rejects.toThrow(
+      'traverses symlinked parent "repo"',
+    )
+
+    const targetEscape = writeCase({
+      description: 'd',
+      command: ['true'],
+      exitCode: 0,
+      links: {
+        repo: '$STANDARDS_REPO',
+        leak: 'repo/package.json',
+      },
+    })
+    await expect(runCase(loadCase(targetEscape, 'c'))).rejects.toThrow('escapes scratch directory')
+
+    const reverseOrderEscape = writeCase({
+      description: 'd',
+      command: ['true'],
+      exitCode: 0,
+      links: {
+        leak: 'repo/package.json',
+        repo: '$STANDARDS_REPO',
+      },
+    })
+    await expect(runCase(loadCase(reverseOrderEscape, 'c'))).rejects.toThrow(
+      'escapes scratch directory',
+    )
+  })
+
   test('resolves real node before isolating HOME even when NODE_OPTIONS preloads log', async () => {
     const probeEnv: NodeJS.ProcessEnv = { ...process.env }
     delete probeEnv.NODE_OPTIONS
