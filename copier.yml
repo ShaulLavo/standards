@@ -144,10 +144,25 @@ hooks:
   help: Include lefthook.yml for fast local pre-commit and pre-push checks
   default: true
 
+standards_workflow_sha:
+  type: str
+  help: Optional full 40-hex commit SHA override for ShaulLavo/standards workflow pin in starter ci.yml
+  default: ''
+  validator: >-
+    {%- if standards_workflow_sha and not (standards_workflow_sha | regex_search('\A[0-9a-f]{40}\Z')) -%}
+    must be empty or a full 40-hex lowercase commit SHA
+    {%- endif -%}
+  secret: true
+  ask: false
+
 adopt_configs_only:
   type: bool
   help: Render only template-managed config files and skip starter files
   default: false
+  validator: >-
+    {%- if _copier_operation != 'update' and not adopt_configs_only and visibility == 'public' and 'go' in languages and not standards_workflow_sha and not (_copier_conf.vcs_ref_hash | default('', true)) -%}
+    public Go templates require a Git template checkout or explicit standards_workflow_sha
+    {%- endif -%}
 
 standards_package:
   type: str
@@ -163,17 +178,6 @@ standards_go_version:
   validator: >-
     {%- if not (standards_go_version | regex_search('\A\d+\.\d+\.\d+\Z')) -%}
     must be a plain x.y.z semver version
-    {%- endif -%}
-  secret: true
-  ask: false
-
-standards_workflow_sha:
-  type: str
-  help: Optional full 40-hex commit SHA override for ShaulLavo/standards workflow pin in starter ci.yml
-  default: ''
-  validator: >-
-    {%- if standards_workflow_sha and not (standards_workflow_sha | regex_search('\A[0-9a-f]{40}\Z')) -%}
-    must be empty or a full 40-hex lowercase commit SHA
     {%- endif -%}
   secret: true
   ask: false
