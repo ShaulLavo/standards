@@ -371,7 +371,7 @@ function isReportOwnedComment(item: Record<string, unknown>): boolean {
 }
 
 function hasFirstLineMarker(body: string, needle: string): boolean {
-  return body.split(/\r?\n/, 1)[0]?.trim() === needle
+  return body.split(/\r\n|\n|\r/, 1)[0] === needle
 }
 
 function nextPageUrl(linkHeader: string | null, expectedOrigin: string): string | undefined {

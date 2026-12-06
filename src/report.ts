@@ -392,9 +392,13 @@ export function formatDuration(ms: number): string {
   return `${minutes}m ${seconds}s`
 }
 
-/** Escapes Markdown and HTML syntax so table cells render strictly as literal text. */
+/** Escapes Markdown, HTML, and GFM autolink syntax so table cells render strictly as literal text. */
 export function escapeTableCell(text: string): string {
-  return escapeHtml(flattenLine(text)).replace(/[\\|`*_[\]~]/g, (char) => `\\${char}`)
+  return escapeHtml(flattenLine(text))
+    .replace(/[\\|`*_[\]~]/g, (char) => `\\${char}`)
+    .replaceAll('://', '&#58;//')
+    .replace(/\bwww\./gi, (match) => `${match.slice(0, 3)}&#46;`)
+    .replaceAll('@', '&#64;')
 }
 
 function inlineCode(text: string): string {
@@ -417,7 +421,7 @@ function escapeInlineCode(text: string): string {
 }
 
 function flattenLine(text: string): string {
-  return text.replace(/\r?\n+/g, ' ').trim()
+  return text.replace(/(?:\r\n|\r|\n)+/g, ' ').trim()
 }
 
 function escapeHtml(text: string): string {

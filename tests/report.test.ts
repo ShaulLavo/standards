@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { marked } from 'marked'
 import { parseCandidateVerdicts } from '../src/merge/verdicts.ts'
 import {
   capExcerpt,
@@ -388,7 +389,8 @@ describe('report rendering, escaping, excerpts, and Verdict safety', () => {
         exitCode: 0,
         durationMs: 420,
         timestamp: 1000,
-        summary: 'checked <12> [files](https://example.test) | *bold* `code`\nline2',
+        summary:
+          'checked <12> [files](https://example.test) https://bare.test www.bare.test a@b.com | *bold* `code`\rline2\nline3',
       },
       {
         kind: 'gate',
@@ -431,8 +433,16 @@ describe('report rendering, escaping, excerpts, and Verdict safety', () => {
     expect(rendered).toContain('| | Gate | Result | Time |')
     expect(rendered).toContain('| :-: | :--- | :--- | ---: |')
     expect(rendered).toContain(
-      '| ✅ | **oxlint** | checked &lt;12&gt; \\[files\\](https://example.test) \\| \\*bold\\* \\`code\\` line2 | 420ms |',
+      '| ✅ | **oxlint** | checked &lt;12&gt; \\[files\\](https&#58;//example.test) https&#58;//bare.test www&#46;bare.test a&#64;b.com \\| \\*bold\\* \\`code\\` line2 line3 | 420ms |',
     )
+    const renderedHtml = String(marked.parse(rendered, { gfm: true, async: false }))
+    const tbodyMatch = /<tbody>([\s\S]*?)<\/tbody>/.exec(renderedHtml)
+    const rows = tbodyMatch?.[1]?.match(/<tr>[\s\S]*?<\/tr>/g) ?? []
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).not.toContain('<a ')
+    expect(rows[0]).not.toContain('<em>')
+    expect(rows[0]).not.toContain('<12>')
+    expect(rows[0]).toContain('420ms')
     expect(rendered).toContain('<details>\n<summary>Failure output: tsc (Findings)</summary>')
     expect(rendered).toContain('`````text\n')
     expect(rendered).toContain('### Invalid report records')
@@ -513,7 +523,9 @@ describe('report rendering, escaping, excerpts, and Verdict safety', () => {
 
     expect(fencedCodeBlock('plain')).toBe('```text\nplain\n```')
     expect(fencedCodeBlock('has ``` fence')).toBe('````text\nhas ``` fence\n````')
-    expect(escapeTableCell('a | <b_1> [x](y)\nc\nd')).toBe('a \\| &lt;b\\_1&gt; \\[x\\](y) c d')
+    expect(escapeTableCell('a | <b_1> [x](https://y) www.z.test u@v.test\rc\nd')).toBe(
+      'a \\| &lt;b\\_1&gt; \\[x\\](https&#58;//y) www&#46;z.test u&#64;v.test c d',
+    )
     expect(formatDuration(450)).toBe('450ms')
     expect(formatDuration(2450)).toBe('2.5s')
     expect(formatDuration(65_300)).toBe('1m 5.3s')
@@ -619,6 +631,12 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
           {
             id: 206,
             body: `quoted below\n${markerComment('check')}`,
+            user: bot,
+            performed_via_github_app: app,
+          },
+          {
+            id: 208,
+            body: `    ${markerComment('check')}\nindented marker as code block`,
             user: bot,
             performed_via_github_app: app,
           },
