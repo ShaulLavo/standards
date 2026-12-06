@@ -319,7 +319,7 @@ describe('Copier template rendering (no Git history)', () => {
   }
 
   test(
-    'registry-style copy with no standards_package override installs 0.1.1 and passes bun run check',
+    'registry-style copy with no standards_package override installs 0.1.2 and passes bun run check',
     async () => {
       const tgzBytes = readFileSync(tarball)
       const shasum = createHash('sha1').update(tgzBytes).digest('hex')
@@ -387,17 +387,19 @@ describe('Copier template rendering (no Git history)', () => {
         const renderedPkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
           readonly devDependencies: Record<string, string>
         }
-        expect(renderedPkg.devDependencies['@shaulavo/standards']).toBe('0.1.1')
+        expect(renderedPkg.devDependencies['@shaulavo/standards']).toBe('0.1.2')
 
         const renderedStandards = JSON.parse(
           readFileSync(join(dir, '.standards.json'), 'utf8'),
         ) as { readonly minVersion: string }
-        expect(renderedStandards.minVersion).toBe('0.1.1')
+        expect(renderedStandards.minVersion).toBe('0.1.2')
 
         const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
         expect(ci).toMatch(
-          /uses:\s+ShaulLavo\/standards\/\.github\/workflows\/check\.yml@[0-9a-f]{40}\s+#\s+v0\.1\.1/,
+          /uses:\s+ShaulLavo\/standards\/\.github\/workflows\/check\.yml@[0-9a-f]{40}\s+#\s+v0\.1\.2/,
         )
+        expect(ci).toContain('pull-requests: write')
+        expect(ci).toContain('comment: true')
 
         const bunfigPath = join(scratch, 'registry-bunfig.toml')
         writeFileSync(bunfigPath, `[install.scopes]\n"@shaulavo" = "http://127.0.0.1:${port}/"\n`)
@@ -501,6 +503,36 @@ describe('Copier template rendering (no Git history)', () => {
     expect(ci).toMatch(
       /uses:\s+ShaulLavo\/standards\/\.github\/workflows\/check\.yml@[0-9a-f]{40}\s+#\s+v0\.1\.0/,
     )
+    expect(ci).not.toContain('comment: true')
+    expect(ci).not.toContain('pull-requests: write')
+
+    // An explicit standards_workflow_sha override may target an older release that predates `comment`.
+    const overridden = join(scratch, 'direct-override-sha')
+    mustRun(
+      [
+        'copier',
+        'copy',
+        '--defaults',
+        '--vcs-ref',
+        'HEAD',
+        '--data',
+        'name=override-sha-copy',
+        '--data',
+        'visibility=public',
+        '--data',
+        'standards_workflow_sha=086329a28064b8109a666a22d7678aa54fd9cd99',
+        REPO_ROOT,
+        overridden,
+      ],
+      scratch,
+      env,
+    )
+    const overriddenCi = readFileSync(join(overridden, '.github/workflows/ci.yml'), 'utf8')
+    expect(overriddenCi).toContain(
+      'ShaulLavo/standards/.github/workflows/check.yml@086329a28064b8109a666a22d7678aa54fd9cd99',
+    )
+    expect(overriddenCi).not.toContain('comment: true')
+    expect(overriddenCi).not.toContain('pull-requests: write')
   })
 })
 
@@ -509,8 +541,8 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
     'copier update applies managed changes, preserves workflow pin, and never resurrects deleted or renamed starter files',
     () => {
       const templateRepo = join(scratch, 'tpl-update')
-      createTaggedTemplateRepo(templateRepo, 'v0.1.1')
-      commitTemplateChange(templateRepo, 'v0.1.2', {
+      createTaggedTemplateRepo(templateRepo, 'v0.1.2')
+      commitTemplateChange(templateRepo, 'v0.1.3', {
         'template/.oxfmtignore': 'dist/\ncoverage/\n',
       })
 
@@ -526,17 +558,17 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
           visibility: 'public',
           hooks: 'true',
         },
-        'v0.1.1',
+        'v0.1.2',
       )
 
-      // Tagged copy should derive the workflow pin SHA from the tag commit and comment # v0.1.1.
+      // Tagged copy should derive the workflow pin SHA from the tag commit and comment # v0.1.2.
       const ciPath = join(consumer, '.github/workflows/ci.yml')
       const tagCommit = mustRun(
-        ['git', 'rev-parse', 'v0.1.1'],
+        ['git', 'rev-parse', 'v0.1.2'],
         templateRepo,
         cleanGitEnv(),
       ).stdout.trim()
-      expect(readFileSync(ciPath, 'utf8')).toContain(`check.yml@${tagCommit} # v0.1.1`)
+      expect(readFileSync(ciPath, 'utf8')).toContain(`check.yml@${tagCommit} # v0.1.2`)
 
       // Customize workflow pin, delete a starter file, and rename another starter file.
       const customSha = '1111111111111111111111111111111111111111'
@@ -550,15 +582,15 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
       const env = copierEnv()
       mustRun(['git', 'init', '-q', '-b', 'main'], consumer, env)
       mustRun(['git', 'add', '.'], consumer, env)
-      mustRun(['git', 'commit', '-q', '-m', 'Initial copy at v0.1.1'], consumer, env)
+      mustRun(['git', 'commit', '-q', '-m', 'Initial copy at v0.1.2'], consumer, env)
 
       // Task-free update: no --trust flag.
-      mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.2'], consumer, env)
+      mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.3'], consumer, env)
 
       // Managed file updated.
       expect(readFileSync(join(consumer, '.oxfmtignore'), 'utf8')).toContain('coverage/')
       expect(readFileSync(join(consumer, '.copier-answers.yml'), 'utf8')).toContain(
-        '_commit: v0.1.2',
+        '_commit: v0.1.3',
       )
       // Caller workflow SHA pin untouched.
       expect(readFileSync(ciPath, 'utf8')).toContain(`check.yml@${customSha}`)
@@ -574,8 +606,8 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
     'adopt_configs_only repo receives no starter files on initial copy or on copier update',
     () => {
       const templateRepo = join(scratch, 'tpl-adopt-only')
-      createTaggedTemplateRepo(templateRepo, 'v0.1.1')
-      commitTemplateChange(templateRepo, 'v0.1.2', {
+      createTaggedTemplateRepo(templateRepo, 'v0.1.2')
+      commitTemplateChange(templateRepo, 'v0.1.3', {
         'template/.oxfmtignore': 'dist/\nbuild/\n',
       })
 
@@ -593,7 +625,7 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
           hooks: 'true',
           adopt_configs_only: 'true',
         },
-        'v0.1.1',
+        'v0.1.2',
       )
 
       const starterPaths = [
@@ -620,7 +652,7 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
       mustRun(['git', 'add', '.'], consumer, env)
       mustRun(['git', 'commit', '-q', '-m', 'Adopt managed configs'], consumer, env)
 
-      mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.2'], consumer, env)
+      mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.3'], consumer, env)
 
       expect(readFileSync(join(consumer, '.oxfmtignore'), 'utf8')).toContain('build/')
       for (const path of starterPaths) {
@@ -634,8 +666,8 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
     'raising minVersion in tag 2 fails the first standards command on the older installed package',
     () => {
       const templateRepo = join(scratch, 'tpl-min-version')
-      createTaggedTemplateRepo(templateRepo, 'v0.1.1')
-      commitTemplateChange(templateRepo, 'v0.1.2', {
+      createTaggedTemplateRepo(templateRepo, 'v0.1.2')
+      commitTemplateChange(templateRepo, 'v0.1.3', {
         'template/.standards.json': '{\n  "minVersion": "9.0.0"\n}\n',
       })
 
@@ -651,7 +683,7 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
           visibility: 'private',
           hooks: 'false',
         },
-        'v0.1.1',
+        'v0.1.2',
       )
 
       const env = copierEnv()
@@ -660,7 +692,7 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
       mustRun(['git', 'add', '.'], consumer, env)
       mustRun(['git', 'commit', '-q', '-m', 'Initial'], consumer, env)
 
-      mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.2'], consumer, env)
+      mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.3'], consumer, env)
 
       const firstGate = runCmd(
         [join(consumer, 'node_modules/.bin/standards'), 'oxfmt', '--check'],
@@ -678,15 +710,15 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
     'supported update orders pass: package-first then template, and compatible template-first then package',
     () => {
       const templateRepo = join(scratch, 'tpl-orders')
-      createTaggedTemplateRepo(templateRepo, 'v0.1.1', {
-        'template/.standards.json': '{\n  "minVersion": "0.1.0"\n}\n',
-      })
-      commitTemplateChange(templateRepo, 'v0.1.2', {
+      createTaggedTemplateRepo(templateRepo, 'v0.1.2', {
         'template/.standards.json': '{\n  "minVersion": "0.1.1"\n}\n',
+      })
+      commitTemplateChange(templateRepo, 'v0.1.3', {
+        'template/.standards.json': '{\n  "minVersion": "0.1.2"\n}\n',
         'template/.oxfmtignore': 'dist/\n.copier-answers.yml\ntmp/\n',
       })
 
-      // Order 1: package (0.1.1) is already newer than template v0.1.1 (minVersion 0.1.0), then template updates to v0.1.2.
+      // Order 1: package (0.1.2) is already newer than template v0.1.2 (minVersion 0.1.1), then template updates to v0.1.3.
       const pkgFirst = join(scratch, 'order-package-first')
       renderCombination(
         templateRepo,
@@ -699,7 +731,7 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
           visibility: 'private',
           hooks: 'false',
         },
-        'v0.1.1',
+        'v0.1.2',
       )
       const env = copierEnv()
       mustRun(['git', 'init', '-q', '-b', 'main'], pkgFirst, env)
@@ -708,10 +740,10 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
       mustRun(['git', 'commit', '-q', '-m', 'Package updated first'], pkgFirst, env)
       expect(runCmd(['bun', 'run', 'check'], pkgFirst, env).exitCode).toBe(0)
 
-      mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.2'], pkgFirst, env)
+      mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.3'], pkgFirst, env)
       expect(runCmd(['bun', 'run', 'check'], pkgFirst, env).exitCode).toBe(0)
 
-      // Order 2: template updates first from v0.1.1 -> v0.1.2 within compatible minVersion, then check passes.
+      // Order 2: template updates first from v0.1.2 -> v0.1.3 within compatible minVersion, then check passes.
       const tplFirst = join(scratch, 'order-template-first')
       renderCombination(
         templateRepo,
@@ -724,13 +756,13 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
           visibility: 'private',
           hooks: 'false',
         },
-        'v0.1.1',
+        'v0.1.2',
       )
       mustRun(['git', 'init', '-q', '-b', 'main'], tplFirst, env)
       mustRun(['bun', 'install'], tplFirst, env)
       mustRun(['git', 'add', '.'], tplFirst, env)
       mustRun(['git', 'commit', '-q', '-m', 'Baseline'], tplFirst, env)
-      mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.2'], tplFirst, env)
+      mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.3'], tplFirst, env)
       expect(runCmd(['bun', 'run', 'check'], tplFirst, env).exitCode).toBe(0)
     },
     CAP_MS,

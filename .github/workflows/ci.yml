@@ -11,9 +11,11 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: write
 
 jobs:
   check:
     uses: ./.github/workflows/check.yml
     with:
       toolchains: bun node
+      comment: true

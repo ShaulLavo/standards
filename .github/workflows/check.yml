@@ -19,17 +19,17 @@ on:
         required: false
         type: string
         default: ''
-
-permissions:
-  contents: read
+      comment:
+        description: Post or update a sticky pull request summary comment with gate results.
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   check:
     name: check
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    permissions:
-      contents: read
     steps:
       # Depth 2 includes the comparison base of a pull request's merge commit (its first parent)
       # and of a push to a new branch.
@@ -82,7 +82,41 @@ jobs:
           fi
 
       - name: Check
+        id: check
         shell: bash
         env:
           COMMAND: ${{ inputs.command }}
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
         run: bash -euo pipefail -c "$COMMAND"
+
+      - name: Report
+        if: always()
+        shell: bash
+        env:
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
+          JOB_STATUS: ${{ job.status }}
+          COMMENT: ${{ inputs.comment }}
+          GITHUB_TOKEN: ${{ github.token }}
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: |
+          set -euo pipefail
+          status="$CHECK_OUTCOME"
+          if [ "$status" = "skipped" ] || [ -z "$status" ]; then
+            status="$JOB_STATUS"
+          fi
+          args=(report --status "$status")
+          if [ "$COMMENT" = "true" ]; then
+            args+=(--comment)
+          fi
+          standards_bin="node_modules/.bin/standards"
+          if [ -x "$standards_bin" ]; then
+            if ! "$standards_bin" "${args[@]}"; then
+              echo "::warning::standards report exited non-zero; skipping CI summary report."
+            fi
+          elif [ -f dist/cli.js ] && [ -f package.json ] && [ "$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name" 2>/dev/null || true)" = "@shaulavo/standards" ]; then
+            if ! node dist/cli.js "${args[@]}"; then
+              echo "::warning::standards report exited non-zero; skipping CI summary report."
+            fi
+          else
+            echo "standards CLI not installed; skipping CI summary report."
+          fi

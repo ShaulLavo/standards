@@ -7,6 +7,7 @@ import { tsc } from '../adapters/tsc.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { isRecord, readJsonc, readRecord } from '../files.ts'
 import { PACKAGE_ROOT, PACKAGE_VERSION, ownDependency, pinnedDependencies } from '../package.ts'
+import { recordGateNote } from '../report.ts'
 import { CONTRACT_CHECKS } from './contract.ts'
 import { dupesPreflight } from './dupes.ts'
 import { structurePreflight } from './structure.ts'
@@ -41,12 +42,17 @@ export function doctor(cwd: string, args: readonly string[]): number {
     .concat(CONTRACT_CHECKS)
   const results = checks.map((check) => outcome(check, cwd))
   process.stdout.write(`${results.map((result) => result.line).join('\n')}\n`)
-  const failed = results.filter((result) => !result.ok).length
-  if (failed === 0) {
+  const failed = results.filter((result) => !result.ok)
+  if (failed.length === 0) {
+    recordGateNote({ summary: `${results.length} checks` })
     process.stdout.write(`standards doctor: ${results.length} checks passed.\n`)
     return EXIT.pass
   }
-  process.stderr.write(`standards doctor: ${failed} of ${results.length} checks failed.\n`)
+  recordGateNote({
+    summary: `${failed.length} of ${results.length} checks failed`,
+    excerpt: failed.map((result) => result.line).join('\n'),
+  })
+  process.stderr.write(`standards doctor: ${failed.length} of ${results.length} checks failed.\n`)
   return EXIT.findings
 }
 

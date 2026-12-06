@@ -1,3 +1,5 @@
+import { recordGateNote } from './report.ts'
+
 /** Exit codes shared by every command. */
 export const EXIT = {
   pass: 0,
@@ -53,6 +55,10 @@ export function verdict(command: string, scan: Scan): number {
   if (scan.report.trim() !== '')
     process.stdout.write(scan.report.endsWith('\n') ? scan.report : `${scan.report}\n`)
   if (scan.inputs === 0) {
+    recordGateNote({
+      summary: `0 ${scan.unit} scanned`,
+      excerpt: scan.report,
+    })
     process.stderr.write(
       `standards ${command}: scanned zero ${scan.unit} (${scan.tool}). Check the paths, scope and ignore patterns.\n`,
     )
@@ -61,11 +67,16 @@ export function verdict(command: string, scan: Scan): number {
   const checked = `checked ${count(scan.inputs, scan.unit)}`
   const scanned = scan.tool === command ? checked : `${scan.tool} ${checked}`
   if (scan.findings > 0) {
+    recordGateNote({
+      summary: `${count(scan.findings, 'problems')} (${count(scan.inputs, scan.unit)})`,
+      excerpt: scan.report,
+    })
     process.stderr.write(
       `standards ${command}: ${scanned} and found ${count(scan.findings, 'problems')}.\n`,
     )
     return EXIT.findings
   }
+  recordGateNote({ summary: count(scan.inputs, scan.unit) })
   process.stdout.write(`standards ${command}: ${scanned}, no findings.\n`)
   return EXIT.pass
 }
