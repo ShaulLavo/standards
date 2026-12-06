@@ -1,9 +1,9 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { parse } from 'yaml'
 import { isRecord } from '../files.ts'
 import { GateError } from '../gate.ts'
-import { isValidSkillName } from './manifest.ts'
+import { assertNoSymlinks, assertRegularFileInRoot, isValidSkillName } from './paths.ts'
 
 const SPEC_FRONTMATTER_KEYS: ReadonlySet<string> = new Set([
   'name',
@@ -34,7 +34,7 @@ const SIBLING_SKILL_PATTERNS: readonly RegExp[] = [
 const PRINCIPLE_SHORTHAND_PATTERN =
   /\bthe\s+\*\*([a-z0-9]+(?:-[a-z0-9]+)*)\*\*\s+principle\s+skill\b/g
 const NAMED_AGENT_PATTERN = /subagent_type["']?\s*[:=]\s*["']([a-z0-9]+(?:-[a-z0-9]+)*)["']/g
-const SCRIPT_REF_PATTERN = /`(scripts\/[A-Za-z0-9._/-]+)(?:\s[^`]*)?`/g
+const SCRIPT_REF_PATTERN = /(?:^|[\s`(["'])(?:\.\/)?(scripts\/[A-Za-z0-9._/-]*[A-Za-z0-9_-])/g
 
 export interface ParsedSkill {
   readonly name: string
@@ -54,10 +54,8 @@ export function validateSkillFrontmatter(
   skillDir: string,
   allowedExtensions: readonly string[] = [],
 ): ParsedSkill {
-  const skillFile = join(skillDir, 'SKILL.md')
-  if (!existsSync(skillFile)) {
-    throw new GateError(`${skillDir}: missing SKILL.md.`)
-  }
+  assertNoSymlinks(skillDir, `skill directory ${skillDir}`)
+  const skillFile = assertRegularFileInRoot(skillDir, 'SKILL.md', skillDir)
   const content = readFileSync(skillFile, 'utf8')
   const match = FRONTMATTER_PATTERN.exec(content)
   if (!match) {
@@ -90,19 +88,14 @@ export function scanSkillReferences(skillDir: string, selfName: string): Discove
   }
 }
 
-/** Verifies that every declared helper script exists as a regular file inside `skillDir`. */
+/** Verifies that every declared helper script exists as a regular non-symlink file inside `skillDir`. */
 export function verifyHelperScriptsExist(
   skillDir: string,
   scripts: readonly string[],
   skillName: string,
 ): void {
   for (const relPath of scripts) {
-    const full = join(skillDir, relPath)
-    if (!existsSync(full) || !statSync(full).isFile()) {
-      throw new GateError(
-        `skill "${skillName}": declared helper script "${relPath}" is missing at ${full}.`,
-      )
-    }
+    assertRegularFileInRoot(skillDir, relPath, `skill "${skillName}" declared helper script`)
   }
 }
 
@@ -165,23 +158,51 @@ function validateFrontmatterDescription(value: unknown, skillFile: string): stri
 }
 
 function validateOptionalFields(frontmatter: Record<string, unknown>, skillFile: string): void {
-  if (frontmatter.license !== undefined) {
-    if (typeof frontmatter.license !== 'string' || frontmatter.license.trim() === '') {
-      throw new GateError(`${skillFile}: frontmatter "license" must be a non-empty string.`)
-    }
+  validateOptionalLicense(frontmatter.license, skillFile)
+  validateOptionalCompatibility(frontmatter.compatibility, skillFile)
+  validateOptionalMetadata(frontmatter.metadata, skillFile)
+  validateOptionalAllowedTools(frontmatter['allowed-tools'], skillFile)
+}
+
+function validateOptionalLicense(value: unknown, skillFile: string): void {
+  if (value === undefined) return
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new GateError(`${skillFile}: frontmatter "license" must be a non-empty string.`)
   }
-  if (frontmatter.compatibility !== undefined) {
-    if (typeof frontmatter.compatibility !== 'string' || frontmatter.compatibility.trim() === '') {
-      throw new GateError(`${skillFile}: frontmatter "compatibility" must be a non-empty string.`)
-    }
-    if (frontmatter.compatibility.length > MAX_COMPATIBILITY_LENGTH) {
+}
+
+function validateOptionalCompatibility(value: unknown, skillFile: string): void {
+  if (value === undefined) return
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new GateError(`${skillFile}: frontmatter "compatibility" must be a non-empty string.`)
+  }
+  if (value.length > MAX_COMPATIBILITY_LENGTH) {
+    throw new GateError(
+      `${skillFile}: frontmatter "compatibility" exceeds ${MAX_COMPATIBILITY_LENGTH} chars.`,
+    )
+  }
+}
+
+function validateOptionalMetadata(value: unknown, skillFile: string): void {
+  if (value === undefined) return
+  if (!isRecord(value)) {
+    throw new GateError(`${skillFile}: frontmatter "metadata" must be a mapping of string values.`)
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry !== 'string') {
       throw new GateError(
-        `${skillFile}: frontmatter "compatibility" exceeds ${MAX_COMPATIBILITY_LENGTH} chars.`,
+        `${skillFile}: frontmatter "metadata.${key}" must be a string (got ${entry === null ? 'null' : typeof entry}).`,
       )
     }
   }
-  if (frontmatter.metadata !== undefined && !isRecord(frontmatter.metadata)) {
-    throw new GateError(`${skillFile}: frontmatter "metadata" must be a mapping.`)
+}
+
+function validateOptionalAllowedTools(value: unknown, skillFile: string): void {
+  if (value === undefined) return
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new GateError(
+      `${skillFile}: frontmatter "allowed-tools" must be a non-empty space-delimited string.`,
+    )
   }
 }
 

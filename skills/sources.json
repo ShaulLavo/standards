@@ -239,7 +239,7 @@
       "path": "pstack/skills/no-comments",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "cursor"]
+        "runs": []
       },
       "capabilities": ["subagents", "named-agents"],
       "siblingSkills": [
@@ -252,8 +252,18 @@
       "helperScripts": [],
       "namedAgents": ["comment-sicko"],
       "unsupported": {
-        "codex": ["requires pstack named-agent definition comment-sicko"],
-        "antigravity": ["requires pstack named-agent definition comment-sicko"]
+        "claude-code": [
+          "requires pstack named-agent definition comment-sicko, which is not shipped by standards skills install"
+        ],
+        "codex": [
+          "requires pstack named-agent definition comment-sicko, which is not shipped by standards skills install"
+        ],
+        "cursor": [
+          "requires pstack named-agent definition comment-sicko, which is not shipped by standards skills install"
+        ],
+        "antigravity": [
+          "requires pstack named-agent definition comment-sicko, which is not shipped by standards skills install"
+        ]
       }
     },
     {
@@ -276,7 +286,7 @@
       "path": "pstack/skills/poteto-mode",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "cursor"]
+        "runs": []
       },
       "capabilities": ["subagents", "named-agents", "loop", "shell"],
       "siblingSkills": [
@@ -313,13 +323,16 @@
       "externalSkills": ["control-cli", "control-ui", "create-skill", "deslop", "setup-pstack"],
       "unsupported": {
         "claude-code": [
-          "Cursor-only features (Automations, Bugbot, cloud agents) and unbundled cursor-team-kit skills (control-cli, control-ui, create-skill, deslop, setup-pstack) are skipped per pstack/docs/harness/claude-code.md"
+          "requires pstack named-agent definition poteto-agent and unbundled external skills (control-cli, control-ui, create-skill, deslop, setup-pstack), which are not shipped by standards skills install"
         ],
         "codex": [
-          "requires pstack named-agent definition poteto-agent, /loop scheduling, and unbundled Cursor skills"
+          "requires pstack named-agent definition poteto-agent, /loop scheduling, and unbundled external skills (control-cli, control-ui, create-skill, deslop, setup-pstack), which are not shipped by standards skills install"
+        ],
+        "cursor": [
+          "requires pstack named-agent definition poteto-agent and unbundled external skills (control-cli, control-ui, create-skill, deslop, setup-pstack), which are not shipped by standards skills install"
         ],
         "antigravity": [
-          "requires pstack named-agent definition poteto-agent, /loop scheduling, and unbundled Cursor skills"
+          "requires pstack named-agent definition poteto-agent, /loop scheduling, and unbundled external skills (control-cli, control-ui, create-skill, deslop, setup-pstack), which are not shipped by standards skills install"
         ]
       }
     },

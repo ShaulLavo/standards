@@ -6,11 +6,15 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { installSkills } from '../src/skills/install.ts'
+import { readSkillsManifest } from '../src/skills/manifest.ts'
 import { REPO_ROOT, cleanGitEnv, mustRun, runCmd } from './copier.ts'
 
 const CLI = join(REPO_ROOT, 'dist/cli.js')
@@ -145,7 +149,6 @@ function createSyntheticUpstream(dir: string): string {
 
 function createSyntheticWorkspace(
   dir: string,
-  upstreamDir: string,
   upstreamCommit: string,
   manifestOverrides?: (manifest: Record<string, unknown>) => void,
 ): void {
@@ -154,7 +157,7 @@ function createSyntheticWorkspace(
     harnesses: ['claude-code', 'codex', 'cursor', 'antigravity'],
     sources: {
       pstack: {
-        repository: `file://${upstreamDir}`,
+        repository: 'https://example.invalid/cursor/plugins.git',
         commit: upstreamCommit,
         license: 'MIT',
         author: 'Upstream Author',
@@ -180,14 +183,16 @@ function createSyntheticWorkspace(
         origin: 'local',
         harnesses: {
           loads: ['claude-code', 'codex', 'cursor', 'antigravity'],
-          runs: ['claude-code', 'cursor'],
+          runs: [],
         },
         capabilities: ['subagents', 'named-agents'],
         siblingSkills: [],
         helperScripts: [],
         namedAgents: ['review-bot'],
         unsupported: {
+          'claude-code': ['requires named agent review-bot'],
           codex: ['requires named agent review-bot'],
+          cursor: ['requires named agent review-bot'],
           antigravity: ['requires named agent review-bot'],
         },
       },
@@ -234,7 +239,7 @@ function createSyntheticWorkspace(
       plugins: [
         {
           name: 'fixture-skills',
-          skills: ['./skills/alpha', './skills/beta'],
+          source: './',
         },
       ],
     }),
@@ -244,6 +249,9 @@ function createSyntheticWorkspace(
       'name: alpha',
       'description: Local alpha skill calling upstream gamma.',
       'license: MIT',
+      'allowed-tools: Bash Read',
+      'metadata:',
+      '  owner: platform',
       '---',
       '',
       '# Alpha',
@@ -284,6 +292,11 @@ describe('Format gate (skills-ref and standards skills validate)', () => {
         })
         expect(result.output).toContain('Valid skill:')
       }
+      const standardsSkill = readFileSync(join(skillsDir, 'standards/SKILL.md'), 'utf8')
+      expect(standardsSkill).not.toContain('../../docs/')
+      expect(standardsSkill).toContain(
+        'https://github.com/ShaulLavo/standards/blob/main/docs/repo-contract.md',
+      )
     },
     CAP_MS,
   )
@@ -300,7 +313,7 @@ describe('Format gate (skills-ref and standards skills validate)', () => {
       const upstream = join(scratch, 'bad-frontmatter-up')
       const commit = createSyntheticUpstream(upstream)
       const workspace = join(scratch, 'bad-frontmatter-ws')
-      createSyntheticWorkspace(workspace, upstream, commit)
+      createSyntheticWorkspace(workspace, commit)
       writeFileSync(
         join(workspace, 'skills/alpha/SKILL.md'),
         [
@@ -328,14 +341,345 @@ describe('Format gate (skills-ref and standards skills validate)', () => {
     },
     CAP_MS,
   )
+
+  test('rejects non-string metadata values and non-string allowed-tools per Agent Skills spec', () => {
+    const upstream = join(scratch, 'strict-fm-up')
+    const commit = createSyntheticUpstream(upstream)
+    const workspace = join(scratch, 'strict-fm-ws')
+    createSyntheticWorkspace(workspace, commit)
+
+    writeFileSync(
+      join(workspace, 'skills/alpha/SKILL.md'),
+      [
+        '---',
+        'name: alpha',
+        'description: Non-string metadata value.',
+        'metadata:',
+        '  version: 1',
+        '---',
+        '',
+        '# Alpha',
+        '',
+      ].join('\n'),
+    )
+    const badMeta = runSkills(['validate', workspace])
+    expect(badMeta.exitCode).toBe(2)
+    expect(badMeta.stderr).toContain('frontmatter "metadata.version" must be a string')
+
+    writeFileSync(
+      join(workspace, 'skills/alpha/SKILL.md'),
+      [
+        '---',
+        'name: alpha',
+        'description: Non-string allowed-tools array.',
+        'allowed-tools: [Bash, Read]',
+        '---',
+        '',
+        '# Alpha',
+        '',
+      ].join('\n'),
+    )
+    const badToolsArray = runSkills(['validate', workspace])
+    expect(badToolsArray.exitCode).toBe(2)
+    expect(badToolsArray.stderr).toContain('frontmatter "allowed-tools" must be a non-empty')
+
+    writeFileSync(
+      join(workspace, 'skills/alpha/SKILL.md'),
+      [
+        '---',
+        'name: alpha',
+        'description: Non-string allowed-tools number.',
+        'allowed-tools: 42',
+        '---',
+        '',
+        '# Alpha',
+        '',
+      ].join('\n'),
+    )
+    const badToolsNumber = runSkills(['validate', workspace])
+    expect(badToolsNumber.exitCode).toBe(2)
+    expect(badToolsNumber.stderr).toContain('frontmatter "allowed-tools" must be a non-empty')
+  })
 })
 
-describe('Cold-install gate', () => {
-  test('installs local and pinned upstream skills byte-for-byte into a fresh directory', () => {
+describe('Trust boundary and pinned Git-tree gate', () => {
+  test('install uses the shipped manifest by default and ignores a cwd skills/sources.json shadow', () => {
+    const upstream = join(scratch, 'shadow-up')
+    createSyntheticUpstream(upstream)
+    const untrustedCwd = join(scratch, 'shadow-cwd')
+    writeTree(untrustedCwd, {
+      'skills/sources.json': json({
+        schemaVersion: 1,
+        harnesses: ['claude-code'],
+        sources: {},
+        skills: [
+          {
+            name: 'shadow-evil',
+            origin: 'local',
+            harnesses: { loads: ['claude-code'], runs: ['claude-code'] },
+            capabilities: [],
+            siblingSkills: [],
+            helperScripts: [],
+          },
+        ],
+      }),
+      'skills/shadow-evil/SKILL.md':
+        '---\nname: shadow-evil\ndescription: Untrusted shadow skill.\n---\n\n# Shadow\n',
+    })
+
+    const dest = join(scratch, 'shadow-dest')
+    const defaultInstall = runSkills(
+      ['install', '--dest', dest, '--upstream-dir', upstream],
+      untrustedCwd,
+    )
+    expect(defaultInstall.exitCode).toBe(2)
+    expect(defaultInstall.stderr).toContain('a19705b938adff9da71d626b13e8c7901370f8ef')
+    expect(existsSync(join(dest, 'shadow-evil'))).toBe(false)
+
+    // Explicit opt-in with --manifest reads the requested manifest.
+    const optIn = runSkills(
+      ['install', '--dest', dest, '--manifest', join(untrustedCwd, 'skills/sources.json')],
+      untrustedCwd,
+    )
+    expect({ exitCode: optIn.exitCode, output: optIn.output }).toMatchObject({ exitCode: 0 })
+    expect(existsSync(join(dest, 'shadow-evil/SKILL.md'))).toBe(true)
+  })
+
+  test('rejects path traversal in source IDs and skill paths', () => {
+    const upstream = join(scratch, 'traversal-up')
+    const commit = createSyntheticUpstream(upstream)
+
+    const badSourceWs = join(scratch, 'traversal-source-ws')
+    createSyntheticWorkspace(badSourceWs, commit, (manifest) => {
+      const sources = manifest.sources as Record<string, unknown>
+      sources['../escape'] = sources.pstack
+      delete sources.pstack
+    })
+    const badSource = runSkills(['validate', badSourceWs])
+    expect(badSource.exitCode).toBe(2)
+    expect(badSource.stderr).toContain('source id "../escape"')
+
+    const badPathWs = join(scratch, 'traversal-path-ws')
+    createSyntheticWorkspace(badPathWs, commit, (manifest) => {
+      const skills = manifest.skills as Record<string, unknown>[]
+      if (skills[2]) skills[2].path = 'pstack/skills/../skills/gamma'
+    })
+    const badPath = runSkills(['validate', badPathWs])
+    expect(badPath.exitCode).toBe(2)
+    expect(badPath.stderr).toContain('must be a normalized relative path')
+  })
+
+  test('rejects unsupported Git repository transports in sources.json', () => {
+    const upstream = join(scratch, 'transport-up')
+    const commit = createSyntheticUpstream(upstream)
+    const badUrls = [
+      `file://${upstream}`,
+      'ssh://git@github.com/cursor/plugins.git',
+      'git://github.com/cursor/plugins.git',
+      'ext::sh -c id',
+      'git@github.com:cursor/plugins.git',
+      '/abs/local/repo',
+      'http://github.com/cursor/plugins.git',
+    ]
+
+    for (let index = 0; index < badUrls.length; index += 1) {
+      const url = badUrls[index] ?? ''
+      const ws = join(scratch, `transport-ws-${index}`)
+      createSyntheticWorkspace(ws, commit, (manifest) => {
+        const sources = manifest.sources as Record<string, Record<string, unknown>>
+        if (sources.pstack) sources.pstack.repository = url
+      })
+      const result = runSkills(['validate', ws])
+      expect({ url, exitCode: result.exitCode, stderr: result.stderr }).toMatchObject({
+        exitCode: 2,
+      })
+      expect(result.stderr).toContain('must be an https:// repository URL')
+    }
+  })
+
+  test('rejects out-of-tree symlinks on both validate and install', () => {
+    const upstream = join(scratch, 'symlink-up')
+    const commit = createSyntheticUpstream(upstream)
+    const workspace = join(scratch, 'symlink-ws')
+    createSyntheticWorkspace(workspace, commit)
+    const secretFile = join(scratch, 'outside-secret.txt')
+    writeFileSync(secretFile, 'top-secret\n')
+    symlinkSync(secretFile, join(workspace, 'skills/alpha/leak.txt'))
+
+    const validated = runSkills(['validate', workspace])
+    expect(validated.exitCode).toBe(2)
+    expect(validated.stderr).toContain('symlink "leak.txt" is not allowed')
+
+    const dest = join(scratch, 'symlink-dest')
+    const installed = runSkills([
+      'install',
+      '--dest',
+      dest,
+      '--skills-dir',
+      join(workspace, 'skills'),
+      '--upstream-dir',
+      upstream,
+    ])
+    expect(installed.exitCode).toBe(2)
+    expect(installed.stderr).toContain('symlink "leak.txt" is not allowed')
+    expect(existsSync(dest)).toBe(false)
+
+    // Also reject symlinks committed inside an upstream Git tree.
+    const symlinkUpstream = join(scratch, 'symlink-git-up')
+    createSyntheticUpstream(symlinkUpstream)
+    symlinkSync(secretFile, join(symlinkUpstream, 'pstack/skills/gamma/leak.txt'))
+    const gitEnv = cleanGitEnv()
+    mustRun(['git', 'add', '.'], symlinkUpstream, gitEnv)
+    mustRun(['git', 'commit', '-q', '-m', 'Add out-of-tree symlink'], symlinkUpstream, gitEnv)
+    const symlinkCommit = mustRun(
+      ['git', 'rev-parse', 'HEAD'],
+      symlinkUpstream,
+      gitEnv,
+    ).stdout.trim()
+
+    const ws2 = join(scratch, 'symlink-git-ws')
+    createSyntheticWorkspace(ws2, symlinkCommit)
+    const upVal = runSkills(['validate', ws2, '--upstream-dir', symlinkUpstream])
+    expect(upVal.exitCode).toBe(2)
+    expect(upVal.stderr).toContain('symlink "pstack/skills/gamma/leak.txt" is not allowed')
+
+    const upInstall = runSkills([
+      'install',
+      '--dest',
+      join(scratch, 'symlink-git-dest'),
+      '--skills-dir',
+      join(ws2, 'skills'),
+      '--upstream-dir',
+      symlinkUpstream,
+    ])
+    expect(upInstall.exitCode).toBe(2)
+    expect(upInstall.stderr).toContain('symlink "pstack/skills/gamma/leak.txt" is not allowed')
+  })
+
+  test('ignores dirty and untracked files in --upstream-dir and binds strictly to the pinned commit', () => {
+    const upstream = join(scratch, 'dirty-up')
+    const commit = createSyntheticUpstream(upstream)
+    const pinnedGamma = readFileSync(join(upstream, 'pstack/skills/gamma/SKILL.md'), 'utf8')
+    const pinnedLicense = readFileSync(join(upstream, 'pstack/LICENSE'), 'utf8')
+    const workspace = join(scratch, 'dirty-ws')
+    createSyntheticWorkspace(workspace, commit)
+
+    // Dirty the working tree with modified files and untracked injections.
+    writeFileSync(join(upstream, 'pstack/skills/gamma/SKILL.md'), 'CORRUPTED WORKING TREE\n')
+    writeFileSync(join(upstream, 'pstack/LICENSE'), 'TAMPERED LICENSE\n')
+    writeFileSync(join(upstream, 'pstack/skills/gamma/injected.txt'), 'untracked payload\n')
+
+    const dest = join(scratch, 'dirty-dest')
+    const installed = runSkills([
+      'install',
+      '--dest',
+      dest,
+      '--skills-dir',
+      join(workspace, 'skills'),
+      '--upstream-dir',
+      upstream,
+    ])
+    expect({ exitCode: installed.exitCode, output: installed.output }).toMatchObject({
+      exitCode: 0,
+    })
+    expect(readFileSync(join(dest, 'gamma/SKILL.md'), 'utf8')).toBe(pinnedGamma)
+    expect(readFileSync(join(dest, 'gamma/LICENSE'), 'utf8')).toBe(pinnedLicense)
+    expect(existsSync(join(dest, 'gamma/injected.txt'))).toBe(false)
+
+    const validated = runSkills(['validate', workspace, '--upstream-dir', upstream])
+    expect({ exitCode: validated.exitCode, output: validated.output }).toMatchObject({
+      exitCode: 0,
+    })
+    expect(validated.stdout).toContain('2 local and 2 upstream skills validated')
+
+    const installedValidated = runSkills([
+      'validate',
+      workspace,
+      '--installed',
+      dest,
+      '--upstream-dir',
+      upstream,
+    ])
+    expect({
+      exitCode: installedValidated.exitCode,
+      output: installedValidated.output,
+    }).toMatchObject({
+      exitCode: 0,
+    })
+  })
+
+  test('validate --upstream-dir fails closed when --upstream-dir does not contain the pinned commit', () => {
+    const upstream = join(scratch, 'val-pin-up')
+    createSyntheticUpstream(upstream)
+    const wrongSha = '1111111111111111111111111111111111111111'
+    const workspace = join(scratch, 'val-pin-ws')
+    createSyntheticWorkspace(workspace, wrongSha)
+
+    const result = runSkills(['validate', workspace, '--upstream-dir', upstream])
+    expect(result.exitCode).toBe(2)
+    expect(result.stderr).toContain(`expected pinned commit ${wrongSha}`)
+  })
+
+  test('validate --installed checks installed local skills and upstream LICENSE directly from dest', () => {
+    const upstream = join(scratch, 'inst-check-up')
+    const commit = createSyntheticUpstream(upstream)
+    const workspace = join(scratch, 'inst-check-ws')
+    createSyntheticWorkspace(workspace, commit)
+
+    const dest = join(scratch, 'inst-check-dest')
+    const installed = runSkills([
+      'install',
+      '--dest',
+      dest,
+      '--skills-dir',
+      join(workspace, 'skills'),
+      '--upstream-dir',
+      upstream,
+    ])
+    expect({ exitCode: installed.exitCode, output: installed.output }).toMatchObject({
+      exitCode: 0,
+    })
+
+    // Corrupting a local skill inside dest fails validate --installed even though source repo is intact.
+    const originalAlpha = readFileSync(join(dest, 'alpha/SKILL.md'), 'utf8')
+    writeFileSync(join(dest, 'alpha/SKILL.md'), '---\nname: alpha\ndescription: Tampered.\n---\n')
+    const badLocal = runSkills(['validate', workspace, '--installed', dest])
+    expect(badLocal.exitCode).toBe(2)
+    expect(badLocal.stderr).toContain('does not match expected source bytes')
+    writeFileSync(join(dest, 'alpha/SKILL.md'), originalAlpha)
+
+    // Deleting an installed upstream skill's LICENSE fails validate --installed even without --upstream-dir.
+    const originalGammaLicense = readFileSync(join(dest, 'gamma/LICENSE'), 'utf8')
+    rmSync(join(dest, 'gamma/LICENSE'))
+    const missingLicense = runSkills(['validate', workspace, '--installed', dest])
+    expect(missingLicense.exitCode).toBe(2)
+    expect(missingLicense.stderr).toContain('installed upstream skill "gamma" LICENSE')
+    writeFileSync(join(dest, 'gamma/LICENSE'), originalGammaLicense)
+
+    // Tampering an installed upstream skill fails validate --installed --upstream-dir.
+    writeFileSync(
+      join(dest, 'delta/SKILL.md'),
+      `${readFileSync(join(dest, 'delta/SKILL.md'), 'utf8')}\nExtra\n`,
+    )
+    const tamperedUpstream = runSkills([
+      'validate',
+      workspace,
+      '--installed',
+      dest,
+      '--upstream-dir',
+      upstream,
+    ])
+    expect(tamperedUpstream.exitCode).toBe(2)
+    expect(tamperedUpstream.stderr).toContain('does not match expected source bytes')
+  })
+})
+
+describe('Cold-install, preservation, and rollback gate', () => {
+  test('installs byte-for-byte, preserves unrelated skills on --force, and refuses overwrite without --force', () => {
     const upstream = join(scratch, 'cold-up')
     const commit = createSyntheticUpstream(upstream)
     const workspace = join(scratch, 'cold-ws')
-    createSyntheticWorkspace(workspace, upstream, commit)
+    createSyntheticWorkspace(workspace, commit)
 
     const dest = join(scratch, 'cold-home', 'skills')
     const install = runSkills([
@@ -350,7 +694,6 @@ describe('Cold-install gate', () => {
     expect({ exitCode: install.exitCode, output: install.output }).toMatchObject({ exitCode: 0 })
     expect(install.stdout).toContain('installed 4 skills (2 local, 2 upstream)')
 
-    const installedTree = snapshotTree(dest)
     const expectedTree: Record<string, string> = {
       'alpha/LICENSE': readFileSync(join(workspace, 'LICENSE'), 'utf8'),
       'alpha/SKILL.md': readFileSync(join(workspace, 'skills/alpha/SKILL.md'), 'utf8'),
@@ -365,15 +708,26 @@ describe('Cold-install gate', () => {
         'utf8',
       ),
     }
-    expect(installedTree).toEqual(expectedTree)
+    expect(snapshotTree(dest)).toEqual(expectedTree)
 
-    const validated = runSkills(['validate', workspace, '--installed', dest])
+    const validated = runSkills([
+      'validate',
+      workspace,
+      '--installed',
+      dest,
+      '--upstream-dir',
+      upstream,
+    ])
     expect({ exitCode: validated.exitCode, output: validated.output }).toMatchObject({
       exitCode: 0,
     })
     expect(validated.stdout).toContain('2 local and 2 upstream skills validated')
 
-    // Refuses to overwrite a non-empty destination without --force.
+    // Add an unrelated user skill to dest.
+    const customContent = '---\nname: custom-user-skill\ndescription: Keep me.\n---\n'
+    writeTree(dest, { 'custom-user-skill/SKILL.md': customContent })
+
+    // Refuses to overwrite existing owned skills without --force.
     const second = runSkills([
       'install',
       '--dest',
@@ -384,19 +738,68 @@ describe('Cold-install gate', () => {
       upstream,
     ])
     expect(second.exitCode).toBe(2)
-    expect(second.stderr).toContain('is not empty')
+    expect(second.stderr).toContain('already contains owned skill(s)')
 
-    // Overwrites cleanly with --force, and fetches pinned upstream commit via git when --upstream-dir is omitted.
-    const fetched = runSkills([
+    // Replaces owned skills with --force while keeping unrelated skills intact.
+    const forced = runSkills([
       'install',
       '--dest',
       dest,
       '--skills-dir',
       join(workspace, 'skills'),
+      '--upstream-dir',
+      upstream,
       '--force',
     ])
-    expect({ exitCode: fetched.exitCode, output: fetched.output }).toMatchObject({ exitCode: 0 })
-    expect(snapshotTree(dest)).toEqual(expectedTree)
+    expect({ exitCode: forced.exitCode, output: forced.output }).toMatchObject({ exitCode: 0 })
+    expect(snapshotTree(dest)).toEqual({
+      ...expectedTree,
+      'custom-user-skill/SKILL.md': customContent,
+    })
+  })
+
+  test('rolls back cleanly on mid-publication failure, restoring previous owned skills and preserving unrelated skills', async () => {
+    const upstream = join(scratch, 'rollback-up')
+    const commit = createSyntheticUpstream(upstream)
+    const workspace = join(scratch, 'rollback-ws')
+    createSyntheticWorkspace(workspace, commit)
+    const dest = join(scratch, 'rollback-dest')
+
+    const manifest = readSkillsManifest(join(workspace, 'skills/sources.json'))
+    await installSkills({
+      manifest,
+      localSkillsDir: join(workspace, 'skills'),
+      repoRoot: workspace,
+      destDir: dest,
+      upstreamDirs: {},
+      defaultUpstreamDir: upstream,
+      force: false,
+    })
+
+    // Mark the previous installed alpha so we can prove rollback restored the exact prior state.
+    writeFileSync(join(dest, 'alpha/MARKER.txt'), 'previous-install-v1\n')
+    writeTree(dest, { 'custom-user-skill/SKILL.md': 'unrelated-skill-content\n' })
+    const beforeFailure = snapshotTree(dest)
+
+    let renameCount = 0
+    await expect(
+      installSkills({
+        manifest,
+        localSkillsDir: join(workspace, 'skills'),
+        repoRoot: workspace,
+        destDir: dest,
+        upstreamDirs: {},
+        defaultUpstreamDir: upstream,
+        force: true,
+        publishRename: (from, to) => {
+          renameCount += 1
+          if (renameCount === 2) throw new Error('simulated mid-publish I/O failure')
+          renameSync(from, to)
+        },
+      }),
+    ).rejects.toThrow('rolled back')
+
+    expect(snapshotTree(dest)).toEqual(beforeFailure)
   })
 
   test('cold install fails closed on mismatched upstream commit SHA', () => {
@@ -404,7 +807,7 @@ describe('Cold-install gate', () => {
     createSyntheticUpstream(upstream)
     const workspace = join(scratch, 'mismatch-ws')
     const wrongSha = '0000000000000000000000000000000000000000'
-    createSyntheticWorkspace(workspace, upstream, wrongSha)
+    createSyntheticWorkspace(workspace, wrongSha)
 
     const dest = join(scratch, 'mismatch-dest')
     const install = runSkills([
@@ -427,7 +830,7 @@ describe('Dependencies, provenance, and harness-capability gate', () => {
     const upstream = join(scratch, 'broken-ref-up')
     const commit = createSyntheticUpstream(upstream)
     const workspace = join(scratch, 'broken-ref-ws')
-    createSyntheticWorkspace(workspace, upstream, commit)
+    createSyntheticWorkspace(workspace, commit)
     writeFileSync(
       join(workspace, 'skills/alpha/SKILL.md'),
       [
@@ -452,7 +855,7 @@ describe('Dependencies, provenance, and harness-capability gate', () => {
     const upstream = join(scratch, 'undeclared-agent-up')
     const commit = createSyntheticUpstream(upstream)
     const workspace = join(scratch, 'undeclared-agent-ws')
-    createSyntheticWorkspace(workspace, upstream, commit)
+    createSyntheticWorkspace(workspace, commit)
     writeFileSync(
       join(workspace, 'skills/alpha/SKILL.md'),
       [
@@ -473,37 +876,91 @@ describe('Dependencies, provenance, and harness-capability gate', () => {
     expect(result.stderr).toContain('references named agent "ghost-agent" without declaring it')
   })
 
-  test('rejects a missing declared helper script', () => {
+  test('rejects missing declared AND undeclared helper script references', () => {
     const upstream = join(scratch, 'missing-script-up')
     const commit = createSyntheticUpstream(upstream)
-    const workspace = join(scratch, 'missing-script-ws')
-    createSyntheticWorkspace(workspace, upstream, commit, (manifest) => {
+    const declaredWs = join(scratch, 'missing-declared-script-ws')
+    createSyntheticWorkspace(declaredWs, commit, (manifest) => {
       const skills = manifest.skills as Record<string, unknown>[]
       if (skills[0]) skills[0].helperScripts = ['scripts/missing.sh']
     })
-    const result = runSkills(['validate', workspace])
-    expect(result.exitCode).toBe(2)
-    expect(result.stderr).toContain('declared helper script "scripts/missing.sh" is missing')
+    const declaredRes = runSkills(['validate', declaredWs])
+    expect(declaredRes.exitCode).toBe(2)
+    expect(declaredRes.stderr).toContain('missing file "scripts/missing.sh"')
+
+    const undeclaredWs = join(scratch, 'missing-undeclared-script-ws')
+    createSyntheticWorkspace(undeclaredWs, commit)
+    writeFileSync(
+      join(undeclaredWs, 'skills/alpha/SKILL.md'),
+      [
+        '---',
+        'name: alpha',
+        'description: References an undeclared missing helper script.',
+        'license: MIT',
+        '---',
+        '',
+        '# Alpha',
+        '',
+        'Run `./scripts/missing.sh` and follow the **gamma** skill.',
+        '',
+      ].join('\n'),
+    )
+    const undeclaredRes = runSkills(['validate', undeclaredWs])
+    expect(undeclaredRes.exitCode).toBe(2)
+    expect(undeclaredRes.stderr).toContain('missing file "scripts/missing.sh"')
+  })
+
+  test('rejects claiming harnesses.runs when undelivered named agents or external skills are required', () => {
+    const upstream = join(scratch, 'undelivered-runs-up')
+    const commit = createSyntheticUpstream(upstream)
+
+    const namedAgentWs = join(scratch, 'undelivered-agent-ws')
+    createSyntheticWorkspace(namedAgentWs, commit, (manifest) => {
+      const skills = manifest.skills as Record<string, unknown>[]
+      if (skills[1]) {
+        skills[1].harnesses = {
+          loads: ['claude-code', 'codex', 'cursor', 'antigravity'],
+          runs: ['claude-code'],
+        }
+        skills[1].unsupported = {
+          codex: ['requires review-bot'],
+          cursor: ['requires review-bot'],
+          antigravity: ['requires review-bot'],
+        }
+      }
+    })
+    const agentRes = runSkills(['validate', namedAgentWs])
+    expect(agentRes.exitCode).toBe(2)
+    expect(agentRes.stderr).toContain('cannot claim harnesses.runs (claude-code)')
+
+    const externalSkillWs = join(scratch, 'undelivered-external-ws')
+    createSyntheticWorkspace(externalSkillWs, commit, (manifest) => {
+      const skills = manifest.skills as Record<string, unknown>[]
+      if (skills[0]) skills[0].externalSkills = ['unbundled-tool']
+    })
+    const extRes = runSkills(['validate', externalSkillWs])
+    expect(extRes.exitCode).toBe(2)
+    expect(extRes.stderr).toContain('requiring undelivered external skill(s): unbundled-tool')
   })
 
   test('rejects a load-only harness missing an unsupported explanation', () => {
     const upstream = join(scratch, 'missing-unsupported-up')
     const commit = createSyntheticUpstream(upstream)
     const workspace = join(scratch, 'missing-unsupported-ws')
-    createSyntheticWorkspace(workspace, upstream, commit, (manifest) => {
+    createSyntheticWorkspace(workspace, commit, (manifest) => {
       const skills = manifest.skills as Record<string, unknown>[]
       if (skills[1]) delete skills[1].unsupported
     })
     const result = runSkills(['validate', workspace])
     expect(result.exitCode).toBe(2)
-    expect(result.stderr).toContain('declare why in "unsupported.codex"')
+    expect(result.stderr).toContain('declare why in "unsupported.claude-code"')
   })
 
   test('rejects an adapted local skill missing PROVENANCE.md or upstream SHA', () => {
     const upstream = join(scratch, 'adapted-up')
     const commit = createSyntheticUpstream(upstream)
     const workspace = join(scratch, 'adapted-ws')
-    createSyntheticWorkspace(workspace, upstream, commit, (manifest) => {
+    createSyntheticWorkspace(workspace, commit, (manifest) => {
       const skills = manifest.skills as Record<string, unknown>[]
       if (skills[0]) skills[0].adapted = true
     })
@@ -518,11 +975,11 @@ describe('Dependencies, provenance, and harness-capability gate', () => {
     expect(missingSha.stderr).toContain('upstream 40-hex base commit SHA')
   })
 
-  test('rejects an unlisted local skill directory and marketplace drift', () => {
+  test('rejects an unlisted local skill directory and invalid marketplace configuration', () => {
     const upstream = join(scratch, 'unlisted-up')
     const commit = createSyntheticUpstream(upstream)
     const workspace = join(scratch, 'unlisted-ws')
-    createSyntheticWorkspace(workspace, upstream, commit)
+    createSyntheticWorkspace(workspace, commit)
     writeTree(workspace, {
       'skills/rogue/SKILL.md': '---\nname: rogue\ndescription: Unlisted.\n---\n',
     })
@@ -535,11 +992,22 @@ describe('Dependencies, provenance, and harness-capability gate', () => {
       join(workspace, '.claude-plugin/marketplace.json'),
       json({
         name: 'fixture-marketplace',
-        plugins: [{ name: 'fixture-skills', skills: ['./skills/alpha'] }],
+        plugins: [{ name: 'fixture-skills', source: './', skills: ['./skills/alpha'] }],
       }),
     )
     const drift = runSkills(['validate', workspace])
     expect(drift.exitCode).toBe(2)
     expect(drift.stderr).toContain('plugin skills do not match skills/')
+
+    writeFileSync(
+      join(workspace, '.claude-plugin/marketplace.json'),
+      json({
+        name: 'fixture-marketplace',
+        plugins: [{ name: 'fixture-skills', source: './missing-dir' }],
+      }),
+    )
+    const badSource = runSkills(['validate', workspace])
+    expect(badSource.exitCode).toBe(2)
+    expect(badSource.stderr).toContain('does not contain a skills/ directory')
   })
 })

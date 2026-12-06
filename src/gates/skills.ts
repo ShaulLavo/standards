@@ -1,5 +1,6 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import semver from 'semver'
 import { isRecord, readRecord } from '../files.ts'
 import { EXIT, GateError } from '../gate.ts'
@@ -10,6 +11,7 @@ import {
   validateSkillFrontmatter,
   verifyHelperScriptsExist,
 } from '../skills/frontmatter.ts'
+import { extractPinnedGitTree, verifyInstalledSkillMatchesSource } from '../skills/git-tree.ts'
 import { installSkills } from '../skills/install.ts'
 import {
   readSkillsManifest,
@@ -18,6 +20,13 @@ import {
   type SkillsManifest,
   type UpstreamSkillEntry,
 } from '../skills/manifest.ts'
+import {
+  assertNoSymlinks,
+  assertRegularFileInRoot,
+  isValidSourceId,
+  pathExistsOrSymlink,
+  resolveContainedPath,
+} from '../skills/paths.ts'
 
 const SHA40_IN_TEXT = /\b[0-9a-f]{40}\b/
 
@@ -27,7 +36,8 @@ Subcommands:
   validate [dir]    validate skills/sources.json, frontmatter, plugin manifests, and dependencies
                     [--upstream-dir <path|source=path>]... [--installed <dir>]
   install           install local and pinned upstream skills into a destination directory
-                    --dest <dir> [--skills-dir <dir>] [--upstream-dir <path|source=path>]... [--force]
+                    --dest <dir> [--manifest <path> | --skills-dir <dir>]
+                    [--upstream-dir <path|source=path>]... [--force]
 `
 
 interface UpstreamOverrides {
@@ -43,6 +53,7 @@ interface ValidateOptions {
 
 interface InstallOptions {
   readonly destDir: string
+  readonly manifestPath: string | undefined
   readonly skillsDir: string | undefined
   readonly upstream: UpstreamOverrides
   readonly force: boolean
@@ -60,13 +71,11 @@ export async function skills(cwd: string, args: readonly string[]): Promise<numb
   )
 }
 
-function runValidate(cwd: string, args: readonly string[]): number {
+async function runValidate(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseValidateArgs(cwd, args)
   const skillsDir = resolveSkillsDir(options.rootDir)
-  const manifestPath = join(skillsDir, 'sources.json')
-  const manifest = readSkillsManifest(manifestPath)
+  const manifest = readSkillsManifest(join(skillsDir, 'sources.json'))
   const knownSkillNames = new Set(manifest.skills.map((skill) => skill.name))
-
   const localEntries = manifest.skills.filter(
     (skill): skill is LocalSkillEntry => skill.origin === 'local',
   )
@@ -74,32 +83,52 @@ function runValidate(cwd: string, args: readonly string[]): number {
     (skill): skill is UpstreamSkillEntry => skill.origin === 'upstream',
   )
 
-  verifyLocalDirectoryMatchesManifest(skillsDir, localEntries)
-  for (const entry of localEntries) {
-    validateLocalSkill(join(skillsDir, entry.name), entry, knownSkillNames)
+  const tempWork = mkdtempSync(join(tmpdir(), 'standards-skills-validate-'))
+  try {
+    const extractedUpstreams = await extractRequestedUpstreams(
+      manifest,
+      upstreamEntries,
+      options.upstream,
+      tempWork,
+    )
+    const upstreamChecked =
+      options.installedDir !== undefined
+        ? validateInstalledTree({
+            manifest,
+            localEntries,
+            upstreamEntries,
+            knownSkillNames,
+            skillsDir,
+            repoRoot: resolve(skillsDir, '..'),
+            installedDir: options.installedDir,
+            extractedUpstreams,
+          })
+        : validateSourceTree({
+            manifest,
+            localEntries,
+            upstreamEntries,
+            knownSkillNames,
+            rootDir: options.rootDir,
+            skillsDir,
+            extractedUpstreams,
+          })
+    const summary = formatValidateSummary(
+      localEntries.length,
+      upstreamEntries.length,
+      upstreamChecked,
+    )
+    recordGateNote({ summary })
+    process.stdout.write(`standards skills validate: ${summary}.\n`)
+    return EXIT.pass
+  } finally {
+    rmSync(tempWork, { recursive: true, force: true })
   }
-  validateClaudePluginManifests(options.rootDir, localEntries)
-
-  const upstreamChecked = validateUpstreamSkills(
-    manifest,
-    upstreamEntries,
-    knownSkillNames,
-    options,
-  )
-  const summary = formatValidateSummary(
-    localEntries.length,
-    upstreamEntries.length,
-    upstreamChecked,
-  )
-  recordGateNote({ summary })
-  process.stdout.write(`standards skills validate: ${summary}.\n`)
-  return EXIT.pass
 }
 
 async function runInstall(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseInstallArgs(cwd, args)
-  const { skillsDir, repoRoot } = resolveInstallSource(cwd, options.skillsDir)
-  const manifest = readSkillsManifest(join(skillsDir, 'sources.json'))
+  const { manifestPath, skillsDir, repoRoot } = resolveInstallSource(options)
+  const manifest = readSkillsManifest(manifestPath)
   const result = await installSkills({
     manifest,
     localSkillsDir: skillsDir,
@@ -123,23 +152,183 @@ function resolveSkillsDir(rootDir: string): string {
   throw new GateError(`cannot find skills/sources.json under ${rootDir}.`)
 }
 
-function resolveInstallSource(
-  cwd: string,
-  explicitSkillsDir: string | undefined,
-): { readonly skillsDir: string; readonly repoRoot: string } {
-  if (explicitSkillsDir !== undefined) {
-    const dir = resolve(cwd, explicitSkillsDir)
-    return { skillsDir: dir, repoRoot: resolve(dir, '..') }
+function resolveInstallSource(options: InstallOptions): {
+  readonly manifestPath: string
+  readonly skillsDir: string
+  readonly repoRoot: string
+} {
+  if (options.manifestPath !== undefined) {
+    const skillsDir = dirname(options.manifestPath)
+    return { manifestPath: options.manifestPath, skillsDir, repoRoot: resolve(skillsDir, '..') }
   }
-  const localCandidate = join(cwd, 'skills')
-  if (existsSync(join(localCandidate, 'sources.json'))) {
-    return { skillsDir: localCandidate, repoRoot: cwd }
+  if (options.skillsDir !== undefined) {
+    return {
+      manifestPath: join(options.skillsDir, 'sources.json'),
+      skillsDir: options.skillsDir,
+      repoRoot: resolve(options.skillsDir, '..'),
+    }
   }
   const shipped = join(PACKAGE_ROOT, 'skills')
-  if (existsSync(join(shipped, 'sources.json'))) {
-    return { skillsDir: shipped, repoRoot: PACKAGE_ROOT }
+  const manifestPath = join(shipped, 'sources.json')
+  if (existsSync(manifestPath)) {
+    return { manifestPath, skillsDir: shipped, repoRoot: PACKAGE_ROOT }
   }
-  throw new GateError(`cannot find skills/sources.json in ${cwd} or ${PACKAGE_ROOT}.`)
+  throw new GateError(`shipped manifest not found at ${manifestPath}.`)
+}
+
+async function extractRequestedUpstreams(
+  manifest: SkillsManifest,
+  upstreamEntries: readonly UpstreamSkillEntry[],
+  overrides: UpstreamOverrides,
+  tempWork: string,
+): Promise<Record<string, string>> {
+  const pathsBySource = new Map<string, string[]>()
+  for (const entry of upstreamEntries) {
+    const list = pathsBySource.get(entry.source) ?? []
+    list.push(entry.path)
+    pathsBySource.set(entry.source, list)
+  }
+  const extracted: Record<string, string> = {}
+  for (const [sourceId, skillPaths] of pathsBySource) {
+    const repoDir = overrides.bySource[sourceId] ?? overrides.fallback
+    if (repoDir === undefined) continue
+    const source = manifest.sources[sourceId]
+    if (!source) throw new GateError(`missing upstream source "${sourceId}".`)
+    const extractDir = resolveContainedPath(tempWork, `extract-${sourceId}`, `source "${sourceId}"`)
+    await extractPinnedGitTree({ repoDir, source, skillPaths, extractDir })
+    extracted[sourceId] = extractDir
+  }
+  return extracted
+}
+
+interface ValidateSourceTreeInput {
+  readonly manifest: SkillsManifest
+  readonly localEntries: readonly LocalSkillEntry[]
+  readonly upstreamEntries: readonly UpstreamSkillEntry[]
+  readonly knownSkillNames: ReadonlySet<string>
+  readonly rootDir: string
+  readonly skillsDir: string
+  readonly extractedUpstreams: Readonly<Record<string, string>>
+}
+
+function validateSourceTree(input: ValidateSourceTreeInput): number {
+  const { manifest, localEntries, upstreamEntries, knownSkillNames, rootDir, skillsDir } = input
+  verifyLocalDirectoryMatchesManifest(skillsDir, localEntries)
+  for (const entry of localEntries) {
+    const skillDir = resolveContainedPath(skillsDir, entry.name, `local skill "${entry.name}"`)
+    validateLocalSkill(skillDir, entry, knownSkillNames)
+  }
+  validateClaudePluginManifests(rootDir, localEntries)
+
+  let checked = 0
+  for (const entry of upstreamEntries) {
+    const extracted = input.extractedUpstreams[entry.source]
+    if (extracted === undefined) continue
+    const skillDir = resolveContainedPath(extracted, entry.path, `upstream skill "${entry.name}"`)
+    const source = manifest.sources[entry.source]
+    validateUpstreamSkillDir(
+      skillDir,
+      entry,
+      source?.allowedFrontmatterExtensions ?? [],
+      knownSkillNames,
+    )
+    checked += 1
+  }
+  return checked
+}
+
+interface ValidateInstalledTreeInput {
+  readonly manifest: SkillsManifest
+  readonly localEntries: readonly LocalSkillEntry[]
+  readonly upstreamEntries: readonly UpstreamSkillEntry[]
+  readonly knownSkillNames: ReadonlySet<string>
+  readonly skillsDir: string
+  readonly repoRoot: string
+  readonly installedDir: string
+  readonly extractedUpstreams: Readonly<Record<string, string>>
+}
+
+function validateInstalledTree(input: ValidateInstalledTreeInput): number {
+  const {
+    manifest,
+    localEntries,
+    upstreamEntries,
+    knownSkillNames,
+    skillsDir,
+    repoRoot,
+    installedDir,
+  } = input
+  const repoLicense = resolveOptionalLicense(repoRoot)
+  for (const entry of localEntries) {
+    const installed = resolveContainedPath(
+      installedDir,
+      entry.name,
+      `installed skill "${entry.name}"`,
+    )
+    validateLocalSkill(installed, entry, knownSkillNames)
+    const sourceDir = resolveContainedPath(skillsDir, entry.name, `local skill "${entry.name}"`)
+    verifyInstalledSkillMatchesSource(
+      sourceDir,
+      installed,
+      `installed local skill "${entry.name}"`,
+      repoLicense,
+    )
+  }
+
+  let checked = 0
+  for (const entry of upstreamEntries) {
+    const installed = resolveContainedPath(
+      installedDir,
+      entry.name,
+      `installed skill "${entry.name}"`,
+    )
+    const source = manifest.sources[entry.source]
+    validateUpstreamSkillDir(
+      installed,
+      entry,
+      source?.allowedFrontmatterExtensions ?? [],
+      knownSkillNames,
+    )
+    assertInstalledLicense(installed, entry.name)
+    const extracted = input.extractedUpstreams[entry.source]
+    if (extracted !== undefined && source !== undefined) {
+      const pinnedSkillDir = resolveContainedPath(
+        extracted,
+        entry.path,
+        `pinned skill "${entry.name}"`,
+      )
+      const pinnedLicense = assertRegularFileInRoot(extracted, source.licensePath, `pinned license`)
+      verifyInstalledSkillMatchesSource(
+        pinnedSkillDir,
+        installed,
+        `installed upstream skill "${entry.name}"`,
+        pinnedLicense,
+      )
+    }
+    checked += 1
+  }
+  return checked
+}
+
+function resolveOptionalLicense(repoRoot: string): string | undefined {
+  const candidate = resolveContainedPath(repoRoot, 'LICENSE', 'repo LICENSE')
+  if (!pathExistsOrSymlink(candidate)) return undefined
+  const stat = lstatSync(candidate)
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new GateError(`${candidate} must be a regular file, not a symlink.`)
+  }
+  return candidate
+}
+
+function assertInstalledLicense(installedSkillDir: string, skillName: string): void {
+  const licensePath = assertRegularFileInRoot(
+    installedSkillDir,
+    'LICENSE',
+    `installed upstream skill "${skillName}" LICENSE`,
+  )
+  if (readFileSync(licensePath, 'utf8').trim() === '') {
+    throw new GateError(`installed upstream skill "${skillName}" has an empty LICENSE file.`)
+  }
 }
 
 function verifyLocalDirectoryMatchesManifest(
@@ -147,7 +336,13 @@ function verifyLocalDirectoryMatchesManifest(
   localEntries: readonly LocalSkillEntry[],
 ): void {
   const expected = new Set(localEntries.map((entry) => entry.name))
-  const actualDirs = readdirSync(skillsDir, { withFileTypes: true })
+  const entries = readdirSync(skillsDir, { withFileTypes: true })
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) {
+      throw new GateError(`${skillsDir}: symlink "${entry.name}" is not allowed in skills/.`)
+    }
+  }
+  const actualDirs = entries
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .toSorted()
@@ -172,21 +367,32 @@ function validateLocalSkill(
   entry: LocalSkillEntry,
   knownSkills: ReadonlySet<string>,
 ): void {
+  assertNoSymlinks(skillDir, `local skill "${entry.name}"`)
   validateSkillFrontmatter(skillDir, [])
   if (entry.adapted) validateAdaptedProvenance(skillDir, entry.name)
   verifyHelperScriptsExist(skillDir, entry.helperScripts, entry.name)
   verifyDiscoveredReferences(skillDir, entry, knownSkills)
 }
 
+function validateUpstreamSkillDir(
+  skillDir: string,
+  entry: UpstreamSkillEntry,
+  allowedExtensions: readonly string[],
+  knownSkills: ReadonlySet<string>,
+): void {
+  assertNoSymlinks(skillDir, `upstream skill "${entry.name}"`)
+  validateSkillFrontmatter(skillDir, allowedExtensions)
+  verifyHelperScriptsExist(skillDir, entry.helperScripts, entry.name)
+  verifyDiscoveredReferences(skillDir, entry, knownSkills)
+}
+
 function validateAdaptedProvenance(skillDir: string, name: string): void {
-  const provenancePath = join(skillDir, 'PROVENANCE.md')
-  const licensePath = join(skillDir, 'LICENSE')
-  if (!existsSync(provenancePath)) {
-    throw new GateError(`adapted skill "${name}" must include ${provenancePath}.`)
-  }
-  if (!existsSync(licensePath)) {
-    throw new GateError(`adapted skill "${name}" must preserve upstream LICENSE at ${licensePath}.`)
-  }
+  const provenancePath = assertRegularFileInRoot(
+    skillDir,
+    'PROVENANCE.md',
+    `adapted skill "${name}" provenance`,
+  )
+  assertRegularFileInRoot(skillDir, 'LICENSE', `adapted skill "${name}" LICENSE`)
   const provenance = readFileSync(provenancePath, 'utf8')
   if (!SHA40_IN_TEXT.test(provenance)) {
     throw new GateError(
@@ -195,57 +401,25 @@ function validateAdaptedProvenance(skillDir: string, name: string): void {
   }
 }
 
-function validateUpstreamSkills(
-  manifest: SkillsManifest,
-  upstreamEntries: readonly UpstreamSkillEntry[],
-  knownSkills: ReadonlySet<string>,
-  options: ValidateOptions,
-): number {
-  let checked = 0
-  for (const entry of upstreamEntries) {
-    const dir = locateUpstreamSkillDir(entry, options)
-    if (!dir) continue
-    const source = manifest.sources[entry.source]
-    const extensions = source?.allowedFrontmatterExtensions ?? []
-    validateSkillFrontmatter(dir, extensions)
-    verifyHelperScriptsExist(dir, entry.helperScripts, entry.name)
-    verifyDiscoveredReferences(dir, entry, knownSkills)
-    checked += 1
-  }
-  return checked
-}
-
-function locateUpstreamSkillDir(
-  entry: UpstreamSkillEntry,
-  options: ValidateOptions,
-): string | undefined {
-  if (options.installedDir !== undefined) {
-    const installed = join(options.installedDir, entry.name)
-    if (!existsSync(installed)) {
-      throw new GateError(
-        `installed tree ${options.installedDir} is missing skill "${entry.name}".`,
-      )
-    }
-    return installed
-  }
-  const base = options.upstream.bySource[entry.source] ?? options.upstream.fallback
-  if (base === undefined) return undefined
-  const skillDir = join(base, entry.path)
-  if (!existsSync(skillDir)) {
-    throw new GateError(`upstream directory ${base} is missing "${entry.path}".`)
-  }
-  return skillDir
-}
-
 function verifyDiscoveredReferences(
   skillDir: string,
   entry: SkillEntry,
   knownSkills: ReadonlySet<string>,
 ): void {
   const refs = scanSkillReferences(skillDir, entry.name)
+  verifySiblingRefs(refs.siblingSkills, entry, knownSkills)
+  verifyNamedAgentRefs(refs.namedAgents, entry)
+  verifyScriptRefs(refs.helperScripts, skillDir, entry)
+}
+
+function verifySiblingRefs(
+  discovered: readonly string[],
+  entry: SkillEntry,
+  knownSkills: ReadonlySet<string>,
+): void {
   const declaredSiblings = new Set(entry.siblingSkills)
   const external = new Set(entry.externalSkills)
-  for (const sibling of refs.siblingSkills) {
+  for (const sibling of discovered) {
     if (external.has(sibling)) continue
     if (!knownSkills.has(sibling)) {
       throw new GateError(
@@ -258,18 +432,28 @@ function verifyDiscoveredReferences(
       )
     }
   }
+}
+
+function verifyNamedAgentRefs(discovered: readonly string[], entry: SkillEntry): void {
   const declaredAgents = new Set(entry.namedAgents)
-  for (const agent of refs.namedAgents) {
+  for (const agent of discovered) {
     if (!declaredAgents.has(agent)) {
       throw new GateError(
         `skill "${entry.name}" references named agent "${agent}" without declaring it in sources.json namedAgents.`,
       )
     }
   }
+}
+
+function verifyScriptRefs(
+  discovered: readonly string[],
+  skillDir: string,
+  entry: SkillEntry,
+): void {
   const declaredScripts = new Set(entry.helperScripts)
-  for (const script of refs.helperScripts) {
-    const full = join(skillDir, script)
-    if (existsSync(full) && statSync(full).isFile() && !declaredScripts.has(script)) {
+  for (const script of discovered) {
+    assertRegularFileInRoot(skillDir, script, `skill "${entry.name}" referenced helper script`)
+    if (!declaredScripts.has(script)) {
       throw new GateError(
         `skill "${entry.name}" references bundled helper script "${script}" without declaring it in sources.json helperScripts.`,
       )
@@ -287,7 +471,7 @@ function validateClaudePluginManifests(
   validatePluginJson(pluginPath)
   const marketplacePath = join(pluginDir, 'marketplace.json')
   if (existsSync(marketplacePath)) {
-    validateMarketplaceJson(marketplacePath, localEntries)
+    validateMarketplaceJson(marketplacePath, rootDir, localEntries)
   }
 }
 
@@ -302,23 +486,58 @@ function validatePluginJson(path: string): void {
   requireString(plugin.license, `${path}: "license"`)
 }
 
-function validateMarketplaceJson(path: string, localEntries: readonly LocalSkillEntry[]): void {
+function validateMarketplaceJson(
+  path: string,
+  rootDir: string,
+  localEntries: readonly LocalSkillEntry[],
+): void {
   const marketplace = readRecord(path)
   requireString(marketplace.name, `${path}: "name"`)
   const plugins = marketplace.plugins
   if (!Array.isArray(plugins) || plugins.length === 0) {
     throw new GateError(`${path}: "plugins" must be a non-empty array.`)
   }
-  const listed = new Set<string>()
   for (const plugin of plugins) {
-    if (!isRecord(plugin)) throw new GateError(`${path}: each plugin entry must be an object.`)
-    requireString(plugin.name, `${path}: plugin "name"`)
-    const skillPaths = plugin.skills
-    if (!Array.isArray(skillPaths) || !skillPaths.every((item) => typeof item === 'string')) {
-      throw new GateError(`${path}: plugin "${String(plugin.name)}" must declare a "skills" array.`)
-    }
-    for (const skillPath of skillPaths) listed.add(skillPath)
+    validateMarketplacePluginEntry(plugin, path, rootDir, localEntries)
   }
+}
+
+function validateMarketplacePluginEntry(
+  plugin: unknown,
+  path: string,
+  rootDir: string,
+  localEntries: readonly LocalSkillEntry[],
+): void {
+  if (!isRecord(plugin)) throw new GateError(`${path}: each plugin entry must be an object.`)
+  const pluginName = requireString(plugin.name, `${path}: plugin "name"`)
+  const source = requireString(plugin.source, `${path}: plugin "${pluginName}" "source"`)
+  const pluginRoot = resolvePluginSourceRoot(rootDir, source, `${path}: plugin "${pluginName}"`)
+  if (!existsSync(join(pluginRoot, 'skills'))) {
+    throw new GateError(
+      `${path}: plugin "${pluginName}" source "${source}" does not contain a skills/ directory.`,
+    )
+  }
+  if (plugin.skills !== undefined) {
+    validateExplicitMarketplaceSkills(plugin.skills, pluginName, path, localEntries)
+  }
+}
+
+function resolvePluginSourceRoot(rootDir: string, source: string, label: string): string {
+  if (source === '.' || source === './') return resolve(rootDir)
+  const trimmed = source.startsWith('./') ? source.slice(2) : source
+  return resolveContainedPath(rootDir, trimmed, `${label} source`)
+}
+
+function validateExplicitMarketplaceSkills(
+  skillPaths: unknown,
+  pluginName: string,
+  path: string,
+  localEntries: readonly LocalSkillEntry[],
+): void {
+  if (!Array.isArray(skillPaths) || !skillPaths.every((item) => typeof item === 'string')) {
+    throw new GateError(`${path}: plugin "${pluginName}" "skills" must be an array of strings.`)
+  }
+  const listed = new Set(skillPaths)
   const expected = new Set(localEntries.map((entry) => `./skills/${entry.name}`))
   const missing = Array.from(expected).filter((item) => !listed.has(item))
   const extra = Array.from(listed).filter((item) => !expected.has(item))
@@ -394,11 +613,13 @@ function applyValidateFlag(
 function parseInstallArgs(cwd: string, args: readonly string[]): InstallOptions {
   const state: {
     destDir: string | undefined
+    manifestPath: string | undefined
     skillsDir: string | undefined
     force: boolean
     upstream: { bySource: Record<string, string>; fallback: string | undefined }
   } = {
     destDir: undefined,
+    manifestPath: undefined,
     skillsDir: undefined,
     force: false,
     upstream: { bySource: {}, fallback: undefined },
@@ -409,7 +630,14 @@ function parseInstallArgs(cwd: string, args: readonly string[]): InstallOptions 
       state.force = true
       continue
     }
-    const flag = consumeValueFlag(arg, args[index + 1], '--dest', '--skills-dir', '--upstream-dir')
+    const flag = consumeValueFlag(
+      arg,
+      args[index + 1],
+      '--dest',
+      '--manifest',
+      '--skills-dir',
+      '--upstream-dir',
+    )
     if (flag) {
       index += flag.advance
       applyInstallFlag(state, cwd, flag.name, flag.value)
@@ -420,8 +648,12 @@ function parseInstallArgs(cwd: string, args: readonly string[]): InstallOptions 
   if (state.destDir === undefined) {
     throw new GateError('missing --dest <dir>: usage: standards skills install --dest <dir>.')
   }
+  if (state.manifestPath !== undefined && state.skillsDir !== undefined) {
+    throw new GateError('pass at most one of --manifest or --skills-dir.')
+  }
   return {
     destDir: state.destDir,
+    manifestPath: state.manifestPath,
     skillsDir: state.skillsDir,
     upstream: state.upstream,
     force: state.force,
@@ -431,6 +663,7 @@ function parseInstallArgs(cwd: string, args: readonly string[]): InstallOptions 
 function applyInstallFlag(
   state: {
     destDir: string | undefined
+    manifestPath: string | undefined
     skillsDir: string | undefined
     upstream: { bySource: Record<string, string>; fallback: string | undefined }
   },
@@ -440,6 +673,10 @@ function applyInstallFlag(
 ): void {
   if (name === '--dest') {
     state.destDir = resolve(cwd, value)
+    return
+  }
+  if (name === '--manifest') {
+    state.manifestPath = resolve(cwd, value)
     return
   }
   if (name === '--skills-dir') {
@@ -477,6 +714,11 @@ function recordUpstreamOverride(
   if (sourceId === '' || dir === '') {
     throw new GateError(
       `invalid --upstream-dir value "${raw}": expected <path> or <source>=<path>.`,
+    )
+  }
+  if (!isValidSourceId(sourceId)) {
+    throw new GateError(
+      `invalid --upstream-dir source id "${sourceId}": must match ^[a-z0-9][a-z0-9-]*$.`,
     )
   }
   target.bySource[sourceId] = resolve(cwd, dir)

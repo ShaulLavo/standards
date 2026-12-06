@@ -2,9 +2,10 @@ import {
   copyFileSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
+  realpathSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -13,13 +14,19 @@ import {
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { GateError } from '../gate.ts'
-import { runProcess } from '../package.ts'
+import { extractPinnedGitTree, fetchPinnedGitTree } from './git-tree.ts'
 import {
   type LocalSkillEntry,
   type SkillsManifest,
   type UpstreamSkillEntry,
   type UpstreamSource,
 } from './manifest.ts'
+import {
+  assertNoSymlinks,
+  assertRegularFileInRoot,
+  pathExistsOrSymlink,
+  resolveContainedPath,
+} from './paths.ts'
 
 export interface InstallSkillsInput {
   readonly manifest: SkillsManifest
@@ -29,6 +36,7 @@ export interface InstallSkillsInput {
   readonly upstreamDirs: Readonly<Record<string, string>>
   readonly defaultUpstreamDir: string | undefined
   readonly force: boolean
+  readonly publishRename?: (from: string, to: string) => void
 }
 
 export interface InstallSkillsResult {
@@ -37,14 +45,16 @@ export interface InstallSkillsResult {
   readonly destDir: string
 }
 
-/** Installs local and pinned upstream skills cleanly and atomically into `destDir`. */
+/** Installs local and pinned upstream skills cleanly into owned subdirectories of `destDir`, with rollback on failure. */
 export async function installSkills(input: InstallSkillsInput): Promise<InstallSkillsResult> {
   const destDir = resolve(input.destDir)
-  checkDestination(destDir, input.force)
+  const ownedNames = input.manifest.skills.map((skill) => skill.name)
+  checkDestination(destDir, ownedNames, input.force)
 
   const tempWork = mkdtempSync(join(tmpdir(), 'standards-skills-fetch-'))
-  mkdirSync(dirname(destDir), { recursive: true })
-  const stagingDir = mkdtempSync(join(dirname(destDir), '.standards-skills-install-'))
+  const stagingParent = resolveStagingParent(destDir)
+  mkdirSync(stagingParent, { recursive: true })
+  const stagingDir = mkdtempSync(join(stagingParent, '.standards-skills-install-'))
   try {
     const localSkills = input.manifest.skills.filter(
       (skill): skill is LocalSkillEntry => skill.origin === 'local',
@@ -52,7 +62,7 @@ export async function installSkills(input: InstallSkillsInput): Promise<InstallS
     const upstreamSkills = input.manifest.skills.filter(
       (skill): skill is UpstreamSkillEntry => skill.origin === 'upstream',
     )
-    const resolvedUpstreams = await resolveUpstreamCheckouts(
+    const extractedUpstreams = await extractAllUpstreams(
       input.manifest.sources,
       upstreamSkills,
       input.upstreamDirs,
@@ -60,8 +70,15 @@ export async function installSkills(input: InstallSkillsInput): Promise<InstallS
       tempWork,
     )
     copyLocalSkills(localSkills, input.localSkillsDir, input.repoRoot, stagingDir)
-    copyUpstreamSkills(upstreamSkills, input.manifest.sources, resolvedUpstreams, stagingDir)
-    commitStaging(stagingDir, destDir, input.force)
+    copyUpstreamSkills(upstreamSkills, input.manifest.sources, extractedUpstreams, stagingDir)
+    publishOwnedSkills({
+      stagingDir,
+      stagingParent,
+      destDir,
+      ownedNames,
+      force: input.force,
+      renameFn: input.publishRename ?? renameSync,
+    })
     return { localCount: localSkills.length, upstreamCount: upstreamSkills.length, destDir }
   } finally {
     rmSync(tempWork, { recursive: true, force: true })
@@ -69,77 +86,61 @@ export async function installSkills(input: InstallSkillsInput): Promise<InstallS
   }
 }
 
-function checkDestination(destDir: string, force: boolean): void {
+function resolveStagingParent(destDir: string): string {
+  if (!existsSync(destDir)) return dirname(destDir)
+  return dirname(realpathSync(destDir))
+}
+
+function checkDestination(destDir: string, ownedNames: readonly string[], force: boolean): void {
   if (!existsSync(destDir)) return
   if (!statSync(destDir).isDirectory()) {
     throw new GateError(`${destDir} exists and is not a directory.`)
   }
-  if (!force && readdirSync(destDir).length > 0) {
-    throw new GateError(`${destDir} is not empty. Pass --force to replace it.`)
+  if (force) return
+  const existing = ownedNames.filter((name) =>
+    pathExistsOrSymlink(resolveContainedPath(destDir, name, 'install destination')),
+  )
+  if (existing.length > 0) {
+    throw new GateError(
+      `${destDir} already contains owned skill(s): ${existing.join(', ')}. Pass --force to replace them.`,
+    )
   }
 }
 
-async function resolveUpstreamCheckouts(
+async function extractAllUpstreams(
   sources: Readonly<Record<string, UpstreamSource>>,
   upstreamSkills: readonly UpstreamSkillEntry[],
   upstreamDirs: Readonly<Record<string, string>>,
   defaultUpstreamDir: string | undefined,
   tempWork: string,
 ): Promise<Record<string, string>> {
-  const needed = new Set(upstreamSkills.map((skill) => skill.source))
-  const resolved: Record<string, string> = {}
-  for (const sourceId of needed) {
+  const pathsBySource = groupSkillPathsBySource(upstreamSkills)
+  const extracted: Record<string, string> = {}
+  for (const [sourceId, skillPaths] of pathsBySource) {
     const source = sources[sourceId]
     if (!source) throw new GateError(`missing upstream source "${sourceId}".`)
+    const extractDir = resolveContainedPath(tempWork, `extract-${sourceId}`, `source "${sourceId}"`)
     const override = upstreamDirs[sourceId] ?? defaultUpstreamDir
-    resolved[sourceId] = override
-      ? await verifyLocalUpstreamCheckout(source, resolve(override))
-      : await fetchPinnedUpstream(source, join(tempWork, sourceId))
+    if (override !== undefined) {
+      await extractPinnedGitTree({ repoDir: resolve(override), source, skillPaths, extractDir })
+    } else {
+      await fetchPinnedGitTree(source, skillPaths, tempWork, extractDir)
+    }
+    extracted[sourceId] = extractDir
   }
-  return resolved
+  return extracted
 }
 
-async function verifyLocalUpstreamCheckout(source: UpstreamSource, dir: string): Promise<string> {
-  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
-    throw new GateError(`upstream directory for "${source.id}" does not exist: ${dir}.`)
+function groupSkillPathsBySource(
+  upstreamSkills: readonly UpstreamSkillEntry[],
+): Map<string, string[]> {
+  const grouped = new Map<string, string[]>()
+  for (const skill of upstreamSkills) {
+    const list = grouped.get(skill.source) ?? []
+    list.push(skill.path)
+    grouped.set(skill.source, list)
   }
-  const head = await runProcess('git', 'git', ['rev-parse', 'HEAD'], dir)
-  if (head.exitCode !== 0) {
-    throw new GateError(
-      `upstream directory ${dir} for "${source.id}" is not a Git repository at commit ${source.commit}.`,
-    )
-  }
-  const actual = head.stdout.trim()
-  if (actual !== source.commit) {
-    throw new GateError(
-      `upstream "${source.id}" at ${dir} is at commit ${actual}, expected pinned commit ${source.commit}.`,
-    )
-  }
-  return dir
-}
-
-async function fetchPinnedUpstream(source: UpstreamSource, checkoutDir: string): Promise<string> {
-  mkdirSync(checkoutDir, { recursive: true })
-  await mustGit(checkoutDir, ['init', '-q'])
-  await mustGit(checkoutDir, ['remote', 'add', 'origin', source.repository])
-  await mustGit(checkoutDir, ['fetch', '--depth', '1', 'origin', source.commit])
-  await mustGit(checkoutDir, ['checkout', '-q', '--detach', 'FETCH_HEAD'])
-  const head = await mustGit(checkoutDir, ['rev-parse', 'HEAD'])
-  const actual = head.trim()
-  if (actual !== source.commit) {
-    throw new GateError(
-      `fetched "${source.id}" at ${actual}, expected pinned commit ${source.commit}.`,
-    )
-  }
-  return checkoutDir
-}
-
-async function mustGit(cwd: string, args: readonly string[]): Promise<string> {
-  const run = await runProcess('git', 'git', args, cwd)
-  if (run.exitCode !== 0) {
-    throw new GateError(`git ${args.join(' ')} failed:\n${(run.stderr + run.stdout).trim()}`)
-  }
-  return run.stdout
+  return grouped
 }
 
 function copyLocalSkills(
@@ -148,56 +149,143 @@ function copyLocalSkills(
   repoRoot: string,
   stagingDir: string,
 ): void {
-  const repoLicense = join(repoRoot, 'LICENSE')
+  const repoLicense = resolveOptionalRegularFile(repoRoot, 'LICENSE')
   for (const skill of skills) {
-    const src = join(localSkillsDir, skill.name)
-    if (!existsSync(join(src, 'SKILL.md'))) {
-      throw new GateError(`local skill "${skill.name}" is missing SKILL.md at ${src}.`)
-    }
-    const dest = join(stagingDir, skill.name)
-    cpSync(src, dest, { recursive: true })
-    if (!existsSync(join(dest, 'LICENSE')) && existsSync(repoLicense)) {
+    const src = resolveContainedPath(localSkillsDir, skill.name, `local skill "${skill.name}"`)
+    assertNoSymlinks(src, `local skill "${skill.name}"`)
+    assertRegularFileInRoot(src, 'SKILL.md', `local skill "${skill.name}"`)
+    const dest = resolveContainedPath(stagingDir, skill.name, `staged skill "${skill.name}"`)
+    cpSync(src, dest, { recursive: true, verbatimSymlinks: true })
+    if (!existsSync(join(dest, 'LICENSE')) && repoLicense !== undefined) {
       copyFileSync(repoLicense, join(dest, 'LICENSE'))
     }
   }
 }
 
+function resolveOptionalRegularFile(rootDir: string, relPath: string): string | undefined {
+  const candidate = resolveContainedPath(rootDir, relPath, relPath)
+  if (!pathExistsOrSymlink(candidate)) return undefined
+  const stat = lstatSync(candidate)
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new GateError(`${candidate} must be a regular file, not a symlink or directory.`)
+  }
+  return candidate
+}
+
 function copyUpstreamSkills(
   skills: readonly UpstreamSkillEntry[],
   sources: Readonly<Record<string, UpstreamSource>>,
-  resolvedUpstreams: Readonly<Record<string, string>>,
+  extractedUpstreams: Readonly<Record<string, string>>,
   stagingDir: string,
 ): void {
   for (const skill of skills) {
     const source = sources[skill.source]
-    const checkout = resolvedUpstreams[skill.source]
-    if (!source || !checkout) {
+    const extracted = extractedUpstreams[skill.source]
+    if (!source || !extracted) {
       throw new GateError(`unresolved upstream source "${skill.source}" for skill "${skill.name}".`)
     }
-    const src = join(checkout, skill.path)
-    if (!existsSync(join(src, 'SKILL.md'))) {
-      throw new GateError(
-        `upstream skill "${skill.name}" is missing SKILL.md at ${src} (source "${source.id}" @ ${source.commit}).`,
-      )
-    }
-    const licenseFile = join(checkout, source.licensePath)
-    if (!existsSync(licenseFile)) {
-      throw new GateError(
-        `upstream source "${source.id}" is missing license file at ${licenseFile}.`,
-      )
-    }
-    const dest = join(stagingDir, skill.name)
-    cpSync(src, dest, { recursive: true })
+    const src = resolveContainedPath(extracted, skill.path, `upstream skill "${skill.name}"`)
+    assertNoSymlinks(src, `upstream skill "${skill.name}"`)
+    assertRegularFileInRoot(src, 'SKILL.md', `upstream skill "${skill.name}"`)
+    const licenseFile = assertRegularFileInRoot(
+      extracted,
+      source.licensePath,
+      `upstream source "${source.id}" license`,
+    )
+    const dest = resolveContainedPath(stagingDir, skill.name, `staged skill "${skill.name}"`)
+    cpSync(src, dest, { recursive: true, verbatimSymlinks: true })
     if (!existsSync(join(dest, 'LICENSE'))) {
       copyFileSync(licenseFile, join(dest, 'LICENSE'))
     }
   }
 }
 
-function commitStaging(stagingDir: string, destDir: string, force: boolean): void {
-  if (existsSync(destDir)) {
-    if (force) rmSync(destDir, { recursive: true, force: true })
-    else rmdirSync(destDir)
+interface PublishInput {
+  readonly stagingDir: string
+  readonly stagingParent: string
+  readonly destDir: string
+  readonly ownedNames: readonly string[]
+  readonly force: boolean
+  readonly renameFn: (from: string, to: string) => void
+}
+
+function publishOwnedSkills(input: PublishInput): void {
+  const { stagingDir, stagingParent, destDir, ownedNames, force, renameFn } = input
+  const createdDest = !existsSync(destDir)
+  const backupDir = mkdtempSync(join(stagingParent, '.standards-skills-backup-'))
+  const backedUp: string[] = []
+  const placed: string[] = []
+
+  try {
+    if (createdDest) mkdirSync(destDir, { recursive: true })
+    backupExistingOwned(destDir, backupDir, ownedNames, force, backedUp)
+    placeStagedOwned(stagingDir, destDir, ownedNames, renameFn, placed)
+  } catch (error) {
+    rollbackPublish(destDir, backupDir, placed, backedUp, createdDest)
+    if (error instanceof GateError) throw error
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new GateError(`failed to publish skills into ${destDir} (rolled back): ${detail}`)
+  } finally {
+    rmSync(backupDir, { recursive: true, force: true })
   }
-  renameSync(stagingDir, destDir)
+}
+
+function backupExistingOwned(
+  destDir: string,
+  backupDir: string,
+  ownedNames: readonly string[],
+  force: boolean,
+  backedUp: string[],
+): void {
+  for (const name of ownedNames) {
+    const target = resolveContainedPath(destDir, name, `destination skill "${name}"`)
+    if (!pathExistsOrSymlink(target)) continue
+    if (!force) {
+      throw new GateError(
+        `${destDir} already contains owned skill "${name}". Pass --force to replace it.`,
+      )
+    }
+    renameSync(target, resolveContainedPath(backupDir, name, `backup skill "${name}"`))
+    backedUp.push(name)
+  }
+}
+
+function placeStagedOwned(
+  stagingDir: string,
+  destDir: string,
+  ownedNames: readonly string[],
+  renameFn: (from: string, to: string) => void,
+  placed: string[],
+): void {
+  for (const name of ownedNames) {
+    const staged = resolveContainedPath(stagingDir, name, `staged skill "${name}"`)
+    const target = resolveContainedPath(destDir, name, `destination skill "${name}"`)
+    renameFn(staged, target)
+    placed.push(name)
+  }
+}
+
+function rollbackPublish(
+  destDir: string,
+  backupDir: string,
+  placed: readonly string[],
+  backedUp: readonly string[],
+  createdDest: boolean,
+): void {
+  for (const name of placed.toReversed()) {
+    rmSync(join(destDir, name), { recursive: true, force: true })
+  }
+  for (const name of backedUp.toReversed()) {
+    const from = join(backupDir, name)
+    if (pathExistsOrSymlink(from)) renameSync(from, join(destDir, name))
+  }
+  if (createdDest) tryRemoveEmptyDir(destDir)
+}
+
+function tryRemoveEmptyDir(dir: string): void {
+  try {
+    rmdirSync(dir)
+  } catch {
+    // Ignore if non-empty or already removed.
+  }
 }

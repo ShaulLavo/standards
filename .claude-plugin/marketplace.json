@@ -12,8 +12,7 @@
       "name": "standards",
       "description": "Portable engineering skills for @shaulavo/standards: quality gates, low-nesting TypeScript style, and architectural design docs",
       "version": "0.1.2",
-      "source": "./",
-      "skills": ["./skills/design-doc", "./skills/never-nester", "./skills/standards"]
+      "source": "./"
     }
   ]
 }

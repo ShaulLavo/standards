@@ -1,12 +1,16 @@
-import { isAbsolute, normalize } from 'node:path'
 import { isRecord, readRecord } from '../files.ts'
 import { GateError } from '../gate.ts'
+import {
+  assertHttpsRepoUrl,
+  isSafeRelativePath,
+  isValidSkillName,
+  isValidSourceId,
+} from './paths.ts'
 
 const SUPPORTED_CAPABILITIES = ['subagents', 'named-agents', 'loop', 'shell'] as const
 type SkillCapability = (typeof SUPPORTED_CAPABILITIES)[number]
 
 const CAPABILITY_SET: ReadonlySet<string> = new Set(SUPPORTED_CAPABILITIES)
-const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const SHA40_PATTERN = /^[0-9a-f]{40}$/
 
 export interface UpstreamSource {
@@ -73,20 +77,15 @@ export function readSkillsManifest(path: string): SkillsManifest {
   return { schemaVersion: 1, harnesses, sources, skills }
 }
 
-export function isValidSkillName(name: string): boolean {
-  return name.length >= 1 && name.length <= 64 && SKILL_NAME_PATTERN.test(name)
-}
-
-function isSafeRelativePath(value: string): boolean {
-  if (value === '' || isAbsolute(value) || value.includes('\\')) return false
-  const cleaned = normalize(value)
-  return cleaned !== '.' && cleaned !== '..' && !cleaned.startsWith('../')
-}
-
 function parseSources(value: unknown, path: string): Record<string, UpstreamSource> {
   if (!isRecord(value)) throw new GateError(`${path}: "sources" must be an object.`)
   const result: Record<string, UpstreamSource> = {}
   for (const [id, entry] of Object.entries(value)) {
+    if (!isValidSourceId(id)) {
+      throw new GateError(
+        `${path}: source id "${id}" must match ^[a-z0-9][a-z0-9-]*$ (1-64 chars).`,
+      )
+    }
     result[id] = parseUpstreamSource(id, entry, `${path}: sources.${id}`)
   }
   return result
@@ -95,6 +94,7 @@ function parseSources(value: unknown, path: string): Record<string, UpstreamSour
 function parseUpstreamSource(id: string, value: unknown, label: string): UpstreamSource {
   if (!isRecord(value)) throw new GateError(`${label} must be an object.`)
   const repository = readNonEmptyString(value.repository, `${label}.repository`)
+  assertHttpsRepoUrl(repository, `${label}.repository`)
   const commit = readNonEmptyString(value.commit, `${label}.commit`)
   if (!SHA40_PATTERN.test(commit)) {
     throw new GateError(`${label}.commit must be a full 40-hex commit SHA (got "${commit}").`)
@@ -184,6 +184,7 @@ function parseSkillBase(
   const externalSkills = readOptionalStringArray(value.externalSkills, `${label}.externalSkills`)
   const unsupported = parseUnsupported(value.unsupported, `${label}.unsupported`, harnesses)
   verifyHarnessExplanations(harnessClaims, unsupported, label)
+  verifyDeliveredRunClaims(harnessClaims, namedAgents, externalSkills, label)
   return {
     name,
     harnesses: harnessClaims,
@@ -273,6 +274,11 @@ function verifyHarnessExplanations(
 ): void {
   const runSet = new Set(claims.runs)
   for (const harness of claims.loads) {
+    if (runSet.has(harness) && unsupported[harness] !== undefined) {
+      throw new GateError(
+        `${label}: harness "${harness}" cannot appear in both "runs" and "unsupported".`,
+      )
+    }
     if (runSet.has(harness)) continue
     const reasons = unsupported[harness]
     if (!reasons || reasons.length === 0) {
@@ -280,6 +286,25 @@ function verifyHarnessExplanations(
         `${label}: harness "${harness}" is in "loads" but not "runs"; declare why in "unsupported.${harness}".`,
       )
     }
+  }
+}
+
+function verifyDeliveredRunClaims(
+  claims: HarnessClaims,
+  namedAgents: readonly string[],
+  externalSkills: readonly string[],
+  label: string,
+): void {
+  if (claims.runs.length === 0) return
+  if (namedAgents.length > 0) {
+    throw new GateError(
+      `${label}: cannot claim harnesses.runs (${claims.runs.join(', ')}) when requiring undelivered named agent(s): ${namedAgents.join(', ')}.`,
+    )
+  }
+  if (externalSkills.length > 0) {
+    throw new GateError(
+      `${label}: cannot claim harnesses.runs (${claims.runs.join(', ')}) when requiring undelivered external skill(s): ${externalSkills.join(', ')}.`,
+    )
   }
 }
 
@@ -313,7 +338,9 @@ function readNonEmptyString(value: unknown, label: string): string {
 function readSafePath(value: unknown, label: string): string {
   const text = readNonEmptyString(value, label)
   if (!isSafeRelativePath(text)) {
-    throw new GateError(`${label} "${text}" must be a relative path without ".." segments.`)
+    throw new GateError(
+      `${label} "${text}" must be a normalized relative path without "..", empty segments, or leading/trailing slashes.`,
+    )
   }
   return text
 }

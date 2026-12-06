@@ -6,7 +6,7 @@ license: MIT
 
 # Standards workflow
 
-Follow [docs/repo-contract.md](../../docs/repo-contract.md) as the single written source for what a consumer repository looks like. Run `standards doctor` to verify every observable contract rule; each failure names the matching anchor in `docs/repo-contract.md`.
+Follow [docs/repo-contract.md](https://github.com/ShaulLavo/standards/blob/main/docs/repo-contract.md) as the single written source for what a consumer repository looks like. Run `standards doctor` to verify every observable contract rule; each failure names the matching anchor in `docs/repo-contract.md`.
 
 ## Starting a new repository
 

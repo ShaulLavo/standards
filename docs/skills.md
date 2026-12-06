@@ -28,9 +28,9 @@ Install both local and pinned upstream skills in one command:
 bunx @shaulavo/standards@<version> skills install --dest ~/.agents/skills
 ```
 
-Pass `--upstream-dir <path>` to install upstream skills offline from an existing checkout verified at the exact pinned commit, and `--force` to replace an existing non-empty destination.
+Pass `--upstream-dir <path>` to install upstream skills offline from an existing Git repository containing the pinned commit, `--manifest <path>` or `--skills-dir <dir>` to opt into a non-shipped manifest, and `--force` to replace existing owned skill directories in place without removing unrelated skills in the destination.
 
-For Claude Code plugin discovery of the repository's published local skills, `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` expose `skills/standards`, `skills/never-nester`, and `skills/design-doc`.
+For Claude Code plugin discovery of the repository's published local skills, `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` expose this root plugin via default `skills/` discovery.
 
 ## Harness capabilities and validation
 
