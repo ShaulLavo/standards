@@ -63,37 +63,47 @@ pub fn run_wide_directories(model: &Model, config: &Config) -> Vec<Finding> {
 
     let mut out = Vec::new();
     for (language, dirs) in by_lang {
-        for (dir, entries) in dirs {
-            if entries.len() <= max || is_flat_by_convention(dir) {
-                continue;
-            }
-            let at = first_file
-                .get(&(language, dir))
-                .copied()
-                .unwrap_or(dir)
-                .to_string();
-            let label = if language == Language::Go {
-                "sub-packages"
-            } else {
-                "files and directories"
-            };
-            out.push(Finding {
-                rule: "wide-directory".to_string(),
-                language,
-                key: scoped_key(language, "", dir.to_string()),
-                measure: u32::try_from(entries.len()).expect("entry count fits in u32"),
-                unit: "entries".to_string(),
-                title: format!(
-                    "`{dir}/` is wide: it holds {} {label}, more than {max}",
-                    entries.len()
-                ),
-                at,
-                notes: Vec::new(),
-                body: Vec::new(),
-            });
-        }
+        emit_wide_dirs_for_language(language, dirs, &first_file, max, &mut out);
     }
     out
+}
+
+fn emit_wide_dirs_for_language(
+    language: Language,
+    dirs: BTreeMap<&str, FxHashSet<&str>>,
+    first_file: &FxHashMap<(Language, &str), &str>,
+    max: usize,
+    out: &mut Vec<Finding>,
+) {
+    let label = if language == Language::Go {
+        "sub-packages"
+    } else {
+        "files and directories"
+    };
+    for (dir, entries) in dirs {
+        if entries.len() <= max || is_flat_by_convention(dir) {
+            continue;
+        }
+        let at = first_file
+            .get(&(language, dir))
+            .copied()
+            .unwrap_or(dir)
+            .to_string();
+        out.push(Finding {
+            rule: "wide-directory".to_string(),
+            language,
+            key: scoped_key(language, "", dir.to_string()),
+            measure: u32::try_from(entries.len()).expect("entry count fits in u32"),
+            unit: "entries".to_string(),
+            title: format!(
+                "`{dir}/` is wide: it holds {} {label}, more than {max}",
+                entries.len()
+            ),
+            at,
+            notes: Vec::new(),
+            body: Vec::new(),
+        });
+    }
 }
 
 pub fn run_long_files(model: &Model, config: &Config) -> Vec<Finding> {
