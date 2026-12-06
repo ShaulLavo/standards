@@ -13,6 +13,7 @@ import { merge } from './gates/merge.ts'
 import { newProject } from './gates/new.ts'
 import { publint } from './gates/publint.ts'
 import { report } from './gates/report.ts'
+import { skills } from './gates/skills.ts'
 import { source } from './gates/source.ts'
 import { structure } from './gates/structure.ts'
 import { suppressions } from './gates/suppressions.ts'
@@ -36,6 +37,7 @@ const COMMANDS: Record<string, Command> = {
   merge,
   new: newProject,
   report,
+  skills,
   tools,
 }
 
@@ -61,6 +63,7 @@ Gates:
   merge         verify approval and checks, then squash-merge  <pr> [--repo <owner/repo>] [--dry-run]
   new           create a new project from the template  <dir> [--preset ts-library]
   report        summarize recorded gates to step summary or PR comment  --status <success|failure|cancelled> [--comment]
+  skills        validate skill manifests/frontmatter or install skills  <validate|install> [options]
   tools         native tools this package owns       [--json]
 `
 

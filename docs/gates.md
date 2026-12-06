@@ -62,6 +62,7 @@ The base preset allows three levels of nesting counting the function body (`max-
 - `standards doctor` runs every preflight together, checks each pinned tool resolves at its pinned version, checks the lockfile records the installed standards version and its pins, and checks every observable rule from [the repository contract](repo-contract.md). It summarizes; each gate still checks itself.
 - `standards new <dir> [--preset ts-library]` scaffolds a new project from the task-free Copier template, initializes Git, and installs dependencies ([creating a new project](new-project.md)).
 - `standards merge <pr> [--repo <owner/repo>] [--dry-run]` verifies PR state, effective writer approval at `head` (or Markdown-only commits on top of it), merge-queue absence, and required status checks from branch protection, rulesets and GraphQL `statusCheckRollup` before running `gh pr merge <pr> --squash --match-head-commit <head>` ([merge guard](merge.md)).
+- `standards skills <validate|install>` validates `skills/sources.json`, Agent Skills frontmatter, `.claude-plugin/` manifests, and skill dependencies, or installs local and pinned upstream skills into a destination directory ([skills](skills.md)).
 - `standards tools --json` lists the native tools this package owns, one archive per platform with its pinned SHA-256.
 
 Every gate command except `tools` and `new` checks `.standards.json` first when present and fails closed with exit 2 if the file is malformed or requires a newer `@shaulavo/standards` version.

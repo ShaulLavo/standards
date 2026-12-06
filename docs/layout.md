@@ -12,7 +12,8 @@ Each directory has one owner. Directories appear as their first content lands.
 | `actions/setup/`                | Composite action that installs toolchains and native tools and restores caches.                |
 | `template/`, `copier.yml`       | Task-free Copier template for new projects and managed configs.                                |
 | `renovate/`                     | Renovate preset that groups standards and internal package updates.                            |
-| `skills/`                       | Portable agent skills.                                                                         |
+| `skills/`                       | Portable agent skills and pinned upstream skill manifest (`skills/sources.json`).              |
+| `.claude-plugin/`               | Claude Code plugin and marketplace manifests exposing the local skills.                        |
 | `tests/fixtures/`               | Pass and fail cases for every gate, run by the fixture harness.                                |
 | `tests/comparison/`             | One JSON corpus that both the TypeScript and the Go baseline comparisons must pass.            |
 
@@ -45,4 +46,4 @@ Cases that need a broken tool copy the built package next to fake tool packages 
 
 `tests/packaging/` packs the `dist/` that `check` already built with `npm pack --ignore-scripts`, runs `standards publint` on that tarball, and installs the same tarball into clean consumers with Bun's isolated and hoisted linkers and with npm. With `STANDARDS_PACK_DIR` naming an empty directory, the tarball stays there for the release workflow to publish. Each consumer also depends on competing `oxlint`, `oxfmt`, `knip` and `jscpd` packages whose binaries exit with a marker, so a gate that runs anything but the pinned copy fails. The oxfmt probe adds an unformatted file under `.oxfmtignore` and checks that neither `--check` nor write mode touches it.
 
-`tests/comparison/` is the baseline comparison corpus ([baselines](baselines.md)); `tests/comparison.test.ts` runs it against the TypeScript comparison. `tests/merge.test.ts` runs the merge guard against recorded GitHub API fixtures and a mock `gh` CLI ([merge guard](merge.md)). `tests/actionlint.test.ts` downloads the pinned actionlint into a scratch cache and runs it on small repositories.
+`tests/comparison/` is the baseline comparison corpus ([baselines](baselines.md)); `tests/comparison.test.ts` runs it against the TypeScript comparison. `tests/merge.test.ts` runs the merge guard against recorded GitHub API fixtures and a mock `gh` CLI ([merge guard](merge.md)). `tests/actionlint.test.ts` downloads the pinned actionlint into a scratch cache and runs it on small repositories. `tests/skills.test.ts` runs `skills-ref` (`agentskills validate`) against `skills/*`, tests cold installation from `skills/sources.json`, and verifies dependency and harness-capability checks ([skills](skills.md)).
