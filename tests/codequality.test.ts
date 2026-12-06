@@ -65,6 +65,15 @@ function fixture(run: (root: string) => void) {
   }
 }
 
+function fixtureEnv(overrides: Readonly<Record<string, string>>): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key === 'STANDARDS_REPORT_DIR' || value === undefined) continue
+    env[key] = value
+  }
+  return Object.assign(env, overrides)
+}
+
 function runCli(
   root: string,
   args: string[] = [],
@@ -74,7 +83,7 @@ function runCli(
   const result = Bun.spawnSync({
     cmd: ['node', cli, 'codequality', '--root', root].concat(args),
     cwd: root,
-    env: Object.assign({}, process.env, { CCCC: binary, TMPDIR: temporary }),
+    env: fixtureEnv({ CCCC: binary, TMPDIR: temporary }),
     stdout: 'pipe',
     stderr: 'pipe',
     timeout: 60_000,
@@ -971,7 +980,7 @@ test('CLI rejects a comparison rooted below the repository so both scans share o
     const result = Bun.spawnSync({
       cmd: ['node', cli, 'codequality', '--root', join(root, 'src'), '--base', base, '--json'],
       cwd: root,
-      env: Object.assign({}, process.env, { CCCC: analyzer, TMPDIR: join(root, 'temporary') }),
+      env: fixtureEnv({ CCCC: analyzer, TMPDIR: join(root, 'temporary') }),
       stdout: 'pipe',
       stderr: 'pipe',
       timeout: 60_000,
@@ -1009,7 +1018,7 @@ test('CLI uses built-in default config when cccc.toml is absent, rejects missing
     const run = Bun.spawnSync({
       cmd: ['node', cli, 'codequality', '--root', root, '--json'],
       cwd: root,
-      env: { ...process.env, CCCC: analyzer, STANDARDS_REPORT_DIR: reportDir },
+      env: fixtureEnv({ CCCC: analyzer, STANDARDS_REPORT_DIR: reportDir }),
       stdout: 'pipe',
       stderr: 'pipe',
       timeout: 60_000,
@@ -1033,5 +1042,40 @@ test('CLI uses built-in default config when cccc.toml is absent, rejects missing
     const missingCfg = runCli(root, ['--config', join(root, 'missing.toml'), '--json'])
     expect(missingCfg.exitCode).toBe(2)
     expect(missingCfg.stderr).toContain('codequality config not found')
+  })
+})
+
+test('CLI does not pair computed methods across renamed classes or functions across renamed dotted namespaces', () => {
+  fixture((root) => {
+    const computedClass = (name: string) => [
+      `export class ${name} {`,
+      "  ['computed']() {",
+      '    return 1;',
+      '  }',
+      '}',
+    ]
+    const dottedNs = (inner: string) => [
+      `namespace Outer.${inner} {`,
+      '  export function run() {',
+      '    return 1;',
+      '  }',
+      '}',
+    ]
+    writeLines(root, 'computed.ts', computedClass('OldReader'))
+    writeLines(root, 'dotted.ts', dottedNs('Old'))
+    const base = commitFixture(root)
+
+    writeLines(root, 'computed.ts', computedClass('NewReader'))
+    writeLines(root, 'dotted.ts', dottedNs('New'))
+    const { matched, baseOnly, currentOnly } = pathChangeRows(runComparisonJson(root, base).changes)
+    expect(matched).toEqual([])
+    expect(baseOnly).toEqual([
+      ['computed.ts', 'computed', 2, 'unmatched-owner'],
+      ['dotted.ts', 'run', 2, 'unmatched-owner'],
+    ])
+    expect(currentOnly).toEqual([
+      ['computed.ts', 'computed', 2, 'unmatched-owner'],
+      ['dotted.ts', 'run', 2, 'unmatched-owner'],
+    ])
   })
 })

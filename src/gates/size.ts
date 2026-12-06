@@ -11,7 +11,7 @@ const USAGE = `Usage:
 `
 
 /** `standards size`: measures artifact sizes or renders a merge-base delta table (no byte caps). */
-export function size(cwd: string, args: readonly string[]): number {
+export async function size(cwd: string, args: readonly string[]): Promise<number> {
   const [subcommand, ...rest] = args
   if (subcommand === '--help' || subcommand === '-h') {
     process.stdout.write(USAGE)
@@ -26,9 +26,9 @@ export function size(cwd: string, args: readonly string[]): number {
   )
 }
 
-function runMeasure(cwd: string, args: readonly string[]): number {
+async function runMeasure(cwd: string, args: readonly string[]): Promise<number> {
   const parsed = parseMeasureArgs(args)
-  const sizes = measureArtifacts(cwd, parsed.specs, { gzip: parsed.gzip })
+  const sizes = await measureArtifacts(cwd, parsed.specs, { gzip: parsed.gzip })
   const record = Object.fromEntries(sizes)
   const json = `${JSON.stringify(record, null, 2)}\n`
   if (parsed.out !== undefined) {

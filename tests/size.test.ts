@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -126,22 +128,70 @@ describe('size table and measurements', () => {
     expect(records.gates[1]?.summary).toContain('removed')
   })
 
-  test('fails closed on missing files, empty files, symlinks, duplicate labels, and malformed JSON', () => {
+  test('measures raw and already-compressed large sparse files via lstat without buffering into memory', () => {
+    const dir = join(scratch, 'measure-sparse')
+    mkdirSync(dir, { recursive: true })
+    const threeGiB = 3 * 1024 * 1024 * 1024
+    const sparseRaw = join(dir, 'huge.bin')
+    const sparseTgz = join(dir, 'huge.tgz')
+    writeFileSync(sparseRaw, '')
+    truncateSync(sparseRaw, threeGiB)
+    writeFileSync(sparseTgz, '')
+    truncateSync(sparseTgz, threeGiB)
+    const reportDir = join(dir, 'report-dir')
+
+    const rawRun = runCmd(['node', CLI, 'size', 'measure', '--json', 'raw=huge.bin'], dir, {
+      ...process.env,
+      STANDARDS_REPORT_DIR: reportDir,
+    })
+    expect({ exitCode: rawRun.exitCode, output: rawRun.output }).toMatchObject({ exitCode: 0 })
+    expect(JSON.parse(rawRun.stdout)).toEqual({ raw: threeGiB })
+
+    const tgzRun = runCmd(
+      ['node', CLI, 'size', 'measure', '--gzip', '--json', 'archive=huge.tgz'],
+      dir,
+      { ...process.env, STANDARDS_REPORT_DIR: reportDir },
+    )
+    expect({ exitCode: tgzRun.exitCode, output: tgzRun.output }).toMatchObject({ exitCode: 0 })
+    expect(JSON.parse(tgzRun.stdout)).toEqual({ archive: threeGiB })
+
+    const records = readReportDir(reportDir)
+    expect(records.invalid).toEqual([])
+    expect(records.gates).toHaveLength(2)
+    expect(records.gates[0]?.status).toBe('pass')
+    expect(records.gates[1]?.status).toBe('pass')
+  })
+
+  test('fails closed on missing files, empty files, symlinks, unreadable gzip input, duplicate labels, and malformed JSON', async () => {
     const dir = join(scratch, 'measure-bad')
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'empty.js'), '')
     writeFileSync(join(dir, 'real.js'), 'ok')
     symlinkSync(join(dir, 'real.js'), join(dir, 'link.js'))
 
-    expect(() => measureArtifacts(dir, [], { gzip: false })).toThrow('at least one')
-    expect(() => measureArtifacts(dir, ['missing.js'], { gzip: false })).toThrow('not found')
-    expect(() => measureArtifacts(dir, ['empty.js'], { gzip: false })).toThrow('is empty')
-    expect(() => measureArtifacts(dir, ['link.js'], { gzip: false })).toThrow(
+    await expect(measureArtifacts(dir, [], { gzip: false })).rejects.toThrow('at least one')
+    await expect(measureArtifacts(dir, ['missing.js'], { gzip: false })).rejects.toThrow(
+      'not found',
+    )
+    await expect(measureArtifacts(dir, ['empty.js'], { gzip: false })).rejects.toThrow('is empty')
+    await expect(measureArtifacts(dir, ['link.js'], { gzip: false })).rejects.toThrow(
       'must be a regular file',
     )
-    expect(() => measureArtifacts(dir, ['dup=real.js', 'dup=real.js'], { gzip: false })).toThrow(
-      'duplicate artifact label',
-    )
+    await expect(
+      measureArtifacts(dir, ['dup=real.js', 'dup=real.js'], { gzip: false }),
+    ).rejects.toThrow('duplicate artifact label')
+
+    const unreadable = join(dir, 'unreadable.js')
+    writeFileSync(unreadable, 'secret')
+    chmodSync(unreadable, 0o000)
+    try {
+      const gzipErr = runCmd(['node', CLI, 'size', 'measure', '--gzip', 'unreadable.js'], dir)
+      expect(gzipErr.exitCode).toBe(2)
+      expect(gzipErr.stderr).toContain('cannot measure gzip size')
+      expect(gzipErr.stderr).not.toContain('    at ')
+    } finally {
+      chmodSync(unreadable, 0o644)
+    }
 
     const badJson = join(dir, 'bad.json')
     writeFileSync(badJson, '{"a": 0}')

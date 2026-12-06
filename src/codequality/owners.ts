@@ -90,6 +90,21 @@ function propertyName(node: AstNode | undefined): string | undefined {
   if (node.type === 'Literal') {
     if (typeof node.value === 'string' || typeof node.value === 'number') return String(node.value)
   }
+  if (node.type === 'TSQualifiedName') {
+    const left = propertyName(asAstNode(node.left))
+    const right = propertyName(asAstNode(node.right))
+    return left !== undefined && right !== undefined ? `${left}.${right}` : undefined
+  }
+  return undefined
+}
+
+function staticKeyNode(node: AstNode): AstNode | undefined {
+  const key = asAstNode(node.key)
+  if (!key) return undefined
+  if (node.computed !== true) return key
+  if (key.type === 'Literal' && (typeof key.value === 'string' || typeof key.value === 'number')) {
+    return key
+  }
   return undefined
 }
 
@@ -117,17 +132,14 @@ function assignmentTarget(node: AstNode, parents: readonly AstNode[]): AstNode |
 function bindingNameFor(value: AstNode, parent: AstNode | undefined): AstNode | undefined {
   if (!parent) return undefined
   if (parent.type === 'VariableDeclarator' && parent.init === value) return asAstNode(parent.id)
-  if (parent.type === 'PropertyDefinition' && parent.value === value && parent.computed !== true) {
-    return asAstNode(parent.key)
-  }
+  if (parent.type === 'PropertyDefinition' && parent.value === value) return staticKeyNode(parent)
   if (
     parent.type === 'Property' &&
     parent.value === value &&
-    parent.computed !== true &&
     parent.method !== true &&
     parent.kind === 'init'
   ) {
-    return asAstNode(parent.key)
+    return staticKeyNode(parent)
   }
   return undefined
 }
@@ -155,14 +167,12 @@ function functionNameInfo(
 ): { readonly reported: string | undefined; readonly nameNode: AstNode | undefined } {
   if (node.type === 'MethodDefinition') {
     if (node.kind === 'constructor') return { reported: 'constructor', nameNode: undefined }
-    if (node.computed === true) return { reported: undefined, nameNode: undefined }
-    const key = asAstNode(node.key)
-    return { reported: propertyName(key), nameNode: key }
+    const key = staticKeyNode(node)
+    return { reported: key ? propertyName(key) : '<anonymous>', nameNode: key }
   }
   if (isMethodProperty(node)) {
-    if (node.computed === true) return { reported: undefined, nameNode: undefined }
-    const key = asAstNode(node.key)
-    return { reported: propertyName(key), nameNode: key }
+    const key = staticKeyNode(node)
+    return { reported: key ? propertyName(key) : '<anonymous>', nameNode: key }
   }
   if (node.type === 'FunctionDeclaration' || node.type === 'TSDeclareFunction') {
     const id = asAstNode(node.id)

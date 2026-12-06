@@ -37,11 +37,11 @@ jobs:
     timeout-minutes: 30
     steps:
       # Depth 2 includes the comparison base of a pull request's merge commit (its first parent)
-      # and of a push to a new branch. Code quality comparisons fetch full history.
+      # and of a push to a new branch. Code quality comparisons fetch full history (depth 0).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ inputs.codequality && 0 || 2 }}
+          fetch-depth: ${{ !inputs.codequality && 2 || 0 }}
 
       - name: Fetch the comparison base of a push
         if: "!inputs.codequality && github.event_name == 'push' && github.event.before != '' && github.event.before != '0000000000000000000000000000000000000000'"
@@ -149,21 +149,13 @@ jobs:
         if: always()
         shell: bash
         env:
-          CHECK_OUTCOME: ${{ steps.check.outcome }}
-          CODEQUALITY_OUTCOME: ${{ steps.codequality.outcome }}
           JOB_STATUS: ${{ job.status }}
           COMMENT: ${{ inputs.comment }}
           GITHUB_TOKEN: ${{ github.token }}
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
         run: |
           set -euo pipefail
-          status="$JOB_STATUS"
-          if [ "$CHECK_OUTCOME" = "failure" ] || [ "$CODEQUALITY_OUTCOME" = "failure" ]; then
-            status="failure"
-          elif [ "$CHECK_OUTCOME" = "cancelled" ] || [ "$CODEQUALITY_OUTCOME" = "cancelled" ]; then
-            status="cancelled"
-          fi
-          args=(report --status "$status")
+          args=(report --status "$JOB_STATUS")
           if [ "$COMMENT" = "true" ]; then
             args+=(--comment)
           fi

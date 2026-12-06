@@ -2,9 +2,9 @@
  * Consumer-agnostic artifact size measurement and merge-base delta table renderer.
  * Unified from ShaulLavo/waffle (`packages/waffle/tooling/artifact-sizes.ts`).
  */
-import { lstatSync, readFileSync } from 'node:fs'
+import { createReadStream, lstatSync, readFileSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
-import { gzipSync } from 'node:zlib'
+import { createGzip } from 'node:zlib'
 import { GateError } from './gate.ts'
 import { escapeTableCell } from './report.ts'
 
@@ -12,26 +12,26 @@ export interface MeasureOptions {
   readonly gzip: boolean
 }
 
-/** Measures raw (and optional gzip) byte sizes of explicit `path` or `label=path` specs. */
-export function measureArtifacts(
+/** Measures raw (via `lstat`) and optional streaming-gzip byte sizes of explicit `path` or `label=path` specs. */
+export async function measureArtifacts(
   cwd: string,
   specs: readonly string[],
   options: MeasureOptions,
-): Map<string, number> {
+): Promise<Map<string, number>> {
   if (specs.length === 0) {
     throw new GateError('size measure requires at least one <path> or <label=path> argument.')
   }
   const sizes = new Map<string, number>()
   for (const spec of specs) {
     const { label, filePath } = parseArtifactSpec(cwd, spec)
-    const bytes = readRegularArtifact(filePath, label)
-    if (bytes.length === 0) {
+    const rawBytes = statRegularArtifact(filePath, label)
+    if (rawBytes === 0) {
       throw new GateError(`artifact "${label}" (${filePath}) is empty (0 bytes).`)
     }
-    setUniqueSize(sizes, label, bytes.length)
+    setUniqueSize(sizes, label, rawBytes)
     if (options.gzip && !/\.(?:gz|tgz)$/i.test(filePath)) {
-      const compressed = gzipSync(bytes, { level: 9 })
-      setUniqueSize(sizes, `${label} (gzip)`, compressed.length)
+      const compressedBytes = await measureGzipBytes(filePath, label)
+      setUniqueSize(sizes, `${label} (gzip)`, compressedBytes)
     }
   }
   return sizes
@@ -148,7 +148,7 @@ function parseArtifactSpec(
   return { label, filePath: resolve(cwd, rawPath) }
 }
 
-function readRegularArtifact(filePath: string, label: string): Buffer {
+function statRegularArtifact(filePath: string, label: string): number {
   let stat: ReturnType<typeof lstatSync>
   try {
     stat = lstatSync(filePath)
@@ -160,7 +160,34 @@ function readRegularArtifact(filePath: string, label: string): Buffer {
   if (stat.isSymbolicLink() || !stat.isFile()) {
     throw new GateError(`artifact "${label}" (${filePath}) must be a regular file.`)
   }
-  return readFileSync(filePath)
+  if (!Number.isSafeInteger(stat.size) || stat.size < 0) {
+    throw new GateError(`artifact "${label}" (${filePath}) has an unsupported size (${stat.size}).`)
+  }
+  return stat.size
+}
+
+async function measureGzipBytes(filePath: string, label: string): Promise<number> {
+  return new Promise<number>((resolveBytes, rejectBytes) => {
+    let total = 0
+    const input = createReadStream(filePath)
+    const gzip = createGzip({ level: 9 })
+    const fail = (error: unknown) => {
+      input.destroy()
+      gzip.destroy()
+      rejectBytes(
+        new GateError(
+          `cannot measure gzip size of "${label}" (${filePath}): ${error instanceof Error ? error.message : String(error)}.`,
+        ),
+      )
+    }
+    input.on('error', fail)
+    gzip.on('error', fail)
+    gzip.on('data', (chunk: Buffer) => {
+      total += chunk.length
+    })
+    gzip.on('end', () => resolveBytes(total))
+    input.pipe(gzip)
+  })
 }
 
 function setUniqueSize(sizes: Map<string, number>, label: string, bytes: number): void {
