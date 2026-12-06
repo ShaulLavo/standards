@@ -18,9 +18,21 @@ pub enum ScanError {
     Setup(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectMode {
+    Full,
+    GraphOnly,
+}
+
 pub trait LanguageFrontend: Send + Sync {
     fn language(&self) -> Language;
-    fn collect(&self, root: &Path, config: &Config, model: &mut Model) -> Result<(), ScanError>;
+    fn collect(
+        &self,
+        root: &Path,
+        config: &Config,
+        model: &mut Model,
+        mode: CollectMode,
+    ) -> Result<(), ScanError>;
 }
 
 #[derive(Debug, Clone)]

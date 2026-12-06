@@ -1,4 +1,4 @@
-use crate::model::{Finding, UnresolvedImport};
+use crate::model::{EdgeKind, Finding, Model, UnresolvedImport};
 use crate::rules::Language;
 use crate::{SCHEMA_VERSION, TOOL_NAME, TOOL_VERSION};
 use serde::Serialize;
@@ -14,6 +14,118 @@ pub enum OutputFormat {
 pub struct ToolIdentity {
     pub name: &'static str,
     pub version: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphFile {
+    pub path: String,
+    pub language: Language,
+    pub code_lines: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub from_module: String,
+    pub to_module: String,
+    pub kind: &'static str,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphReport {
+    pub schema_version: u32,
+    pub tool: ToolIdentity,
+    pub complete: bool,
+    pub files: Vec<GraphFile>,
+    pub edges: Vec<GraphEdge>,
+    pub unresolved_internal: usize,
+    pub unresolved_imports: Vec<UnresolvedImport>,
+    pub external_unresolved: u32,
+    pub opaque_includes: u32,
+}
+
+fn edge_kind_label(kind: EdgeKind) -> &'static str {
+    match kind {
+        EdgeKind::Runtime => "runtime",
+        EdgeKind::TypeOnly => "type-only",
+        EdgeKind::ReExport => "re-export",
+        EdgeKind::SideEffect => "side-effect",
+        EdgeKind::ModDecl => "mod-decl",
+    }
+}
+
+pub fn build_graph_report(model: &Model) -> GraphReport {
+    let mut files: Vec<GraphFile> = model
+        .files
+        .iter()
+        .map(|f| GraphFile {
+            path: f.rel_path.clone(),
+            language: f.language,
+            code_lines: f.code_lines,
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut edges: Vec<GraphEdge> = model
+        .edges
+        .iter()
+        .map(|e| GraphEdge {
+            from: model.file(e.from_file).rel_path.clone(),
+            to: model.file(e.to_file).rel_path.clone(),
+            from_module: model.node(e.from_node).key.clone(),
+            to_module: model.node(e.to_node).key.clone(),
+            kind: edge_kind_label(e.kind),
+            line: e.line,
+        })
+        .collect();
+    edges.sort();
+    edges.dedup();
+
+    let mut unresolved_imports = model.unresolved_imports.clone();
+    unresolved_imports.sort();
+    unresolved_imports.dedup();
+    let unresolved_internal = unresolved_imports.len();
+    let complete = !files.is_empty() && unresolved_internal == 0;
+
+    GraphReport {
+        schema_version: SCHEMA_VERSION,
+        tool: ToolIdentity {
+            name: TOOL_NAME,
+            version: TOOL_VERSION,
+        },
+        complete,
+        files,
+        edges,
+        unresolved_internal,
+        unresolved_imports,
+        external_unresolved: model.external_unresolved,
+        opaque_includes: model.opaque_includes,
+    }
+}
+
+pub fn render_graph_json(graph: &GraphReport) -> String {
+    serde_json::to_string_pretty(graph).expect("GraphReport serialization is infallible")
+}
+
+pub fn format_incomplete_diagnostics(files: usize, unresolved: &[UnresolvedImport]) -> String {
+    let mut lines = Vec::new();
+    for item in unresolved {
+        lines.push(format!(
+            "error[unresolved-import]: {}:{} cannot resolve \"{}\" ({})",
+            item.file, item.line, item.specifier, item.reason
+        ));
+    }
+    if files == 0 {
+        lines.push(format!("{TOOL_NAME}: no in-scope source files found"));
+    } else {
+        lines.push(format!(
+            "{TOOL_NAME}: incomplete scan ({files} files, {} unresolved internal imports)",
+            unresolved.len()
+        ));
+    }
+    lines.join("\n")
 }
 
 #[derive(Debug, Clone, Serialize)]
