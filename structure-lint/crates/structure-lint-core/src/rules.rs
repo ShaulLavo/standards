@@ -68,6 +68,7 @@ impl RuleSpec {
     }
 }
 
+const TS_ONLY: &[Language] = &[Language::Ts];
 const TS_RUST_ZIG: &[Language] = &[Language::Ts, Language::Rust, Language::Zig];
 const RUST_ZIG: &[Language] = &[Language::Rust, Language::Zig];
 const ALL_LANGS: &[Language] = &[Language::Ts, Language::Rust, Language::Go, Language::Zig];
@@ -90,6 +91,99 @@ pub const RULES: &[RuleSpec] = &[
         options: &[],
         summary: "Files import each other in a loop no module cycle explains.",
         fix: "Extract the shared responsibility into a lower file, or merge the two files if they form one concept.",
+    },
+    RuleSpec {
+        id: "tangle",
+        unit: "pair",
+        languages: TS_ONLY,
+        options: &[],
+        summary: "Two classes in separate files reference each other at runtime or call methods on each other.",
+        fix: "Move the shared protocol to an interface or third coordinator, or invert one direction into a callback.",
+    },
+    RuleSpec {
+        id: "field-leak",
+        unit: "files",
+        languages: TS_ONLY,
+        options: &[RuleOptionSpec {
+            name: "minUsers",
+            default_value: 1,
+        }],
+        summary: "Other files mutate a class's public fields or collection fields directly instead of calling a method.",
+        fix: "Make the field private or readonly and expose domain methods on the owning class.",
+    },
+    RuleSpec {
+        id: "shared-state",
+        unit: "files",
+        languages: TS_ONLY,
+        options: &[RuleOptionSpec {
+            name: "minWriters",
+            default_value: 2,
+        }],
+        summary: "Module-level mutable state is written directly from multiple other files.",
+        fix: "Encapsulate the state behind functions in the declaring module so invariants stay in one place.",
+    },
+    RuleSpec {
+        id: "shallow-module",
+        unit: "forwards",
+        languages: TS_ONLY,
+        options: &[RuleOptionSpec {
+            name: "minForwards",
+            default_value: 3,
+        }],
+        summary: "A file or class mostly forwards its arguments directly to another module without adding behavior.",
+        fix: "Remove the pass-through layer and call the target directly, or give the wrapper a real abstraction.",
+    },
+    RuleSpec {
+        id: "wide-injection",
+        unit: "collaborators",
+        languages: TS_ONLY,
+        options: &[RuleOptionSpec {
+            name: "max",
+            default_value: 9,
+        }],
+        summary: "A class injects too many collaborators through its constructor or inject() calls.",
+        fix: "Split the class along the distinct jobs its collaborators serve.",
+    },
+    RuleSpec {
+        id: "forward-ref",
+        unit: "occurrences",
+        languages: TS_ONLY,
+        options: &[],
+        summary: "A DI container uses forwardRef() to paper over a circular dependency.",
+        fix: "Break the underlying dependency cycle instead of deferring token resolution.",
+    },
+    RuleSpec {
+        id: "prop-drilling",
+        unit: "hops",
+        languages: TS_ONLY,
+        options: &[RuleOptionSpec {
+            name: "minComponents",
+            default_value: 3,
+        }],
+        summary: "A prop passes unchanged through several intermediate components that never read it.",
+        fix: "Compose children directly or provide the shared state closer to the consumer.",
+    },
+    RuleSpec {
+        id: "wide-component",
+        unit: "hooks",
+        languages: TS_ONLY,
+        options: &[RuleOptionSpec {
+            name: "max",
+            default_value: 15,
+        }],
+        summary: "A component or custom hook declares too many state hooks and effects.",
+        fix: "Extract cohesive groups of state and effects into focused hooks or child components.",
+    },
+    RuleSpec {
+        id: "duplicate-type",
+        unit: "copies",
+        languages: TS_ONLY,
+        options: &[RuleOptionSpec {
+            name: "minMembers",
+            default_value: 4,
+        }],
+        summary: "An identical interface, object type, union, or enum shape is declared in multiple files of the same package.",
+        fix: "Keep one canonical type definition and import it from the other files.",
     },
     RuleSpec {
         id: "wide-directory",
@@ -174,7 +268,8 @@ mod tests {
             assert!(!rule.languages.is_empty());
         }
         assert!(find_rule("unknown-rule").is_none());
-        assert!(find_rule("tangle").is_none());
+        assert!(find_rule("tangle").is_some());
+        assert!(find_rule("duplicate-type").is_some());
     }
 
     #[test]

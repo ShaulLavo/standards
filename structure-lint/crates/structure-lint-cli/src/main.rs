@@ -4,13 +4,18 @@ use std::process::ExitCode;
 use structure_lint_core::config::Config;
 use structure_lint_core::engine::{EXIT_CLEAN, EXIT_ERROR, LanguageFrontend, evaluate};
 use structure_lint_core::model::Model;
-use structure_lint_core::report::{OutputFormat, render_json, render_text};
+use structure_lint_core::report::{OutputFormat, render_graph_json, render_json, render_text};
 use structure_lint_core::rules::{Language, find_rule, format_rule_explanation, format_rule_list};
 use structure_lint_core::{TOOL_NAME, TOOL_VERSION};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliFormat {
     Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum GraphFormat {
     Json,
 }
 
@@ -32,6 +37,10 @@ struct Cli {
     /// Shorthand for --format json.
     #[arg(long)]
     json: bool,
+
+    /// Emit the resolved dependency graph instead of findings.
+    #[arg(long, value_enum)]
+    graph: Option<GraphFormat>,
 
     /// Comma-separated languages to scan (ts, rust, go, zig).
     #[arg(long, value_delimiter = ',')]
@@ -134,6 +143,14 @@ fn run(cli: Cli) -> Result<i32, String> {
     }
 
     let outcome = evaluate(&model, &config, &cli.rule);
+    if let Some(GraphFormat::Json) = cli.graph {
+        println!("{}", render_graph_json(&model, &outcome.report));
+        return Ok(if outcome.report.complete {
+            EXIT_CLEAN
+        } else {
+            EXIT_ERROR
+        });
+    }
     let format = if cli.json {
         OutputFormat::Json
     } else {
@@ -166,6 +183,5 @@ fn parse_cli_languages(raw: &[String]) -> Result<Option<Vec<Language>>, String> 
 }
 
 fn registered_frontends() -> Vec<Box<dyn LanguageFrontend>> {
-    // Language frontends register here in slices S1 (TS), S3 (Rust), S4 (Go), and S5 (Zig).
-    Vec::new()
+    vec![Box::new(structure_lint_ts::TsFrontend)]
 }

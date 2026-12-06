@@ -1,4 +1,4 @@
-use crate::model::{Finding, UnresolvedImport};
+use crate::model::{EdgeKind, Finding, Model, UnresolvedImport};
 use crate::rules::Language;
 use crate::{SCHEMA_VERSION, TOOL_NAME, TOOL_VERSION};
 use serde::Serialize;
@@ -14,6 +14,87 @@ pub enum OutputFormat {
 pub struct ToolIdentity {
     pub name: &'static str,
     pub version: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphFile {
+    pub path: String,
+    pub language: Language,
+    pub code_lines: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub from_module: String,
+    pub to_module: String,
+    pub kind: &'static str,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphReport {
+    pub schema_version: u32,
+    pub tool: ToolIdentity,
+    pub complete: bool,
+    pub files: Vec<GraphFile>,
+    pub edges: Vec<GraphEdge>,
+    pub unresolved_internal: usize,
+    pub unresolved_imports: Vec<UnresolvedImport>,
+    pub external_unresolved: u32,
+    pub opaque_includes: u32,
+}
+
+fn edge_kind_label(kind: EdgeKind) -> &'static str {
+    match kind {
+        EdgeKind::Runtime => "runtime",
+        EdgeKind::TypeOnly => "type-only",
+        EdgeKind::ReExport => "re-export",
+        EdgeKind::SideEffect => "side-effect",
+        EdgeKind::ModDecl => "mod-decl",
+    }
+}
+
+pub fn render_graph_json(model: &Model, report: &JsonReport) -> String {
+    let mut files: Vec<GraphFile> = model
+        .files
+        .iter()
+        .map(|f| GraphFile {
+            path: f.rel_path.clone(),
+            language: f.language,
+            code_lines: f.code_lines,
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut edges: Vec<GraphEdge> = model
+        .edges
+        .iter()
+        .map(|e| GraphEdge {
+            from: model.file(e.from_file).rel_path.clone(),
+            to: model.file(e.to_file).rel_path.clone(),
+            from_module: model.node(e.from_node).key.clone(),
+            to_module: model.node(e.to_node).key.clone(),
+            kind: edge_kind_label(e.kind),
+            line: e.line,
+        })
+        .collect();
+    edges.sort();
+    edges.dedup();
+
+    let graph = GraphReport {
+        schema_version: SCHEMA_VERSION,
+        tool: report.tool.clone(),
+        complete: report.complete,
+        files,
+        edges,
+        unresolved_internal: report.unresolved_internal,
+        unresolved_imports: report.unresolved_imports.clone(),
+        external_unresolved: report.external_unresolved,
+        opaque_includes: report.opaque_includes,
+    };
+    serde_json::to_string_pretty(&graph).expect("GraphReport serialization is infallible")
 }
 
 #[derive(Debug, Clone, Serialize)]

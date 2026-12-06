@@ -1,0 +1,25 @@
+pub mod analyze;
+pub mod extract;
+pub mod extract_body;
+pub mod facts;
+pub mod projects;
+pub mod sfc;
+pub mod workspace;
+
+use std::path::Path;
+use structure_lint_core::config::Config;
+use structure_lint_core::engine::{LanguageFrontend, ScanError};
+use structure_lint_core::model::Model;
+use structure_lint_core::rules::Language;
+
+pub struct TsFrontend;
+
+impl LanguageFrontend for TsFrontend {
+    fn language(&self) -> Language {
+        Language::Ts
+    }
+
+    fn collect(&self, root: &Path, config: &Config, model: &mut Model) -> Result<(), ScanError> {
+        analyze::collect_ts(root, config, model)
+    }
+}

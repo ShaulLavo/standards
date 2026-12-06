@@ -5,6 +5,26 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+const HARD_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "coverage",
+    "vendor",
+    "third_party",
+    "third-party",
+    ".git",
+    ".next",
+    ".nuxt",
+    ".output",
+    ".svelte-kit",
+    ".astro",
+    ".turbo",
+    ".zig-cache",
+    "zig-out",
+];
+
+const BUILD_OUTPUT_DIRS: &[&str] = &["dist", "build", "out"];
+
 pub const SKIP_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -207,15 +227,37 @@ pub fn is_excluded_rel_path(rel_posix: &str, filter: &IgnoreFilter) -> bool {
     let Some((&file_name, dirs)) = parts.split_last() else {
         return true;
     };
-    if is_excluded_dir_chain(dirs) {
+    if is_excluded_dir_chain(dirs, file_name) {
+        return true;
+    }
+    if dirs.last().copied() == Some("gql")
+        && matches!(file_name, "graphql.ts" | "gql.ts" | "fragment-masking.ts")
+    {
         return true;
     }
     is_excluded_file_name(file_name)
 }
 
-fn is_excluded_dir_chain(dirs: &[&str]) -> bool {
+fn is_compiled_js_name(file_name: &str) -> bool {
+    file_name.ends_with(".js")
+        || file_name.ends_with(".jsx")
+        || file_name.ends_with(".mjs")
+        || file_name.ends_with(".cjs")
+}
+
+fn is_excluded_dir_chain(dirs: &[&str], file_name: &str) -> bool {
+    let is_js = is_compiled_js_name(file_name);
     for (idx, &dir) in dirs.iter().enumerate() {
-        if SKIP_DIRS.contains(&dir) || NOT_PRODUCT_DIRS.contains(&dir) || TEST_DIRS.contains(&dir) {
+        if HARD_SKIP_DIRS.contains(&dir)
+            || NOT_PRODUCT_DIRS.contains(&dir)
+            || TEST_DIRS.contains(&dir)
+        {
+            return true;
+        }
+        if is_js && BUILD_OUTPUT_DIRS.contains(&dir) {
+            return true;
+        }
+        if matches!(dir, "dist" | "out") {
             return true;
         }
         if is_beside_product_dir(dir, idx)
@@ -376,7 +418,7 @@ pub fn walk_product_files(
         };
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
             let dirs: Vec<&str> = rel.split('/').collect();
-            return !is_excluded_dir_chain(&dirs);
+            return !is_excluded_dir_chain(&dirs, "");
         }
         true
     });
