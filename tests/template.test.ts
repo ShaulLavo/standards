@@ -423,10 +423,16 @@ describe('Copier template rendering (no Git history)', () => {
     CAP_MS,
   )
 
-  test('direct copier copy rejects reserved npm names and falls back to a valid released workflow pin for plain dirs', () => {
+  test('direct copier copy enforces npm new-package rules and falls back to a valid released workflow pin for plain dirs', () => {
     const env = copierEnv()
-    for (const reserved of ['favicon.ico', 'node_modules', 'http', '-leading-hyphen']) {
-      const dir = join(scratch, `direct-reserved-${reserved}`)
+    for (const reserved of [
+      'favicon.ico',
+      'node_modules',
+      'http',
+      '-leading-hyphen',
+      '@scope/.demo',
+    ]) {
+      const dir = join(scratch, `direct-reserved-${reserved.replace(/[^a-z0-9]/g, '-')}`)
       const result = runCmd(
         [
           'copier',
@@ -445,6 +451,27 @@ describe('Copier template rendering (no Git history)', () => {
       expect(result.exitCode).not.toBe(0)
       expect(result.output).toContain('valid new npm package name')
     }
+
+    const scopedOut = join(scratch, 'direct-scoped-hyphen')
+    mustRun(
+      [
+        'copier',
+        'copy',
+        '--defaults',
+        '--vcs-ref',
+        'HEAD',
+        '--data',
+        'name=@scope/-demo',
+        REPO_ROOT,
+        scopedOut,
+      ],
+      scratch,
+      env,
+    )
+    const scopedPkg = JSON.parse(readFileSync(join(scopedOut, 'package.json'), 'utf8')) as {
+      readonly name: string
+    }
+    expect(scopedPkg.name).toBe('@scope/-demo')
 
     const plainDir = join(scratch, 'direct-plain-source')
     mkdirSync(plainDir, { recursive: true })

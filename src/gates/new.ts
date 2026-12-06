@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -13,7 +14,9 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import validateNpmPackageName from 'validate-npm-package-name'
+import { parse as parseYaml } from 'yaml'
 import { STANDARDS_CONFIG, checkMinVersion, compareSemver, parseSemver } from '../compatibility.ts'
+import { isRecord } from '../files.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { PACKAGE_VERSION, runProcess } from '../package.ts'
 
@@ -62,11 +65,19 @@ export async function newProject(cwd: string, args: readonly string[]): Promise<
   validatePackageName(projectName)
 
   const templateSource = options.template ?? DEFAULT_TEMPLATE
-  const vcsRef = resolveVcsRef(options.template, options.vcsRef)
-  // Interactive mode preflights Copier's exact resolved snapshot before prompting the user.
-  if (options.preset === undefined) {
-    await preflightTemplate({ cwd, options, templateSource, vcsRef, projectName })
-  }
+  const initialVcsRef = resolveVcsRef(options.template, options.vcsRef)
+  // Interactive mode preflights Copier's own defaults snapshot before prompting and pins
+  // the interactive render to the same resolved revision.
+  const vcsRef =
+    options.preset === undefined
+      ? await preflightTemplate({
+          cwd,
+          options,
+          templateSource,
+          vcsRef: initialVcsRef,
+          projectName,
+        })
+      : initialVcsRef
 
   const ran: CommandRecord[] = []
   await renderIntoTarget({ cwd, options, templateSource, vcsRef, projectName, targetDir })
@@ -118,22 +129,36 @@ async function preflightTemplate(input: {
   readonly templateSource: string
   readonly vcsRef: string | undefined
   readonly projectName: string
-}): Promise<void> {
+}): Promise<string | undefined> {
   const tempRoot = mkdtempSync(join(tmpdir(), 'standards-preflight-'))
   const preflightDir = join(tempRoot, 'snapshot')
   try {
     const copierArgs = buildCopierArgs({
-      options: { ...input.options, preset: 'ts-library' },
+      options: input.options,
       templateSource: input.templateSource,
       vcsRef: input.vcsRef,
       projectName: input.projectName,
       targetDir: preflightDir,
+      useDefaults: true,
     })
-    await runCopier(input.cwd, copierArgs, true)
+    const output = await runCopier(input.cwd, copierArgs, true)
     requireRenderedMinVersion(preflightDir)
+    if (input.vcsRef !== undefined) return input.vcsRef
+    if (output.includes('DirtyLocalWarning')) return 'HEAD'
+    return readResolvedCommit(preflightDir)
   } finally {
     rmSync(tempRoot, { recursive: true, force: true })
   }
+}
+
+function readResolvedCommit(dir: string): string | undefined {
+  const answersPath = join(dir, '.copier-answers.yml')
+  if (!existsSync(answersPath)) return undefined
+  const parsed: unknown = parseYaml(readFileSync(answersPath, 'utf8'))
+  if (!isRecord(parsed)) return undefined
+  const commit = parsed._commit
+  if (typeof commit !== 'string' || commit.trim() === '') return undefined
+  return commit
 }
 
 async function renderIntoTarget(input: {
@@ -367,9 +392,10 @@ function buildCopierArgs(input: {
   readonly vcsRef: string | undefined
   readonly projectName: string
   readonly targetDir: string
+  readonly useDefaults?: boolean
 }): string[] {
   const args: string[] = ['copy']
-  if (input.options.preset !== undefined) args.push('--defaults')
+  if (input.useDefaults ?? input.options.preset !== undefined) args.push('--defaults')
   if (input.vcsRef !== undefined) args.push('--vcs-ref', input.vcsRef)
   const data = presetData(input.options.preset, input.projectName, input.options)
   for (const [key, value] of Object.entries(data)) {
@@ -402,7 +428,7 @@ async function runCopier(
   cwd: string,
   args: readonly string[],
   nonInteractive: boolean,
-): Promise<void> {
+): Promise<string> {
   if (nonInteractive) {
     const run = await runProcess('copier', 'copier', args, cwd)
     if (run.exitCode !== 0) {
@@ -410,12 +436,13 @@ async function runCopier(
         `copier copy failed with exit code ${run.exitCode}:\n${(run.stderr + run.stdout).trim()}`,
       )
     }
-    return
+    return run.stderr + run.stdout
   }
   const child = spawn('copier', args, { cwd, stdio: 'inherit' })
   const [code, signal] = (await once(child, 'close')) as [number | null, NodeJS.Signals | null]
   if (code === null) throw new GateError(`copier was killed by ${signal ?? 'a signal'}.`)
   if (code !== 0) throw new GateError(`copier copy failed with exit code ${code}.`)
+  return ''
 }
 
 function formatCommand(command: string, args: readonly string[]): string {

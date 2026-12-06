@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import {
+  chmodSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -162,6 +163,7 @@ describe('standards new', () => {
       'favicon.ico',
       'node_modules',
       'http',
+      '@scope/.demo',
     ]
     for (const badName of badNames) {
       const target = join(scratch, `bad-name-${badNames.indexOf(badName)}`)
@@ -413,6 +415,95 @@ describe('standards new', () => {
       env,
     )
     expect({ exitCode: doctor.exitCode, output: doctor.output }).toMatchObject({ exitCode: 0 })
+  })
+
+  test('accepts valid scoped npm names such as @scope/-demo in both CLI and Copier', () => {
+    const env = envWithCopier()
+    const validNames = ['@scope/-demo', '@scope/_demo']
+    for (const [index, validName] of validNames.entries()) {
+      const target = join(scratch, `scoped-${index}`)
+      const result = runCmd(
+        [
+          'node',
+          CLI,
+          'new',
+          target,
+          '--preset',
+          'ts-library',
+          '--name',
+          validName,
+          '--template',
+          templateRepo,
+          '--vcs-ref',
+          'v0.1.1',
+          '--no-install',
+        ],
+        scratch,
+        env,
+      )
+      expect({ exitCode: result.exitCode, output: result.output }).toMatchObject({ exitCode: 0 })
+      const manifest = JSON.parse(readFileSync(join(target, 'package.json'), 'utf8')) as {
+        readonly name: string
+      }
+      expect(manifest.name).toBe(validName)
+    }
+  })
+
+  test('interactive preflight avoids preset answers and pins the interactive copy to the preflighted tag', () => {
+    const baseEnv = envWithCopier()
+    const realCopier = locateBinary('copier', baseEnv)
+
+    // Custom template whose surface choices omit "library" (only "cli" and "service").
+    const customRepo = join(scratch, 'interactive-custom-repo')
+    createTaggedTemplateRepo(customRepo, 'v0.1.1')
+    const customCopierYml = readFileSync(join(customRepo, 'copier.yml'), 'utf8')
+      .replace('    - library\n    - web\n', '')
+      .replace('  default: library', '  default: cli')
+    writeFileSync(join(customRepo, 'copier.yml'), customCopierYml)
+    mustRun(['git', 'add', '-A'], customRepo, baseEnv)
+    mustRun(['git', 'commit', '-q', '-m', 'Drop library surface'], customRepo, baseEnv)
+    mustRun(['git', 'tag', '-f', 'v0.1.1'], customRepo, baseEnv)
+
+    // Shim copier: on the second (interactive) invocation, pass --defaults (no TTY in test) and
+    // verify that adding an incompatible v9.0.0 tag right after preflight does not hijack the render.
+    const shimDir = join(scratch, 'interactive-shim')
+    mkdirSync(shimDir, { recursive: true })
+    const countFile = join(scratch, 'interactive-shim-count')
+    const shimPath = join(shimDir, 'copier')
+    writeFileSync(
+      shimPath,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        `COUNT_FILE=${JSON.stringify(countFile)}`,
+        `REPO=${JSON.stringify(customRepo)}`,
+        `REAL_COPIER=${JSON.stringify(realCopier)}`,
+        'if [ "${1:-}" = "--version" ]; then exec "$REAL_COPIER" "$@"; fi',
+        'if [ ! -f "$COUNT_FILE" ]; then',
+        '  echo 1 > "$COUNT_FILE"',
+        '  "$REAL_COPIER" "$@"',
+        '  printf \'{\\n  "minVersion": "9.0.0"\\n}\\n\' > "$REPO/template/.standards.json"',
+        '  git -C "$REPO" add template/.standards.json',
+        '  git -C "$REPO" commit -q -m "Incompatible release"',
+        '  git -C "$REPO" tag v9.0.0',
+        '  exit 0',
+        'fi',
+        'exec "$REAL_COPIER" copy --defaults "${@:2}"',
+        '',
+      ].join('\n'),
+    )
+    chmodSync(shimPath, 0o755)
+
+    const target = join(scratch, 'interactive-target')
+    const result = runCmd(
+      ['node', CLI, 'new', target, '--template', customRepo, '--no-install'],
+      scratch,
+      withPrependedPath(shimDir, baseEnv),
+    )
+    expect({ exitCode: result.exitCode, output: result.output }).toMatchObject({ exitCode: 0 })
+    const answers = readFileSync(join(target, '.copier-answers.yml'), 'utf8')
+    expect(answers).toContain('_commit: v0.1.1')
+    expect(answers).toContain('surface: cli')
   })
 
   test('fails closed with install command when copier is missing from PATH', () => {
