@@ -155,6 +155,25 @@ impl IgnoreFilter {
         }
         false
     }
+
+    /// Matches a raw relative `Path` (including non-UTF-8 Unix filenames) and its ancestor
+    /// prefixes so configured ignores exclude matching paths before UTF-8 model normalization.
+    pub fn is_ignored_path(&self, rel: &Path) -> bool {
+        if self.globs.is_match(rel) {
+            return true;
+        }
+        let mut cur = rel.parent();
+        while let Some(parent) = cur {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if self.globs.is_match(parent) {
+                return true;
+            }
+            cur = parent.parent();
+        }
+        false
+    }
 }
 
 pub fn normalize_rel_path(root: &Path, path: &Path) -> Result<Option<String>, DiscoverError> {
@@ -344,14 +363,17 @@ pub fn walk_product_files(
         if entry.depth() == 0 {
             return true;
         }
+        let Ok(rel_path) = entry.path().strip_prefix(&root_owned) else {
+            return false;
+        };
+        if filter_clone.is_ignored_path(rel_path) {
+            return false;
+        }
         let rel = match normalize_rel_path(&root_owned, entry.path()) {
             Ok(Some(rel)) => rel,
             Ok(None) => return false,
             Err(_) => return true,
         };
-        if filter_clone.is_ignored(&rel) {
-            return false;
-        }
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
             let dirs: Vec<&str> = rel.split('/').collect();
             return !is_excluded_dir_chain(&dirs);
@@ -365,12 +387,12 @@ pub fn walk_product_files(
             root: root.display().to_string(),
             source,
         })?;
-        let Some(rel) = normalize_rel_path(root, entry.path())? else {
-            continue;
-        };
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
+        let Some(rel) = normalize_rel_path(root, entry.path())? else {
+            continue;
+        };
         if is_excluded_rel_path(&rel, filter) {
             continue;
         }
@@ -480,5 +502,31 @@ mod tests {
             walk_product_files(dir.path(), &filter),
             Err(DiscoverError::NonUtf8Path { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_skips_non_utf8_paths_matched_by_ignore_glob() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempdir().expect("tempdir");
+        let src = dir.path().join("src");
+        let ignored_dir = dir.path().join("scripts/ignored");
+        let ignored_nested = ignored_dir.join(OsStr::from_bytes(b"sub\xfe"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&ignored_nested).unwrap();
+        fs::write(src.join("ok.zig"), "pub const ok = 1;\n").unwrap();
+        fs::write(
+            ignored_dir.join(OsStr::from_bytes(b"a\xff.zig")),
+            "pub const x = 1;\n",
+        )
+        .unwrap();
+        fs::write(ignored_nested.join("nested.zig"), "pub const y = 2;\n").unwrap();
+
+        let filter = IgnoreFilter::build(&["scripts/ignored/**".to_string()]).unwrap();
+        let files = walk_product_files(dir.path(), &filter).unwrap();
+        let names: Vec<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
+        assert_eq!(names, vec!["src/ok.zig"]);
     }
 }
