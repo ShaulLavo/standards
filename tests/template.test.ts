@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -275,7 +276,7 @@ describe('Template source tree integrity', () => {
       copierEnv(),
     )
     expect(failed.exitCode).not.toBe(0)
-    expect(failed.output).toContain('valid lowercase npm package name')
+    expect(failed.output).toContain('valid new npm package name')
   })
 })
 
@@ -421,6 +422,59 @@ describe('Copier template rendering (no Git history)', () => {
     },
     CAP_MS,
   )
+
+  test('direct copier copy rejects reserved npm names and falls back to a valid released workflow pin for plain dirs', () => {
+    const env = copierEnv()
+    for (const reserved of ['favicon.ico', 'node_modules', 'http', '-leading-hyphen']) {
+      const dir = join(scratch, `direct-reserved-${reserved}`)
+      const result = runCmd(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--vcs-ref',
+          'HEAD',
+          '--data',
+          `name=${reserved}`,
+          REPO_ROOT,
+          dir,
+        ],
+        scratch,
+        env,
+      )
+      expect(result.exitCode).not.toBe(0)
+      expect(result.output).toContain('valid new npm package name')
+    }
+
+    const plainDir = join(scratch, 'direct-plain-source')
+    mkdirSync(plainDir, { recursive: true })
+    cpSync(join(REPO_ROOT, 'copier.yml'), join(plainDir, 'copier.yml'))
+    cpSync(join(REPO_ROOT, 'template'), join(plainDir, 'template'), {
+      recursive: true,
+      verbatimSymlinks: true,
+    })
+    const rendered = join(scratch, 'direct-plain-out')
+    mustRun(
+      [
+        'copier',
+        'copy',
+        '--defaults',
+        '--data',
+        'name=plain-direct-copy',
+        '--data',
+        'visibility=public',
+        plainDir,
+        rendered,
+      ],
+      scratch,
+      env,
+    )
+    const ci = readFileSync(join(rendered, '.github/workflows/ci.yml'), 'utf8')
+    expect(ci).not.toContain('@None')
+    expect(ci).toMatch(
+      /uses:\s+ShaulLavo\/standards\/\.github\/workflows\/check\.yml@[0-9a-f]{40}\s+#\s+v0\.1\.0/,
+    )
+  })
 })
 
 describe('Copier updates, starter exclusion, adopt_configs_only, and update orders', () => {

@@ -40,8 +40,9 @@ name:
   help: Repository or npm package name
   default: '{{ _copier_conf.dst_path.name }}'
   validator: >-
-    {%- if name | length == 0 or name | length > 214 or not (name | regex_search('\A(?:@[a-z0-9-][a-z0-9._-]*/)?[a-z0-9-][a-z0-9._-]*\Z')) -%}
-    must be a valid lowercase npm package name (1-214 chars, no spaces, uppercase, or leading . or _)
+    {%- set reserved = ['node_modules', 'favicon.ico', 'assert', 'async_hooks', 'buffer', 'child_process', 'cluster', 'console', 'constants', 'crypto', 'dgram', 'diagnostics_channel', 'dns', 'domain', 'events', 'fs', 'http', 'http2', 'https', 'inspector', 'module', 'net', 'os', 'path', 'perf_hooks', 'process', 'punycode', 'querystring', 'readline', 'repl', 'stream', 'string_decoder', 'sys', 'timers', 'tls', 'trace_events', 'tty', 'url', 'util', 'v8', 'vm', 'wasi', 'worker_threads', 'zlib'] -%}
+    {%- if name | length == 0 or name | length > 214 or not (name | regex_search('\A(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*\Z')) or name in reserved -%}
+    must be a valid new npm package name (lowercase, 1-214 chars, not reserved or a Node core module)
     {%- endif -%}
 
 description:
@@ -113,5 +114,9 @@ standards_workflow_sha:
   type: str
   help: Optional full 40-hex commit SHA override for ShaulLavo/standards workflow pin in starter ci.yml
   default: ''
+  validator: >-
+    {%- if standards_workflow_sha and not (standards_workflow_sha | regex_search('\A[0-9a-f]{40}\Z')) -%}
+    must be empty or a full 40-hex lowercase commit SHA
+    {%- endif -%}
   secret: true
   ask: false

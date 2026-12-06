@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -149,9 +150,19 @@ describe('standards new', () => {
     expect(manifest.description).toBe(description)
   })
 
-  test('rejects invalid npm package names before rendering and leaves no output', () => {
+  test('rejects invalid and npm-reserved package names before rendering and leaves no output', () => {
     const env = envWithCopier()
-    const badNames = ['UpperCase', '.leading-dot', '_leading-underscore', 'has space', 'bad"quote']
+    const badNames = [
+      'UpperCase',
+      '.leading-dot',
+      '_leading-underscore',
+      '-leading-hyphen',
+      'has space',
+      'bad"quote',
+      'favicon.ico',
+      'node_modules',
+      'http',
+    ]
     for (const badName of badNames) {
       const target = join(scratch, `bad-name-${badNames.indexOf(badName)}`)
       const result = runCmd(
@@ -306,8 +317,102 @@ describe('standards new', () => {
       envWithCopier(),
     )
     expect(result.exitCode).toBe(2)
-    expect(result.stderr).toContain('missing template/.standards.json')
+    expect(result.stderr).toContain('rendered template is missing .standards.json')
     expect(existsSync(target)).toBe(false)
+  })
+
+  test('agrees with Copier on PEP 440 post-release tags, dirty HEAD, and nested plain directories', () => {
+    const env = envWithCopier()
+
+    // 1. PEP 440 post-release tag v0.1.1.post1 wins over v0.1.1 in Copier.
+    const postTagRepo = join(scratch, 'post-tag-repo')
+    createTaggedTemplateRepo(postTagRepo, 'v0.1.1')
+    commitTemplateChange(postTagRepo, 'v0.1.1.post1', {
+      'template/.standards.json': '{\n  "minVersion": "9.0.0"\n}\n',
+    })
+    const postTarget = join(scratch, 'post-tag-target')
+    const postRejected = runCmd(
+      [
+        'node',
+        CLI,
+        'new',
+        postTarget,
+        '--preset',
+        'ts-library',
+        '--template',
+        postTagRepo,
+        '--no-install',
+      ],
+      scratch,
+      env,
+    )
+    expect(postRejected.exitCode).toBe(2)
+    expect(postRejected.stderr).toContain('requires @shaulavo/standards >= 9.0.0')
+    expect(existsSync(postTarget)).toBe(false)
+
+    // 2. Dirty local HEAD: committed HEAD requires 9.0.0, working tree lowers it to 0.1.1; Copier renders working tree.
+    writeFileSync(join(postTagRepo, 'template/.standards.json'), '{\n  "minVersion": "0.1.1"\n}\n')
+    const dirtyTarget = join(scratch, 'dirty-head-target')
+    const dirtyOk = runCmd(
+      [
+        'node',
+        CLI,
+        'new',
+        dirtyTarget,
+        '--preset',
+        'ts-library',
+        '--template',
+        postTagRepo,
+        '--vcs-ref',
+        'HEAD',
+        '--no-install',
+      ],
+      scratch,
+      env,
+    )
+    expect({ exitCode: dirtyOk.exitCode, output: dirtyOk.output }).toMatchObject({ exitCode: 0 })
+    expect(existsSync(join(dirtyTarget, 'package.json'))).toBe(true)
+
+    // 3. Plain template directory nested inside an enclosing Git repo gets a valid released workflow pin.
+    const enclosing = join(scratch, 'enclosing-git')
+    mkdirSync(enclosing, { recursive: true })
+    mustRun(['git', 'init', '-q'], enclosing, env)
+    const nestedPlain = join(enclosing, 'plain-template')
+    mkdirSync(nestedPlain, { recursive: true })
+    cpSync(join(REPO_ROOT, 'copier.yml'), join(nestedPlain, 'copier.yml'))
+    cpSync(join(REPO_ROOT, 'template'), join(nestedPlain, 'template'), {
+      recursive: true,
+      verbatimSymlinks: true,
+    })
+    const plainTarget = join(scratch, 'nested-plain-target')
+    const plainOk = runCmd(
+      [
+        'node',
+        CLI,
+        'new',
+        plainTarget,
+        '--preset',
+        'ts-library',
+        '--template',
+        nestedPlain,
+        '--package',
+        `file:${tarball}`,
+      ],
+      scratch,
+      env,
+    )
+    expect({ exitCode: plainOk.exitCode, output: plainOk.output }).toMatchObject({ exitCode: 0 })
+    const ci = readFileSync(join(plainTarget, '.github/workflows/ci.yml'), 'utf8')
+    expect(ci).not.toContain('@None')
+    expect(ci).toMatch(
+      /uses:\s+ShaulLavo\/standards\/\.github\/workflows\/check\.yml@[0-9a-f]{40}\s+#\s+v0\.1\.0/,
+    )
+    const doctor = runCmd(
+      [join(plainTarget, 'node_modules/.bin/standards'), 'doctor'],
+      plainTarget,
+      env,
+    )
+    expect({ exitCode: doctor.exitCode, output: doctor.output }).toMatchObject({ exitCode: 0 })
   })
 
   test('fails closed with install command when copier is missing from PATH', () => {

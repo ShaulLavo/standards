@@ -1,8 +1,17 @@
 import { expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { parse as parseYaml } from 'yaml'
 import { DEFAULT_TEMPLATE } from '../src/gates/new.ts'
+import {
+  cleanGitEnv,
+  createTaggedTemplateRepo,
+  ensureCopierBin,
+  mustRun,
+  withPrependedPath,
+} from './copier.ts'
 
 const REPO_ROOT = resolve(import.meta.dir, '..')
 
@@ -83,7 +92,7 @@ test('this repository extends its own Renovate preset', () => {
   expect(rootConfig.extends).toContain('github>ShaulLavo/standards//renovate/default')
 })
 
-test('copier.yml has no _tasks and default template URL is extractable by Renovate copier manager', () => {
+test('copier.yml has no _tasks and generated answers match Renovate copier extraction', () => {
   const copier = parseYaml(readFileSync(join(REPO_ROOT, 'copier.yml'), 'utf8')) as Record<
     string,
     unknown
@@ -92,16 +101,43 @@ test('copier.yml has no _tasks and default template URL is extractable by Renova
   expect(copier._subdirectory).toBe('template')
   expect(copier._answers_file).toBe('.copier-answers.yml')
 
-  // Renovate's copier manager (lib/modules/manager/copier/schema.ts + extract.ts) requires
-  // `_src_path` to be a valid URL (or Git SSH URL) for the `git-tags` datasource plus string `_commit`.
+  // Renovate's copier manager (lib/modules/manager/copier/schema.ts + extract.ts) parses
+  // `.copier-answers.yml` for string `_commit` and `_src_path`, rejecting `gh:` shorthand in git-tags.
   expect(DEFAULT_TEMPLATE).toBe('https://github.com/ShaulLavo/standards.git')
-  const parsedUrl = new URL(DEFAULT_TEMPLATE)
-  expect(parsedUrl.protocol).toBe('https:')
+  expect(new URL(DEFAULT_TEMPLATE).protocol).toBe('https:')
 
-  const sampleAnswers = `_commit: v0.1.1\n_src_path: ${DEFAULT_TEMPLATE}\nname: sample\n`
-  const answers = parseYaml(sampleAnswers) as Record<string, unknown>
-  expect(typeof answers._commit).toBe('string')
-  expect(typeof answers._src_path).toBe('string')
-  expect(/^https?:\/\//.test(String(answers._src_path))).toBe(true)
-  expect(new URL(String(answers._src_path)).href).toBe('https://github.com/ShaulLavo/standards.git')
+  const scratch = mkdtempSync(join(tmpdir(), 'standards-renovate-'))
+  try {
+    const repo = join(scratch, 'template.git')
+    createTaggedTemplateRepo(repo, 'v0.1.1')
+    const out = join(scratch, 'rendered')
+    const env = withPrependedPath(ensureCopierBin(), cleanGitEnv())
+    mustRun(
+      [
+        'copier',
+        'copy',
+        '--defaults',
+        '--vcs-ref',
+        'v0.1.1',
+        '--data',
+        'name=renovate-probe',
+        pathToFileURL(repo).href,
+        out,
+      ],
+      scratch,
+      env,
+    )
+    const answers = parseYaml(readFileSync(join(out, '.copier-answers.yml'), 'utf8')) as Record<
+      string,
+      unknown
+    >
+    expect(answers._commit).toBe('v0.1.1')
+    expect(typeof answers._src_path).toBe('string')
+    expect(String(answers._src_path).startsWith('gh:')).toBe(false)
+    expect(() => new URL(String(answers._src_path))).not.toThrow()
+    expect(answers.standards_package).toBeUndefined()
+    expect(answers.standards_workflow_sha).toBeUndefined()
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
 })

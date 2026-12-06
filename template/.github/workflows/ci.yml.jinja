@@ -1,6 +1,13 @@
-{%- set workflow_sha = standards_workflow_sha or _copier_conf.vcs_ref_hash -%}
+{%- set default_workflow_sha = '086329a28064b8109a666a22d7678aa54fd9cd99' -%}
+{%- set default_workflow_tag = 'v0.1.0' -%}
+{%- set ref_hash = _copier_conf.vcs_ref_hash or '' -%}
+{%- set workflow_sha = standards_workflow_sha or ref_hash or default_workflow_sha -%}
 {%- set commit_ref = _copier_answers._commit | default('', true) -%}
+{%- if standards_workflow_sha or ref_hash -%}
 {%- set workflow_tag = commit_ref if (commit_ref | regex_search('\Av\d+\.\d+\.\d+\Z')) else 'v0.1.1' -%}
+{%- else -%}
+{%- set workflow_tag = default_workflow_tag -%}
+{%- endif -%}
 name: CI
 
 on:
