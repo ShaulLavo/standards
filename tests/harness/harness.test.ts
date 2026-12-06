@@ -1,7 +1,16 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { loadCase, runCase } from './case.ts'
 import { discoverCases } from './discover.ts'
 
@@ -185,6 +194,42 @@ describe('fixture harness', () => {
       links: { '../x': '$STANDARDS_REPO' },
     })
     expect(() => loadCase(dir, 'c')).toThrow('must be a relative path inside the tree')
+  })
+
+  test('resolves real node before isolating HOME so HOME-dependent shims do not break', async () => {
+    const realNode = spawnSync('node', ['-p', 'process.execPath'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).stdout.trim()
+    const shimDir = mkdtempSync(join(tmpdir(), 'standards-node-shim-'))
+    created.push(shimDir)
+    const shim = join(shimDir, 'node')
+    writeFileSync(
+      shim,
+      `#!/usr/bin/env bash
+if [ "$HOME" != ${JSON.stringify(process.env.HOME ?? '')} ]; then
+  echo "shim broke under scratch HOME" >&2
+  exit 1
+fi
+exec ${JSON.stringify(realNode)} "$@"
+`,
+    )
+    chmodSync(shim, 0o755)
+    const savedPath = process.env.PATH
+    process.env.PATH = `${shimDir}${delimiter}${savedPath ?? ''}`
+    try {
+      const dir = writeCase({
+        description: 'd',
+        command: ['node', '-e', 'console.log("ok")'],
+        exitCode: 0,
+        stdout: ['ok'],
+      })
+      const result = await runCase(loadCase(dir, 'c'))
+      expect(result.problems).toEqual([])
+      expect(result.exitCode).toBe(0)
+    } finally {
+      restoreEnv('PATH', savedPath)
+    }
   })
 })
 

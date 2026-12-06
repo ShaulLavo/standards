@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseReport } from '../src/gates/actionlint.ts'
+import { isolatedPath } from './harness/case.ts'
 
 // `standards actionlint` against the real pinned release. The first run downloads the archive into a
 // scratch cache and the later ones reuse it; the hermetic failure paths are fixture cases.
@@ -36,7 +37,8 @@ function project(name: string, workflows: Record<string, string>): string {
 function actionlint(cwd: string): { exitCode: number; stdout: string; stderr: string } {
   const result = Bun.spawnSync(['node', CLI, 'actionlint'], {
     cwd,
-    env: { PATH: process.env.PATH ?? '', HOME: scratch, XDG_CACHE_HOME: cache },
+    env: { PATH: isolatedPath(), HOME: scratch, XDG_CACHE_HOME: cache },
+    stdin: 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',
   })
@@ -60,24 +62,32 @@ test(
   DOWNLOAD_CAP_MS,
 )
 
-test('a workflow problem fails with its location', () => {
-  const broken = CLEAN.replace(
-    'runs-on: ubuntu-24.04',
-    'runs-on: ubuntu-24.04\n    timeout-minutes: soon',
-  )
-  const result = actionlint(project('broken', { 'ci.yml': broken }))
-  expect(result.exitCode).toBe(1)
-  expect(result.stdout).toContain(
-    '.github/workflows/ci.yml:7:22: expecting a single ${{...}} expression or float number literal',
-  )
-  expect(result.stderr).toContain('checked 1 workflow file and found 1 problem')
-})
+test(
+  'a workflow problem fails with its location',
+  () => {
+    const broken = CLEAN.replace(
+      'runs-on: ubuntu-24.04',
+      'runs-on: ubuntu-24.04\n    timeout-minutes: soon',
+    )
+    const result = actionlint(project('broken', { 'ci.yml': broken }))
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout).toContain(
+      '.github/workflows/ci.yml:7:22: expecting a single ${{...}} expression or float number literal',
+    )
+    expect(result.stderr).toContain('checked 1 workflow file and found 1 problem')
+  },
+  DOWNLOAD_CAP_MS,
+)
 
-test('a repository without workflow files fails', () => {
-  const result = actionlint(project('empty', {}))
-  expect(result.exitCode).toBe(2)
-  expect(result.stderr).toContain('scanned zero workflow files (actionlint 1.7.12)')
-})
+test(
+  'a repository without workflow files fails',
+  () => {
+    const result = actionlint(project('empty', {}))
+    expect(result.exitCode).toBe(2)
+    expect(result.stderr).toContain('scanned zero workflow files (actionlint 1.7.12)')
+  },
+  DOWNLOAD_CAP_MS,
+)
 
 // Report shapes the pinned binary doesn't print, so only a direct call can reach them.
 const ONE_FILE =
