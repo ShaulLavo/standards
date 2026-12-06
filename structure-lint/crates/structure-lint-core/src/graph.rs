@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const SEPARATOR: &str = " <-> ";
 
 type ModuleFilePairs = BTreeMap<(String, String), BTreeMap<(FileId, FileId), u32>>;
+type ModuleLink = (String, String, Vec<CrossEdge>);
 type ScopedFileKey = (String, String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,6 +31,40 @@ fn is_nested_module(language: Language, a: &str, b: &str) -> bool {
                 || b.starts_with(&format!("{a}/"))
         }
     }
+}
+
+fn scoped_key(target: &str, raw_key: String) -> String {
+    if target.is_empty() {
+        return raw_key;
+    }
+    format!("[{target}] {raw_key}")
+}
+
+fn internal_edges<'a, K: Ord + std::hash::Hash>(
+    comp: &'a [K],
+    adj: &'a BTreeMap<K, BTreeSet<K>>,
+) -> Vec<(&'a K, &'a K)> {
+    let inside: FxHashSet<&K> = comp.iter().collect();
+    let mut edges = Vec::new();
+    for from in comp {
+        let Some(targets) = adj.get(from) else {
+            continue;
+        };
+        edges.extend(
+            targets
+                .iter()
+                .filter(|to| inside.contains(to))
+                .map(|to| (from, to)),
+        );
+    }
+    edges
+}
+
+fn unique_physical_files(comp: &[ScopedFileKey]) -> Vec<String> {
+    let mut files: Vec<String> = comp.iter().map(|v| v.1.clone()).collect();
+    files.sort();
+    files.dedup();
+    files
 }
 
 fn is_dependency_edge(kind: EdgeKind) -> bool {
@@ -101,7 +136,7 @@ fn module_cycles_for_target(model: &Model, language: Language, target: &str) -> 
 
     let sccs = compute_sccs(&all_nodes, &adj);
     sccs.into_iter()
-        .map(|comp| build_module_cycle_finding(model, language, comp, &adj, &file_pairs))
+        .map(|comp| build_module_cycle_finding(model, language, target, comp, &adj, &file_pairs))
         .collect()
 }
 
@@ -122,33 +157,39 @@ fn record_min_line(
     }
 }
 
+fn collect_module_links(
+    model: &Model,
+    comp: &[String],
+    adj: &BTreeMap<String, BTreeSet<String>>,
+    file_pairs: &ModuleFilePairs,
+) -> (Vec<ModuleLink>, BTreeSet<(FileId, FileId)>) {
+    let mut links = Vec::new();
+    let mut distinct_pairs = BTreeSet::new();
+
+    for (a, b) in internal_edges(comp, adj) {
+        if a == b {
+            continue;
+        }
+        let Some(pairs) = file_pairs.get(&(a.clone(), b.clone())) else {
+            continue;
+        };
+        let mut edges = collect_cross_edges(model, pairs, &mut distinct_pairs);
+        edges.sort();
+        links.push((a.clone(), b.clone(), edges));
+    }
+
+    (links, distinct_pairs)
+}
+
 fn build_module_cycle_finding(
     model: &Model,
     language: Language,
+    target: &str,
     comp: Vec<String>,
     adj: &BTreeMap<String, BTreeSet<String>>,
     file_pairs: &ModuleFilePairs,
 ) -> Finding {
-    let inside: FxHashSet<&str> = comp.iter().map(String::as_str).collect();
-    let mut links: Vec<(String, String, Vec<CrossEdge>)> = Vec::new();
-    let mut distinct_pairs: BTreeSet<(FileId, FileId)> = BTreeSet::new();
-
-    for a in &comp {
-        let Some(targets) = adj.get(a) else {
-            continue;
-        };
-        for b in targets {
-            if a == b || !inside.contains(b.as_str()) {
-                continue;
-            }
-            let Some(pairs) = file_pairs.get(&(a.clone(), b.clone())) else {
-                continue;
-            };
-            let mut edges = collect_cross_edges(model, pairs, &mut distinct_pairs);
-            edges.sort();
-            links.push((a.clone(), b.clone(), edges));
-        }
-    }
+    let (links, distinct_pairs) = collect_module_links(model, &comp, adj, file_pairs);
 
     let order = greedy_layering(&comp, &links);
     let rank: FxHashMap<&str, usize> = order
@@ -199,7 +240,7 @@ fn build_module_cycle_finding(
     Finding {
         rule: "module-cycle".to_string(),
         language,
-        key: comp.join(SEPARATOR),
+        key: scoped_key(target, comp.join(SEPARATOR)),
         measure,
         unit: "edges".to_string(),
         title,
@@ -358,12 +399,14 @@ fn import_cycles_for_target(model: &Model, language: Language, target: &str) -> 
             || to_file.language != language
             || from_node.target != target
             || to_node.target != target
-            || from_file.id == to_file.id
         {
             continue;
         }
         let from_v = (from_node.key.clone(), from_file.rel_path.clone());
         let to_v = (to_node.key.clone(), to_file.rel_path.clone());
+        if from_v == to_v {
+            continue;
+        }
         all_vertices.insert(from_v.clone());
         all_vertices.insert(to_v.clone());
         adj.entry(from_v.clone()).or_default().insert(to_v.clone());
@@ -373,29 +416,51 @@ fn import_cycles_for_target(model: &Model, language: Language, target: &str) -> 
         }
     }
 
-    let mut findings = Vec::new();
+    let mut by_key: BTreeMap<String, Finding> = BTreeMap::new();
     for comp in compute_sccs(&all_vertices, &adj) {
-        if has_explaining_module_cycle(language, &comp, &adj) {
-            let near_adj = filter_nested_edges(language, &comp, &adj);
-            let comp_set: BTreeSet<ScopedFileKey> = comp.iter().cloned().collect();
-            for inner in compute_sccs(&comp_set, &near_adj) {
-                findings.push(build_import_cycle_finding(
-                    language,
-                    inner,
-                    &near_adj,
-                    &edge_lines,
-                ));
-            }
+        if unique_physical_files(&comp).len() < 2 {
             continue;
         }
-        findings.push(build_import_cycle_finding(
-            language,
-            comp,
-            &adj,
-            &edge_lines,
-        ));
+        if has_explaining_module_cycle(language, &comp, &adj) {
+            emit_nested_import_cycles(language, target, &comp, &adj, &edge_lines, &mut by_key);
+            continue;
+        }
+        let finding = build_import_cycle_finding(language, target, comp, &adj, &edge_lines);
+        insert_canonical_finding(&mut by_key, finding);
     }
-    findings
+    by_key.into_values().collect()
+}
+
+fn emit_nested_import_cycles(
+    language: Language,
+    target: &str,
+    comp: &[ScopedFileKey],
+    adj: &BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>>,
+    edge_lines: &BTreeMap<(ScopedFileKey, ScopedFileKey), u32>,
+    by_key: &mut BTreeMap<String, Finding>,
+) {
+    let near_adj = filter_nested_edges(language, comp, adj);
+    let comp_set: BTreeSet<ScopedFileKey> = comp.iter().cloned().collect();
+    for inner in compute_sccs(&comp_set, &near_adj) {
+        if unique_physical_files(&inner).len() < 2 {
+            continue;
+        }
+        let finding = build_import_cycle_finding(language, target, inner, &near_adj, edge_lines);
+        insert_canonical_finding(by_key, finding);
+    }
+}
+
+fn insert_canonical_finding(by_key: &mut BTreeMap<String, Finding>, finding: Finding) {
+    let replace = match by_key.get(&finding.key) {
+        None => true,
+        Some(existing) => {
+            (finding.notes.len(), &finding.at, &finding.notes)
+                < (existing.notes.len(), &existing.at, &existing.notes)
+        }
+    };
+    if replace {
+        by_key.insert(finding.key.clone(), finding);
+    }
 }
 
 fn has_explaining_module_cycle(
@@ -403,25 +468,19 @@ fn has_explaining_module_cycle(
     comp: &[ScopedFileKey],
     adj: &BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>>,
 ) -> bool {
-    let inside: FxHashSet<&ScopedFileKey> = comp.iter().collect();
     let mut mod_nodes: BTreeSet<String> = BTreeSet::new();
     let mut mod_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    for from in comp {
-        let Some(targets) = adj.get(from) else {
+    for (from, to) in internal_edges(comp, adj) {
+        if is_nested_module(language, &from.0, &to.0) {
             continue;
-        };
-        for to in targets {
-            if !inside.contains(to) || is_nested_module(language, &from.0, &to.0) {
-                continue;
-            }
-            mod_nodes.insert(from.0.clone());
-            mod_nodes.insert(to.0.clone());
-            mod_adj
-                .entry(from.0.clone())
-                .or_default()
-                .insert(to.0.clone());
         }
+        mod_nodes.insert(from.0.clone());
+        mod_nodes.insert(to.0.clone());
+        mod_adj
+            .entry(from.0.clone())
+            .or_default()
+            .insert(to.0.clone());
     }
     !compute_sccs(&mod_nodes, &mod_adj).is_empty()
 }
@@ -431,17 +490,11 @@ fn filter_nested_edges(
     comp: &[ScopedFileKey],
     adj: &BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>>,
 ) -> BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>> {
-    let inside: FxHashSet<&ScopedFileKey> = comp.iter().collect();
     let mut near: BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>> = BTreeMap::new();
 
-    for from in comp {
-        let Some(targets) = adj.get(from) else {
-            continue;
-        };
-        for to in targets {
-            if inside.contains(to) && is_nested_module(language, &from.0, &to.0) {
-                near.entry(from.clone()).or_default().insert(to.clone());
-            }
+    for (from, to) in internal_edges(comp, adj) {
+        if is_nested_module(language, &from.0, &to.0) {
+            near.entry(from.clone()).or_default().insert(to.clone());
         }
     }
     near
@@ -449,11 +502,12 @@ fn filter_nested_edges(
 
 fn build_import_cycle_finding(
     language: Language,
+    target: &str,
     comp: Vec<ScopedFileKey>,
     adj: &BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>>,
     edge_lines: &BTreeMap<(ScopedFileKey, ScopedFileKey), u32>,
 ) -> Finding {
-    let loop_vertices = shortest_loop(&comp, adj);
+    let loop_vertices = shortest_cross_file_loop(&comp, adj);
     let first = &loop_vertices[0];
     let second = &loop_vertices[1 % loop_vertices.len()];
     let first_line = edge_lines
@@ -466,16 +520,19 @@ fn build_import_cycle_finding(
         .enumerate()
         .map(|(i, v)| {
             let next = &loop_vertices[(i + 1) % loop_vertices.len()];
-            format!("{} imports {}", v.1, next.1)
+            if v.1 == next.1 {
+                format!("{} ({}) imports {} ({})", v.1, v.0, next.1, next.0)
+            } else {
+                format!("{} imports {}", v.1, next.1)
+            }
         })
         .collect();
 
-    let mut unique_files: Vec<String> = comp.iter().map(|v| v.1.clone()).collect();
-    unique_files.sort();
-    unique_files.dedup();
+    let unique_files = unique_physical_files(&comp);
+    let loop_files = unique_physical_files(&loop_vertices);
 
     let mut body = Vec::new();
-    if unique_files.len() > loop_vertices.len() {
+    if unique_files.len() > loop_files.len() {
         let preview: Vec<&str> = unique_files.iter().take(7).map(String::as_str).collect();
         let tail = if unique_files.len() > 7 {
             format!(", and {} more", unique_files.len() - 7)
@@ -488,7 +545,7 @@ fn build_import_cycle_finding(
     Finding {
         rule: "import-cycle".to_string(),
         language,
-        key: unique_files.join(SEPARATOR),
+        key: scoped_key(target, unique_files.join(SEPARATOR)),
         measure: u32::try_from(unique_files.len()).expect("cycle size fits in u32"),
         unit: "files".to_string(),
         title: format!(
@@ -501,15 +558,15 @@ fn build_import_cycle_finding(
     }
 }
 
-fn shortest_loop<K: Ord + Clone + std::hash::Hash>(
-    comp: &[K],
-    adj: &BTreeMap<K, BTreeSet<K>>,
-) -> Vec<K> {
-    let inside: FxHashSet<&K> = comp.iter().collect();
-    let mut best: Option<Vec<K>> = None;
+fn shortest_cross_file_loop(
+    comp: &[ScopedFileKey],
+    adj: &BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>>,
+) -> Vec<ScopedFileKey> {
+    let inside: FxHashSet<&ScopedFileKey> = comp.iter().collect();
+    let mut best: Option<Vec<ScopedFileKey>> = None;
 
     for start in comp.iter().take(200) {
-        let Some(path) = bfs_shortest_cycle_from(start, &inside, adj) else {
+        let Some(path) = bfs_shortest_cross_file_cycle_from(start, &inside, adj) else {
             continue;
         };
         if best.as_ref().is_none_or(|b| path.len() < b.len()) {
@@ -522,16 +579,16 @@ fn shortest_loop<K: Ord + Clone + std::hash::Hash>(
     best.unwrap_or_else(|| comp.to_vec())
 }
 
-fn bfs_shortest_cycle_from<K: Ord + Clone + std::hash::Hash>(
-    start: &K,
-    inside: &FxHashSet<&K>,
-    adj: &BTreeMap<K, BTreeSet<K>>,
-) -> Option<Vec<K>> {
-    let mut prev: FxHashMap<&K, &K> = FxHashMap::default();
-    let mut queue: VecDeque<&K> = VecDeque::new();
-    queue.push_back(start);
+fn bfs_shortest_cross_file_cycle_from(
+    start: &ScopedFileKey,
+    inside: &FxHashSet<&ScopedFileKey>,
+    adj: &BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>>,
+) -> Option<Vec<ScopedFileKey>> {
+    let mut prev: FxHashMap<(&ScopedFileKey, bool), (&ScopedFileKey, bool)> = FxHashMap::default();
+    let mut queue: VecDeque<(&ScopedFileKey, bool)> = VecDeque::new();
+    queue.push_back((start, false));
 
-    while let Some(v) = queue.pop_front() {
+    while let Some((v, crossed)) = queue.pop_front() {
         let Some(neighbors) = adj.get(v) else {
             continue;
         };
@@ -539,28 +596,32 @@ fn bfs_shortest_cycle_from<K: Ord + Clone + std::hash::Hash>(
             if !inside.contains(w) {
                 continue;
             }
-            if w == start {
-                return Some(reconstruct_cycle(start, v, &prev));
+            let next_crossed = crossed || w.1 != start.1;
+            if w == start && next_crossed {
+                return Some(reconstruct_cross_file_cycle(start, (v, crossed), &prev));
             }
-            if !prev.contains_key(w) {
-                prev.insert(w, v);
-                queue.push_back(w);
+            if w == start {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(slot) = prev.entry((w, next_crossed)) {
+                slot.insert((v, crossed));
+                queue.push_back((w, next_crossed));
             }
         }
     }
     None
 }
 
-fn reconstruct_cycle<K: Eq + Clone + std::hash::Hash>(
-    start: &K,
-    end: &K,
-    prev: &FxHashMap<&K, &K>,
-) -> Vec<K> {
-    let mut path = vec![end.clone()];
+fn reconstruct_cross_file_cycle(
+    start: &ScopedFileKey,
+    end: (&ScopedFileKey, bool),
+    prev: &FxHashMap<(&ScopedFileKey, bool), (&ScopedFileKey, bool)>,
+) -> Vec<ScopedFileKey> {
+    let mut path = vec![end.0.clone()];
     let mut cur = end;
-    while cur != start {
-        cur = prev[cur];
-        path.push(cur.clone());
+    while cur != (start, false) {
+        cur = prev[&cur];
+        path.push(cur.0.clone());
     }
     path.reverse();
     path
@@ -812,5 +873,163 @@ mod tests {
         assert_eq!(findings[0].language, Language::Zig);
         assert_eq!(findings[0].key, "scripts/a.zig <-> scripts/b.zig");
         assert_eq!(findings[0].measure, 2);
+    }
+
+    #[test]
+    fn same_file_inline_module_bridge_preserves_rust_import_cycle() {
+        let mut model = Model::new(PathBuf::from("/repo"));
+        let fa = model.add_file("src/a.rs", Language::Rust, PackageId(0), 20);
+        let fb = model.add_file("src/b.rs", Language::Rust, PackageId(0), 20);
+        let na = model.add_scoped_node("lib", "crate::a", Language::Rust, Some(fa));
+        let na_child = model.add_scoped_node("lib", "crate::a::child", Language::Rust, Some(fa));
+        let nb = model.add_scoped_node("lib", "crate::b", Language::Rust, Some(fb));
+
+        model.add_edge(ImportEdge {
+            from_file: fa,
+            to_file: fb,
+            from_node: na,
+            to_node: nb,
+            kind: EdgeKind::Runtime,
+            line: 2,
+        });
+        model.add_edge(ImportEdge {
+            from_file: fb,
+            to_file: fa,
+            from_node: nb,
+            to_node: na_child,
+            kind: EdgeKind::Runtime,
+            line: 4,
+        });
+        model.add_edge(ImportEdge {
+            from_file: fa,
+            to_file: fa,
+            from_node: na_child,
+            to_node: na,
+            kind: EdgeKind::Runtime,
+            line: 10,
+        });
+        // Decoy same-file reverse edge so `a <-> a::child` forms a shorter single-file loop.
+        model.add_edge(ImportEdge {
+            from_file: fa,
+            to_file: fa,
+            from_node: na,
+            to_node: na_child,
+            kind: EdgeKind::Runtime,
+            line: 12,
+        });
+
+        assert!(run_module_cycles(&model).is_empty());
+        let imports = run_import_cycles(&model);
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].key, "[lib] src/a.rs <-> src/b.rs");
+        assert_eq!(imports[0].measure, 2);
+        assert!(
+            imports[0]
+                .notes
+                .iter()
+                .any(|n| n == "src/a.rs imports src/b.rs"),
+            "notes must witness the cross-file loop: {:?}",
+            imports[0].notes
+        );
+    }
+
+    #[test]
+    fn single_file_inline_module_cycle_is_suppressed_for_import_cycle() {
+        let mut model = Model::new(PathBuf::from("/repo"));
+        let fa = model.add_file("src/a.rs", Language::Rust, PackageId(0), 20);
+        let nx = model.add_scoped_node("lib", "crate::a::x", Language::Rust, Some(fa));
+        let ny = model.add_scoped_node("lib", "crate::a::y", Language::Rust, Some(fa));
+
+        model.add_edge(ImportEdge {
+            from_file: fa,
+            to_file: fa,
+            from_node: nx,
+            to_node: ny,
+            kind: EdgeKind::Runtime,
+            line: 3,
+        });
+        model.add_edge(ImportEdge {
+            from_file: fa,
+            to_file: fa,
+            from_node: ny,
+            to_node: nx,
+            kind: EdgeKind::Runtime,
+            line: 8,
+        });
+
+        assert!(run_import_cycles(&model).is_empty());
+    }
+
+    #[test]
+    fn distinct_rust_targets_emit_unambiguous_cycle_keys() {
+        let mut model = Model::new(PathBuf::from("/repo"));
+        let fa = model.add_file("src/a.rs", Language::Rust, PackageId(0), 15);
+        let fb = model.add_file("src/b.rs", Language::Rust, PackageId(0), 15);
+        let fsub = model.add_file("src/a/sub.rs", Language::Rust, PackageId(0), 15);
+
+        for target in ["lib", "bin:tool"] {
+            let na = model.add_scoped_node(target, "crate::a", Language::Rust, Some(fa));
+            let nb = model.add_scoped_node(target, "crate::b", Language::Rust, Some(fb));
+            let nsub = model.add_scoped_node(target, "crate::a::sub", Language::Rust, Some(fsub));
+
+            model.add_edge(ImportEdge {
+                from_file: fa,
+                to_file: fb,
+                from_node: na,
+                to_node: nb,
+                kind: EdgeKind::Runtime,
+                line: 1,
+            });
+            model.add_edge(ImportEdge {
+                from_file: fb,
+                to_file: fa,
+                from_node: nb,
+                to_node: na,
+                kind: EdgeKind::Runtime,
+                line: 2,
+            });
+            model.add_edge(ImportEdge {
+                from_file: fa,
+                to_file: fsub,
+                from_node: na,
+                to_node: nsub,
+                kind: EdgeKind::Runtime,
+                line: 3,
+            });
+            model.add_edge(ImportEdge {
+                from_file: fsub,
+                to_file: fa,
+                from_node: nsub,
+                to_node: na,
+                kind: EdgeKind::Runtime,
+                line: 4,
+            });
+        }
+
+        let mut mod_keys: Vec<String> = run_module_cycles(&model)
+            .into_iter()
+            .map(|f| f.key)
+            .collect();
+        mod_keys.sort();
+        assert_eq!(
+            mod_keys,
+            vec![
+                "[bin:tool] crate::a <-> crate::b",
+                "[lib] crate::a <-> crate::b",
+            ]
+        );
+
+        let mut imp_keys: Vec<String> = run_import_cycles(&model)
+            .into_iter()
+            .map(|f| f.key)
+            .collect();
+        imp_keys.sort();
+        assert_eq!(
+            imp_keys,
+            vec![
+                "[bin:tool] src/a.rs <-> src/a/sub.rs",
+                "[lib] src/a.rs <-> src/a/sub.rs",
+            ]
+        );
     }
 }
