@@ -5,6 +5,10 @@
 ## Develop
 
 ```sh
+{%- if 'ts' in languages %}
 bun install
 bun run check
+{%- else %}
+./scripts/check.sh
+{%- endif %}
 ```

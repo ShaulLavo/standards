@@ -27,6 +27,7 @@ function select(toolchains: string): { exitCode: number; output: string; selecte
   // Files named after the toolchains make any glob expansion of the input visible.
   writeFileSync(join(scratch, 'bun'), '')
   writeFileSync(join(scratch, 'node'), '')
+  writeFileSync(join(scratch, 'go'), '')
   const result = Bun.spawnSync(['bash', '-c', selectScript()], {
     cwd: scratch,
     env: { PATH: process.env.PATH ?? '', TOOLCHAINS: toolchains, GITHUB_OUTPUT: outputFile },
@@ -41,11 +42,13 @@ function select(toolchains: string): { exitCode: number; output: string; selecte
 }
 
 test.each([
-  ['bun node', 'bun=true node=true'],
-  ['bun, node', 'bun=true node=true'],
-  ['node', 'bun=false node=true'],
-  ['bun\nnode', 'bun=true node=true'],
-  ['bun,,node', 'bun=true node=true'],
+  ['bun node', 'bun=true node=true go=false'],
+  ['bun, node', 'bun=true node=true go=false'],
+  ['node', 'bun=false node=true go=false'],
+  ['go', 'bun=false node=false go=true'],
+  ['bun node go', 'bun=true node=true go=true'],
+  ['bun\nnode', 'bun=true node=true go=false'],
+  ['bun,,node,go', 'bun=true node=true go=true'],
 ])('selects %j', (input, selected) => {
   expect(select(input)).toMatchObject({ exitCode: 0, selected })
 })

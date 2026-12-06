@@ -1,0 +1,11 @@
+package main
+
+import "fmt"
+
+func greeting(target string) string {
+	return "hello " + target
+}
+
+func main() {
+	fmt.Println(greeting("{{ name }}"))
+}

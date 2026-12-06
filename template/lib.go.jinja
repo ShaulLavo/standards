@@ -1,0 +1,7 @@
+// Package {{ name | replace('-', '') | replace('_', '') | replace('.', '') }} provides the starter library entry point.
+package {{ name | replace('-', '') | replace('_', '') | replace('.', '') }}
+
+// Greet returns a greeting for target.
+func Greet(target string) string {
+	return "hello " + target
+}

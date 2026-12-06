@@ -31,7 +31,7 @@
 {%- endif %}
 {%- endif %}
     "test": "bun test ./test",
-    "check": "{% if surface == 'library' %}bun run build && {% endif %}standards oxfmt --check && standards oxlint && standards suppressions && standards source && standards dupes && standards structure{% if visibility == 'public' %} && standards actionlint{% endif %} && standards knip && standards tsc && standards doctor && bun test ./test"
+    "check": "{% if surface == 'library' %}bun run build && {% endif %}standards oxfmt --check && standards oxlint && standards suppressions && standards source && standards dupes && standards structure{% if visibility == 'public' %} && standards actionlint{% endif %} && standards knip && standards tsc && standards doctor && bun test ./test{% if 'go' in languages %} && ./scripts/check.sh{% endif %}"
   },
 {%- if react and surface != 'library' %}
   "dependencies": {

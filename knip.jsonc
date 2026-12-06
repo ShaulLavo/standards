@@ -10,6 +10,6 @@
   "project": ["src/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts", "!tests/fixtures/**"],
   // The CLI resolves and runs these from its own install, and the tsconfig presets extend the bases, so nothing imports them.
   "ignoreDependencies": ["@tsconfig/node24", "jscpd", "oxfmt", "oxlint", "publint", "unknot"],
-  // Copier is a documented external Python CLI prerequisite invoked by `standards new`.
-  "ignoreBinaries": ["copier"],
+  // External CLI prerequisites: Copier for `standards new`, and `gofmt` from the Go toolchain for `scripts/check-go.ts`.
+  "ignoreBinaries": ["copier", "gofmt"],
 }

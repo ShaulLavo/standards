@@ -284,6 +284,13 @@ describe('Template source tree integrity', () => {
   )
 })
 
+function initAndCheckTs(dir: string): void {
+  mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
+  mustRun(['bun', 'install'], dir, copierEnv())
+  const check = runCmd(['bun', 'run', 'check'], dir, copierEnv())
+  expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+}
+
 describe('Copier template rendering (no Git history)', () => {
   for (const combo of COMBINATIONS) {
     test(
@@ -313,14 +320,79 @@ describe('Copier template rendering (no Git history)', () => {
           )
         }
         // Fresh Git work tree with ZERO commits (no history, no origin/main, no HEAD).
-        mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
-        mustRun(['bun', 'install'], dir, copierEnv())
-        const check = runCmd(['bun', 'run', 'check'], dir, copierEnv())
-        expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+        initAndCheckTs(dir)
       },
       CAP_MS,
     )
   }
+
+  test(
+    'go-only library and cli render without TS files and pass ./scripts/check.sh with zero commits',
+    () => {
+      for (const surface of ['library', 'cli'] as const) {
+        const dir = join(scratch, `combo-go-${surface}`)
+        renderCombination(
+          REPO_ROOT,
+          dir,
+          {
+            name: `sample-go-${surface}`,
+            languages: '["go"]',
+            go_module: `example.com/sample-go-${surface}`,
+            surface,
+            visibility: 'public',
+            hooks: 'false',
+            standards_go_replace: join(REPO_ROOT, 'go'),
+          },
+          'HEAD',
+          false,
+        )
+        expect(existsSync(join(dir, '.golangci.yml'))).toBe(true)
+        expect(existsSync(join(dir, 'go.mod'))).toBe(true)
+        expect(existsSync(join(dir, 'scripts/check.sh'))).toBe(true)
+        expect(existsSync(join(dir, 'package.json'))).toBe(false)
+        expect(existsSync(join(dir, '.oxlintrc.json'))).toBe(false)
+        expect(existsSync(join(dir, surface === 'cli' ? 'main.go' : 'lib.go'))).toBe(true)
+        const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+        expect(ci).toContain('toolchains: go')
+        expect(ci).toContain('command: ./scripts/check.sh')
+        mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
+        const check = runCmd(['./scripts/check.sh'], dir, copierEnv())
+        expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+      }
+    },
+    CAP_MS,
+  )
+
+  test(
+    'mixed ts and go project renders both toolchains and passes bun run check with zero commits',
+    () => {
+      const dir = join(scratch, 'combo-ts-go')
+      renderCombination(
+        REPO_ROOT,
+        dir,
+        {
+          name: 'sample-ts-go',
+          languages: '["ts", "go"]',
+          go_module: 'example.com/sample-ts-go',
+          ts_runtime: 'bun',
+          react: 'false',
+          surface: 'cli',
+          visibility: 'public',
+          hooks: 'false',
+          standards_go_replace: join(REPO_ROOT, 'go'),
+        },
+        'HEAD',
+      )
+      expect(existsSync(join(dir, '.golangci.yml'))).toBe(true)
+      expect(existsSync(join(dir, 'go.mod'))).toBe(true)
+      expect(existsSync(join(dir, 'package.json'))).toBe(true)
+      expect(existsSync(join(dir, '.oxlintrc.json'))).toBe(true)
+      const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+      expect(ci).toContain('toolchains: bun node go')
+      initAndCheckTs(dir)
+    },
+    CAP_MS,
+  )
 
   test(
     'registry-style copy with no standards_package override installs the current package version and passes bun run check',

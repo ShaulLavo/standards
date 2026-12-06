@@ -1,0 +1,29 @@
+no_auto_install: true
+
+pre-commit:
+  parallel: true
+  commands:
+{%- if 'ts' in languages %}
+    format:
+      glob: '*.{ts,tsx,json,jsonc,md,yml,yaml}'
+      run: bunx standards oxfmt --check {staged_files}
+    lint:
+      glob: '*.{ts,tsx}'
+      run: bunx standards oxlint {staged_files}
+{%- endif %}
+{%- if 'go' in languages %}
+    gofmt:
+      glob: '*.go'
+      run: test -z "$(gofmt -l {staged_files})"
+{%- endif %}
+
+pre-push:
+  commands:
+    fast-gates:
+{%- if 'ts' in languages and 'go' in languages %}
+      run: bunx standards oxfmt --check && bunx standards oxlint && bunx standards suppressions && bunx standards source && bunx standards tsc && go vet ./...
+{%- elif 'go' in languages %}
+      run: go vet ./...
+{%- else %}
+      run: bunx standards oxfmt --check && bunx standards oxlint && bunx standards suppressions && bunx standards source && bunx standards tsc
+{%- endif %}

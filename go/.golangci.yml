@@ -1,0 +1,59 @@
+version: '2'
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - errcheck
+    - gosec
+    - govet
+    - ineffassign
+    - staticcheck
+    - errorlint
+    - contextcheck
+    - noctx
+    - nilerr
+    - gocritic
+    - revive
+    - nolintlint
+  settings:
+    staticcheck:
+      checks: [all, -QF1001, -QF1003, -ST1005]
+    gocritic:
+      enabled-checks:
+        [
+          appendAssign,
+          badCall,
+          badCond,
+          caseOrder,
+          dupArg,
+          dupBranchBody,
+          dupCase,
+          nilValReturn,
+          offBy1,
+          truncateCmp,
+        ]
+      disable-all: true
+    revive:
+      enable-default-rules: false
+      rules:
+        - name: unconditional-recursion
+        - name: waitgroup-by-value
+        - name: atomic
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      - path: _test\.go$
+        linters: [contextcheck, noctx]
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+formatters:
+  enable: [gofmt]

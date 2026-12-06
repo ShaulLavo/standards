@@ -3,7 +3,7 @@ description: Installs the requested toolchains from checksum-verified archives a
 
 inputs:
   toolchains:
-    description: Toolchains to install, separated by spaces or commas. Supported values are bun and node.
+    description: Toolchains to install, separated by spaces or commas. Supported values are bun, node, and go.
     required: true
 
 runs:
@@ -18,6 +18,7 @@ runs:
         set -euo pipefail
         bun=false
         node=false
+        go=false
         # `read` splits on commas and whitespace without glob expansion, so each token is validated as typed.
         requested=()
         IFS=$', \t\n' read -r -d '' -a requested <<< "$TOOLCHAINS" || true
@@ -26,18 +27,20 @@ runs:
             '') ;;
             bun) bun=true ;;
             node) node=true ;;
+            go) go=true ;;
             *)
-              echo "::error::Unsupported toolchain '$toolchain'. This version of the setup action supports bun and node."
+              echo "::error::Unsupported toolchain '$toolchain'. This version of the setup action supports bun, node, and go."
               exit 1
               ;;
           esac
         done
-        if [ "$bun" = false ] && [ "$node" = false ]; then
+        if [ "$bun" = false ] && [ "$node" = false ] && [ "$go" = false ]; then
           echo "::error::The toolchains input selects no toolchain."
           exit 1
         fi
         echo "bun=$bun" >> "$GITHUB_OUTPUT"
         echo "node=$node" >> "$GITHUB_OUTPUT"
+        echo "go=$go" >> "$GITHUB_OUTPUT"
 
     # Each archive is checked against a pinned digest before anything in it runs.
     - name: Install Bun 1.4.4
@@ -92,6 +95,34 @@ runs:
         key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
         restore-keys: npm-${{ runner.os }}-
 
+    - name: Install Go 1.27.4
+      if: steps.select.outputs.go == 'true'
+      shell: bash
+      env:
+        GO_VERSION: 1.27.4
+        GO_SHA256: 7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/go-$GO_VERSION"
+        mkdir -p "$dir"
+        archive="$dir/go.tar.gz"
+        curl -fsSL --retry 3 -o "$archive" \
+          "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz"
+        printf '%s  %s\n' "$GO_SHA256" "$archive" | sha256sum --check --strict
+        tar -xzf "$archive" -C "$dir" --strip-components=1
+        echo "$dir/bin" >> "$GITHUB_PATH"
+
+    - name: Restore the Go caches
+      if: steps.select.outputs.go == 'true'
+      id: go-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+        key: go-${{ runner.os }}-${{ hashFiles('**/go.sum', '**/go.mod') }}
+        restore-keys: go-${{ runner.os }}-
+
     - name: Report caches
       shell: bash
       env:
@@ -101,6 +132,9 @@ runs:
         NPM_RAN: ${{ steps.npm-cache.outcome }}
         NPM_HIT: ${{ steps.npm-cache.outputs.cache-hit }}
         NPM_MATCHED: ${{ steps.npm-cache.outputs.cache-matched-key }}
+        GO: ${{ steps.select.outputs.go }}
+        GO_HIT: ${{ steps.go-cache.outputs.cache-hit }}
+        GO_MATCHED: ${{ steps.go-cache.outputs.cache-matched-key }}
       run: |
         set -euo pipefail
         result() {
@@ -113,4 +147,5 @@ runs:
           echo "| --- | --- |"
           if [ "$BUN" = true ]; then echo "| Bun (bun.lock) | $(result "$BUN_HIT" "$BUN_MATCHED") |"; fi
           if [ "$NPM_RAN" = success ]; then echo "| npm (package-lock.json) | $(result "$NPM_HIT" "$NPM_MATCHED") |"; fi
+          if [ "$GO" = true ]; then echo "| Go (go.sum/go.mod) | $(result "$GO_HIT" "$GO_MATCHED") |"; fi
         } >> "$GITHUB_STEP_SUMMARY"

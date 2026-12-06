@@ -62,7 +62,7 @@ jobs:
       - if: steps.version.outputs.publish == 'true'
         uses: ./actions/setup
         with:
-          toolchains: bun node
+          toolchains: bun node go
 
       - if: steps.version.outputs.publish == 'true'
         name: Install dependencies
@@ -234,11 +234,19 @@ jobs:
           set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
           fail() { echo "::error::$1"; exit 1; }
-          # The commit the tag names, following an annotated tag to its target.
+          ensure_tag() {
+            local tag_name="$1"
+            gh api -X POST "$repo/git/refs" -f "ref=refs/tags/$tag_name" -f "sha=$COMMIT" > /dev/null \
+              || echo "Did not create $tag_name; checking the existing tag."
+            local found
+            found=$(tagged "$tag_name") || fail "Could not read $tag_name as a tag of a commit."
+            [ "$found" = "$COMMIT" ] || fail "$tag_name points to $found, but npm's provenance names $COMMIT."
+          }
           tagged() {
+            local tag_name="$1"
             local object type sha
-            object=$(gh api "$repo/git/ref/tags/$TAG" \
-              | jq -er --arg ref "refs/tags/$TAG" 'select(type == "object" and .ref == $ref) | "\(.object.type) \(.object.sha)"') || return 1
+            object=$(gh api "$repo/git/ref/tags/$tag_name" \
+              | jq -er --arg ref "refs/tags/$tag_name" 'select(type == "object" and .ref == $ref) | "\(.object.type) \(.object.sha)"') || return 1
             read -r type sha <<< "$object"
             while [ "$type" = tag ]; do
               object=$(gh api "$repo/git/tags/$sha" \
@@ -248,19 +256,13 @@ jobs:
             [ "$type" = commit ] || return 1
             echo "$sha"
           }
-          require_tag() {
-            local found
-            found=$(tagged) || fail "Could not read $TAG as a tag of a commit."
-            [ "$found" = "$COMMIT" ] || fail "$TAG points to $found, but npm's provenance names $COMMIT."
-          }
-          # Fails when the tag already exists; require_tag then decides whether that tag is acceptable.
-          gh api -X POST "$repo/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$COMMIT" > /dev/null \
-            || echo "Did not create $TAG; checking the existing tag."
-          require_tag
+          ensure_tag "$TAG"
+          ensure_tag "go/$TAG"
           releases=$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')
           if ! grep -Fxq "$TAG" <<< "$releases"; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --target "$COMMIT" \
               --title "$TAG" --generate-notes
           fi
-          require_tag
-          echo "$TAG points to $COMMIT and has a release."
+          ensure_tag "$TAG"
+          ensure_tag "go/$TAG"
+          echo "$TAG and go/$TAG point to $COMMIT and have a release."

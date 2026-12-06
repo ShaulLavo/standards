@@ -2,7 +2,7 @@
 
 ## The reusable workflow
 
-Call `check.yml` by full SHA. It sets up the toolchains, installs dependencies from the lockfile and runs your check command once:
+Call `check.yml` by full SHA. It sets up the requested toolchains (`bun`, `node`, `go`), installs dependencies from the lockfile or `go.mod`, and runs your check command once:
 
 ```yaml
 permissions:
@@ -61,6 +61,6 @@ The workflow emits one status context, `<caller job id> / check`. With the calle
 
 1. **pack** (`contents: read`) does nothing more when npm already has the version. Otherwise it installs from the lockfile and runs `bun run check` with `STANDARDS_PACK_DIR` set, so the packaging tests keep the tarball they checked. It uploads that tarball and its `SHA256SUMS` as an artifact named for the run attempt.
 2. **publish** (`id-token: write`) downloads that artifact by ID, checks it holds only the tarball and its checksum, verifies the checksum, inspects the packed `package/package.json` without executing anything (requiring `@shaulavo/standards`, the recorded version and no `publishConfig`), and runs `npm publish <tarball> --registry https://registry.npmjs.org/ --provenance --access public --ignore-scripts`. It runs no repository code: it installs Node.js through the SHA-pinned `actions/setup-node` with caching disabled, and a tarball publish runs no lifecycle scripts. Authentication is npm trusted publishing through GitHub's OIDC token; there is no npm token.
-3. **tag** (`contents: write`) reads npm's SLSA provenance for the version and requires that it names this repository, `.github/workflows/release.yml` on `main`, and the published tarball's digest. It creates the tag ref at that commit with a create-only API call, verifies the tag points there (rejecting an existing tag on another commit), and creates the GitHub release against it with `--verify-tag --target <commit>`. A version without provenance is never tagged automatically.
+3. **tag** (`contents: write`) reads npm's SLSA provenance for the version and requires that it names this repository, `.github/workflows/release.yml` on `main`, and the published tarball's digest. It creates both the `v<version>` and `go/v<version>` tag refs at that commit with create-only API calls, verifies both tags point there (rejecting an existing tag on another commit), and creates the GitHub release against `v<version>` with `--verify-tag --target <commit>`. A version without provenance is never tagged automatically.
 
 If `publish` fails before npm accepts the version, rerunning failed jobs reuses the checked artifact and retries the publish. If npm accepts a publish but the job still reports failure, rerun **all** jobs or dispatch the workflow from `main`: rerunning only failed jobs keeps `pack`'s earlier `publish=true` output and retries an already-published version. Once `pack` sees the version on npm, `publish` skips and `tag` derives the commit from npm's provenance. If GitHub rejects tagging an older, unreferenced commit that modified workflows, create the tag by hand at the commit SHA printed by the provenance step and retry `tag`.
