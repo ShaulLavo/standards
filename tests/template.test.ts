@@ -301,6 +301,8 @@ describe('Template source tree integrity', () => {
         'example.com/repo@invalid',
         'example.com/repo.',
         'example.com/.hidden',
+        'example.com/con',
+        'example.com/LPT1.foo',
       ]) {
         const badMod = runCmd(
           [
