@@ -323,7 +323,7 @@ describe('Copier template rendering (no Git history)', () => {
   }
 
   test(
-    'registry-style copy with no standards_package override installs 0.1.2 and passes bun run check',
+    'registry-style copy with no standards_package override installs the current package version and passes bun run check',
     async () => {
       const tgzBytes = readFileSync(tarball)
       const shasum = createHash('sha1').update(tgzBytes).digest('hex')
@@ -391,7 +391,7 @@ describe('Copier template rendering (no Git history)', () => {
         const renderedPkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
           readonly devDependencies: Record<string, string>
         }
-        expect(renderedPkg.devDependencies['@shaulavo/standards']).toBe('0.1.2')
+        expect(renderedPkg.devDependencies['@shaulavo/standards']).toBe(version)
 
         const renderedStandards = JSON.parse(
           readFileSync(join(dir, '.standards.json'), 'utf8'),
@@ -399,8 +399,11 @@ describe('Copier template rendering (no Git history)', () => {
         expect(renderedStandards.minVersion).toBe('0.1.2')
 
         const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+        const escapedVersion = version.replaceAll('.', '\\.')
         expect(ci).toMatch(
-          /uses:\s+ShaulLavo\/standards\/\.github\/workflows\/check\.yml@[0-9a-f]{40}\s+#\s+v0\.1\.2/,
+          new RegExp(
+            `uses:\\s+ShaulLavo/standards/\\.github/workflows/check\\.yml@[0-9a-f]{40}\\s+#\\s+v${escapedVersion}`,
+          ),
         )
         expect(ci).toContain('pull-requests: write')
         expect(ci).toContain('comment: true')
