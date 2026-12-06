@@ -1,0 +1,258 @@
+name: Release
+
+# Publishes the package when a push to main changes package.json to a version npm doesn't have yet,
+# then tags the commit npm's provenance names. Pull requests never trigger this workflow, so they
+# gain no job.
+#
+# Three jobs, one permission each: pack runs repository and dependency code with a read-only token;
+# publish holds the OIDC token and runs nothing from the repository; tag holds the write token.
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  PACKAGE: '@shaulavo/standards'
+
+jobs:
+  pack:
+    name: pack
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check whether npm has this version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version package.json)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json version '$version' is not a release version."
+            exit 1
+          fi
+          status=$(curl --retry 3 --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            "https://registry.npmjs.org/${PACKAGE/\//%2f}/$version")
+          case "$status" in
+            200) publish=false ;;
+            404) publish=true ;;
+            *) echo "::error::The npm registry returned HTTP $status for $version."; exit 1 ;;
+          esac
+          echo "$PACKAGE@$version: publish=$publish"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+      - if: steps.version.outputs.publish == 'true'
+        uses: ./actions/setup
+        with:
+          toolchains: bun node
+
+      - if: steps.version.outputs.publish == 'true'
+        name: Install dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
+
+      # The packaging tests pack the dist/ that check built, check that tarball and keep it here.
+      - if: steps.version.outputs.publish == 'true'
+        name: Check
+        shell: bash
+        env:
+          STANDARDS_PACK_DIR: ${{ runner.temp }}/pack
+        run: bun run check
+
+      - if: steps.version.outputs.publish == 'true'
+        name: Record the checked tarball's checksum
+        shell: bash
+        env:
+          PACK_DIR: ${{ runner.temp }}/pack
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="shaulavo-standards-$VERSION.tgz"
+          files=$(ls -A "$PACK_DIR")
+          if [ "$files" != "$name" ]; then
+            echo "::error::Expected only $name in $PACK_DIR, found: $files"
+            exit 1
+          fi
+          cd "$PACK_DIR"
+          sha256sum "$name" > SHA256SUMS
+          echo "Checked \`$name\`, SHA-256 \`$(cut -d' ' -f1 SHA256SUMS)\`." >> "$GITHUB_STEP_SUMMARY"
+
+      # The attempt number keeps every upload's name unique, so rerunning this job never collides
+      # with an earlier upload. Publish downloads by ID, so rerunning only publish reuses this one.
+      - if: steps.version.outputs.publish == 'true'
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: standards-${{ steps.version.outputs.version }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pack
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: pack
+    if: needs.pack.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      # npm trusted publishing exchanges this OIDC token for a one-time publish credential. There is
+      # no npm token secret.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.artifact-id }}
+          path: ${{ runner.temp }}/pack
+          digest-mismatch: error
+
+      # The repository's own setup action is repository code, so this job takes Node.js from the
+      # pinned setup-node instead. Trusted publishing needs the npm 11 that Node.js 24.23.0 ships.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.23.0
+          package-manager-cache: false
+
+      # A tarball publish runs no lifecycle scripts, so these are the bytes check verified. npm reads the
+      # packed package.json before the OIDC exchange, and its publishConfig could pick another registry,
+      # so the manifest is checked without running anything from the tarball. The working directory
+      # holds only the tarball and SHA256SUMS, so no .npmrc can steer npm either. The path stays
+      # absolute: npm reads a relative `dir/file.tgz` as a GitHub repository.
+      - name: Publish the checked tarball
+        shell: bash
+        env:
+          PACK_DIR: ${{ runner.temp }}/pack
+          VERSION: ${{ needs.pack.outputs.version }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          name="shaulavo-standards-$VERSION.tgz"
+          cd "$PACK_DIR"
+          [ "$(ls -A)" = "$(printf '%s\n' SHA256SUMS "$name")" ] && [ "$(cut -d' ' -f3 SHA256SUMS)" = "$name" ] \
+            || fail "The artifact must hold only $name and its SHA256SUMS."
+          sha256sum --check --strict SHA256SUMS
+          entries=$(tar -tzf "$name")
+          if grep -Evx 'package/([^/]+/)*[^/]+' <<< "$entries" || grep -Eq '(^|/)\.\.?(/|$)' <<< "$entries"; then
+            fail "$name has unexpected archive paths."
+          fi
+          [ "$(grep -cFx package/package.json <<< "$entries")" = 1 ] \
+            || fail "$name must hold exactly one package/package.json."
+          [[ "$(tar -tvzf "$name" package/package.json)" == -* ]] \
+            || fail "package/package.json in $name must be a regular file."
+          tar -xzOf "$name" package/package.json \
+            | jq -e --arg name "$PACKAGE" --arg version "$VERSION" \
+              'type == "object" and .name == $name and .version == $version and (has("publishConfig") | not)' > /dev/null \
+            || fail "$name must be $PACKAGE@$VERSION without publishConfig."
+          npm publish "$PACK_DIR/$name" --registry https://registry.npmjs.org/ --provenance --access public --ignore-scripts
+
+  tag:
+    name: tag
+    needs: [pack, publish]
+    if: ${{ !cancelled() && needs.pack.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # npm's provenance names the commit that produced the published version, whichever commit this
+      # run started from. The registry verified that attestation's signature when it accepted the
+      # publish. A version without one is never tagged here.
+      - name: Find the commit that produced the published version
+        id: source
+        shell: bash
+        env:
+          VERSION: ${{ needs.pack.outputs.version }}
+          REPOSITORY_URL: https://github.com/${{ github.repository }}
+          WORKFLOW_PATH: .github/workflows/release.yml
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$PACKAGE@$VERSION $1"; exit 1; }
+          registry="https://registry.npmjs.org/${PACKAGE/\//%2f}/$VERSION"
+          manifest=''
+          # A version published moments ago can take a while to appear.
+          for delay in 0 10 20 30 60 120; do
+            sleep "$delay"
+            manifest=$(curl -fsS --retry 3 "$registry") && break
+          done
+          [ -n "$manifest" ] || fail "is not on the registry."
+          url=$(jq -r '.dist.attestations.url // empty' <<< "$manifest")
+          [ -n "$url" ] || fail "has no provenance attestation, so its source commit is unknown. Tag it by hand."
+          statements=$(curl -fsS --retry 3 "$url" \
+            | jq -r '.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1") | .bundle.dsseEnvelope.payload')
+          [ "$(wc -l <<< "$statements")" = 1 ] && [ -n "$statements" ] || fail "needs exactly one SLSA provenance attestation."
+          statement=$(base64 -d <<< "$statements")
+          integrity=$(jq -r '.dist.integrity' <<< "$manifest")
+          [[ "$integrity" == sha512-* ]] || fail "has no sha512 integrity."
+          digest=$(base64 -d <<< "${integrity#sha512-}" | od -An -v -tx1 | tr -d ' \n')
+          purl="pkg:npm/${PACKAGE/@/%40}@$VERSION"
+          jq -e --arg purl "$purl" --arg digest "$digest" \
+            '.subject == [{name: $purl, digest: {sha512: $digest}}]' <<< "$statement" > /dev/null \
+            || fail "has provenance for a different package or tarball."
+          jq -e --arg repo "$REPOSITORY_URL" --arg path "$WORKFLOW_PATH" \
+            '.predicate.buildDefinition.externalParameters.workflow == {ref: "refs/heads/main", repository: $repo, path: $path}' \
+            <<< "$statement" > /dev/null || fail "was not published by $WORKFLOW_PATH on main of $REPOSITORY_URL."
+          commit=$(jq -r '.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit // empty' <<< "$statement")
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "has provenance without a source commit."
+          echo "$PACKAGE@$VERSION was published from $commit."
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      # The tag is created first, create-only, at the attested commit, and every later step requires it
+      # to point there. The release is created against that existing tag (--verify-tag) and still
+      # names the commit (--target), so if the tag vanished in between, GitHub recreates it at the
+      # attested commit and never at the default branch tip. An existing tag is never moved.
+      - name: Tag that commit and create the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.pack.outputs.version }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          fail() { echo "::error::$1"; exit 1; }
+          # The commit the tag names, following an annotated tag to its target.
+          tagged() {
+            local object type sha
+            object=$(gh api "$repo/git/ref/tags/$TAG" \
+              | jq -er --arg ref "refs/tags/$TAG" 'select(type == "object" and .ref == $ref) | "\(.object.type) \(.object.sha)"') || return 1
+            read -r type sha <<< "$object"
+            while [ "$type" = tag ]; do
+              object=$(gh api "$repo/git/tags/$sha" \
+                | jq -er '"\(.object.type) \(.object.sha)"') || return 1
+              read -r type sha <<< "$object"
+            done
+            [ "$type" = commit ] || return 1
+            echo "$sha"
+          }
+          require_tag() {
+            local found
+            found=$(tagged) || fail "Could not read $TAG as a tag of a commit."
+            [ "$found" = "$COMMIT" ] || fail "$TAG points to $found, but npm's provenance names $COMMIT."
+          }
+          # Fails when the tag already exists; require_tag then decides whether that tag is acceptable.
+          gh api -X POST "$repo/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$COMMIT" > /dev/null \
+            || echo "Did not create $TAG; checking the existing tag."
+          require_tag
+          releases=$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')
+          if ! grep -Fxq "$TAG" <<< "$releases"; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --target "$COMMIT" \
+              --title "$TAG" --generate-notes
+          fi
+          require_tag
+          echo "$TAG points to $COMMIT and has a release."

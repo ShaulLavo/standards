@@ -12,7 +12,7 @@ import {
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path'
 
 /** One fixture case: a command run inside a scratch copy of the case's `tree/` directory. */
 export interface FixtureCase {
@@ -222,6 +222,35 @@ function missing(stream: string, expected: readonly string[], actual: string): s
     .map((text) => `${stream} lacks ${JSON.stringify(text)}`)
 }
 
+const resolvedPaths = new Map<string, string>()
+
+/**
+ * Prepends the real Node and Bun binary directories ahead of `basePath` so version-manager shims
+ * (mise, asdf, volta) do not break or prompt when a test isolates `HOME` to a scratch directory.
+ */
+export function isolatedPath(basePath = process.env.PATH ?? '/usr/bin:/bin'): string {
+  const cached = resolvedPaths.get(basePath)
+  if (cached !== undefined) return cached
+  const prefixes: string[] = []
+  const probeEnv: NodeJS.ProcessEnv = { ...process.env, PATH: basePath }
+  delete probeEnv.NODE_OPTIONS
+  const node = spawnSync('node', ['-p', 'process.execPath'], {
+    encoding: 'utf8',
+    env: probeEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const nodePath = node.status === 0 ? node.stdout.trim() : ''
+  if (nodePath !== '' && isAbsolute(nodePath)) prefixes.push(dirname(nodePath))
+  const runtimeDir = dirname(process.execPath)
+  if (!prefixes.includes(runtimeDir)) prefixes.push(runtimeDir)
+  const existing = basePath.split(delimiter).filter((entry) => entry !== '')
+  const merged = prefixes
+    .concat(existing.filter((entry) => !prefixes.includes(entry)))
+    .join(delimiter)
+  resolvedPaths.set(basePath, merged)
+  return merged
+}
+
 /**
  * A deliberate environment: nothing from the caller's shell leaks in, Git can't find a
  * repository above the scratch directory, and user-level tool config resolves to an empty home.
@@ -229,7 +258,7 @@ function missing(stream: string, expected: readonly string[], actual: string): s
 function caseEnv(scratch: string, home: string, runId: string): Record<string, string> {
   return {
     [MARKER]: runId,
-    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    PATH: isolatedPath(),
     HOME: home,
     TMPDIR: scratch,
     LANG: 'C.UTF-8',

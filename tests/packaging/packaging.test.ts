@@ -18,6 +18,9 @@ import { dirname, join, resolve } from 'node:path'
 const REPO_ROOT = resolve(import.meta.dir, '../..')
 const INSTALL_CAP_MS = 300_000
 const scratch = mkdtempSync(join(tmpdir(), 'standards-packaging-'))
+// The release workflow names an empty directory here to keep the tarball these tests checked, and
+// publishes exactly that file instead of packing again.
+const packDir = process.env.STANDARDS_PACK_DIR || join(scratch, 'pack')
 let tarball = ''
 
 const COMPETING_TOOLS = ['oxlint', 'oxfmt', 'knip', 'jscpd']
@@ -133,11 +136,13 @@ function writeCompetitor(tool: string): void {
 
 beforeAll(() => {
   if (!existsSync(join(REPO_ROOT, 'dist/cli.js'))) throw new Error('build first: bun run build')
-  const pack = run(['npm', 'pack', '--ignore-scripts', '--pack-destination', scratch], REPO_ROOT)
+  mkdirSync(packDir, { recursive: true })
+  if (readdirSync(packDir).length > 0) throw new Error(`${packDir} must be empty`)
+  const pack = run(['npm', 'pack', '--ignore-scripts', '--pack-destination', packDir], REPO_ROOT)
   if (pack.exitCode !== 0) throw new Error(`npm pack failed:\n${pack.output}`)
-  const name = readdirSync(scratch).find((file) => file.endsWith('.tgz'))
+  const name = readdirSync(packDir).find((file) => file.endsWith('.tgz'))
   if (!name) throw new Error(`npm pack wrote no tarball:\n${pack.output}`)
-  tarball = join(scratch, name)
+  tarball = join(packDir, name)
   COMPETING_TOOLS.forEach(writeCompetitor)
 }, INSTALL_CAP_MS)
 

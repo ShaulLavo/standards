@@ -65,14 +65,4 @@ The base preset allows three levels of nesting counting the function body (`max-
 
 ## CI
 
-Call the reusable workflow by full SHA. It sets up the toolchains, installs dependencies from the lockfile and runs your check command once:
-
-```yaml
-jobs:
-  check:
-    uses: ShaulLavo/standards/.github/workflows/check.yml@<sha> # v0.x.y
-    with:
-      toolchains: bun node
-```
-
-Jobs that already build can run `uses: ShaulLavo/standards/actions/setup@<sha>` and the gate commands as steps instead.
+Run the gates in CI through the reusable workflow; [CI](ci.md) covers calling it, the status context to require and releases.

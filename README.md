@@ -13,7 +13,8 @@ bun run check
 
 ## Docs
 
-- [Gates, adapters and the reusable workflow](docs/gates.md)
+- [Gates and adapters](docs/gates.md)
+- [CI, required checks and releases](docs/ci.md)
 - [Baselines](docs/baselines.md)
 - [Merge guard](docs/merge.md)
 - [Layout and fixture cases](docs/layout.md)
