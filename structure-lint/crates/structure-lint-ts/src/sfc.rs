@@ -163,8 +163,8 @@ fn parse_markup_tag(raw: &str, start: usize) -> Result<Option<(&str, usize, bool
     }
     let mut name_end = start + 2;
     while name_end < bytes.len()
-        && (bytes[name_end].is_ascii_alphanumeric()
-            || matches!(bytes[name_end], b'-' | b':' | b'_'))
+        && !bytes[name_end].is_ascii_whitespace()
+        && !matches!(bytes[name_end], b'>' | b'/')
     {
         name_end += 1;
     }

@@ -26,6 +26,7 @@ const JS_ENDS: &[&str] = &[
     "/index.cjs",
 ];
 const BUILT_DIRS: &[&str] = &["dist", "build", "lib", "out", "esm", "cjs", "es", "types"];
+const ALWAYS_BUILT_DIRS: &[&str] = &["dist", "out", ".build"];
 const CONDITIONS: &[&str] = &[
     "source",
     "development",
@@ -48,6 +49,7 @@ struct PackageManifest {
     local_links: FxHashMap<String, PathBuf>,
     local_dep_names: FxHashSet<String>,
     committed_build_dirs: FxHashSet<String>,
+    declared_output_dirs: FxHashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,20 +107,13 @@ impl Workspace {
         false
     }
 
-    /// True if `abs_file` sits under a workspace package's build output directory (e.g. `dist/`).
+    /// True if `abs_file` is a compiled output file sitting under a workspace package's build
+    /// output directory (never true for real `.ts`/`.tsx`/SFC sources or undeclared `lib/` sources).
     pub fn is_built_output_path(&self, abs_file: &Path) -> bool {
         let mut cur = abs_file.parent();
         while let Some(dir) = cur {
             if let Some(&idx) = self.by_dir.get(dir) {
-                let Ok(rel) = abs_file.strip_prefix(&self.packages[idx].dir) else {
-                    return false;
-                };
-                let first = rel
-                    .components()
-                    .next()
-                    .and_then(|c| c.as_os_str().to_str())
-                    .unwrap_or("");
-                return BUILT_DIRS.contains(&first);
+                return is_pkg_built_output_file(&self.packages[idx], abs_file);
             }
             if dir == self.root {
                 break;
@@ -287,10 +282,15 @@ fn walk_manifests(root: &Path, dir: &Path, filter: &IgnoreFilter, out: &mut Vec<
             dirs.push(path);
             continue;
         }
-        if name == "package.json"
-            && let Some(manifest) = parse_manifest(dir, &path)
-        {
-            out.push(manifest);
+        if name == "package.json" {
+            if let Ok(rel_path) = path.strip_prefix(root)
+                && filter.is_ignored_path_with_kind(rel_path, false)
+            {
+                continue;
+            }
+            if let Some(manifest) = parse_manifest(dir, &path) {
+                out.push(manifest);
+            }
         }
     }
     dirs.sort();
@@ -342,6 +342,7 @@ fn parse_manifest(dir: &Path, path: &Path) -> Option<PackageManifest> {
     }
 
     let committed_build_dirs = detect_committed_build_dirs(dir, obj);
+    let declared_output_dirs = collect_declared_output_dirs(obj);
     Some(PackageManifest {
         dir: dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()),
         name,
@@ -354,7 +355,72 @@ fn parse_manifest(dir: &Path, path: &Path) -> Option<PackageManifest> {
         local_links,
         local_dep_names,
         committed_build_dirs,
+        declared_output_dirs,
     })
+}
+
+fn collect_declared_output_dirs(obj: &serde_json::Map<String, Value>) -> FxHashSet<String> {
+    let mut targets = Vec::new();
+    for field in ["exports", "main", "module", "types", "typings"] {
+        if let Some(v) = obj.get(field) {
+            collect_all_string_leaves(v, &mut targets);
+        }
+    }
+    let mut out = FxHashSet::default();
+    for target in targets {
+        let clean = target.trim_start_matches("./");
+        let first = clean.split('/').next().unwrap_or("");
+        if BUILT_DIRS.contains(&first) {
+            out.insert(first.to_string());
+        }
+    }
+    out
+}
+
+fn collect_all_string_leaves(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(arr) => {
+            for item in arr {
+                collect_all_string_leaves(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for inner in map.values() {
+                collect_all_string_leaves(inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_compiled_output_ext(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.ends_with(".js")
+        || s.ends_with(".jsx")
+        || s.ends_with(".mjs")
+        || s.ends_with(".cjs")
+        || s.ends_with(".d.ts")
+        || s.ends_with(".d.mts")
+        || s.ends_with(".d.cts")
+}
+
+fn is_pkg_built_output_file(pkg: &PackageManifest, abs_file: &Path) -> bool {
+    if !is_compiled_output_ext(abs_file) {
+        return false;
+    }
+    let Ok(rel) = abs_file.strip_prefix(&pkg.dir) else {
+        return false;
+    };
+    let first = rel
+        .components()
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .unwrap_or("");
+    if ALWAYS_BUILT_DIRS.contains(&first) || pkg.committed_build_dirs.contains(first) {
+        return true;
+    }
+    BUILT_DIRS.contains(&first) && pkg.declared_output_dirs.contains(first)
 }
 
 fn detect_committed_build_dirs(
@@ -453,7 +519,19 @@ fn resolve_root_entry(pkg: &PackageManifest) -> Option<PathBuf> {
         if targets.is_empty() {
             return None;
         }
-        return pick_source_file(&pkg.dir, &targets, true);
+        if let Some(hit) = pick_source_file(&pkg.dir, &targets, true)
+            && !is_pkg_built_output_file(pkg, &hit)
+        {
+            return Some(hit);
+        }
+        if let Some(src_val) = &pkg.source {
+            let mut src_targets = Vec::new();
+            collect_leaves(src_val, &mut src_targets);
+            if let Some(hit) = pick_source_file(&pkg.dir, &src_targets, true) {
+                return Some(hit);
+            }
+        }
+        return None;
     }
     let mut targets = Vec::new();
     for field in [
@@ -533,18 +611,11 @@ fn collect_leaves(val: &Value, out: &mut Vec<String>) {
             }
         }
         Value::Object(map) => {
-            let mut entries: Vec<(usize, &Value)> = map
-                .iter()
-                .filter_map(|(k, v)| {
-                    CONDITIONS
-                        .iter()
-                        .position(|c| *c == k.as_str())
-                        .map(|rank| (rank, v))
-                })
-                .collect();
-            entries.sort_by_key(|(rank, _)| *rank);
-            for (_, inner) in entries {
-                collect_leaves(inner, out);
+            // Preserve manifest key order for active export conditions (matching Node.js / Oxc).
+            for (k, inner) in map {
+                if CONDITIONS.contains(&k.as_str()) {
+                    collect_leaves(inner, out);
+                }
             }
         }
         _ => {}
@@ -557,20 +628,15 @@ fn pick_source_file(dir: &Path, targets: &[String], is_entry: bool) -> Option<Pa
         if is_sfc_path(clean) && dir.join(clean).is_file() {
             return dir.join(clean).canonicalize().ok();
         }
-    }
-    let plans: Vec<(String, Vec<String>)> = targets
-        .iter()
-        .filter_map(|t| candidate_bases(t, is_entry))
-        .collect();
-    for (literal, moved) in &plans {
-        for base in std::iter::once(literal).chain(moved.iter()) {
+        let Some((literal, moved)) = candidate_bases(target, is_entry) else {
+            continue;
+        };
+        for base in std::iter::once(&literal).chain(moved.iter()) {
             if let Some(hit) = pick_with_ends(dir, base, TS_ENDS) {
                 return Some(hit);
             }
         }
-    }
-    for (literal, moved) in &plans {
-        for base in moved.iter().chain(std::iter::once(literal)) {
+        for base in moved.iter().chain(std::iter::once(&literal)) {
             if let Some(hit) = pick_with_ends(dir, base, JS_ENDS) {
                 return Some(hit);
             }

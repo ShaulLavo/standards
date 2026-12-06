@@ -1365,3 +1365,150 @@ fn gitignore_parent_directory_pruning_blocks_nested_negation_in_closure() {
         "nested !b.ts inside gitignored parent directory must not re-admit ignored/b.ts"
     );
 }
+
+#[test]
+fn real_lib_source_root_export_custom_source_condition_order_vue_dotted_tag_and_ignored_manifest() {
+    // 1. Real source directory named `lib/` resolves cleanly as a normal relative source edge.
+    let lib_dir = tempdir().unwrap();
+    write_files(
+        lib_dir.path(),
+        &[
+            ("package.json", r#"{"name":"lib-source"}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            ("lib/a.ts", "export const a = 1;\n"),
+            (
+                "src/main.ts",
+                "import { a } from '../lib/a';\nexport const m = a + 1;\n",
+            ),
+        ],
+    );
+    let (m_lib, out_lib) = run_ts(lib_dir.path()).unwrap();
+    assert_eq!(out_lib.exit_code, EXIT_CLEAN);
+    assert_eq!(m_lib.edges.len(), 1);
+    let g_lib = render_graph_json(&build_graph_report(&m_lib));
+    assert!(g_lib.contains("\"to\": \"lib/a.ts\""));
+
+    // 2. Authorized root `exports: "./dist/index.js"` with `source: "./src/main.ts"` redirects
+    //    identically on clean and built checkouts.
+    let exp_src = tempdir().unwrap();
+    write_files(
+        exp_src.path(),
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/p/package.json",
+                r#"{"name":"p","exports":"./dist/index.js","source":"./src/main.ts"}"#,
+            ),
+            ("packages/p/src/main.ts", "export const b = 1;\n"),
+            (
+                "packages/app/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "packages/app/src/index.ts",
+                "import { b } from 'p';\nexport const x = b + 1;\n",
+            ),
+        ],
+    );
+    let (m_clean, out_clean) = run_ts(exp_src.path()).unwrap();
+    assert_eq!(out_clean.exit_code, EXIT_CLEAN);
+    let g_clean = render_graph_json(&build_graph_report(&m_clean));
+    assert!(g_clean.contains("\"to\": \"packages/p/src/main.ts\""));
+
+    write_files(
+        exp_src.path(),
+        &[("packages/p/dist/index.js", "export const b = 1;\n")],
+    );
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(exp_src.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(
+            exp_src.path().join("packages/p"),
+            exp_src.path().join("node_modules/p"),
+        )
+        .unwrap();
+    }
+    let (m_built, out_built) = run_ts(exp_src.path()).unwrap();
+    assert_eq!(out_built.exit_code, EXIT_CLEAN);
+    assert_eq!(g_clean, render_graph_json(&build_graph_report(&m_built)));
+
+    // 3. Export condition selection follows manifest key order (`import` before `default`/`development`).
+    let order_dir = tempdir().unwrap();
+    write_files(
+        order_dir.path(),
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/p/package.json",
+                r#"{"name":"p","exports":{".":{"import":"./src/import.js","default":"./src/default.js","development":"./src/dev.js"}}}"#,
+            ),
+            ("packages/p/src/import.js", "export const b = 1;\n"),
+            ("packages/p/src/default.js", "export const b = 2;\n"),
+            ("packages/p/src/dev.js", "export const b = 3;\n"),
+            (
+                "packages/app/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","allowJs":true}}"#,
+            ),
+            (
+                "packages/app/src/index.ts",
+                "import { b } from 'p';\nexport const x = b + 1;\n",
+            ),
+        ],
+    );
+    let (m_ord, out_ord) = run_ts(order_dir.path()).unwrap();
+    assert_eq!(out_ord.exit_code, EXIT_CLEAN);
+    let g_ord = render_graph_json(&build_graph_report(&m_ord));
+    assert!(
+        g_ord.contains("\"to\": \"packages/p/src/import.js\""),
+        "must pick manifest-first active condition `import`: {g_ord}"
+    );
+
+    // 4. Dotted Vue component tag `<script.widget>` is not mistaken for `<script>`.
+    let vue_dot = tempdir().unwrap();
+    write_files(
+        vue_dot.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/App.vue",
+                "<template><script.widget>Hi</script.widget></template>\n",
+            ),
+        ],
+    );
+    let (_m_vue, out_vue) = run_ts(vue_dot.path()).unwrap();
+    assert_eq!(out_vue.exit_code, EXIT_CLEAN);
+
+    // 5. Directly gitignored `package.json` is skipped by Workspace::discover.
+    let ign_pkg = tempdir().unwrap();
+    write_files(
+        ign_pkg.path(),
+        &[
+            (".gitignore", "packages/p/package.json\n"),
+            (
+                "packages/p/package.json",
+                r#"{"name":"ignored-p","source":"./src/a.ts"}"#,
+            ),
+            ("packages/p/src/a.ts", "export const a = 1;\n"),
+            (
+                "consumer/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "consumer/main.ts",
+                "import { a } from 'ignored-p';\nexport const m = a + 1;\n",
+            ),
+        ],
+    );
+    let (m_ign, out_ign) = run_ts(ign_pkg.path()).unwrap();
+    assert_eq!(out_ign.exit_code, EXIT_CLEAN);
+    assert!(
+        m_ign.edges.is_empty(),
+        "gitignored package.json must not resolve `ignored-p` to first-party source"
+    );
+}
