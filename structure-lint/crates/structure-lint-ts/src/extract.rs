@@ -79,7 +79,7 @@ pub fn extract_file(
         .map_err(|err| ScanError::Setup(format!("cannot read {rel_path}: {err}")))?;
     let sfc = is_sfc_path(rel_path);
     let (source_text, source_type) = if sfc {
-        let extracted = extract_sfc_script(rel_path, &raw);
+        let extracted = extract_sfc_script(rel_path, &raw)?;
         (extracted.code, extracted.source_type)
     } else {
         let st = SourceType::from_path(abs_path).unwrap_or_else(|_| SourceType::ts());
@@ -103,8 +103,6 @@ pub fn extract_file(
     let lines = LineIndex::new(&source_text);
     let is_jsx = source_type.is_jsx();
     let is_js = source_type.is_javascript();
-    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    let is_barrel = is_barrel_name(file_name);
 
     let mut facts = FileFacts {
         abs_path: abs_path.to_path_buf(),
@@ -114,7 +112,6 @@ pub fn extract_file(
         is_jsx,
         is_sfc: sfc,
         is_js,
-        is_barrel,
         has_di_forward_ref_import: false,
         has_angular_import: false,
         is_server_actions: is_use_server(&parsed.program),
@@ -122,6 +119,7 @@ pub fn extract_file(
         imports: Vec::new(),
         local_decls: FxHashMap::default(),
         local_exports: FxHashMap::default(),
+        type_only_local_exports: FxHashSet::default(),
         default_export_local: None,
         classes: Vec::new(),
         interfaces: FxHashMap::default(),
@@ -139,35 +137,13 @@ pub fn extract_file(
         component_wrappers: FxHashMap::default(),
     };
 
-    let value_used_symbols = collect_value_used_symbols(&semantic);
-    extract_top_level(
-        &parsed.program,
-        &source_text,
-        &lines,
-        &semantic,
-        &value_used_symbols,
-        &mut facts,
-    );
+    extract_top_level(&parsed.program, &source_text, &lines, &semantic, &mut facts);
     analyze_file_body(&parsed.program, &source_text, &lines, &semantic, &mut facts);
     if !facts.is_module {
         facts.type_shapes.clear();
     }
 
     Ok(facts)
-}
-
-fn is_barrel_name(name: &str) -> bool {
-    [
-        "index.ts",
-        "index.tsx",
-        "index.mts",
-        "index.cts",
-        "index.js",
-        "index.jsx",
-        "index.mjs",
-        "index.cjs",
-    ]
-    .contains(&name)
 }
 
 fn is_use_server(program: &Program<'_>) -> bool {
@@ -177,19 +153,14 @@ fn is_use_server(program: &Program<'_>) -> bool {
         .is_some_and(|d| d.directive.as_str() == "use server")
 }
 
-fn collect_value_used_symbols(semantic: &Semantic<'_>) -> FxHashSet<String> {
-    let scoping = semantic.scoping();
-    let mut used = FxHashSet::default();
-    for sym_id in scoping.symbol_ids() {
-        let name = scoping.symbol_name(sym_id);
-        for reference in scoping.get_resolved_references(sym_id) {
-            if reference.is_value() {
-                used.insert(name.to_string());
-                break;
-            }
-        }
-    }
-    used
+fn is_symbol_value_used(semantic: &Semantic<'_>, sym_id: Option<oxc_semantic::SymbolId>) -> bool {
+    let Some(id) = sym_id else {
+        return false;
+    };
+    semantic
+        .scoping()
+        .get_resolved_references(id)
+        .any(|reference| reference.is_value())
 }
 
 fn extract_top_level(
@@ -197,7 +168,6 @@ fn extract_top_level(
     source: &str,
     lines: &LineIndex,
     semantic: &Semantic<'_>,
-    value_used: &FxHashSet<String>,
     facts: &mut FileFacts,
 ) {
     let metadata_used = collect_decorator_metadata_type_names(program);
@@ -205,7 +175,7 @@ fn extract_top_level(
         match stmt {
             Statement::ImportDeclaration(imp) => {
                 facts.is_module = true;
-                record_import(imp, lines, value_used, &metadata_used, facts);
+                record_import(imp, lines, semantic, &metadata_used, facts);
             }
             Statement::ExportDeclaration(exp) => {
                 facts.is_module = true;
@@ -240,7 +210,7 @@ fn extract_top_level(
                 facts.is_module = true;
                 if let TSModuleReference::ExternalModuleReference(ext) = &imp_eq.module_reference {
                     let local = imp_eq.id.name.to_string();
-                    let is_val = value_used.contains(&local);
+                    let is_val = is_symbol_value_used(semantic, imp_eq.id.symbol_id.get());
                     facts.imports.push(ImportSpec {
                         specifier: ext.expression.value.display().to_string(),
                         line: lines.line_of(imp_eq.span.start),
@@ -271,7 +241,7 @@ fn extract_top_level(
 fn record_import(
     imp: &ImportDeclaration<'_>,
     lines: &LineIndex,
-    value_used: &FxHashSet<String>,
+    semantic: &Semantic<'_>,
     metadata_used: &FxHashSet<String>,
     facts: &mut FileFacts,
 ) {
@@ -305,7 +275,7 @@ fn record_import(
                 }
                 let type_only = imp.import_kind.is_type() || s.import_kind.is_type();
                 bindings.push(ImportedBinding {
-                    used_as_value: value_used.contains(&local),
+                    used_as_value: is_symbol_value_used(semantic, s.local.symbol_id.get()),
                     used_in_decorator_metadata: metadata_used.contains(&local),
                     local,
                     imported,
@@ -315,7 +285,7 @@ fn record_import(
             ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
                 let local = s.local.name.to_string();
                 bindings.push(ImportedBinding {
-                    used_as_value: value_used.contains(&local),
+                    used_as_value: is_symbol_value_used(semantic, s.local.symbol_id.get()),
                     used_in_decorator_metadata: metadata_used.contains(&local),
                     local,
                     imported: "default".to_string(),
@@ -325,7 +295,7 @@ fn record_import(
             ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
                 let local = s.local.name.to_string();
                 bindings.push(ImportedBinding {
-                    used_as_value: value_used.contains(&local),
+                    used_as_value: is_symbol_value_used(semantic, s.local.symbol_id.get()),
                     used_in_decorator_metadata: metadata_used.contains(&local),
                     local,
                     imported: "*".to_string(),
@@ -351,12 +321,12 @@ fn record_import(
 
 fn record_export_named(exp: &ExportNamedDeclaration<'_>, facts: &mut FileFacts) {
     for s in &exp.specifiers {
-        if exp.export_kind.is_type() || s.export_kind.is_type() {
-            continue;
-        }
         let local = s.local.name().to_string();
         let exported = s.exported.name().to_string();
         facts.local_exports.insert(exported.clone(), local.clone());
+        if exp.export_kind.is_type() || s.export_kind.is_type() {
+            facts.type_only_local_exports.insert(exported.clone());
+        }
         if let Some(decl) = facts.local_decls.get_mut(&local) {
             decl.exported_as.push(exported);
         }
@@ -642,6 +612,11 @@ fn record_var_initializer(
         }
         Expression::FunctionExpression(func) => {
             facts.top_level_fn_count += 1;
+            if let Some(ret) = &func.return_type
+                && let Some(ty) = extract_primary_type_name(&ret.type_annotation)
+            {
+                facts.fn_return_types.insert(name.to_string(), ty);
+            }
             if let Some(body) = &func.body {
                 if let Some(fwd) = extract_forward_candidate(
                     name,
@@ -1073,7 +1048,7 @@ fn record_interface(
 
     for sig in &iface.body.body {
         has_any = true;
-        parts.push(flat_span(sig.span(), source));
+        parts.push(normalize_type_text(sig.span(), source));
         match sig {
             TSSignature::TSCallSignatureDeclaration(_) => {}
             TSSignature::TSMethodSignature(m) => {
@@ -1102,7 +1077,7 @@ fn record_interface(
     let mut extends = Vec::new();
     let mut heritage_parts = Vec::new();
     for h in &iface.extends {
-        heritage_parts.push(flat_span(h.span, source));
+        heritage_parts.push(normalize_type_text(h.span, source));
         if let Some(n) = ts_type_name_root(&h.type_name) {
             extends.push(n);
         }
@@ -1126,7 +1101,7 @@ fn record_interface(
             .map(|tp| {
                 tp.params
                     .iter()
-                    .map(|p| flat_span(p.span, source))
+                    .map(|p| normalize_type_text(p.span, source))
                     .collect::<Vec<_>>()
                     .join(",")
             })
@@ -1180,7 +1155,7 @@ fn record_type_alias(
                         }
                         _ => all_callable = false,
                     }
-                    flat_span(m.span(), source)
+                    normalize_type_text(m.span(), source)
                 })
                 .collect();
             facts.interfaces.insert(
@@ -1198,7 +1173,7 @@ fn record_type_alias(
             "union",
             u.types
                 .iter()
-                .map(|t| flat_span(t.span(), source))
+                .map(|t| normalize_type_text(t.span(), source))
                 .collect(),
         ),
         TSType::TSFunctionType(_) => {
@@ -1226,7 +1201,7 @@ fn record_type_alias(
         .map(|tp| {
             tp.params
                 .iter()
-                .map(|p| flat_span(p.span, source))
+                .map(|p| normalize_type_text(p.span, source))
                 .collect::<Vec<_>>()
                 .join(",")
         })
@@ -1247,7 +1222,7 @@ fn record_enum_shape(en: &TSEnumDeclaration<'_>, source: &str, line: u32, facts:
         .body
         .members
         .iter()
-        .map(|m| flat_span(m.span, source))
+        .map(|m| normalize_type_text(m.span, source))
         .collect();
     parts.sort();
     facts.type_shapes.push(TypeShapeInfo {
@@ -1511,16 +1486,48 @@ fn is_state_rune_call(expr: &Expression<'_>) -> bool {
     STATE_RUNES.contains(&root)
 }
 
-fn flat_span(span: Span, source: &str) -> String {
+fn normalize_type_text(span: Span, source: &str) -> String {
     let raw = source
         .get(span.start as usize..span.end as usize)
         .unwrap_or("");
-    let collapsed: Vec<&str> = raw.split_whitespace().collect();
-    collapsed
-        .join(" ")
-        .trim_end_matches([';', ','])
-        .trim()
-        .to_string()
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut pending_space = false;
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\'
+                && let Some(escaped) = chars.next()
+            {
+                out.push(escaped);
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(ch, '\'' | '"' | '`') {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            quote = Some(ch);
+            out.push(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+    }
+
+    out.trim_end_matches([';', ',']).trim().to_string()
 }
 
 pub fn starts_uppercase(s: &str) -> bool {

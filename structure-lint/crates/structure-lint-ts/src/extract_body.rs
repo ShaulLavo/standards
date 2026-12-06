@@ -498,6 +498,45 @@ pub fn analyze_component(
             }
             entry.used = true;
         }
+        fn visit_jsx_attr<'a>(&mut self, attr: &JSXAttribute<'a>) {
+            let attr_name = match &attr.name {
+                JSXAttributeName::Identifier(id) => Some(id.name.to_string()),
+                _ => None,
+            };
+            let prev_attr = std::mem::replace(&mut self.current_jsx_attr, attr_name);
+            let Some(JSXAttributeValue::ExpressionContainer(ec)) = &attr.value else {
+                self.current_jsx_attr = prev_attr;
+                return;
+            };
+            if self.try_record_direct_jsx_pass(ec) {
+                self.current_jsx_attr = prev_attr;
+                return;
+            }
+            self.current_jsx_attr = None;
+            self.visit_jsx_expression_container(ec);
+            self.current_jsx_attr = prev_attr;
+        }
+
+        fn try_record_direct_jsx_pass(&mut self, ec: &JSXExpressionContainer<'_>) -> bool {
+            let Some(expr) = ec.expression.as_expression() else {
+                return false;
+            };
+            if let Expression::Identifier(id) = expr
+                && let Some(prop) = self.local_to_prop.get(id.name.as_str()).cloned()
+            {
+                self.record_use(&prop, id.span.start, true);
+                return true;
+            }
+            if let Expression::StaticMemberExpression(m) = expr
+                && let Expression::Identifier(obj) = &m.object
+                && self.bag_name.as_deref() == Some(obj.name.as_str())
+            {
+                let prop = m.property.name.to_string();
+                self.record_use(&prop, m.span.start, true);
+                return true;
+            }
+            false
+        }
     }
 
     impl<'a, 'b> Visit<'a> for PropVisitor<'b> {
@@ -511,38 +550,7 @@ pub fn analyze_component(
             let prev_tag = self.current_jsx_tag.replace(tag.unwrap_or_default());
             for attr in &el.attributes {
                 match attr {
-                    JSXAttributeItem::Attribute(a) => {
-                        let attr_name = match &a.name {
-                            JSXAttributeName::Identifier(id) => Some(id.name.to_string()),
-                            _ => None,
-                        };
-                        let prev_attr = self.current_jsx_attr.take();
-                        self.current_jsx_attr = attr_name;
-                        if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &a.value {
-                            if let Some(expr) = ec.expression.as_expression() {
-                                if let Expression::Identifier(id) = expr
-                                    && let Some(prop) =
-                                        self.local_to_prop.get(id.name.as_str()).cloned()
-                                {
-                                    self.record_use(&prop, id.span.start, true);
-                                    self.current_jsx_attr = prev_attr;
-                                    continue;
-                                }
-                                if let Expression::StaticMemberExpression(m) = expr
-                                    && let Expression::Identifier(obj) = &m.object
-                                    && self.bag_name.as_deref() == Some(obj.name.as_str())
-                                {
-                                    let prop = m.property.name.to_string();
-                                    self.record_use(&prop, m.span.start, true);
-                                    self.current_jsx_attr = prev_attr;
-                                    continue;
-                                }
-                            }
-                            self.current_jsx_attr = None;
-                            self.visit_jsx_expression_container(ec);
-                        }
-                        self.current_jsx_attr = prev_attr;
-                    }
+                    JSXAttributeItem::Attribute(a) => self.visit_jsx_attr(a),
                     JSXAttributeItem::SpreadAttribute(sp) => {
                         self.current_jsx_attr = None;
                         self.visit_jsx_spread_attribute(sp);
@@ -821,79 +829,120 @@ pub fn analyze_file_body(
     program: &Program<'_>,
     source: &str,
     lines: &LineIndex,
-    _semantic: &Semantic<'_>,
+    semantic: &Semantic<'_>,
     facts: &mut FileFacts,
 ) {
     struct FileBodyVisitor<'a> {
         source: &'a str,
         lines: &'a LineIndex,
+        semantic: &'a Semantic<'a>,
         facts: &'a mut FileFacts,
         fn_depth: u32,
         await_depth: u32,
         current_class: Option<String>,
         local_types: FxHashMap<String, String>,
+        local_factories: FxHashMap<String, String>,
         class_field_types: FxHashMap<String, String>,
     }
 
     impl<'a> FileBodyVisitor<'a> {
-        fn resolve_receiver_type(&self, expr: &Expression<'_>) -> Option<String> {
+        fn resolve_receiver(&self, expr: &Expression<'_>) -> Option<ReceiverHint> {
             match unwrap_ts_expr(expr) {
-                Expression::Identifier(id) => self.local_types.get(id.name.as_str()).cloned(),
+                Expression::Identifier(id) => {
+                    if let Some(ty) = self.local_types.get(id.name.as_str()) {
+                        return Some(ReceiverHint::Type(ty.clone()));
+                    }
+                    self.local_factories
+                        .get(id.name.as_str())
+                        .cloned()
+                        .map(ReceiverHint::Factory)
+                }
                 Expression::StaticMemberExpression(m)
                     if matches!(m.object, Expression::ThisExpression(_)) =>
                 {
                     self.class_field_types
                         .get(m.property.name.as_str())
                         .cloned()
+                        .map(ReceiverHint::Type)
                 }
                 _ => None,
             }
         }
 
+        fn record_state_write(
+            &mut self,
+            expr: &Expression<'_>,
+            line: u32,
+            via_collection_mutator: bool,
+        ) {
+            let Some(root_ref) = root_identifier_ref_of(expr) else {
+                return;
+            };
+            if !is_root_scope_binding(self.semantic, root_ref) {
+                return;
+            }
+            self.facts.state_mutations.push(StateMutationSite {
+                state_ident: root_ref.name.to_string(),
+                line,
+                via_collection_mutator,
+            });
+        }
+
+        fn record_static_member_write(&mut self, m: &StaticMemberExpression<'_>, line: u32) {
+            if matches!(m.object, Expression::ThisExpression(_)) {
+                return;
+            }
+            if let Some(receiver) = self.resolve_receiver(&m.object) {
+                self.facts.field_mutations.push(FieldMutationSite {
+                    receiver,
+                    field_name: m.property.name.to_string(),
+                    line,
+                    via_collection_mutator: false,
+                });
+            }
+            self.record_state_write(&m.object, line, false);
+        }
+
+        fn record_computed_member_write(&mut self, m: &ComputedMemberExpression<'_>, line: u32) {
+            if let Expression::StaticMemberExpression(inner) = unwrap_ts_expr(&m.object)
+                && !matches!(inner.object, Expression::ThisExpression(_))
+                && let Some(receiver) = self.resolve_receiver(&inner.object)
+            {
+                self.facts.field_mutations.push(FieldMutationSite {
+                    receiver,
+                    field_name: inner.property.name.to_string(),
+                    line,
+                    via_collection_mutator: false,
+                });
+            }
+            self.record_state_write(&m.object, line, false);
+        }
+
         fn record_write_target(&mut self, expr: &Expression<'_>, line: u32) {
-            let e = unwrap_ts_expr(expr);
-            match e {
-                Expression::StaticMemberExpression(m) => {
-                    if matches!(m.object, Expression::ThisExpression(_)) {
-                        return;
-                    }
-                    if let Some(recv_ty) = self.resolve_receiver_type(&m.object) {
-                        self.facts.field_mutations.push(FieldMutationSite {
-                            receiver_type: recv_ty,
-                            field_name: m.property.name.to_string(),
-                            line,
-                            via_collection_mutator: false,
-                        });
-                    }
-                    if let Some(root_ident) = root_identifier_of(&m.object) {
-                        self.facts.state_mutations.push(StateMutationSite {
-                            state_ident: root_ident,
-                            line,
-                            via_collection_mutator: false,
-                        });
-                    }
-                }
+            match unwrap_ts_expr(expr) {
+                Expression::StaticMemberExpression(m) => self.record_static_member_write(m, line),
                 Expression::ComputedMemberExpression(m) => {
-                    if let Expression::StaticMemberExpression(inner) = unwrap_ts_expr(&m.object)
-                        && !matches!(inner.object, Expression::ThisExpression(_))
-                        && let Some(recv_ty) = self.resolve_receiver_type(&inner.object)
-                    {
-                        self.facts.field_mutations.push(FieldMutationSite {
-                            receiver_type: recv_ty,
-                            field_name: inner.property.name.to_string(),
-                            line,
-                            via_collection_mutator: false,
-                        });
-                    }
-                    if let Some(root_ident) = root_identifier_of(&m.object) {
-                        self.facts.state_mutations.push(StateMutationSite {
-                            state_ident: root_ident,
-                            line,
-                            via_collection_mutator: false,
-                        });
-                    }
+                    self.record_computed_member_write(m, line);
                 }
                 _ => {}
+            }
+        }
+
+        fn bind_param_types(&mut self, params: &FormalParameters<'_>) {
+            for p in &params.items {
+                let Some(name) = binding_ident_name(&p.pattern) else {
+                    continue;
+                };
+                self.local_factories.remove(&name);
+                if let Some(ty) = p
+                    .type_annotation
+                    .as_ref()
+                    .and_then(|ta| extract_primary_type_name(&ta.type_annotation))
+                {
+                    self.local_types.insert(name, ty);
+                } else {
+                    self.local_types.remove(&name);
+                }
             }
         }
     }
@@ -916,37 +965,23 @@ pub fn analyze_file_body(
 
         fn visit_function(&mut self, f: &Function<'ast>, flags: oxc_syntax::scope::ScopeFlags) {
             self.fn_depth += 1;
-            let saved = self.local_types.clone();
-            for p in &f.params.items {
-                if let (Some(name), Some(ty)) = (
-                    binding_ident_name(&p.pattern),
-                    p.type_annotation
-                        .as_ref()
-                        .and_then(|ta| extract_primary_type_name(&ta.type_annotation)),
-                ) {
-                    self.local_types.insert(name, ty);
-                }
-            }
+            let saved_types = self.local_types.clone();
+            let saved_factories = self.local_factories.clone();
+            self.bind_param_types(&f.params);
             walk::walk_function(self, f, flags);
-            self.local_types = saved;
+            self.local_types = saved_types;
+            self.local_factories = saved_factories;
             self.fn_depth -= 1;
         }
 
         fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'ast>) {
             self.fn_depth += 1;
-            let saved = self.local_types.clone();
-            for p in &f.params.items {
-                if let (Some(name), Some(ty)) = (
-                    binding_ident_name(&p.pattern),
-                    p.type_annotation
-                        .as_ref()
-                        .and_then(|ta| extract_primary_type_name(&ta.type_annotation)),
-                ) {
-                    self.local_types.insert(name, ty);
-                }
-            }
+            let saved_types = self.local_types.clone();
+            let saved_factories = self.local_factories.clone();
+            self.bind_param_types(&f.params);
             walk::walk_arrow_function_expression(self, f);
-            self.local_types = saved;
+            self.local_types = saved_types;
+            self.local_factories = saved_factories;
             self.fn_depth -= 1;
         }
 
@@ -958,6 +993,8 @@ pub fn analyze_file_body(
 
         fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'ast>) {
             if let Some(name) = binding_ident_name(&d.id) {
+                self.local_types.remove(&name);
+                self.local_factories.remove(&name);
                 if let Some(ta) = &d.type_annotation
                     && let Some(ty) = extract_primary_type_name(&ta.type_annotation)
                 {
@@ -974,9 +1011,12 @@ pub fn analyze_file_body(
                         self.local_types.insert(name, ty);
                     } else if let Expression::CallExpression(call) = u
                         && let Some(fn_name) = expr_ident_name(&call.callee)
-                        && let Some(ret_ty) = self.facts.fn_return_types.get(&fn_name).cloned()
                     {
-                        self.local_types.insert(name, ret_ty);
+                        if let Some(ret_ty) = self.facts.fn_return_types.get(&fn_name).cloned() {
+                            self.local_types.insert(name, ret_ty);
+                        } else {
+                            self.local_factories.insert(name, fn_name);
+                        }
                     }
                 }
             }
@@ -1056,22 +1096,16 @@ pub fn analyze_file_body(
                 let line = self.lines.line_of(call.span.start);
                 if let Expression::StaticMemberExpression(inner) = unwrap_ts_expr(&m.object)
                     && !matches!(inner.object, Expression::ThisExpression(_))
-                    && let Some(recv_ty) = self.resolve_receiver_type(&inner.object)
+                    && let Some(receiver) = self.resolve_receiver(&inner.object)
                 {
                     self.facts.field_mutations.push(FieldMutationSite {
-                        receiver_type: recv_ty,
+                        receiver,
                         field_name: inner.property.name.to_string(),
                         line,
                         via_collection_mutator: true,
                     });
                 }
-                if let Some(root_ident) = root_identifier_of(&m.object) {
-                    self.facts.state_mutations.push(StateMutationSite {
-                        state_ident: root_ident,
-                        line,
-                        via_collection_mutator: true,
-                    });
-                }
+                self.record_state_write(&m.object, line, true);
             }
 
             walk::walk_call_expression(self, call);
@@ -1082,48 +1116,29 @@ pub fn analyze_file_body(
                 let line = self.lines.line_of(assign.span.start);
                 match &assign.left {
                     AssignmentTarget::StaticMemberExpression(m) => {
-                        if !matches!(m.object, Expression::ThisExpression(_)) {
-                            if let Some(recv_ty) = self.resolve_receiver_type(&m.object) {
-                                self.facts.field_mutations.push(FieldMutationSite {
-                                    receiver_type: recv_ty,
-                                    field_name: m.property.name.to_string(),
-                                    line,
-                                    via_collection_mutator: false,
-                                });
-                            }
-                            if let Some(root_ident) = root_identifier_of(&m.object) {
-                                self.facts.state_mutations.push(StateMutationSite {
-                                    state_ident: root_ident,
-                                    line,
-                                    via_collection_mutator: false,
-                                });
-                            }
-                        }
+                        self.record_static_member_write(m, line);
                     }
                     AssignmentTarget::ComputedMemberExpression(m) => {
-                        if let Expression::StaticMemberExpression(inner) = unwrap_ts_expr(&m.object)
-                            && !matches!(inner.object, Expression::ThisExpression(_))
-                            && let Some(recv_ty) = self.resolve_receiver_type(&inner.object)
-                        {
-                            self.facts.field_mutations.push(FieldMutationSite {
-                                receiver_type: recv_ty,
-                                field_name: inner.property.name.to_string(),
-                                line,
-                                via_collection_mutator: false,
-                            });
-                        }
-                        if let Some(root_ident) = root_identifier_of(&m.object) {
-                            self.facts.state_mutations.push(StateMutationSite {
-                                state_ident: root_ident,
-                                line,
-                                via_collection_mutator: false,
-                            });
-                        }
+                        self.record_computed_member_write(m, line);
                     }
                     _ => {}
                 }
             }
             walk::walk_assignment_expression(self, assign);
+        }
+
+        fn visit_update_expression(&mut self, u: &UpdateExpression<'ast>) {
+            let line = self.lines.line_of(u.span.start);
+            match &u.argument {
+                SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                    self.record_static_member_write(m, line);
+                }
+                SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                    self.record_computed_member_write(m, line);
+                }
+                _ => {}
+            }
+            walk::walk_update_expression(self, u);
         }
 
         fn visit_unary_expression(&mut self, u: &UnaryExpression<'ast>) {
@@ -1137,26 +1152,39 @@ pub fn analyze_file_body(
     let mut visitor = FileBodyVisitor {
         source,
         lines,
+        semantic,
         facts,
         fn_depth: 0,
         await_depth: 0,
         current_class: None,
         local_types: FxHashMap::default(),
+        local_factories: FxHashMap::default(),
         class_field_types: FxHashMap::default(),
     };
     visitor.visit_program(program);
 }
 
-fn root_identifier_of(expr: &Expression<'_>) -> Option<String> {
+fn root_identifier_ref_of<'a>(expr: &'a Expression<'a>) -> Option<&'a IdentifierReference<'a>> {
     let mut cur = unwrap_ts_expr(expr);
     loop {
         match cur {
             Expression::StaticMemberExpression(m) => cur = unwrap_ts_expr(&m.object),
             Expression::ComputedMemberExpression(m) => cur = unwrap_ts_expr(&m.object),
-            Expression::Identifier(id) => return Some(id.name.to_string()),
+            Expression::Identifier(id) => return Some(id),
             _ => return None,
         }
     }
+}
+
+fn is_root_scope_binding(semantic: &Semantic<'_>, id: &IdentifierReference<'_>) -> bool {
+    let Some(ref_id) = id.reference_id.get() else {
+        return false;
+    };
+    let scoping = semantic.scoping();
+    let Some(sym_id) = scoping.get_reference(ref_id).symbol_id() else {
+        return false;
+    };
+    scoping.symbol_scope_id(sym_id) == scoping.root_scope_id()
 }
 
 fn extract_forward_ref_target(

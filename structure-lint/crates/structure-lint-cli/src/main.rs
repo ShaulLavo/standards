@@ -4,7 +4,10 @@ use std::process::ExitCode;
 use structure_lint_core::config::Config;
 use structure_lint_core::engine::{EXIT_CLEAN, EXIT_ERROR, LanguageFrontend, evaluate};
 use structure_lint_core::model::Model;
-use structure_lint_core::report::{OutputFormat, render_graph_json, render_json, render_text};
+use structure_lint_core::report::{
+    OutputFormat, build_graph_report, format_incomplete_diagnostics, render_graph_json,
+    render_json, render_text,
+};
 use structure_lint_core::rules::{Language, find_rule, format_rule_explanation, format_rule_list};
 use structure_lint_core::{TOOL_NAME, TOOL_VERSION};
 
@@ -142,15 +145,19 @@ fn run(cli: Cli) -> Result<i32, String> {
             .map_err(|err| err.to_string())?;
     }
 
-    let outcome = evaluate(&model, &config, &cli.rule);
     if let Some(GraphFormat::Json) = cli.graph {
-        println!("{}", render_graph_json(&model, &outcome.report));
-        return Ok(if outcome.report.complete {
-            EXIT_CLEAN
-        } else {
-            EXIT_ERROR
-        });
+        let graph = build_graph_report(&model);
+        if !graph.complete {
+            eprintln!(
+                "{}",
+                format_incomplete_diagnostics(graph.files.len(), &graph.unresolved_imports)
+            );
+            return Ok(EXIT_ERROR);
+        }
+        println!("{}", render_graph_json(&graph));
+        return Ok(EXIT_CLEAN);
     }
+    let outcome = evaluate(&model, &config, &cli.rule);
     let format = if cli.json {
         OutputFormat::Json
     } else {

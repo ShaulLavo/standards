@@ -189,8 +189,14 @@ pub struct ClassRefSite {
 }
 
 #[derive(Debug, Clone)]
+pub enum ReceiverHint {
+    Type(String),
+    Factory(String),
+}
+
+#[derive(Debug, Clone)]
 pub struct FieldMutationSite {
-    pub receiver_type: String,
+    pub receiver: ReceiverHint,
     pub field_name: String,
     pub line: u32,
     pub via_collection_mutator: bool,
@@ -212,7 +218,6 @@ pub struct FileFacts {
     pub is_jsx: bool,
     pub is_sfc: bool,
     pub is_js: bool,
-    pub is_barrel: bool,
     pub has_di_forward_ref_import: bool,
     pub has_angular_import: bool,
     pub is_server_actions: bool,
@@ -221,6 +226,8 @@ pub struct FileFacts {
     pub local_decls: FxHashMap<String, LocalDecl>,
     /// Exported local symbol name -> original local name (for `export { a as b }`).
     pub local_exports: FxHashMap<String, String>,
+    /// Export names explicitly marked type-only (`export type { a as b }`).
+    pub type_only_local_exports: FxHashSet<String>,
     pub default_export_local: Option<String>,
     pub classes: Vec<ClassDeclInfo>,
     pub interfaces: FxHashMap<String, InterfaceDeclInfo>,

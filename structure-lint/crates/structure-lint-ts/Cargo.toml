@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 globset.workspace = true
+json-strip-comments.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
 oxc_ast_visit.workspace = true

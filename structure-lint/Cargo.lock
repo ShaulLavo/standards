@@ -1201,6 +1201,7 @@ name = "structure-lint-ts"
 version = "0.1.0"
 dependencies = [
  "globset",
+ "json-strip-comments",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",

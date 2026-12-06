@@ -46,7 +46,7 @@ struct PackageManifest {
     module: Option<Value>,
     main: Option<Value>,
     local_links: FxHashMap<String, PathBuf>,
-    declared_deps: FxHashSet<String>,
+    local_dep_names: FxHashSet<String>,
     committed_build_dirs: FxHashSet<String>,
 }
 
@@ -85,26 +85,40 @@ impl Workspace {
         }
     }
 
-    pub fn package_name_set(&self) -> &FxHashMap<String, usize> {
-        &self.by_name
-    }
-
-    pub fn is_workspace_specifier(&self, spec: &str) -> bool {
-        let pkg_name = package_name_of(spec);
-        self.by_name.contains_key(pkg_name)
-    }
-
-    pub fn is_declared_external_dep(&self, spec: &str, from_file: &Path) -> bool {
+    pub fn is_local_or_workspace_dep(&self, spec: &str, from_file: &Path) -> bool {
         let pkg_name = package_name_of(spec);
         if self.by_name.contains_key(pkg_name) {
-            return false;
+            return true;
         }
         let mut cur = from_file.parent();
         while let Some(dir) = cur {
             if let Some(&idx) = self.by_dir.get(dir)
-                && self.packages[idx].declared_deps.contains(pkg_name)
+                && self.packages[idx].local_dep_names.contains(pkg_name)
             {
                 return true;
+            }
+            if dir == self.root {
+                break;
+            }
+            cur = dir.parent();
+        }
+        false
+    }
+
+    /// True if `abs_file` sits under a workspace package's build output directory (e.g. `dist/`).
+    pub fn is_built_output_path(&self, abs_file: &Path) -> bool {
+        let mut cur = abs_file.parent();
+        while let Some(dir) = cur {
+            if let Some(&idx) = self.by_dir.get(dir) {
+                let Ok(rel) = abs_file.strip_prefix(&self.packages[idx].dir) else {
+                    return false;
+                };
+                let first = rel
+                    .components()
+                    .next()
+                    .and_then(|c| c.as_os_str().to_str())
+                    .unwrap_or("");
+                return BUILT_DIRS.contains(&first);
             }
             if dir == self.root {
                 break;
@@ -284,7 +298,7 @@ fn parse_manifest(dir: &Path, path: &Path) -> Option<PackageManifest> {
         .to_string();
 
     let mut local_links = FxHashMap::default();
-    let mut declared_deps = FxHashSet::default();
+    let mut local_dep_names = FxHashSet::default();
     for field in [
         "dependencies",
         "devDependencies",
@@ -295,18 +309,22 @@ fn parse_manifest(dir: &Path, path: &Path) -> Option<PackageManifest> {
             continue;
         };
         for (dep_name, range_val) in deps {
-            declared_deps.insert(dep_name.clone());
             let Some(range) = range_val.as_str() else {
                 continue;
             };
+            if range.starts_with("workspace:") {
+                local_dep_names.insert(dep_name.clone());
+                continue;
+            }
             let local = range
                 .strip_prefix("file:")
                 .or_else(|| range.strip_prefix("link:"))
                 .or_else(|| range.strip_prefix("portal:"));
-            if let Some(rel) = local
-                && let Ok(canon) = dir.join(rel).canonicalize()
-            {
-                local_links.insert(dep_name.clone(), canon);
+            if let Some(rel) = local {
+                local_dep_names.insert(dep_name.clone());
+                if let Ok(canon) = dir.join(rel).canonicalize() {
+                    local_links.insert(dep_name.clone(), canon);
+                }
             }
         }
     }
@@ -322,7 +340,7 @@ fn parse_manifest(dir: &Path, path: &Path) -> Option<PackageManifest> {
         module: obj.get("module").cloned(),
         main: obj.get("main").cloned(),
         local_links,
-        declared_deps,
+        local_dep_names,
         committed_build_dirs,
     })
 }
@@ -398,7 +416,12 @@ fn resolve_entry(pkg: &PackageManifest, sub: &str) -> Option<PathBuf> {
 
     let wanted = format!("./{sub}");
     let mut targets = Vec::new();
-    if keyed && let Some(map) = exports_obj {
+    if pkg.exports.is_some() {
+        if !keyed {
+            // Single-entry `exports` string/conditions object does not expose arbitrary subpaths.
+            return None;
+        }
+        let map = exports_obj?;
         if let Some(exact) = map.get(&wanted) {
             if exact.is_null() {
                 return None;
@@ -428,6 +451,10 @@ fn resolve_entry(pkg: &PackageManifest, sub: &str) -> Option<PathBuf> {
                 }
             }
         }
+        if targets.is_empty() {
+            return None;
+        }
+        return pick_source_file(&pkg.dir, &targets, false);
     }
     targets.push(sub.to_string());
     targets.push(format!("src/{sub}"));

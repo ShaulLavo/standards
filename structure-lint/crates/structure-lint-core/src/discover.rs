@@ -1,5 +1,6 @@
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
+use ignore::gitignore::Gitignore;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -140,6 +141,10 @@ pub enum DiscoverError {
 #[derive(Debug, Clone)]
 pub struct IgnoreFilter {
     globs: GlobSet,
+    root: Option<PathBuf>,
+    /// Repo `.gitignore` matchers under `root`, ordered deepest directory first so nested
+    /// negations override ancestor `.gitignore` rules without reading ambient global/info excludes.
+    gitignores: Vec<(PathBuf, Gitignore)>,
 }
 
 impl IgnoreFilter {
@@ -157,11 +162,31 @@ impl IgnoreFilter {
             pattern: "<globset>".to_string(),
             source,
         })?;
-        Ok(Self { globs })
+        Ok(Self {
+            globs,
+            root: None,
+            gitignores: Vec::new(),
+        })
+    }
+
+    pub fn build_for_root(root: &Path, patterns: &[String]) -> Result<Self, DiscoverError> {
+        let mut filter = Self::build(patterns)?;
+        let mut gitignores = Vec::new();
+        collect_repo_gitignores(root, &mut gitignores);
+        gitignores.sort_by(|a, b| {
+            b.0.components()
+                .count()
+                .cmp(&a.0.components().count())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        filter.root = Some(root.to_path_buf());
+        filter.gitignores = gitignores;
+        Ok(filter)
     }
 
     /// Matches `rel_posix` as well as every ancestor directory prefix so a configured directory
-    /// ignore (e.g. `"scripts/ignored"`) excludes descendants identically in walks and import closure.
+    /// ignore (e.g. `"scripts/ignored"`) and repo `.gitignore` rules exclude descendants
+    /// identically in walks, tsconfig listing, and import closure.
     pub fn is_ignored(&self, rel_posix: &str) -> bool {
         if self.globs.is_match(rel_posix) {
             return true;
@@ -173,12 +198,17 @@ impl IgnoreFilter {
             }
             end = slash;
         }
-        false
+        self.matches_repo_gitignore(Path::new(rel_posix), false)
     }
 
     /// Matches a raw relative `Path` (including non-UTF-8 Unix filenames) and its ancestor
-    /// prefixes so configured ignores exclude matching paths before UTF-8 model normalization.
+    /// prefixes so configured ignores and repo `.gitignore` rules exclude matching paths before
+    /// UTF-8 model normalization.
     pub fn is_ignored_path(&self, rel: &Path) -> bool {
+        self.is_ignored_path_with_kind(rel, false)
+    }
+
+    pub fn is_ignored_path_with_kind(&self, rel: &Path, is_dir: bool) -> bool {
         if self.globs.is_match(rel) {
             return true;
         }
@@ -192,7 +222,60 @@ impl IgnoreFilter {
             }
             cur = parent.parent();
         }
+        self.matches_repo_gitignore(rel, is_dir)
+    }
+
+    fn matches_repo_gitignore(&self, rel: &Path, is_dir: bool) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        if self.gitignores.is_empty() {
+            return false;
+        }
+        let abs = root.join(rel);
+        for (gi_dir, gi) in &self.gitignores {
+            if !abs.starts_with(gi_dir) {
+                continue;
+            }
+            let matched = gi.matched_path_or_any_parents(&abs, is_dir);
+            if matched.is_ignore() {
+                return true;
+            }
+            if matched.is_whitelist() {
+                return false;
+            }
+        }
         false
+    }
+}
+
+fn collect_repo_gitignores(dir: &Path, out: &mut Vec<(PathBuf, Gitignore)>) {
+    let gi_path = dir.join(".gitignore");
+    if gi_path.is_file() {
+        let (gi, _err) = Gitignore::new(&gi_path);
+        out.push((dir.to_path_buf(), gi));
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if HARD_SKIP_DIRS.contains(&name_str) || name_str.starts_with('.') {
+            continue;
+        }
+        subdirs.push(path);
+    }
+    subdirs.sort();
+    for sub in subdirs {
+        collect_repo_gitignores(&sub, out);
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::sfc::{is_admittable_ts_file, is_sfc_path, is_ts_or_js_source};
+use crate::sfc::is_admittable_ts_file;
 use crate::workspace::Workspace;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use oxc_resolver::{
@@ -16,6 +16,42 @@ use structure_lint_core::discover::{
 };
 use structure_lint_core::engine::ScanError;
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PathPattern {
+    Exact(String),
+    Wildcard { prefix: String, suffix: String },
+}
+
+impl PathPattern {
+    pub fn parse(key: &str) -> Option<Self> {
+        if key.is_empty() || key == "*" {
+            return None;
+        }
+        if let Some((prefix, suffix)) = key.split_once('*') {
+            if suffix.contains('*') {
+                return None;
+            }
+            Some(Self::Wildcard {
+                prefix: prefix.to_string(),
+                suffix: suffix.to_string(),
+            })
+        } else {
+            Some(Self::Exact(key.to_string()))
+        }
+    }
+
+    pub fn matches(&self, spec: &str) -> bool {
+        match self {
+            Self::Exact(exact) => spec == exact,
+            Self::Wildcard { prefix, suffix } => {
+                spec.len() >= prefix.len() + suffix.len()
+                    && spec.starts_with(prefix)
+                    && spec.ends_with(suffix)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EmitFlags {
     pub verbatim_module_syntax: bool,
@@ -31,26 +67,37 @@ pub struct TsProject {
     pub is_jsconfig: bool,
     pub is_solution: bool,
     pub emit: EmitFlags,
-    pub alias_prefixes: Vec<String>,
+    pub path_patterns: Vec<PathPattern>,
     pub has_paths: bool,
     pub listed_files: Vec<PathBuf>,
 }
 
+struct ExtraConfigContext {
+    dir: PathBuf,
+    emit: EmitFlags,
+    has_paths: bool,
+    resolver: Resolver,
+}
+
 pub struct ProjectPlan {
     pub projects: Vec<TsProject>,
+    project_by_config: FxHashMap<PathBuf, usize>,
     /// Canonical file path -> owning project index (None for loose/unlisted files).
     pub owner: FxHashMap<PathBuf, usize>,
     /// Canonical file path -> all projects listing the file.
     pub listings: FxHashMap<PathBuf, Vec<usize>>,
     /// Seed files to parse (canonical absolute paths), sorted deterministically.
     pub seeds: Vec<PathBuf>,
-    /// All known alias prefixes across projects (for classifying unresolved internal imports).
-    pub alias_prefixes: Vec<String>,
+    /// All known `compilerOptions.paths` patterns across projects and enclosing configs.
+    pub path_patterns: Vec<PathPattern>,
     /// Cached per-project resolvers (`TsconfigDiscovery::Manual`) and one `Auto` resolver.
     manual_resolvers: Vec<Resolver>,
     auto_resolver: Resolver,
-    /// Inherited emit flags from an enclosing ancestor tsconfig when the scan root itself has none.
-    fallback_emit: EmitFlags,
+    /// Validated nearest enclosing configs discovered lazily for loose / closure-added files.
+    extra_contexts: Vec<ExtraConfigContext>,
+    extra_by_config: FxHashMap<PathBuf, usize>,
+    file_extra_context: FxHashMap<PathBuf, usize>,
+    nearest_config_by_dir: FxHashMap<PathBuf, Option<PathBuf>>,
 }
 
 impl ProjectPlan {
@@ -147,10 +194,12 @@ impl ProjectPlan {
             }
         }
 
-        let mut alias_set: BTreeSet<String> = BTreeSet::new();
-        for proj in &projects {
-            for prefix in &proj.alias_prefixes {
-                alias_set.insert(prefix.clone());
+        let mut pattern_set: BTreeSet<PathPattern> = BTreeSet::new();
+        let mut project_by_config: FxHashMap<PathBuf, usize> = FxHashMap::default();
+        for (idx, proj) in projects.iter().enumerate() {
+            project_by_config.insert(proj.config_path.clone(), idx);
+            for pat in &proj.path_patterns {
+                pattern_set.insert(pat.clone());
             }
         }
 
@@ -160,44 +209,128 @@ impl ProjectPlan {
             .collect();
         let auto_resolver = build_resolver(None);
 
-        let fallback_emit = if explicit.is_none() && projects.is_empty() {
-            validate_enclosing_ancestor_tsconfig(root)?
-        } else {
-            EmitFlags::default()
-        };
-
         Ok(Self {
             projects,
+            project_by_config,
             owner,
             listings,
             seeds: seed_set.into_iter().collect(),
-            alias_prefixes: alias_set.into_iter().collect(),
+            path_patterns: pattern_set.into_iter().collect(),
             manual_resolvers,
             auto_resolver,
-            fallback_emit,
+            extra_contexts: Vec::new(),
+            extra_by_config: FxHashMap::default(),
+            file_extra_context: FxHashMap::default(),
+            nearest_config_by_dir: FxHashMap::default(),
         })
+    }
+
+    /// Validates and binds the nearest enclosing `tsconfig.json` / `jsconfig.json` for any
+    /// loose or import-closure file not already owned by a discovered project.
+    pub fn ensure_file_context(&mut self, abs_file: &Path) -> Result<(), ScanError> {
+        if self.owner.contains_key(abs_file) || self.file_extra_context.contains_key(abs_file) {
+            return Ok(());
+        }
+        let Some(dir) = abs_file.parent() else {
+            return Ok(());
+        };
+        let Some(cfg_path) = self.find_nearest_config(dir)? else {
+            return Ok(());
+        };
+        if let Some(&proj_idx) = self.project_by_config.get(&cfg_path) {
+            self.owner.insert(abs_file.to_path_buf(), proj_idx);
+            return Ok(());
+        }
+        if let Some(&ctx_idx) = self.extra_by_config.get(&cfg_path) {
+            self.file_extra_context
+                .insert(abs_file.to_path_buf(), ctx_idx);
+            return Ok(());
+        }
+
+        let mut extends_stack = Vec::new();
+        let merged = load_merged_tsconfig(&cfg_path, &mut extends_stack)?;
+        let mut ref_stack = vec![cfg_path.clone()];
+        let mut seen = FxHashSet::default();
+        validate_reference_cycles(&merged.references, &mut seen, &mut ref_stack)?;
+
+        for pat in &merged.path_patterns {
+            if !self.path_patterns.contains(pat) {
+                self.path_patterns.push(pat.clone());
+            }
+        }
+        let ctx_dir = cfg_path.parent().unwrap_or(dir).to_path_buf();
+        let ctx_idx = self.extra_contexts.len();
+        self.extra_contexts.push(ExtraConfigContext {
+            dir: ctx_dir,
+            emit: merged.emit.into_emit_flags(),
+            has_paths: merged.has_paths,
+            resolver: build_resolver(Some(cfg_path.clone())),
+        });
+        self.extra_by_config.insert(cfg_path, ctx_idx);
+        self.file_extra_context
+            .insert(abs_file.to_path_buf(), ctx_idx);
+        Ok(())
+    }
+
+    fn find_nearest_config(&mut self, start_dir: &Path) -> Result<Option<PathBuf>, ScanError> {
+        if let Some(cached) = self.nearest_config_by_dir.get(start_dir) {
+            return Ok(cached.clone());
+        }
+        let mut visited_dirs: Vec<PathBuf> = Vec::new();
+        let mut found: Option<PathBuf> = None;
+        let mut cur = Some(start_dir);
+        while let Some(dir) = cur {
+            if let Some(cached) = self.nearest_config_by_dir.get(dir) {
+                found = cached.clone();
+                break;
+            }
+            visited_dirs.push(dir.to_path_buf());
+            if let Some(cfg) = read_dir_tsconfig(dir)? {
+                found = Some(cfg);
+                break;
+            }
+            if dir.join(".git").exists() {
+                break;
+            }
+            cur = dir.parent();
+        }
+        for d in visited_dirs {
+            self.nearest_config_by_dir.insert(d, found.clone());
+        }
+        Ok(found)
     }
 
     pub fn emit_flags_for(&self, file: &Path) -> EmitFlags {
         if let Some(&idx) = self.owner.get(file) {
             return self.projects[idx].emit.clone();
         }
-        self.fallback_emit.clone()
+        if let Some(&idx) = self.file_extra_context.get(file) {
+            return self.extra_contexts[idx].emit.clone();
+        }
+        EmitFlags::default()
     }
 
     pub fn resolver_for(&self, file: &Path) -> &Resolver {
         if let Some(&idx) = self.owner.get(file) {
             return &self.manual_resolvers[idx];
         }
+        if let Some(&idx) = self.file_extra_context.get(file) {
+            return &self.extra_contexts[idx].resolver;
+        }
         &self.auto_resolver
     }
 
-    /// Borrowed resolvers for alias fallback: co-listing projects plus alias-bearing ancestor projects.
+    /// Borrowed resolvers for alias fallback: co-listing projects plus alias-bearing ancestor configs.
     pub fn borrowed_resolvers_for(&self, file: &Path) -> Vec<&Resolver> {
         let own = self.owner.get(file).copied();
+        let own_extra = self.file_extra_context.get(file).copied();
         let mut seen = FxHashSet::default();
+        let mut seen_extra = FxHashSet::default();
         if let Some(o) = own {
             seen.insert(o);
+        }
+        if let Some(oe) = own_extra {
+            seen_extra.insert(oe);
         }
         let mut out = Vec::new();
         if let Some(co) = self.listings.get(file) {
@@ -214,13 +347,18 @@ impl ProjectPlan {
                     out.push(&self.manual_resolvers[idx]);
                 }
             }
+            for (idx, ctx) in self.extra_contexts.iter().enumerate() {
+                if ctx.has_paths && ctx.dir == dir && seen_extra.insert(idx) {
+                    out.push(&ctx.resolver);
+                }
+            }
             cur = dir.parent();
         }
         out
     }
 
     pub fn is_known_alias(&self, spec: &str) -> bool {
-        self.alias_prefixes.iter().any(|p| spec.starts_with(p))
+        self.path_patterns.iter().any(|p| p.matches(spec))
     }
 }
 
@@ -305,12 +443,7 @@ fn discover_tsconfigs(root: &Path, filter: &IgnoreFilter) -> Result<Vec<PathBuf>
     Ok(found)
 }
 
-fn walk_tsconfigs(
-    root: &Path,
-    dir: &Path,
-    filter: &IgnoreFilter,
-    out: &mut Vec<PathBuf>,
-) -> Result<(), ScanError> {
+fn read_dir_tsconfig(dir: &Path) -> Result<Option<PathBuf>, ScanError> {
     for candidate in ["tsconfig.json", "jsconfig.json"] {
         let p = dir.join(candidate);
         if fs::symlink_metadata(&p).is_ok() {
@@ -318,10 +451,21 @@ fn walk_tsconfigs(
                 ScanError::Setup(format!("cannot read tsconfig {}: {err}", p.display()))
             })?;
             if canon.is_file() {
-                out.push(canon);
-                break;
+                return Ok(Some(canon));
             }
         }
+    }
+    Ok(None)
+}
+
+fn walk_tsconfigs(
+    root: &Path,
+    dir: &Path,
+    filter: &IgnoreFilter,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), ScanError> {
+    if let Some(canon) = read_dir_tsconfig(dir)? {
+        out.push(canon);
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(());
@@ -337,7 +481,7 @@ fn walk_tsconfigs(
             continue;
         }
         if let Ok(rel_path) = path.strip_prefix(root)
-            && filter.is_ignored_path(rel_path)
+            && filter.is_ignored_path_with_kind(rel_path, true)
         {
             continue;
         }
@@ -353,35 +497,6 @@ fn walk_tsconfigs(
         walk_tsconfigs(root, &sub, filter, out)?;
     }
     Ok(())
-}
-
-/// For configless scan roots (e.g. `packages/hotkeys/src`), validates the nearest enclosing
-/// `tsconfig.json` / `jsconfig.json` up to the repository boundary and returns its emit flags.
-fn validate_enclosing_ancestor_tsconfig(root: &Path) -> Result<EmitFlags, ScanError> {
-    let mut cur = root.parent();
-    while let Some(dir) = cur {
-        for candidate in ["tsconfig.json", "jsconfig.json"] {
-            let p = dir.join(candidate);
-            if fs::symlink_metadata(&p).is_ok() {
-                let canon = p.canonicalize().map_err(|err| {
-                    ScanError::Setup(format!("cannot read tsconfig {}: {err}", p.display()))
-                })?;
-                if canon.is_file() {
-                    let mut extends_stack = Vec::new();
-                    let merged = load_merged_tsconfig(&canon, &mut extends_stack)?;
-                    let mut ref_stack = vec![canon];
-                    let mut seen = FxHashSet::default();
-                    validate_reference_cycles(&merged.references, &mut seen, &mut ref_stack)?;
-                    return Ok(merged.emit);
-                }
-            }
-        }
-        if dir.join(".git").exists() {
-            break;
-        }
-        cur = dir.parent();
-    }
-    Ok(EmitFlags::default())
 }
 
 fn validate_reference_cycles(
@@ -410,11 +525,30 @@ fn validate_reference_cycles(
 }
 
 #[derive(Debug, Default)]
+struct MergedEmitFlags {
+    verbatim_module_syntax: Option<bool>,
+    emit_decorator_metadata: Option<bool>,
+    isolated_modules: Option<bool>,
+    preserve_const_enums: Option<bool>,
+}
+
+impl MergedEmitFlags {
+    fn into_emit_flags(self) -> EmitFlags {
+        EmitFlags {
+            verbatim_module_syntax: self.verbatim_module_syntax.unwrap_or(false),
+            emit_decorator_metadata: self.emit_decorator_metadata.unwrap_or(false),
+            isolated_modules: self.isolated_modules.unwrap_or(false),
+            preserve_const_enums: self.preserve_const_enums.unwrap_or(false),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 struct MergedTsconfig {
-    emit: EmitFlags,
-    allow_js: bool,
+    emit: MergedEmitFlags,
+    allow_js: Option<bool>,
     has_paths: bool,
-    alias_prefixes: Vec<String>,
+    path_patterns: Vec<PathPattern>,
     files: Option<(PathBuf, Vec<String>)>,
     include: Option<(PathBuf, Vec<String>)>,
     exclude: Option<(PathBuf, Vec<String>)>,
@@ -463,7 +597,10 @@ fn expand_project(
         .files
         .as_ref()
         .is_some_and(|(_, list)| list.is_empty())
-        && merged.include.is_none();
+        && merged
+            .include
+            .as_ref()
+            .is_none_or(|(_, list)| list.is_empty());
     let is_solution = explicit_empty_files && !merged.references.is_empty();
 
     let listed_files = if is_solution {
@@ -473,14 +610,14 @@ fn expand_project(
             &dir,
             root,
             &merged,
-            merged.allow_js || is_jsconfig,
+            merged.allow_js.unwrap_or(false) || is_jsconfig,
             is_explicit,
             filter,
             workspace,
         )?
     };
 
-    if is_explicit && !is_solution && listed_files.is_empty() && merged.references.is_empty() {
+    if is_explicit && !is_solution && listed_files.is_empty() {
         return Err(ScanError::Setup(format!(
             "explicit project {} admitted zero source files",
             canon.display()
@@ -493,8 +630,8 @@ fn expand_project(
             dir,
             is_jsconfig,
             is_solution,
-            emit: merged.emit,
-            alias_prefixes: merged.alias_prefixes,
+            emit: merged.emit.into_emit_flags(),
+            path_patterns: merged.path_patterns,
             has_paths: merged.has_paths,
             listed_files,
         });
@@ -535,10 +672,11 @@ fn load_merged_tsconfig(
         )));
     }
 
-    let raw = fs::read_to_string(&canon)
+    let mut raw = fs::read_to_string(&canon)
         .map_err(|err| ScanError::Setup(format!("cannot read {}: {err}", canon.display())))?;
-    let stripped = strip_jsonc(&raw);
-    let val: Value = serde_json::from_str(&stripped)
+    json_strip_comments::strip(&mut raw)
+        .map_err(|err| ScanError::Setup(format!("invalid JSONC in {}: {err}", canon.display())))?;
+    let val: Value = serde_json::from_str(&raw)
         .map_err(|err| ScanError::Setup(format!("invalid JSON in {}: {err}", canon.display())))?;
     let obj = val.as_object().ok_or_else(|| {
         ScanError::Setup(format!("{}: tsconfig must be an object", canon.display()))
@@ -579,30 +717,42 @@ fn load_merged_tsconfig(
         extends_stack.pop();
     }
 
-    if let Some(opts) = obj.get("compilerOptions").and_then(Value::as_object) {
+    if let Some(opts_val) = obj.get("compilerOptions") {
+        let opts = opts_val.as_object().ok_or_else(|| {
+            ScanError::Setup(format!(
+                "{}: \"compilerOptions\" must be an object",
+                canon.display()
+            ))
+        })?;
         if let Some(v) = opts.get("verbatimModuleSyntax").and_then(Value::as_bool) {
-            merged.emit.verbatim_module_syntax = v;
+            merged.emit.verbatim_module_syntax = Some(v);
         }
         if let Some(v) = opts.get("emitDecoratorMetadata").and_then(Value::as_bool) {
-            merged.emit.emit_decorator_metadata = v;
+            merged.emit.emit_decorator_metadata = Some(v);
         }
         if let Some(v) = opts.get("isolatedModules").and_then(Value::as_bool) {
-            merged.emit.isolated_modules = v;
+            merged.emit.isolated_modules = Some(v);
         }
         if let Some(v) = opts.get("preserveConstEnums").and_then(Value::as_bool) {
-            merged.emit.preserve_const_enums = v;
+            merged.emit.preserve_const_enums = Some(v);
         }
         if let Some(v) = opts.get("allowJs").and_then(Value::as_bool) {
-            merged.allow_js = v;
+            merged.allow_js = Some(v);
         }
-        if let Some(paths) = opts.get("paths").and_then(Value::as_object) {
+        if let Some(paths_val) = opts.get("paths") {
+            let paths = paths_val.as_object().ok_or_else(|| {
+                ScanError::Setup(format!(
+                    "{}: \"compilerOptions.paths\" must be an object",
+                    canon.display()
+                ))
+            })?;
             merged.has_paths = true;
+            merged.path_patterns.clear();
             for key in paths.keys() {
-                if let Some(star) = key.find('*') {
-                    let prefix = &key[..star];
-                    if prefix.len() > 1 && !merged.alias_prefixes.contains(&prefix.to_string()) {
-                        merged.alias_prefixes.push(prefix.to_string());
-                    }
+                if let Some(pat) = PathPattern::parse(key)
+                    && !merged.path_patterns.contains(&pat)
+                {
+                    merged.path_patterns.push(pat);
                 }
             }
         }
@@ -617,7 +767,13 @@ fn load_merged_tsconfig(
     if let Some(exclude) = obj.get("exclude") {
         merged.exclude = Some((dir.clone(), json_str_array(exclude, &canon, "exclude")?));
     }
-    if let Some(refs) = obj.get("references").and_then(Value::as_array) {
+    if let Some(refs_val) = obj.get("references") {
+        let refs = refs_val.as_array().ok_or_else(|| {
+            ScanError::Setup(format!(
+                "{}: \"references\" must be an array",
+                canon.display()
+            ))
+        })?;
         merged.references.clear();
         for item in refs {
             let path_str = item
@@ -638,15 +794,24 @@ fn load_merged_tsconfig(
 }
 
 fn apply_parent(dst: &mut MergedTsconfig, parent: MergedTsconfig) {
-    dst.emit = parent.emit;
-    dst.allow_js = parent.allow_js;
+    if parent.emit.verbatim_module_syntax.is_some() {
+        dst.emit.verbatim_module_syntax = parent.emit.verbatim_module_syntax;
+    }
+    if parent.emit.emit_decorator_metadata.is_some() {
+        dst.emit.emit_decorator_metadata = parent.emit.emit_decorator_metadata;
+    }
+    if parent.emit.isolated_modules.is_some() {
+        dst.emit.isolated_modules = parent.emit.isolated_modules;
+    }
+    if parent.emit.preserve_const_enums.is_some() {
+        dst.emit.preserve_const_enums = parent.emit.preserve_const_enums;
+    }
+    if parent.allow_js.is_some() {
+        dst.allow_js = parent.allow_js;
+    }
     if parent.has_paths {
         dst.has_paths = true;
-    }
-    for prefix in parent.alias_prefixes {
-        if !dst.alias_prefixes.contains(&prefix) {
-            dst.alias_prefixes.push(prefix);
-        }
+        dst.path_patterns = parent.path_patterns;
     }
     if parent.files.is_some() {
         dst.files = parent.files;
@@ -836,13 +1001,14 @@ fn walk_tsconfig_candidates(
     let mut dirs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
+        let is_dir = path.is_dir();
         if let Ok(rel_root) = path.strip_prefix(root)
-            && filter.is_ignored_path(rel_root)
+            && filter.is_ignored_path_with_kind(rel_root, is_dir)
         {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
+        if is_dir {
             if (SKIP_DIRS.contains(&name.as_str()) && name != "build") || name.starts_with('.') {
                 continue;
             }
@@ -1030,93 +1196,4 @@ fn has_ts_sibling(canon: &Path) -> bool {
     ["ts", "tsx", "mts", "cts"]
         .iter()
         .any(|ts_ext| canon.with_extension(ts_ext).is_file())
-}
-
-/// Strips JSONC comments (`//`, `/* */`) and trailing commas while preserving strings.
-pub fn strip_jsonc(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut no_comments = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    let mut in_str = false;
-
-    while i < bytes.len() {
-        if in_str {
-            let b = bytes[i];
-            no_comments.push(b);
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 1;
-                no_comments.push(bytes[i]);
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_str = true;
-            no_comments.push(b'"');
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    no_comments.push(b'\n');
-                }
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        no_comments.push(bytes[i]);
-        i += 1;
-    }
-
-    // Remove trailing commas before `}` or `]`.
-    let mut out = Vec::with_capacity(no_comments.len());
-    let mut j = 0usize;
-    in_str = false;
-    while j < no_comments.len() {
-        let b = no_comments[j];
-        if in_str {
-            out.push(b);
-            if b == b'\\' && j + 1 < no_comments.len() {
-                j += 1;
-                out.push(no_comments[j]);
-            } else if b == b'"' {
-                in_str = false;
-            }
-            j += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-            out.push(b);
-            j += 1;
-            continue;
-        }
-        if b == b',' {
-            let mut k = j + 1;
-            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if k < no_comments.len() && matches!(no_comments[k], b'}' | b']') {
-                j += 1;
-                continue;
-            }
-        }
-        out.push(b);
-        j += 1;
-    }
-    let _ = is_sfc_path;
-    let _ = is_ts_or_js_source;
-    String::from_utf8_lossy(&out).into_owned()
 }

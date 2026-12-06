@@ -103,7 +103,8 @@ fn ts_scan_and_graph_json_enforce_exit_code_contract() {
     assert_eq!(g["files"].as_array().unwrap().len(), 2);
     assert_eq!(g["edges"].as_array().unwrap().len(), 2);
 
-    // Unresolved internal import causes `--graph json` to exit 2 with complete=false.
+    // Unresolved internal import causes `--graph json` to exit 2, print diagnostics to stderr,
+    // and emit no partial graph to stdout.
     std::fs::write(
         dir.path().join("src/b/index.ts"),
         "import { nope } from './missing';\nexport const b = nope;\n",
@@ -120,7 +121,11 @@ fn ts_scan_and_graph_json_enforce_exit_code_contract() {
         .output()
         .unwrap();
     assert_eq!(broken_graph.status.code(), Some(2));
-    let bg: serde_json::Value = serde_json::from_slice(&broken_graph.stdout).unwrap();
-    assert_eq!(bg["complete"], false);
-    assert_eq!(bg["unresolved_internal"], 1);
+    assert!(
+        broken_graph.stdout.is_empty(),
+        "incomplete --graph json must not emit a partial graph to stdout"
+    );
+    let stderr = String::from_utf8_lossy(&broken_graph.stderr);
+    assert!(stderr.contains("unresolved-import"));
+    assert!(stderr.contains("./missing"));
 }

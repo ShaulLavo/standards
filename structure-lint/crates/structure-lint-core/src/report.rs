@@ -56,7 +56,7 @@ fn edge_kind_label(kind: EdgeKind) -> &'static str {
     }
 }
 
-pub fn render_graph_json(model: &Model, report: &JsonReport) -> String {
+pub fn build_graph_report(model: &Model) -> GraphReport {
     let mut files: Vec<GraphFile> = model
         .files
         .iter()
@@ -83,18 +83,49 @@ pub fn render_graph_json(model: &Model, report: &JsonReport) -> String {
     edges.sort();
     edges.dedup();
 
-    let graph = GraphReport {
+    let mut unresolved_imports = model.unresolved_imports.clone();
+    unresolved_imports.sort();
+    unresolved_imports.dedup();
+    let unresolved_internal = unresolved_imports.len();
+    let complete = !files.is_empty() && unresolved_internal == 0;
+
+    GraphReport {
         schema_version: SCHEMA_VERSION,
-        tool: report.tool.clone(),
-        complete: report.complete,
+        tool: ToolIdentity {
+            name: TOOL_NAME,
+            version: TOOL_VERSION,
+        },
+        complete,
         files,
         edges,
-        unresolved_internal: report.unresolved_internal,
-        unresolved_imports: report.unresolved_imports.clone(),
-        external_unresolved: report.external_unresolved,
-        opaque_includes: report.opaque_includes,
-    };
-    serde_json::to_string_pretty(&graph).expect("GraphReport serialization is infallible")
+        unresolved_internal,
+        unresolved_imports,
+        external_unresolved: model.external_unresolved,
+        opaque_includes: model.opaque_includes,
+    }
+}
+
+pub fn render_graph_json(graph: &GraphReport) -> String {
+    serde_json::to_string_pretty(graph).expect("GraphReport serialization is infallible")
+}
+
+pub fn format_incomplete_diagnostics(files: usize, unresolved: &[UnresolvedImport]) -> String {
+    let mut lines = Vec::new();
+    for item in unresolved {
+        lines.push(format!(
+            "error[unresolved-import]: {}:{} cannot resolve \"{}\" ({})",
+            item.file, item.line, item.specifier, item.reason
+        ));
+    }
+    if files == 0 {
+        lines.push(format!("{TOOL_NAME}: no in-scope source files found"));
+    } else {
+        lines.push(format!(
+            "{TOOL_NAME}: incomplete scan ({files} files, {} unresolved internal imports)",
+            unresolved.len()
+        ));
+    }
+    lines.join("\n")
 }
 
 #[derive(Debug, Clone, Serialize)]

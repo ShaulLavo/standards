@@ -5,7 +5,7 @@ use structure_lint_core::engine::{
     EXIT_CLEAN, EXIT_ERROR, EXIT_FINDINGS, LanguageFrontend, evaluate,
 };
 use structure_lint_core::model::Model;
-use structure_lint_core::report::{render_graph_json, render_json};
+use structure_lint_core::report::{build_graph_report, render_graph_json, render_json};
 use structure_lint_ts::TsFrontend;
 use tempfile::tempdir;
 
@@ -157,7 +157,7 @@ fn nuxt4_parent_relative_include_and_sfc_resolution() {
     assert!(outcome.report.complete);
     assert_eq!(outcome.report.files, 2);
     assert_eq!(outcome.report.unresolved_internal, 0);
-    let graph_json = render_graph_json(&model, &outcome.report);
+    let graph_json = render_graph_json(&build_graph_report(&model));
     assert!(graph_json.contains("app/pages/index.vue"));
     assert!(graph_json.contains("app/composables/c.ts"));
 }
@@ -575,5 +575,460 @@ fn dangling_tsconfig_symlink_fails_closed() {
     assert!(
         err.contains("cannot read tsconfig"),
         "dangling tsconfig symlink must fail closed: {err}"
+    );
+}
+
+#[test]
+fn loose_subdir_resolves_parent_tsconfig_alias_and_closure_validates_neighbor_tsconfig() {
+    let ok_dir = tempdir().unwrap();
+    write_files(
+        ok_dir.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","paths":{"@/*":["./src/*"]}}}"#,
+            ),
+            ("src/b.ts", "export const b = 1;\n"),
+            (
+                "src/a.ts",
+                "import { b } from '@/b';\nexport const a = b + 1;\n",
+            ),
+        ],
+    );
+    let (model, out) = run_ts(&ok_dir.path().join("src")).unwrap();
+    assert_eq!(out.exit_code, EXIT_CLEAN);
+    assert!(out.report.complete);
+    assert_eq!(out.report.unresolved_internal, 0);
+    assert_eq!(model.edges.len(), 1);
+
+    let broken_neighbor = tempdir().unwrap();
+    write_files(
+        broken_neighbor.path(),
+        &[
+            (
+                "structure-lint.toml",
+                "projects = [\"apps/web/tsconfig.json\"]\n",
+            ),
+            (
+                "apps/web/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src/**/*"]}"#,
+            ),
+            (
+                "apps/web/src/a.ts",
+                "import { s } from '../../shared/s';\nexport const a = s + 1;\n",
+            ),
+            ("apps/shared/tsconfig.json", "{ broken json"),
+            ("apps/shared/s.ts", "export const s = 1;\n"),
+        ],
+    );
+    let err = run_ts(broken_neighbor.path()).unwrap_err();
+    assert!(
+        err.contains("invalid JSON"),
+        "broken neighbor tsconfig on closure file must fail closed: {err}"
+    );
+}
+
+#[test]
+fn strict_tsconfig_validation_multi_extends_and_exact_path_patterns() {
+    let bad_refs = tempdir().unwrap();
+    write_files(
+        bad_refs.path(),
+        &[
+            ("tsconfig.json", r#"{"references":"not-an-array"}"#),
+            ("src/a.ts", "export const a = 1;\n"),
+        ],
+    );
+    let err = run_ts(bad_refs.path()).unwrap_err();
+    assert!(
+        err.contains("\"references\" must be an array"),
+        "unexpected error: {err}"
+    );
+
+    let empty_non_solution = tempdir().unwrap();
+    write_files(
+        empty_non_solution.path(),
+        &[
+            ("structure-lint.toml", "projects = [\"tsconfig.json\"]\n"),
+            (
+                "tsconfig.json",
+                r#"{"include":["missing/**/*"],"references":[{"path":"./tsconfig.app.json"}]}"#,
+            ),
+            ("tsconfig.app.json", r#"{"include":["src/**/*"]}"#),
+            ("src/a.ts", "export const a = 1;\n"),
+        ],
+    );
+    let err = run_ts(empty_non_solution.path()).unwrap_err();
+    assert!(
+        err.contains("admitted zero source files"),
+        "non-solution explicit project with unmatched include must fail: {err}"
+    );
+
+    let multi_ext = tempdir().unwrap();
+    write_files(
+        multi_ext.path(),
+        &[
+            (
+                "tsconfig.a.json",
+                r#"{"compilerOptions":{"allowJs":true,"isolatedModules":true}}"#,
+            ),
+            (
+                "tsconfig.b.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "tsconfig.json",
+                r#"{"extends":["./tsconfig.a.json","./tsconfig.b.json"],"include":["src/**/*"]}"#,
+            ),
+            ("src/a.js", "export const a = 1;\n"),
+        ],
+    );
+    let (_m, out) = run_ts(multi_ext.path()).unwrap();
+    assert_eq!(out.exit_code, EXIT_CLEAN);
+    assert_eq!(
+        out.report.files, 1,
+        "allowJs:true from first base in extends array must be preserved"
+    );
+
+    let paths_dir = tempdir().unwrap();
+    write_files(
+        paths_dir.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","paths":{"my-lib":["./src/missing.ts"],"data/*/local":["./src/data/*/local.ts"]}}}"#,
+            ),
+            (
+                "src/a.ts",
+                "import { x } from 'my-lib';\nimport { ext } from 'data/remote';\nexport const a = [x, ext];\n",
+            ),
+        ],
+    );
+    let (_m2, out2) = run_ts(paths_dir.path()).unwrap();
+    assert_eq!(out2.exit_code, EXIT_ERROR);
+    assert_eq!(out2.report.unresolved_internal, 1);
+    assert_eq!(out2.report.unresolved_imports[0].specifier, "my-lib");
+}
+
+#[test]
+fn built_dist_matches_clean_checkout_and_exports_and_missing_local_deps_fail_closed() {
+    let built_dir = tempdir().unwrap();
+    write_files(
+        built_dir.path(),
+        &[
+            (
+                "package.json",
+                r#"{"name":"demo-pkg","main":"./dist/index.js","exports":{".":"./dist/index.js"}}"#,
+            ),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src","scripts/**/*.ts"]}"#,
+            ),
+            ("src/index.ts", "export const ok = 1;\n"),
+            ("dist/index.js", "export const ok = 1;\n"),
+            (
+                "scripts/helper.ts",
+                "import { ok } from '../dist/index.js';\nexport const h = ok;\n",
+            ),
+        ],
+    );
+    let (model, out) = run_ts(built_dir.path()).unwrap();
+    assert_eq!(out.exit_code, EXIT_CLEAN);
+    assert_eq!(model.edges.len(), 1);
+    let graph_json = render_graph_json(&build_graph_report(&model));
+    assert!(
+        graph_json.contains("\"to\": \"src/index.ts\""),
+        "built dist import must redirect to src/index.ts: {graph_json}"
+    );
+
+    let unexported_dir = tempdir().unwrap();
+    write_files(
+        unexported_dir.path(),
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/lib/package.json",
+                r#"{"name":"@ws/lib","exports":{".":"./dist/index.js"}}"#,
+            ),
+            ("packages/lib/src/index.ts", "export const ok = 1;\n"),
+            ("packages/lib/src/hidden.ts", "export const secret = 2;\n"),
+            (
+                "packages/app/package.json",
+                r#"{"name":"@ws/app","dependencies":{"@ws/lib":"workspace:*","@ws/missing":"workspace:*"}}"#,
+            ),
+            (
+                "packages/app/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "packages/app/src/main.ts",
+                "import { ok } from '@ws/lib';\nimport { secret } from '@ws/lib/hidden';\nimport { m } from '@ws/missing';\nexport const res = [ok, secret, m];\n",
+            ),
+        ],
+    );
+    let (_m2, out2) = run_ts(unexported_dir.path()).unwrap();
+    assert_eq!(out2.exit_code, EXIT_ERROR);
+    let specs: Vec<&str> = out2
+        .report
+        .unresolved_imports
+        .iter()
+        .map(|u| u.specifier.as_str())
+        .collect();
+    assert!(specs.contains(&"@ws/lib/hidden"), "got: {specs:?}");
+    assert!(specs.contains(&"@ws/missing"), "got: {specs:?}");
+    assert!(!specs.contains(&"@ws/lib"), "got: {specs:?}");
+}
+
+#[test]
+fn type_only_unresolved_fails_closed_and_graph_emits_exact_edge_kinds() {
+    let missing_type = tempdir().unwrap();
+    write_files(
+        missing_type.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/a.ts",
+                "import type { Missing } from './missing';\nexport type A = Missing;\n",
+            ),
+        ],
+    );
+    let (_m, out) = run_ts(missing_type.path()).unwrap();
+    assert_eq!(out.exit_code, EXIT_ERROR);
+    assert!(!out.report.complete);
+    assert_eq!(out.report.unresolved_internal, 1);
+
+    let kinds_dir = tempdir().unwrap();
+    write_files(
+        kinds_dir.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/a/types.ts",
+                "import { v } from '../b/val';\nexport interface T { n: typeof v; }\n",
+            ),
+            (
+                "src/b/val.ts",
+                "import type { T } from '../a/types';\nexport const v = 1;\nexport type UseT = T;\n",
+            ),
+            ("src/c/side.ts", "export const init = true;\n"),
+            (
+                "src/d/entry.ts",
+                "import '../c/side';\nexport { v } from '../b/val';\n",
+            ),
+        ],
+    );
+    let (model, out) = run_ts(kinds_dir.path()).unwrap();
+    assert_eq!(
+        out.exit_code, EXIT_CLEAN,
+        "type-only back-edge must not form cycle"
+    );
+    assert!(out.report.complete);
+    let graph_json = render_graph_json(&build_graph_report(&model));
+    assert!(
+        graph_json.contains("\"kind\": \"type-only\""),
+        "{graph_json}"
+    );
+    assert!(
+        graph_json.contains("\"kind\": \"side-effect\""),
+        "{graph_json}"
+    );
+    assert!(
+        graph_json.contains("\"kind\": \"re-export\""),
+        "{graph_json}"
+    );
+}
+
+#[test]
+fn sfc_unclosed_script_fails_closed_and_commented_script_is_ignored() {
+    let bad_sfc = tempdir().unwrap();
+    write_files(
+        bad_sfc.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/Broken.vue",
+                "<script lang=\"ts\">\nexport const x = 1;\n",
+            ),
+        ],
+    );
+    let err = run_ts(bad_sfc.path()).unwrap_err();
+    assert!(err.contains("unclosed <script>"), "unexpected error: {err}");
+
+    let good_sfc = tempdir().unwrap();
+    write_files(
+        good_sfc.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            ("src/real.ts", "export const ok = 1;\n"),
+            (
+                "src/Good.vue",
+                "<!-- <script lang=\"ts\">import './does-not-exist';</script> -->\n<script setup lang=\"ts\">\nimport { ok } from './real';\nconsole.log(ok);\n</script >\n",
+            ),
+        ],
+    );
+    let (model, out) = run_ts(good_sfc.path()).unwrap();
+    assert_eq!(out.exit_code, EXIT_CLEAN);
+    assert!(out.report.complete);
+    assert_eq!(model.edges.len(), 1);
+}
+
+#[test]
+fn shadowed_bindings_update_ops_type_reexports_factories_and_cross_file_prop_drilling() {
+    // 1. Shadowed import binding must not create a false runtime cycle.
+    let shadow_cycle = tempdir().unwrap();
+    write_files(
+        shadow_cycle.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/a/index.ts",
+                "import { B } from '../b/index';\nexport function f(B: number) { return B + 1; }\nexport type UseB = B;\nexport const a = 1;\n",
+            ),
+            (
+                "src/b/index.ts",
+                "import { a } from '../a/index';\nexport class B { x = a; }\n",
+            ),
+        ],
+    );
+    let (_m1, out1) = run_ts(shadow_cycle.path()).unwrap();
+    assert_eq!(
+        out1.exit_code, EXIT_CLEAN,
+        "shadowing parameter B must not turn type-only import into runtime cycle"
+    );
+
+    // 2. Shadowed state param must not trigger shared-state; ++ update must trigger shared-state;
+    //    export type + imported factory + ++ update must trigger field-leak.
+    let state_and_leak = tempdir().unwrap();
+    write_files(
+        state_and_leak.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/state.ts",
+                "export const state = { count: 0 };\nexport const shadowOnly = { count: 0 };\n",
+            ),
+            (
+                "src/account.ts",
+                "class Account { public balance = 0; add(n: number) { this.balance += n; } }\nexport type { Account as Acc };\nexport function makeAccount(): Account { return new Account(); }\n",
+            ),
+            (
+                "src/w1.ts",
+                "import { state, shadowOnly } from './state';\nimport { makeAccount } from './account';\nexport function f(shadowOnly: { count: number }) {\n  shadowOnly.count++;\n  state.count++;\n  const a = makeAccount();\n  a.balance++;\n}\n",
+            ),
+            (
+                "src/w2.ts",
+                "import { state, shadowOnly } from './state';\nexport function g(shadowOnly: { count: number }) {\n  shadowOnly.count = 5;\n  state.count++;\n}\n",
+            ),
+        ],
+    );
+    let (_m2, out2) = run_ts(state_and_leak.path()).unwrap();
+    let pairs: Vec<(&str, &str)> = out2
+        .report
+        .findings
+        .iter()
+        .map(|f| (f.rule.as_str(), f.key.as_str()))
+        .collect();
+    assert!(
+        pairs.contains(&("shared-state", "src/state.ts#state")),
+        "got: {pairs:?}"
+    );
+    assert!(
+        !pairs.iter().any(|(_, k)| k.contains("shadowOnly")),
+        "shadowed parameter must not trigger shared-state: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("field-leak", "src/account.ts#Account.balance")),
+        "imported factory + ++ write must trigger field-leak: {pairs:?}"
+    );
+
+    // 3. Longer single-file prop branch must not mask a parallel cross-file prop-drilling chain.
+    let drill = tempdir().unwrap();
+    write_files(
+        drill.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","jsx":"preserve"}}"#,
+            ),
+            (
+                "src/A.tsx",
+                "import { B } from './B';\nfunction L4({ user }: { user: string }) { return <i>{user}</i>; }\nfunction L3({ user }: { user: string }) { return <L4 user={user} />; }\nfunction L2({ user }: { user: string }) { return <L3 user={user} />; }\nfunction L1({ user }: { user: string }) { return <L2 user={user} />; }\nexport function A({ user }: { user: string }) { return <><L1 user={user} /><B user={user} /></>; }\n",
+            ),
+            (
+                "src/B.tsx",
+                "import { C } from './C';\nexport function B({ user }: { user: string }) { return <C user={user} />; }\n",
+            ),
+            (
+                "src/C.tsx",
+                "import { D } from './D';\nexport function C({ user }: { user: string }) { return <D user={user} />; }\n",
+            ),
+            (
+                "src/D.tsx",
+                "export function D({ user }: { user: string }) { return <b>{user}</b>; }\n",
+            ),
+        ],
+    );
+    let (_m3, out3) = run_ts(drill.path()).unwrap();
+    assert!(
+        out3.report
+            .findings
+            .iter()
+            .any(|f| f.rule == "prop-drilling" && f.measure == 3),
+        "cross-file 3-hop chain must not be hidden by 4-hop single-file branch: {:?}",
+        out3.report.findings
+    );
+}
+
+#[test]
+fn duplicate_type_preserves_literal_whitespace_and_gitignore_blocks_closure() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (".gitignore", "ignored_dir/\n"),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/a.ts",
+                "export type Mode = 'show all' | 'active' | 'done';\nimport { hidden } from '../ignored_dir/secret';\nexport const a = hidden;\n",
+            ),
+            (
+                "src/b.ts",
+                "export type Mode = 'show  all' | 'active' | 'done';\n",
+            ),
+            ("ignored_dir/secret.ts", "export const hidden = 1;\n"),
+        ],
+    );
+    let (_m, out) = run_ts(dir.path()).unwrap();
+    assert!(
+        !out.report
+            .findings
+            .iter()
+            .any(|f| f.rule == "duplicate-type"),
+        "distinct literal whitespace must not collide as duplicate-type: {:?}",
+        out.report.findings
+    );
+    assert_eq!(
+        out.report.files, 2,
+        "gitignored file must not be admitted via import closure"
     );
 }

@@ -11,8 +11,7 @@ use structure_lint_core::config::Config;
 use structure_lint_core::discover::{IgnoreFilter, normalize_rel_path};
 use structure_lint_core::engine::ScanError;
 use structure_lint_core::model::{
-    EdgeKind, FileId, Finding, ImportEdge, Model, NodeId, PackageId, UnresolvedImport, dir_of,
-    plural,
+    EdgeKind, Finding, ImportEdge, Model, NodeId, PackageId, UnresolvedImport, dir_of, plural,
 };
 use structure_lint_core::rules::Language;
 
@@ -126,21 +125,21 @@ struct ResolvedImport {
 }
 
 pub fn collect_ts(root: &Path, config: &Config, model: &mut Model) -> Result<(), ScanError> {
-    let filter =
-        IgnoreFilter::build(&config.ignore).map_err(|err| ScanError::Setup(err.to_string()))?;
+    let filter = IgnoreFilter::build_for_root(root, &config.ignore)
+        .map_err(|err| ScanError::Setup(err.to_string()))?;
     let workspace = Workspace::discover(root);
-    let plan = ProjectPlan::build(root, config, &filter, &workspace)?;
+    let mut plan = ProjectPlan::build(root, config, &filter, &workspace)?;
     let is_explicit = config.projects.is_some();
 
     let (facts, resolved_imports) =
-        extract_with_closure(root, &plan, &workspace, &filter, is_explicit, model)?;
+        extract_with_closure(root, &mut plan, &workspace, &filter, is_explicit, model)?;
 
     if facts.is_empty() {
         return Ok(());
     }
 
-    let file_ids = populate_model_files_and_edges(&facts, &resolved_imports, &plan, model);
     let sym_index = SymbolIndex::build(&facts, &resolved_imports);
+    populate_model_files_and_edges(&facts, &resolved_imports, &plan, &sym_index, model);
 
     let mut lang_findings = Vec::new();
     lang_findings.extend(rule_tangles(&facts, &sym_index));
@@ -152,7 +151,6 @@ pub fn collect_ts(root: &Path, config: &Config, model: &mut Model) -> Result<(),
     lang_findings.extend(rule_prop_drilling(&facts, &sym_index, config));
     lang_findings.extend(rule_wide_components(&facts, config));
     lang_findings.extend(rule_duplicate_types(&facts, config));
-    let _ = file_ids;
 
     model.language_findings.extend(lang_findings);
     Ok(())
@@ -160,7 +158,7 @@ pub fn collect_ts(root: &Path, config: &Config, model: &mut Model) -> Result<(),
 
 fn extract_with_closure(
     root: &Path,
-    plan: &ProjectPlan,
+    plan: &mut ProjectPlan,
     workspace: &Workspace,
     filter: &IgnoreFilter,
     is_explicit: bool,
@@ -181,6 +179,7 @@ fn extract_with_closure(
             else {
                 continue;
             };
+            plan.ensure_file_context(&abs)?;
             let pkg = workspace.package_rel_dir(&abs);
             wave.push((abs, rel, pkg));
         }
@@ -231,9 +230,6 @@ fn extract_with_closure(
                 }
                 continue;
             }
-            if imp.is_type_only {
-                continue;
-            }
             if is_external_or_asset(&imp.specifier, &f.abs_path, plan, workspace) {
                 model.external_unresolved += 1;
             } else {
@@ -275,33 +271,37 @@ fn resolve_specifier(
         return Ok(None);
     }
 
-    let Some(from_dir) = from_file.parent() else {
-        return Ok(None);
-    };
-    // Try primary resolver first, propagating any tsconfig load diagnostics.
-    let primary_hit = map_resolver_result(plan.resolver_for(from_file).resolve(from_dir, spec))?;
+    // Use `resolve_file` so `TsconfigDiscovery::Auto` discovers per-file tsconfigs properly.
+    let primary_hit =
+        map_resolver_result(plan.resolver_for(from_file).resolve_file(from_file, spec))?;
+
+    if spec.starts_with('.') {
+        let hit_is_built = primary_hit
+            .as_ref()
+            .is_some_and(|p| workspace.is_built_output_path(p));
+        if (primary_hit.is_none() || hit_is_built)
+            && let Some(redirect) = workspace.resolve_relative_built_output(spec, from_file)
+        {
+            return Ok(Some(redirect));
+        }
+        return Ok(primary_hit);
+    }
 
     // Prefer workspace source redirect over compiled JS / node_modules output.
-    if !spec.starts_with('.') {
-        let primary_is_ts = primary_hit
-            .as_ref()
-            .is_some_and(|p| !is_in_node_modules(p) && is_ts_file_path(p));
-        if !primary_is_ts && let Some(ws_hit) = workspace.resolve(spec, from_file) {
-            return Ok(Some(ws_hit));
-        }
+    let primary_is_ts = primary_hit
+        .as_ref()
+        .is_some_and(|p| !is_in_node_modules(p) && is_ts_file_path(p));
+    if !primary_is_ts && let Some(ws_hit) = workspace.resolve(spec, from_file) {
+        return Ok(Some(ws_hit));
     }
 
     if let Some(hit) = primary_hit {
         return Ok(Some(hit));
     }
 
-    if spec.starts_with('.') {
-        return Ok(workspace.resolve_relative_built_output(spec, from_file));
-    }
-
     // Borrowed aliases from co-listing or ancestor alias-bearing tsconfigs.
     for borrowed in plan.borrowed_resolvers_for(from_file) {
-        if let Some(canon) = map_resolver_result(borrowed.resolve(from_dir, spec))?
+        if let Some(canon) = map_resolver_result(borrowed.resolve_file(from_file, spec))?
             && !is_in_node_modules(&canon)
             && is_admittable_ts_file(&canon.to_string_lossy())
         {
@@ -347,10 +347,10 @@ fn is_external_or_asset(
     if spec.starts_with('.') || spec.starts_with('/') {
         return false;
     }
-    if workspace.is_workspace_specifier(spec) || plan.is_known_alias(spec) {
+    if workspace.is_local_or_workspace_dep(spec, from_file) || plan.is_known_alias(spec) {
         return false;
     }
-    if spec.starts_with("#")
+    if spec.starts_with('#')
         || spec.starts_with("@/")
         || spec.starts_with("~/")
         || spec.starts_with("$lib/")
@@ -358,8 +358,6 @@ fn is_external_or_asset(
     {
         return false;
     }
-    // Bare external package specifier (declared or transitive npm dep).
-    let _ = workspace.is_declared_external_dep(spec, from_file);
     true
 }
 
@@ -367,8 +365,9 @@ fn populate_model_files_and_edges(
     facts: &[FileFacts],
     resolved_imports: &[Vec<ResolvedImport>],
     plan: &ProjectPlan,
+    sym_index: &SymbolIndex<'_>,
     model: &mut Model,
-) -> Vec<FileId> {
+) {
     let mut pkg_ids: FxHashMap<&str, PackageId> = FxHashMap::default();
     let mut node_ids: FxHashMap<String, NodeId> = FxHashMap::default();
     let mut file_ids = Vec::with_capacity(facts.len());
@@ -385,7 +384,6 @@ fn populate_model_files_and_edges(
             .or_insert_with(|| model.add_node(dir, Language::Ts, None));
     }
 
-    let sym_index = SymbolIndex::build(facts, resolved_imports);
     for (from_idx, f) in facts.iter().enumerate() {
         let emit = plan.emit_flags_for(&f.abs_path);
         let keeps_imports = emit.verbatim_module_syntax || f.is_sfc || f.is_js;
@@ -398,10 +396,7 @@ fn populate_model_files_and_edges(
                 continue;
             }
             let imp = &f.imports[res.spec_idx];
-            if imp.is_type_only {
-                continue;
-            }
-            let is_runtime = is_runtime_import_edge(
+            let kind = classify_edge_kind(
                 from_idx,
                 res.target_file,
                 imp,
@@ -409,7 +404,7 @@ fn populate_model_files_and_edges(
                 keeps_const_enums,
                 emit.emit_decorator_metadata,
                 f.has_angular_import,
-                &sym_index,
+                sym_index,
             );
             let to_dir = dir_of(&facts[res.target_file].rel_path);
             let to_node = node_ids[to_dir];
@@ -418,17 +413,50 @@ fn populate_model_files_and_edges(
                 to_file: file_ids[res.target_file],
                 from_node,
                 to_node,
-                kind: if is_runtime {
-                    EdgeKind::Runtime
-                } else {
-                    EdgeKind::TypeOnly
-                },
+                kind,
                 line: imp.line,
             });
         }
     }
+}
 
-    file_ids
+#[allow(
+    clippy::too_many_arguments,
+    reason = "edge kind classification mirrors TS emit rules"
+)]
+fn classify_edge_kind(
+    from_idx: usize,
+    target_idx: usize,
+    imp: &ImportSpec,
+    keeps_imports: bool,
+    keeps_const_enums: bool,
+    emit_decorator_metadata: bool,
+    has_angular: bool,
+    sym_index: &SymbolIndex<'_>,
+) -> EdgeKind {
+    if imp.is_type_only {
+        return EdgeKind::TypeOnly;
+    }
+    let is_runtime = is_runtime_import_edge(
+        from_idx,
+        target_idx,
+        imp,
+        keeps_imports,
+        keeps_const_enums,
+        emit_decorator_metadata,
+        has_angular,
+        sym_index,
+    );
+    if !is_runtime {
+        return EdgeKind::TypeOnly;
+    }
+    if imp.is_reexport {
+        return EdgeKind::ReExport;
+    }
+    if imp.is_side_effect_only && !imp.is_dynamic_require {
+        return EdgeKind::SideEffect;
+    }
+    EdgeKind::Runtime
 }
 
 #[allow(
@@ -453,11 +481,18 @@ fn is_runtime_import_edge(
             continue;
         }
         let target_decl = sym_index.resolve_export(target_idx, &binding.imported);
-        let emits_value = match &target_decl {
-            Some((decl_file, decl_name)) => sym_index
-                .decl_kind(*decl_file, decl_name)
-                .is_none_or(|k| k.is_runtime_value(keeps_const_enums)),
-            None => true,
+        let target_is_type_only_export = sym_index.facts[target_idx]
+            .type_only_local_exports
+            .contains(&binding.imported);
+        let emits_value = if target_is_type_only_export {
+            false
+        } else {
+            match &target_decl {
+                Some((decl_file, decl_name)) => sym_index
+                    .decl_kind(*decl_file, decl_name)
+                    .is_none_or(|k| k.is_runtime_value(keeps_const_enums)),
+                None => true,
+            }
         };
         if imp.is_reexport {
             if emits_value {
@@ -736,8 +771,17 @@ fn rule_field_leaks(facts: &[FileFacts], sym: &SymbolIndex<'_>, config: &Config)
 
     for (file_idx, f) in facts.iter().enumerate() {
         for site in &f.field_mutations {
-            let Some((owner_file, owner_class)) = sym.resolve_local(file_idx, &site.receiver_type)
-            else {
+            let resolved_owner = match &site.receiver {
+                ReceiverHint::Type(ty) => sym.resolve_local(file_idx, ty),
+                ReceiverHint::Factory(fn_ident) => {
+                    sym.resolve_local(file_idx, fn_ident)
+                        .and_then(|(fn_file, fn_name)| {
+                            let ret_ty = facts[fn_file].fn_return_types.get(&fn_name)?;
+                            sym.resolve_local(fn_file, ret_ty)
+                        })
+                }
+            };
+            let Some((owner_file, owner_class)) = resolved_owner else {
                 continue;
             };
             if owner_file == file_idx {
@@ -1192,38 +1236,44 @@ fn rule_prop_drilling(facts: &[FileFacts], sym: &SymbolIndex<'_>, config: &Confi
         to: (usize, String),
     }
 
-    fn longest_chain(
+    fn longest_cross_file_chain(
         comp: &ClassKey,
         prop: &str,
+        start_file: usize,
+        has_crossed: bool,
         drilled: &DrilledMap,
         seen: &mut FxHashSet<PropKey>,
-    ) -> Vec<Hop> {
+    ) -> Option<Vec<Hop>> {
         let key = (comp.clone(), prop.to_string());
         let Some(passes) = drilled.get(&key) else {
-            return Vec::new();
+            return has_crossed.then(Vec::new);
         };
         if !seen.insert(key.clone()) {
-            return Vec::new();
+            return has_crossed.then(Vec::new);
         }
-        let mut best_rest: Vec<Hop> = Vec::new();
-        let mut chosen = &passes[0];
+        let mut best: Option<Vec<Hop>> = None;
         for p in passes {
-            let rest = longest_chain(&p.0, &p.1, drilled, seen);
-            if rest.len() > best_rest.len() {
-                best_rest = rest;
-                chosen = p;
+            let next_crossed = has_crossed || p.0.0 != start_file;
+            let Some(rest) =
+                longest_cross_file_chain(&p.0, &p.1, start_file, next_crossed, drilled, seen)
+            else {
+                continue;
+            };
+            let candidate_len = 1 + rest.len();
+            if best.as_ref().is_none_or(|b| candidate_len > b.len()) {
+                let mut chain = Vec::with_capacity(candidate_len);
+                chain.push(Hop {
+                    comp: comp.clone(),
+                    prop: prop.to_string(),
+                    line: p.2,
+                    to: p.0.clone(),
+                });
+                chain.extend(rest);
+                best = Some(chain);
             }
         }
         seen.remove(&key);
-        let mut chain = Vec::with_capacity(1 + best_rest.len());
-        chain.push(Hop {
-            comp: comp.clone(),
-            prop: prop.to_string(),
-            line: chosen.2,
-            to: chosen.0.clone(),
-        });
-        chain.extend(best_rest);
-        chain
+        best
     }
 
     let mut out = Vec::new();
@@ -1238,17 +1288,20 @@ fn rule_prop_drilling(facts: &[FileFacts], sym: &SymbolIndex<'_>, config: &Confi
                 continue;
             }
             let mut seen = FxHashSet::default();
-            let chain = longest_chain(&(file_idx, comp_id.clone()), prop, &drilled, &mut seen);
+            let Some(chain) = longest_cross_file_chain(
+                &(file_idx, comp_id.clone()),
+                prop,
+                file_idx,
+                false,
+                &drilled,
+                &mut seen,
+            ) else {
+                continue;
+            };
             if chain.len() < min_hops {
                 continue;
             }
             let end = &chain.last().expect("non-empty chain").to;
-            // Require crossing at least one file boundary (avoids flagging single-file widget helpers).
-            let mut distinct_files: FxHashSet<usize> = chain.iter().map(|h| h.comp.0).collect();
-            distinct_files.insert(end.0);
-            if distinct_files.len() < 2 {
-                continue;
-            }
 
             let mut names: Vec<String> = chain
                 .iter()
@@ -1387,6 +1440,7 @@ fn rule_duplicate_types(facts: &[FileFacts], config: &Config) -> Vec<Finding> {
     }
 
     let mut out = Vec::new();
+    let mut used_keys: FxHashSet<String> = FxHashSet::default();
     for ((pkg, name, shape), copies) in groups {
         let unversioned: FxHashSet<String> = copies
             .keys()
@@ -1397,7 +1451,14 @@ fn rule_duplicate_types(facts: &[FileFacts], config: &Config) -> Vec<Finding> {
         }
         let first_file = copies.keys().next().expect("at least 2 copies");
         let (first_line, member_count) = copies[first_file];
-        let hash8 = fnv1a_32_hex(&shape);
+        let hash = fnv1a_64_hex(&shape);
+        let base_key = format!("{pkg}#{name}#{hash}");
+        let mut key = base_key.clone();
+        let mut suffix = 2u32;
+        while !used_keys.insert(key.clone()) {
+            key = format!("{base_key}#{suffix}");
+            suffix += 1;
+        }
         let mut body = Vec::new();
         if copies.len() > 8 {
             body.push(format!("and {} more copies", copies.len() - 8));
@@ -1405,7 +1466,7 @@ fn rule_duplicate_types(facts: &[FileFacts], config: &Config) -> Vec<Finding> {
         out.push(Finding {
             rule: "duplicate-type".to_string(),
             language: Language::Ts,
-            key: format!("{pkg}#{name}#{hash8}"),
+            key,
             measure: u32::try_from(copies.len()).unwrap_or(2),
             unit: "copies".to_string(),
             title: format!(
@@ -1437,11 +1498,11 @@ fn normalize_version_folder(rel: &str) -> String {
         .join("/")
 }
 
-fn fnv1a_32_hex(input: &str) -> String {
-    let mut hash: u32 = 0x811c_9dc5;
+fn fnv1a_64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in input.as_bytes() {
-        hash ^= u32::from(*b);
-        hash = hash.wrapping_mul(0x0100_0193);
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{hash:08x}")
+    format!("{hash:016x}")
 }
