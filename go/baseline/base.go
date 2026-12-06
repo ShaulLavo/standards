@@ -23,18 +23,18 @@ const fetchPullRequestAdvice = "Check out the pull request's merge commit (actio
 //   - push: event.before, or HEAD^ for a newly created branch;
 //   - otherwise: merge-base of HEAD and origin/main.
 func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
-	absCwd, err := filepath.Abs(cwd)
+	realCwd, err := resolveWorkingDir(cwd)
 	if err != nil {
-		return nil, fmt.Errorf("cannot resolve working directory %s: %w", cwd, err)
+		return nil, err
 	}
-	top, ok, err := gitOutput(absCwd, []string{"rev-parse", "--show-toplevel"}, true)
+	top, ok, err := gitOutput(realCwd, []string{"rev-parse", "--show-toplevel"}, true)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("baseline mode needs a Git repository; %s is not in one", absCwd)
+		return nil, fmt.Errorf("baseline mode needs a Git repository; %s is not in one", realCwd)
 	}
-	base, err := resolveBase(absCwd, env)
+	base, err := resolveBase(realCwd, env)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +42,7 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve repository root %s: %w", top, err)
 	}
-	rel, err := repoRelativePath(realTop, absCwd, file)
+	rel, err := repoRelativePath(realTop, realCwd, file)
 	if err != nil {
 		return nil, err
 	}
@@ -67,15 +67,44 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 	return []byte(blob), nil
 }
 
-func repoRelativePath(realTop, absCwd, file string) (string, error) {
-	rawPath := file
-	if !filepath.IsAbs(rawPath) {
-		realCwd, err := filepath.EvalSymlinks(absCwd)
+func resolveWorkingDir(cwd string) (string, error) {
+	raw := cwd
+	if !filepath.IsAbs(raw) {
+		wd, err := os.Getwd()
 		if err != nil {
-			return "", fmt.Errorf("cannot resolve working directory %s: %w", absCwd, err)
+			return "", fmt.Errorf("cannot determine working directory: %w", err)
 		}
-		rawPath = realCwd + string(filepath.Separator) + file
+		raw = joinRawPath(wd, cwd)
 	}
+	real, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve working directory %s: %w", cwd, err)
+	}
+	return real, nil
+}
+
+func joinRawPath(baseDir, file string) string {
+	if filepath.IsAbs(file) {
+		return file
+	}
+	if vol := filepath.VolumeName(file); vol != "" {
+		if strings.EqualFold(vol, filepath.VolumeName(baseDir)) {
+			rest := file[len(vol):]
+			if rest == "" {
+				return baseDir
+			}
+			return baseDir + string(filepath.Separator) + rest
+		}
+		if abs, err := filepath.Abs(file); err == nil {
+			return abs
+		}
+		return file
+	}
+	return baseDir + string(filepath.Separator) + file
+}
+
+func repoRelativePath(realTop, realCwd, file string) (string, error) {
+	rawPath := joinRawPath(realCwd, file)
 	resolved, err := resolvePathAllowMissing(rawPath)
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve baseline path %s: %w", file, err)

@@ -435,6 +435,7 @@ func TestReadAtBaseDotDotAfterSymlink(t *testing.T) {
 	}
 
 	rawAbs := linkDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "gates.json"
+	linkParentCwd := linkDir + string(filepath.Separator) + ".."
 	for _, tc := range []struct {
 		name string
 		cwd  string
@@ -443,6 +444,7 @@ func TestReadAtBaseDotDotAfterSymlink(t *testing.T) {
 		{"live relative from symlink", linkDir, "../gates.json"},
 		{"live relative from target", filepath.Join(dir, "actual", "sub"), "../gates.json"},
 		{"live absolute with dotdot after symlink", dir, rawAbs},
+		{"live cwd with dotdot after symlink", linkParentCwd, "gates.json"},
 	} {
 		got, err := baseline.ReadAtBase(tc.cwd, tc.file, map[string]string{})
 		if err != nil || string(got) != actualBlob {
@@ -461,6 +463,7 @@ func TestReadAtBaseDotDotAfterSymlink(t *testing.T) {
 	}{
 		{"missing relative from symlink", linkDir, "../gates.json"},
 		{"missing absolute with dotdot after symlink", dir, rawAbs},
+		{"missing cwd with dotdot after symlink", linkParentCwd, "gates.json"},
 	} {
 		got, err := baseline.ReadAtBase(tc.cwd, tc.file, map[string]string{})
 		if err != nil || string(got) != actualBlob {

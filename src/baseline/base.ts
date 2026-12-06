@@ -1,11 +1,11 @@
 import { existsSync, realpathSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
-import path, { isAbsolute, join } from 'node:path'
+import path, { join } from 'node:path'
 import { GateError } from '../gate.ts'
 import { isRecord, readRecord } from '../files.ts'
 
 type Env = Readonly<Record<string, string | undefined>>
-type PathOps = Pick<typeof path, 'isAbsolute' | 'relative' | 'sep'>
+type PathOps = Pick<typeof path, 'isAbsolute' | 'relative' | 'resolve' | 'sep'>
 
 /**
  * Reads a baseline file as it was at the comparison base, or null when it didn't exist there.
@@ -20,7 +20,7 @@ export function readAtBase(cwd: string, file: string, env: Env = process.env): s
     throw new GateError(`baseline mode needs a Git repository; ${cwd} is not in one.`)
   const base = resolveBase(cwd, env)
   const realTop = realpathSync.native(top)
-  const rawPath = isAbsolute(file) ? file : `${realpathSync.native(cwd)}${path.sep}${file}`
+  const rawPath = joinRawPath(realpathSync.native(cwd), file)
   const resolved = resolvePathAllowMissing(rawPath)
   const rel = requireWithinRepo(realTop, resolved, file)
   const gitPath = rel.split('\\').join('/')
@@ -32,6 +32,18 @@ export function readAtBase(cwd: string, file: string, env: Env = process.env): s
   if (text === undefined)
     throw new GateError(`cannot read ${gitPath} at the comparison base ${base}.`)
   return text
+}
+
+export function joinRawPath(baseDir: string, file: string, ops: PathOps = path): string {
+  if (ops.isAbsolute(file)) return file
+  if (/^[A-Za-z]:/.test(file)) {
+    if (/^[A-Za-z]:/.test(baseDir) && file[0]!.toUpperCase() === baseDir[0]!.toUpperCase()) {
+      const rest = file.slice(2)
+      return rest === '' ? baseDir : `${baseDir}${ops.sep}${rest}`
+    }
+    return ops.resolve(baseDir, file)
+  }
+  return `${baseDir}${ops.sep}${file}`
 }
 
 export function requireWithinRepo(

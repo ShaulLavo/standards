@@ -89,14 +89,14 @@ func runCompare(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "checkgate compare: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return baseline.ExitError
 	}
-	absCwd, err := filepath.Abs(*cwd)
+	realCwd, err := resolveCLIWorkingDir(*cwd)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "checkgate compare: %v\n", err)
 		return baseline.ExitError
 	}
 	resolvedScan := *scanPath
 	if resolvedScan != "" && resolvedScan != "-" && !filepath.IsAbs(resolvedScan) {
-		resolvedScan = filepath.Join(absCwd, resolvedScan)
+		resolvedScan = realCwd + string(filepath.Separator) + resolvedScan
 	}
 	rawScan, err := readScanInput(resolvedScan, stdin)
 	if err != nil {
@@ -115,15 +115,31 @@ func runCompare(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	resolvedBaseline := *baselinePath
 	if resolvedBaseline != "" && !filepath.IsAbs(resolvedBaseline) {
-		resolvedBaseline = filepath.Join(absCwd, resolvedBaseline)
+		resolvedBaseline = realCwd + string(filepath.Separator) + resolvedBaseline
 	}
 	return baseline.Judge(scan, baseline.JudgeOptions{
-		Cwd:          absCwd,
+		Cwd:          realCwd,
 		BaselinePath: resolvedBaseline,
 		Shrink:       *shrink,
 		Stdout:       stdout,
 		Stderr:       stderr,
 	})
+}
+
+func resolveCLIWorkingDir(cwd string) (string, error) {
+	raw := cwd
+	if !filepath.IsAbs(raw) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("cannot determine working directory: %w", err)
+		}
+		raw = wd + string(filepath.Separator) + cwd
+	}
+	real, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve working directory %s: %w", cwd, err)
+	}
+	return real, nil
 }
 
 func readScanInput(path string, stdin io.Reader) ([]byte, error) {

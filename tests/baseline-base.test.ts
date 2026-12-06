@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path, { join } from 'node:path'
-import { readAtBase, requireWithinRepo } from '../src/baseline/base.ts'
+import { joinRawPath, readAtBase, requireWithinRepo } from '../src/baseline/base.ts'
 
 function git(cwd: string, args: readonly string[]): void {
   execFileSync('git', args, {
@@ -132,19 +132,41 @@ test('readAtBase preserves filesystem order when .. follows a symlink', () => {
     const linkDir = join(dir, 'link')
     symlinkSync(join(dir, 'actual', 'sub'), linkDir)
     const rawAbs = `${linkDir}${path.sep}..${path.sep}gates.json`
+    const linkParentCwd = `${linkDir}${path.sep}..`
 
-    // Live file: both relative from symlink and absolute symlink/../gates.json resolve to actual/gates.json.
+    // Live file: relative from symlink, absolute symlink/../gates.json, and cwd symlink/.. all resolve to actual/gates.json.
     expect(readAtBase(linkDir, '../gates.json', {})).toBe(actualBlob)
     expect(readAtBase(join(dir, 'actual', 'sub'), '../gates.json', {})).toBe(actualBlob)
     expect(readAtBase(dir, rawAbs, {})).toBe(actualBlob)
+    expect(readAtBase(linkParentCwd, 'gates.json', {})).toBe(actualBlob)
 
     // Missing working-tree file: same filesystem path order holds.
     rmSync(join(dir, 'actual', 'gates.json'))
     expect(readAtBase(linkDir, '../gates.json', {})).toBe(actualBlob)
     expect(readAtBase(dir, rawAbs, {})).toBe(actualBlob)
+    expect(readAtBase(linkParentCwd, 'gates.json', {})).toBe(actualBlob)
   } finally {
     rmSync(outer, { recursive: true, force: true })
   }
+})
+
+test('joinRawPath handles Windows drive-relative and cross-drive paths', () => {
+  expect(joinRawPath('C:\\repo', 'C:gates.json', path.win32)).toBe('C:\\repo\\gates.json')
+  expect(joinRawPath('C:\\repo', 'C:link\\..\\gates.json', path.win32)).toBe(
+    'C:\\repo\\link\\..\\gates.json',
+  )
+  expect(joinRawPath('C:\\repo', 'C:\\repo\\gates.json', path.win32)).toBe('C:\\repo\\gates.json')
+  expect(joinRawPath('C:\\repo', 'D:gates.json', path.win32)).toBe(
+    path.win32.resolve('C:\\repo', 'D:gates.json'),
+  )
+  expect(() =>
+    requireWithinRepo(
+      'C:\\repo',
+      joinRawPath('C:\\repo', 'D:gates.json', path.win32),
+      'D:gates.json',
+      path.win32,
+    ),
+  ).toThrow(/outside repository root/)
 })
 
 test('requireWithinRepo rejects Windows cross-drive paths and accepts nested paths', () => {
