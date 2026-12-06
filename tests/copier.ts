@@ -12,6 +12,15 @@ interface RunResult {
   readonly output: string
 }
 
+function cleanEnvWithoutReport(base: NodeJS.ProcessEnv): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(base)) {
+    if (key === 'STANDARDS_REPORT_DIR' || value === undefined) continue
+    env[key] = value
+  }
+  return env
+}
+
 export function runCmd(
   command: readonly string[],
   cwd: string,
@@ -20,7 +29,7 @@ export function runCmd(
   try {
     const result = Bun.spawnSync(command.slice(), {
       cwd,
-      env: env ?? (process.env as Record<string, string>),
+      env: env ?? cleanEnvWithoutReport(process.env),
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
@@ -151,7 +160,7 @@ export function commitTemplateChange(
 
 export function cleanGitEnv(extra: Record<string, string> = {}): Record<string, string> {
   return {
-    ...(process.env as Record<string, string>),
+    ...cleanEnvWithoutReport(process.env),
     GIT_AUTHOR_NAME: 'Test Author',
     GIT_AUTHOR_EMAIL: 'test@example.com',
     GIT_COMMITTER_NAME: 'Test Author',

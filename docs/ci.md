@@ -5,11 +5,41 @@
 Call `check.yml` by full SHA. It sets up the toolchains, installs dependencies from the lockfile and runs your check command once:
 
 ```yaml
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   check:
     uses: ShaulLavo/standards/.github/workflows/check.yml@<sha> # v0.x.y
     with:
       toolchains: bun node
+      comment: true
+```
+
+`comment` defaults to `false`. Existing callers with read-only `contents: read` permissions keep working without changes and still receive a GitHub Actions step summary.
+
+## Sticky PR comments and `standards report`
+
+When `STANDARDS_REPORT_DIR` is set to a directory path, every gate command writes a JSON record of its status, summary, failure excerpt, and duration into that directory. Local runs leave `STANDARDS_REPORT_DIR` unset and write nothing.
+
+`standards report` reads that directory, writes the Markdown table to `GITHUB_STEP_SUMMARY` (or `--summary-file`), and with `--comment` creates or updates one sticky PR comment identified by `<!-- standards:ci-report:<marker> -->` (default marker `check`). Fork pull requests, non-PR runs, missing `GITHUB_TOKEN`, and read-only comment API errors skip or warn without failing CI.
+
+Jobs that use `uses: ShaulLavo/standards/actions/setup@<sha>` instead of `check.yml` can add the same report in two steps:
+
+```yaml
+- name: Check
+  id: check
+  env:
+    STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+  run: bun run check
+
+- name: Report
+  if: always()
+  env:
+    GITHUB_TOKEN: ${{ github.token }}
+    STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+  run: node_modules/.bin/standards report --status "${{ steps.check.outcome == 'skipped' && job.status || steps.check.outcome }}" --comment
 ```
 
 Jobs that already build can run `uses: ShaulLavo/standards/actions/setup@<sha>` and the gate commands as steps instead.

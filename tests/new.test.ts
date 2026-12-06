@@ -500,7 +500,7 @@ describe('standards new', () => {
 
     // 2. Remote file:// Git source with --vcs-ref main~1 (parent of an incompatible HEAD commit).
     const remoteRepo = join(scratch, 'remote-tilde-repo')
-    createTaggedTemplateRepo(remoteRepo, 'v0.1.1')
+    createTaggedTemplateRepo(remoteRepo, 'v0.1.2')
     commitTemplateChange(remoteRepo, 'v9.0.0', {
       'template/.standards.json': '{\n  "minVersion": "9.0.0"\n}\n',
     })
@@ -528,7 +528,7 @@ describe('standards new', () => {
     const manifest = JSON.parse(readFileSync(join(tildeTarget, '.standards.json'), 'utf8')) as {
       readonly minVersion: string
     }
-    expect(manifest.minVersion).toBe('0.1.1')
+    expect(manifest.minVersion).toBe('0.1.2')
   })
 
   test('fails closed with install command when copier is missing from PATH', () => {

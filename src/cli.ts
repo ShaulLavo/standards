@@ -12,10 +12,12 @@ import { dupes } from './gates/dupes.ts'
 import { merge } from './gates/merge.ts'
 import { newProject } from './gates/new.ts'
 import { publint } from './gates/publint.ts'
+import { report } from './gates/report.ts'
 import { source } from './gates/source.ts'
 import { structure } from './gates/structure.ts'
 import { suppressions } from './gates/suppressions.ts'
 import { tools } from './gates/tools.ts'
+import { consumeGateNote, gateStatusFromExit, resetGateNote, writeGateRecord } from './report.ts'
 
 type Command = (cwd: string, args: readonly string[]) => number | Promise<number>
 
@@ -33,10 +35,12 @@ const COMMANDS: Record<string, Command> = {
   doctor,
   merge,
   new: newProject,
+  report,
   tools,
 }
 
-const SKIP_MIN_VERSION = new Set(['tools', 'new'])
+const SKIP_MIN_VERSION = new Set(['tools', 'new', 'report'])
+const SKIP_REPORT_RECORD = new Set(['tools', 'merge', 'new', 'report'])
 
 const USAGE = `Usage: standards <command> [arguments]
 
@@ -56,6 +60,7 @@ Gates:
   doctor        run every preflight and repo-contract check together
   merge         verify approval and checks, then squash-merge  <pr> [--repo <owner/repo>] [--dry-run]
   new           create a new project from the template  <dir> [--preset ts-library]
+  report        summarize recorded gates to step summary or PR comment  --status <success|failure|cancelled> [--comment]
   tools         native tools this package owns       [--json]
 `
 
@@ -68,15 +73,49 @@ async function main(argv: readonly string[]): Promise<number> {
     )
     return EXIT.failed
   }
+  const startedAt = Date.now()
+  resetGateNote()
   try {
     const cwd = process.cwd()
     if (!SKIP_MIN_VERSION.has(name)) checkMinVersion(cwd)
-    return await command(cwd, args)
+    const exitCode = await command(cwd, args)
+    recordCompletion(name, exitCode, startedAt)
+    return exitCode
   } catch (error) {
     if (!(error instanceof GateError)) throw error
     process.stderr.write(`standards ${name}: ${error.message}\n`)
+    recordGateError(name, error.message, startedAt)
     return EXIT.failed
   }
+}
+
+function recordCompletion(name: string, exitCode: number, startedAt: number): void {
+  const note = consumeGateNote()
+  if (SKIP_REPORT_RECORD.has(name)) return
+  writeGateRecord(process.env.STANDARDS_REPORT_DIR, {
+    gate: name,
+    status: gateStatusFromExit(exitCode),
+    exitCode,
+    durationMs: Date.now() - startedAt,
+    timestamp: Date.now(),
+    summary: note?.summary,
+    excerpt: note?.excerpt,
+  })
+}
+
+function recordGateError(name: string, message: string, startedAt: number): void {
+  resetGateNote()
+  if (SKIP_REPORT_RECORD.has(name)) return
+  const firstLine = message.split(/\r?\n/)[0]?.trim() ?? message.trim()
+  writeGateRecord(process.env.STANDARDS_REPORT_DIR, {
+    gate: name,
+    status: 'failed',
+    exitCode: EXIT.failed,
+    durationMs: Date.now() - startedAt,
+    timestamp: Date.now(),
+    summary: firstLine,
+    excerpt: message,
+  })
 }
 
 process.exitCode = await main(process.argv.slice(2))

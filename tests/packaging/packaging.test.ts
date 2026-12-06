@@ -52,8 +52,22 @@ interface Run {
   readonly output: string
 }
 
+function childEnv(): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key === 'STANDARDS_REPORT_DIR' || value === undefined) continue
+    env[key] = value
+  }
+  return env
+}
+
 function run(command: readonly string[], cwd: string): Run {
-  const result = Bun.spawnSync(command.slice(), { cwd, stdout: 'pipe', stderr: 'pipe' })
+  const result = Bun.spawnSync(command.slice(), {
+    cwd,
+    env: childEnv(),
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
   return { exitCode: result.exitCode, output: result.stdout.toString() + result.stderr.toString() }
 }
 

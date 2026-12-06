@@ -1,0 +1,448 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { isRecord } from '../files.ts'
+import { EXIT, GateError } from '../gate.ts'
+import { validateRepo } from '../merge/github.ts'
+import { markerComment, readReportDir, renderReport, type ReportStatus } from '../report.ts'
+
+interface ReportOptions {
+  readonly status: ReportStatus
+  readonly dir?: string
+  readonly summaryFile?: string
+  readonly comment: boolean
+  readonly repo?: string
+  readonly pr?: number
+  readonly sha?: string
+  readonly runUrl?: string
+  readonly marker: string
+}
+
+interface PullRequestEvent {
+  readonly pr?: number
+  readonly sha?: string
+  readonly isFork: boolean
+}
+
+interface UpsertCommentInput {
+  readonly apiUrl: string
+  readonly repo: string
+  readonly pr: number
+  readonly marker: string
+  readonly body: string
+  readonly token: string
+}
+
+const VALID_STATUSES = new Set<string>(['success', 'failure', 'cancelled'])
+const MARKER_PATTERN = /^[a-z0-9._-]+$/
+const PR_NUMBER = /^[1-9]\d*$/
+const PR_EVENTS = new Set(['pull_request', 'pull_request_target'])
+const NEXT_LINK_PATTERN = /<([^>]+)>;\s*rel="next"/
+const MAX_COMMENT_PAGES = 50
+const DEFAULT_API_URL = 'https://api.github.com'
+const DEFAULT_SERVER_URL = 'https://github.com'
+const USAGE =
+  'usage: standards report --status <success|failure|cancelled> [--dir <path>] [--summary-file <path>] [--comment] [--repo <owner/repo>] [--pr <number>] [--sha <sha>] [--run-url <url>] [--marker <id>]'
+
+/**
+ * `standards report`: summarizes recorded gate results into a Markdown step summary and/or
+ * sticky pull request comment.
+ */
+export async function report(_cwd: string, args: readonly string[]): Promise<number> {
+  const options = parseArgs(args)
+  const env = process.env
+  const event = readPullRequestEvent(env)
+  const dir = options.dir ?? nonEmpty(env.STANDARDS_REPORT_DIR)
+  const summaryFile = options.summaryFile ?? nonEmpty(env.GITHUB_STEP_SUMMARY)
+  const repo = options.repo ?? envRepo(env)
+  const serverUrl = trimTrailingSlashes(nonEmpty(env.GITHUB_SERVER_URL) ?? DEFAULT_SERVER_URL)
+  const runUrl = options.runUrl ?? defaultRunUrl(env)
+  const pr = options.pr ?? event.pr
+  const sha = options.sha ?? event.sha ?? nonEmpty(env.GITHUB_SHA)
+
+  const loaded = readReportDir(dir)
+  for (const problem of loaded.invalid) {
+    process.stderr.write(`standards report: invalid record ${problem.file}: ${problem.reason}.\n`)
+  }
+
+  const markdown = renderReport({
+    status: options.status,
+    marker: options.marker,
+    gates: loaded.gates,
+    sections: loaded.sections,
+    invalid: loaded.invalid,
+    sha,
+    repo,
+    serverUrl,
+    runUrl,
+  })
+
+  if (summaryFile !== undefined) {
+    mkdirSync(dirname(summaryFile), { recursive: true })
+    appendFileSync(summaryFile, markdown)
+  }
+
+  if (!options.comment) return EXIT.pass
+  if (pr === undefined) {
+    process.stdout.write('standards report: skipping PR comment (not a pull request).\n')
+    return EXIT.pass
+  }
+  if (repo === undefined) {
+    process.stdout.write('standards report: skipping PR comment (missing repository).\n')
+    return EXIT.pass
+  }
+  const token = nonEmpty(env.GITHUB_TOKEN)
+  if (event.isFork || token === undefined) {
+    process.stdout.write(
+      'standards report: skipping PR comment: fork PR or missing GITHUB_TOKEN.\n',
+    )
+    return EXIT.pass
+  }
+  const apiUrl = trimTrailingSlashes(nonEmpty(env.GITHUB_API_URL) ?? DEFAULT_API_URL)
+  await upsertStickyComment({ apiUrl, repo, pr, marker: options.marker, body: markdown, token })
+  return EXIT.pass
+}
+
+interface MutableOptions {
+  status?: ReportStatus
+  dir?: string
+  summaryFile?: string
+  comment: boolean
+  repo?: string
+  pr?: number
+  sha?: string
+  runUrl?: string
+  marker?: string
+}
+
+const VALUE_FLAGS = new Set([
+  '--status',
+  '--dir',
+  '--summary-file',
+  '--repo',
+  '--pr',
+  '--sha',
+  '--run-url',
+  '--marker',
+])
+
+function parseArgs(args: readonly string[]): ReportOptions {
+  const parsed: MutableOptions = { comment: false }
+  const seen = new Set<string>()
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? ''
+    if (arg === '--comment') {
+      markFlagSeen(seen, '--comment')
+      parsed.comment = true
+      continue
+    }
+    index += parseValueFlag(arg, args[index + 1], seen, parsed)
+  }
+  if (parsed.status === undefined) {
+    throw new GateError(`missing --status: ${USAGE}.`)
+  }
+  return {
+    status: parsed.status,
+    dir: parsed.dir,
+    summaryFile: parsed.summaryFile,
+    comment: parsed.comment,
+    repo: parsed.repo,
+    pr: parsed.pr,
+    sha: parsed.sha,
+    runUrl: parsed.runUrl,
+    marker: parsed.marker ?? 'check',
+  }
+}
+
+function markFlagSeen(seen: Set<string>, flag: string): void {
+  if (seen.has(flag)) throw new GateError(`duplicate ${flag} flag.`)
+  seen.add(flag)
+}
+
+function parseValueFlag(
+  arg: string,
+  next: string | undefined,
+  seen: Set<string>,
+  target: MutableOptions,
+): number {
+  const eqIndex = arg.indexOf('=')
+  const flag = eqIndex === -1 ? arg : arg.slice(0, eqIndex)
+  if (!VALUE_FLAGS.has(flag)) {
+    throw new GateError(`rejected argument ${arg}: ${USAGE}.`)
+  }
+  markFlagSeen(seen, flag)
+  const value = eqIndex === -1 ? next : arg.slice(eqIndex + 1)
+  if (value === undefined || value === '') {
+    throw new GateError(`${flag} needs a value.`)
+  }
+  assignFlag(flag, value, target)
+  return eqIndex === -1 ? 1 : 0
+}
+
+function assignFlag(flag: string, value: string, target: MutableOptions): void {
+  if (flag === '--status') {
+    target.status = parseStatus(value)
+    return
+  }
+  if (flag === '--marker') {
+    target.marker = parseMarker(value)
+    return
+  }
+  if (flag === '--pr') {
+    target.pr = parsePrNumber(value)
+    return
+  }
+  if (flag === '--repo') {
+    target.repo = validateRepo(value)
+    return
+  }
+  if (flag === '--dir') {
+    target.dir = value
+    return
+  }
+  if (flag === '--summary-file') {
+    target.summaryFile = value
+    return
+  }
+  if (flag === '--sha') {
+    target.sha = value
+    return
+  }
+  if (flag === '--run-url') {
+    target.runUrl = value
+  }
+}
+
+function parseStatus(raw: string): ReportStatus {
+  if (raw === 'success' || raw === 'failure' || raw === 'cancelled') return raw
+  throw new GateError(
+    `invalid --status "${raw}": expected ${Array.from(VALID_STATUSES).join(', ')}.`,
+  )
+}
+
+function parseMarker(raw: string): string {
+  if (!MARKER_PATTERN.test(raw)) {
+    throw new GateError(`invalid --marker "${raw}": must match /^[a-z0-9._-]+$/.`)
+  }
+  return raw
+}
+
+function parsePrNumber(raw: string): number {
+  const parsed = PR_NUMBER.test(raw) ? Number(raw) : Number.NaN
+  if (Number.isSafeInteger(parsed)) return parsed
+  throw new GateError(`invalid --pr "${raw}": expected a positive integer.`)
+}
+
+function envRepo(env: NodeJS.ProcessEnv): string | undefined {
+  const raw = nonEmpty(env.GITHUB_REPOSITORY)
+  return raw === undefined ? undefined : validateRepo(raw)
+}
+
+function defaultRunUrl(env: NodeJS.ProcessEnv): string | undefined {
+  const server = nonEmpty(env.GITHUB_SERVER_URL)
+  const repo = nonEmpty(env.GITHUB_REPOSITORY)
+  const runId = nonEmpty(env.GITHUB_RUN_ID)
+  if (server === undefined || repo === undefined || runId === undefined) return undefined
+  return `${trimTrailingSlashes(server)}/${repo}/actions/runs/${encodeURIComponent(runId)}`
+}
+
+function readPullRequestEvent(env: NodeJS.ProcessEnv): PullRequestEvent {
+  const eventName = nonEmpty(env.GITHUB_EVENT_NAME)
+  const eventPath = nonEmpty(env.GITHUB_EVENT_PATH)
+  if (eventName === undefined || !PR_EVENTS.has(eventName) || eventPath === undefined) {
+    return { isFork: false }
+  }
+  const payload = readJsonObjectQuietly(eventPath)
+  if (payload === undefined) return { isFork: false }
+  const pullRequest = isRecord(payload.pull_request) ? payload.pull_request : undefined
+  if (pullRequest === undefined) return { isFork: false }
+  const pr =
+    typeof pullRequest.number === 'number' &&
+    Number.isSafeInteger(pullRequest.number) &&
+    pullRequest.number > 0
+      ? pullRequest.number
+      : undefined
+  const head = isRecord(pullRequest.head) ? pullRequest.head : undefined
+  const base = isRecord(pullRequest.base) ? pullRequest.base : undefined
+  const sha =
+    head !== undefined && typeof head.sha === 'string' && head.sha !== '' ? head.sha : undefined
+  return { pr, sha, isFork: isForkPullRequest(head, base) }
+}
+
+function isForkPullRequest(
+  head: Record<string, unknown> | undefined,
+  base: Record<string, unknown> | undefined,
+): boolean {
+  if (head === undefined) return false
+  if (head.repo === null) return true
+  const headFull = repoFullName(head.repo)
+  const baseFull = repoFullName(base?.repo)
+  if (baseFull === undefined) return false
+  return headFull !== baseFull
+}
+
+function repoFullName(value: unknown): string | undefined {
+  if (!isRecord(value)) return undefined
+  return typeof value.full_name === 'string' && value.full_name !== '' ? value.full_name : undefined
+}
+
+function readJsonObjectQuietly(path: string): Record<string, unknown> | undefined {
+  if (!existsSync(path)) return undefined
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    return isRecord(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function upsertStickyComment(input: UpsertCommentInput): Promise<void> {
+  const headers = githubHeaders(input.token)
+  try {
+    const existing = await findStickyCommentId(input, headers)
+    if (!existing.ok) {
+      warnCommentApi(`failed to list comments on PR #${input.pr}`, existing.detail, input.token)
+      return
+    }
+    await writeStickyComment(input, headers, existing.id)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    warnCommentApi(`failed to update comment on PR #${input.pr}`, detail, input.token)
+  }
+}
+
+async function findStickyCommentId(
+  input: UpsertCommentInput,
+  headers: Readonly<Record<string, string>>,
+): Promise<
+  | { readonly ok: true; readonly id: number | undefined }
+  | { readonly ok: false; readonly detail: string }
+> {
+  const needle = markerComment(input.marker)
+  const expectedOrigin = new URL(input.apiUrl).origin
+  const visited = new Set<string>()
+  let nextUrl: string | undefined =
+    `${input.apiUrl}/repos/${input.repo}/issues/${input.pr}/comments?per_page=100`
+  let latestId: number | undefined
+
+  for (let page = 0; page < MAX_COMMENT_PAGES && nextUrl !== undefined; page += 1) {
+    if (visited.has(nextUrl)) break
+    visited.add(nextUrl)
+    const response = await fetch(nextUrl, { method: 'GET', headers })
+    if (!response.ok) {
+      return { ok: false, detail: await describeHttpError(response) }
+    }
+    const items: unknown = await response.json()
+    if (!Array.isArray(items)) {
+      return { ok: false, detail: 'unexpected non-array response from comments endpoint' }
+    }
+    latestId = matchCommentId(items, needle, latestId)
+    nextUrl = nextPageUrl(response.headers.get('link'), expectedOrigin)
+  }
+  return { ok: true, id: latestId }
+}
+
+function matchCommentId(
+  items: readonly unknown[],
+  needle: string,
+  current: number | undefined,
+): number | undefined {
+  let matched = current
+  for (const item of items) {
+    if (!isRecord(item)) continue
+    if (typeof item.id !== 'number' || !Number.isSafeInteger(item.id)) continue
+    if (typeof item.body === 'string' && item.body.includes(needle)) matched = item.id
+  }
+  return matched
+}
+
+function nextPageUrl(linkHeader: string | null, expectedOrigin: string): string | undefined {
+  if (!linkHeader) return undefined
+  const match = NEXT_LINK_PATTERN.exec(linkHeader)
+  const candidate = match?.[1]
+  if (candidate === undefined) return undefined
+  try {
+    const parsed = new URL(candidate)
+    return parsed.origin === expectedOrigin ? parsed.href : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function writeStickyComment(
+  input: UpsertCommentInput,
+  headers: Readonly<Record<string, string>>,
+  commentId: number | undefined,
+): Promise<void> {
+  const isUpdate = commentId !== undefined
+  const url = isUpdate
+    ? `${input.apiUrl}/repos/${input.repo}/issues/comments/${commentId}`
+    : `${input.apiUrl}/repos/${input.repo}/issues/${input.pr}/comments`
+  const response = await fetch(url, {
+    method: isUpdate ? 'PATCH' : 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ body: input.body }),
+  })
+  if (!response.ok) {
+    const action = isUpdate ? `update comment ${commentId}` : 'create comment'
+    warnCommentApi(
+      `failed to ${action} on PR #${input.pr}`,
+      await describeHttpError(response),
+      input.token,
+    )
+    return
+  }
+  const commentUrl = await readCommentUrl(response)
+  const verb = isUpdate ? 'updated' : 'created'
+  const fallback = isUpdate ? ` #${commentId}` : ''
+  const suffix = commentUrl === undefined ? fallback : ` (${commentUrl})`
+  process.stdout.write(`standards report: ${verb} PR #${input.pr} comment${suffix}.\n`)
+}
+
+function githubHeaders(token: string): Record<string, string> {
+  return {
+    accept: 'application/vnd.github+json',
+    authorization: `Bearer ${token}`,
+    'user-agent': '@shaulavo/standards',
+    'x-github-api-version': '2022-11-28',
+  }
+}
+
+async function describeHttpError(response: Response): Promise<string> {
+  const status = `HTTP ${response.status}`
+  try {
+    const payload: unknown = await response.json()
+    if (isRecord(payload) && typeof payload.message === 'string' && payload.message.trim() !== '') {
+      return `${status}: ${payload.message.trim()}`
+    }
+  } catch {
+    // Ignore non-JSON error responses.
+  }
+  return status
+}
+
+async function readCommentUrl(response: Response): Promise<string | undefined> {
+  try {
+    const payload: unknown = await response.json()
+    if (isRecord(payload) && typeof payload.html_url === 'string' && payload.html_url !== '') {
+      return payload.html_url
+    }
+  } catch {
+    // Ignore non-JSON bodies on success.
+  }
+  return undefined
+}
+
+function warnCommentApi(context: string, detail: string, token: string): void {
+  const safeDetail = detail.replaceAll(token, '[REDACTED]')
+  process.stderr.write(`standards report: warning: ${context} (${safeDetail}); continuing.\n`)
+}
+
+function nonEmpty(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined
+  const trimmed = value.trim()
+  return trimmed === '' ? undefined : trimmed
+}
+
+function trimTrailingSlashes(value: string): string {
+  return value.replace(/\/+$/, '')
+}
