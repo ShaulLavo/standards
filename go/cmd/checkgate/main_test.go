@@ -152,6 +152,7 @@ func TestCLICompareRelativeBaselineWithDefaultCwd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Setenv("GITHUB_ACTIONS", "")
 	t.Chdir(repo)
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"compare", "--baseline", "base.json", "--scan", "scan.json"}, strings.NewReader(""), &stdout, &stderr)
