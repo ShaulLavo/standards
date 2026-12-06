@@ -1,0 +1,36 @@
+# CI
+
+## The reusable workflow
+
+Call `check.yml` by full SHA. It sets up the toolchains, installs dependencies from the lockfile and runs your check command once:
+
+```yaml
+jobs:
+  check:
+    uses: ShaulLavo/standards/.github/workflows/check.yml@<sha> # v0.x.y
+    with:
+      toolchains: bun node
+```
+
+Jobs that already build can run `uses: ShaulLavo/standards/actions/setup@<sha>` and the gate commands as steps instead.
+
+## Requiring the check
+
+The workflow emits one status context, `<caller job id> / check`. With the caller job above, require **`check / check`** on the protected branch. Leave `name:` off the caller job so the context keeps its ID, and don't path-filter the caller workflow: a required check that never starts stays pending and blocks the merge.
+
+[ShaulLavo/standards-caller-fixture](https://github.com/ShaulLavo/standards-caller-fixture) is a minimal Bun package that calls `check.yml` from job `quality`, and proves:
+
+- **The context.** Its pull request emits exactly one check run, `quality / check`, from the `github-actions` app ([#1](https://github.com/ShaulLavo/standards-caller-fixture/pull/1)).
+- **Where setup resolves.** Inside `check.yml`, `$/actions/setup` resolves against the called workflow's repository and commit. The run downloads `ShaulLavo/standards@<pinned sha>` and runs the step as `ShaulLavo/standards/actions/setup@<pinned sha>`. The fixture keeps a decoy `actions/setup` of its own that fails if it ever runs, and it never does.
+- **One run of the check.** The job runs the caller's `check` script once: one job, one `bun test` and one test marker in the log.
+- **Blocking.** `main` requires `quality / check` (app `github-actions`, admins included). A pull request whose `check` fails is blocked, and a merge attempt is refused even with admin rights ([#2](https://github.com/ShaulLavo/standards-caller-fixture/pull/2), left open on purpose).
+
+## Releasing
+
+`.github/workflows/release.yml` runs on a push to `main` that changes `package.json`, and on manual dispatch from `main`. Pull requests never trigger it. To release, bump `version` in `package.json` in its own pull request. Each job holds one permission:
+
+1. **pack** (`contents: read`) does nothing more when npm already has the version. Otherwise it installs from the lockfile and runs `bun run check` with `STANDARDS_PACK_DIR` set, so the packaging tests keep the tarball they checked. It uploads that tarball and its `SHA256SUMS` as an artifact named for the run attempt.
+2. **publish** (`id-token: write`) downloads that artifact by ID, checks it holds only the tarball and its checksum, verifies the checksum, inspects the packed `package/package.json` without executing anything (requiring `@shaulavo/standards`, the recorded version and no `publishConfig`), and runs `npm publish <tarball> --registry https://registry.npmjs.org/ --provenance --access public --ignore-scripts`. It runs no repository code: it installs Node.js through the SHA-pinned `actions/setup-node` with caching disabled, and a tarball publish runs no lifecycle scripts. Authentication is npm trusted publishing through GitHub's OIDC token; there is no npm token.
+3. **tag** (`contents: write`) reads npm's SLSA provenance for the version and requires that it names this repository, `.github/workflows/release.yml` on `main`, and the published tarball's digest. It creates the tag ref at that commit with a create-only API call, verifies the tag points there (rejecting an existing tag on another commit), and creates the GitHub release against it with `--verify-tag --target <commit>`. A version without provenance is never tagged automatically.
+
+If `publish` fails before npm accepts the version, rerunning failed jobs reuses the checked artifact and retries the publish. If npm accepts a publish but the job still reports failure, rerun **all** jobs or dispatch the workflow from `main`: rerunning only failed jobs keeps `pack`'s earlier `publish=true` output and retries an already-published version. Once `pack` sees the version on npm, `publish` skips and `tag` derives the commit from npm's provenance.
