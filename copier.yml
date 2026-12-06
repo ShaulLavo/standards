@@ -106,7 +106,7 @@ adopt_configs_only:
 standards_package:
   type: str
   help: Package version or tarball spec for @shaulavo/standards in starter package.json
-  default: '0.1.2'
+  default: '0.1.3'
   secret: true
   ask: false
 

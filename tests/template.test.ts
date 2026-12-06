@@ -323,7 +323,7 @@ describe('Copier template rendering (no Git history)', () => {
   }
 
   test(
-    'registry-style copy with no standards_package override installs 0.1.2 and passes bun run check',
+    'registry-style copy with no standards_package override installs the current package version and passes bun run check',
     async () => {
       const tgzBytes = readFileSync(tarball)
       const shasum = createHash('sha1').update(tgzBytes).digest('hex')
@@ -391,7 +391,7 @@ describe('Copier template rendering (no Git history)', () => {
         const renderedPkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
           readonly devDependencies: Record<string, string>
         }
-        expect(renderedPkg.devDependencies['@shaulavo/standards']).toBe('0.1.2')
+        expect(renderedPkg.devDependencies['@shaulavo/standards']).toBe(version)
 
         const renderedStandards = JSON.parse(
           readFileSync(join(dir, '.standards.json'), 'utf8'),
