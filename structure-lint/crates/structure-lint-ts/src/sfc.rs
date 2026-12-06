@@ -69,63 +69,45 @@ fn extract_astro_frontmatter(path: &str, raw: &str) -> Result<ExtractedScript, S
     })
 }
 
-/// Replaces HTML comments (`<!-- ... -->`) outside `<script>` blocks with spaces while preserving
-/// every `\n` so 1-based line numbers stay exact.
-fn mask_html_comments(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"<!--") {
-            let end = find_bytes(&bytes[i + 4..], b"-->")
-                .map(|rel| i + 4 + rel + 3)
-                .unwrap_or(bytes.len());
-            for &b in &bytes[i..end] {
-                out.push(if b == b'\n' { b'\n' } else { b' ' });
-            }
-            i = end;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).expect("masking ASCII comment bytes preserves UTF-8")
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 fn extract_html_script_blocks(path: &str, raw: &str) -> Result<ExtractedScript, ScanError> {
-    let masked = mask_html_comments(raw);
+    let bytes = raw.as_bytes();
     let mut out = String::new();
     let mut current_line = 0usize;
     let mut is_tsx = false;
-    let mut cursor = 0usize;
+    let mut i = 0usize;
 
-    while let Some(rel_open) = find_script_open(&masked[cursor..]) {
-        let open_start = cursor + rel_open;
-        let Some(rel_tag_end) = masked[open_start..].find('>') else {
-            return Err(ScanError::Setup(format!(
-                "unclosed <script> opening tag in {path}"
-            )));
-        };
-        let tag_end = open_start + rel_tag_end;
-        let open_tag = &masked[open_start..=tag_end];
-        if open_tag.trim_end().ends_with("/>") {
-            cursor = tag_end + 1;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<!--") {
+            i = skip_html_comment(bytes, i);
             continue;
         }
-        if open_tag.contains("lang=\"tsx\"")
-            || open_tag.contains("lang='tsx'")
-            || open_tag.contains("lang=\"jsx\"")
-            || open_tag.contains("lang='jsx'")
-        {
-            is_tsx = true;
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let Some((tag_name, tag_end, is_self_closing)) = parse_markup_tag(raw, i)? else {
+            i += 1;
+            continue;
+        };
+        if tag_name.eq_ignore_ascii_case("style") && !is_self_closing {
+            let content_start = tag_end + 1;
+            i = find_raw_tag_close(&raw[content_start..], "style")
+                .map(|(_, rel_end)| content_start + rel_end)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        if !tag_name.eq_ignore_ascii_case("script") || is_self_closing {
+            i = tag_end + 1;
+            continue;
         }
 
+        let open_tag = &raw[i..=tag_end];
+        if has_jsx_lang_attr(open_tag) {
+            is_tsx = true;
+        }
         let content_start = tag_end + 1;
-        let Some((rel_close_start, rel_close_end)) = find_script_close(&raw[content_start..])
+        let Some((rel_close_start, rel_close_end)) =
+            find_raw_tag_close(&raw[content_start..], "script")
         else {
             return Err(ScanError::Setup(format!(
                 "unclosed <script> block in {path}"
@@ -141,7 +123,7 @@ fn extract_html_script_blocks(path: &str, raw: &str) -> Result<ExtractedScript, 
         let slice = &raw[content_start..content_end];
         out.push_str(slice);
         current_line += slice.bytes().filter(|&b| b == b'\n').count();
-        cursor = content_start + rel_close_end;
+        i = content_start + rel_close_end;
     }
 
     let source_type = if is_tsx {
@@ -155,36 +137,98 @@ fn extract_html_script_blocks(path: &str, raw: &str) -> Result<ExtractedScript, 
     })
 }
 
-fn find_script_open(haystack: &str) -> Option<usize> {
-    let lower = haystack.to_ascii_lowercase();
-    let mut offset = 0usize;
-    while let Some(pos) = lower[offset..].find("<script") {
-        let abs = offset + pos;
-        let next = lower.as_bytes().get(abs + 7).copied();
-        if matches!(next, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
-            return Some(abs);
+fn skip_html_comment(bytes: &[u8], start: usize) -> usize {
+    let rest = &bytes[start + 4..];
+    rest.windows(3)
+        .position(|w| w == b"-->")
+        .map(|rel| start + 4 + rel + 3)
+        .unwrap_or(bytes.len())
+}
+
+/// Parses an HTML/Vue/Svelte tag starting at `<` while respecting quoted attribute values
+/// so `<div title="<script>">` is never mistaken for a `<script>` opening tag.
+fn parse_markup_tag(raw: &str, start: usize) -> Result<Option<(&str, usize, bool)>, ScanError> {
+    let bytes = raw.as_bytes();
+    let Some(&first) = bytes.get(start + 1) else {
+        return Ok(None);
+    };
+    if first == b'/' || first == b'!' || first == b'?' {
+        let Some(end) = find_tag_close_gt(bytes, start + 1) else {
+            return Ok(None);
+        };
+        return Ok(Some(("", end, true)));
+    }
+    if !first.is_ascii_alphabetic() {
+        return Ok(None);
+    }
+    let mut name_end = start + 2;
+    while name_end < bytes.len()
+        && (bytes[name_end].is_ascii_alphanumeric()
+            || matches!(bytes[name_end], b'-' | b':' | b'_'))
+    {
+        name_end += 1;
+    }
+    let tag_name = &raw[start + 1..name_end];
+    let Some(tag_end) = find_tag_close_gt(bytes, name_end) else {
+        if tag_name.eq_ignore_ascii_case("script") {
+            return Err(ScanError::Setup(
+                "unclosed <script> opening tag".to_string(),
+            ));
         }
-        offset = abs + 7;
+        return Ok(None);
+    };
+    let is_self_closing = raw[name_end..tag_end].trim_end().ends_with('/');
+    Ok(Some((tag_name, tag_end, is_self_closing)))
+}
+
+fn find_tag_close_gt(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
 
-/// Matches `</script>` with optional ASCII whitespace before `>` (e.g. `</script >`).
+fn has_jsx_lang_attr(open_tag: &str) -> bool {
+    open_tag.contains("lang=\"tsx\"")
+        || open_tag.contains("lang='tsx'")
+        || open_tag.contains("lang=\"jsx\"")
+        || open_tag.contains("lang='jsx'")
+}
+
+/// Matches `</tag>` with optional ASCII whitespace before `>` (e.g. `</script >`).
 /// Returns `(start_of_close_tag, end_after_gt)`.
-fn find_script_close(haystack: &str) -> Option<(usize, usize)> {
+fn find_raw_tag_close(haystack: &str, tag: &str) -> Option<(usize, usize)> {
+    let needle = format!("</{tag}");
     let lower = haystack.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut offset = 0usize;
-    while let Some(pos) = lower[offset..].find("</script") {
+    while let Some(pos) = lower[offset..].find(&needle) {
         let abs = offset + pos;
-        let mut idx = abs + "</script".len();
+        let mut idx = abs + needle.len();
         while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
             idx += 1;
         }
         if idx < bytes.len() && bytes[idx] == b'>' {
             return Some((abs, idx + 1));
         }
-        offset = abs + "</script".len();
+        offset = abs + needle.len();
     }
     None
 }
@@ -215,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn handles_whitespace_closing_tag_html_comments_and_rejects_unclosed() {
+    fn handles_markup_context_comments_attrs_and_rejects_unclosed() {
         let spaced = "<script lang=\"ts\">\nexport const a = 1;\n</script >\n";
         let ext = extract_sfc_script("Spaced.vue", spaced).unwrap();
         assert!(ext.code.contains("export const a = 1;"));
@@ -229,6 +273,14 @@ mod tests {
             .position(|l| l.contains("export const b = 2;"))
             .expect("real script extracted");
         assert_eq!(line_idx + 1, 7);
+
+        let comment_in_script = "<script>const html = \"<!--\";</script>\n<script setup>import \"./second\";</script>\n";
+        let s_ext = extract_sfc_script("TwoScripts.vue", comment_in_script).unwrap();
+        assert!(s_ext.code.contains("import \"./second\""));
+
+        let quoted_attr = "<template><div title=\"<script>\">Hi</div></template>\n";
+        let q_ext = extract_sfc_script("Attr.vue", quoted_attr).unwrap();
+        assert!(q_ext.code.trim().is_empty());
 
         let unclosed = "<script lang=\"ts\">\nimport './missing';\n";
         assert!(extract_sfc_script("Broken.vue", unclosed).is_err());

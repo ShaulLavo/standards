@@ -232,12 +232,26 @@ impl IgnoreFilter {
         if self.gitignores.is_empty() {
             return false;
         }
-        let abs = root.join(rel);
+        let comps: Vec<_> = rel.components().collect();
+        let mut current = root.to_path_buf();
+        for (idx, comp) in comps.iter().enumerate() {
+            current.push(comp);
+            let entry_is_dir = is_dir || idx + 1 < comps.len();
+            if self.matches_single_path(&current, entry_is_dir) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn matches_single_path(&self, abs: &Path, is_dir: bool) -> bool {
+        // `self.gitignores` is sorted deepest-first; a `.gitignore` in `gi_dir` applies only to
+        // strict descendants of `gi_dir`, matching Git's parent-directory pruning semantics.
         for (gi_dir, gi) in &self.gitignores {
-            if !abs.starts_with(gi_dir) {
+            if abs == gi_dir || !abs.starts_with(gi_dir) {
                 continue;
             }
-            let matched = gi.matched_path_or_any_parents(&abs, is_dir);
+            let matched = gi.matched(abs, is_dir);
             if matched.is_ignore() {
                 return true;
             }
@@ -271,12 +285,31 @@ fn collect_repo_gitignores(dir: &Path, out: &mut Vec<(PathBuf, Gitignore)>) {
         if HARD_SKIP_DIRS.contains(&name_str) || name_str.starts_with('.') {
             continue;
         }
+        if is_dir_excluded_by_ancestors(&path, out) {
+            continue;
+        }
         subdirs.push(path);
     }
     subdirs.sort();
     for sub in subdirs {
         collect_repo_gitignores(&sub, out);
     }
+}
+
+fn is_dir_excluded_by_ancestors(dir: &Path, gitignores: &[(PathBuf, Gitignore)]) -> bool {
+    for (gi_dir, gi) in gitignores.iter().rev() {
+        if dir == gi_dir || !dir.starts_with(gi_dir) {
+            continue;
+        }
+        let matched = gi.matched(dir, true);
+        if matched.is_ignore() {
+            return true;
+        }
+        if matched.is_whitelist() {
+            return false;
+        }
+    }
+    false
 }
 
 pub fn normalize_rel_path(root: &Path, path: &Path) -> Result<Option<String>, DiscoverError> {

@@ -2,7 +2,9 @@ use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use structure_lint_core::config::Config;
-use structure_lint_core::engine::{EXIT_CLEAN, EXIT_ERROR, LanguageFrontend, evaluate};
+use structure_lint_core::engine::{
+    CollectMode, EXIT_CLEAN, EXIT_ERROR, LanguageFrontend, evaluate,
+};
 use structure_lint_core::model::Model;
 use structure_lint_core::report::{
     OutputFormat, build_graph_report, format_incomplete_diagnostics, render_graph_json,
@@ -138,10 +140,15 @@ fn run(cli: Cli) -> Result<i32, String> {
         return Err("no language frontends enabled in this build".to_string());
     }
 
+    let mode = if cli.graph.is_some() {
+        CollectMode::GraphOnly
+    } else {
+        CollectMode::Full
+    };
     let mut model = Model::new(root.clone());
     for frontend in selected {
         frontend
-            .collect(&root, &config, &mut model)
+            .collect(&root, &config, &mut model, mode)
             .map_err(|err| err.to_string())?;
     }
 

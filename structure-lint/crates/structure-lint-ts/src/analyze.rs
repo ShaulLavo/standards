@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use structure_lint_core::config::Config;
 use structure_lint_core::discover::{IgnoreFilter, normalize_rel_path};
-use structure_lint_core::engine::ScanError;
+use structure_lint_core::engine::{CollectMode, ScanError};
 use structure_lint_core::model::{
     EdgeKind, Finding, ImportEdge, Model, NodeId, PackageId, UnresolvedImport, dir_of, plural,
 };
@@ -124,10 +124,15 @@ struct ResolvedImport {
     target_file: usize,
 }
 
-pub fn collect_ts(root: &Path, config: &Config, model: &mut Model) -> Result<(), ScanError> {
+pub fn collect_ts(
+    root: &Path,
+    config: &Config,
+    model: &mut Model,
+    mode: CollectMode,
+) -> Result<(), ScanError> {
     let filter = IgnoreFilter::build_for_root(root, &config.ignore)
         .map_err(|err| ScanError::Setup(err.to_string()))?;
-    let workspace = Workspace::discover(root);
+    let workspace = Workspace::discover(root, &filter);
     let mut plan = ProjectPlan::build(root, config, &filter, &workspace)?;
     let is_explicit = config.projects.is_some();
 
@@ -140,6 +145,10 @@ pub fn collect_ts(root: &Path, config: &Config, model: &mut Model) -> Result<(),
 
     let sym_index = SymbolIndex::build(&facts, &resolved_imports);
     populate_model_files_and_edges(&facts, &resolved_imports, &plan, &sym_index, model);
+
+    if mode == CollectMode::GraphOnly {
+        return Ok(());
+    }
 
     let mut lang_findings = Vec::new();
     lang_findings.extend(rule_tangles(&facts, &sym_index));
@@ -279,10 +288,11 @@ fn resolve_specifier(
         let hit_is_built = primary_hit
             .as_ref()
             .is_some_and(|p| workspace.is_built_output_path(p));
-        if (primary_hit.is_none() || hit_is_built)
-            && let Some(redirect) = workspace.resolve_relative_built_output(spec, from_file)
-        {
-            return Ok(Some(redirect));
+        if primary_hit.is_none() || hit_is_built {
+            let redirect = workspace.resolve_relative_built_output(spec, from_file);
+            if redirect.is_some() || hit_is_built {
+                return Ok(redirect);
+            }
         }
         return Ok(primary_hit);
     }
@@ -400,6 +410,7 @@ fn populate_model_files_and_edges(
                 from_idx,
                 res.target_file,
                 imp,
+                emit.verbatim_module_syntax,
                 keeps_imports,
                 keeps_const_enums,
                 emit.emit_decorator_metadata,
@@ -428,6 +439,7 @@ fn classify_edge_kind(
     from_idx: usize,
     target_idx: usize,
     imp: &ImportSpec,
+    verbatim_module_syntax: bool,
     keeps_imports: bool,
     keeps_const_enums: bool,
     emit_decorator_metadata: bool,
@@ -441,6 +453,7 @@ fn classify_edge_kind(
         from_idx,
         target_idx,
         imp,
+        verbatim_module_syntax,
         keeps_imports,
         keeps_const_enums,
         emit_decorator_metadata,
@@ -467,12 +480,16 @@ fn is_runtime_import_edge(
     _from_idx: usize,
     target_idx: usize,
     imp: &ImportSpec,
+    verbatim_module_syntax: bool,
     keeps_imports: bool,
     keeps_const_enums: bool,
     emit_decorator_metadata: bool,
     has_angular: bool,
     sym_index: &SymbolIndex<'_>,
 ) -> bool {
+    if !imp.bindings.is_empty() && imp.bindings.iter().all(|b| b.is_type_only) {
+        return verbatim_module_syntax && !imp.is_reexport;
+    }
     if imp.is_side_effect_only || imp.is_dynamic_require || imp.is_export_all || keeps_imports {
         return true;
     }

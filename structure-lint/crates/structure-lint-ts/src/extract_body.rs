@@ -904,7 +904,18 @@ pub fn analyze_file_body(
         }
 
         fn record_computed_member_write(&mut self, m: &ComputedMemberExpression<'_>, line: u32) {
-            if let Expression::StaticMemberExpression(inner) = unwrap_ts_expr(&m.object)
+            let obj = unwrap_ts_expr(&m.object);
+            if let Expression::StringLiteral(key) = unwrap_ts_expr(&m.expression)
+                && !matches!(obj, Expression::ThisExpression(_))
+                && let Some(receiver) = self.resolve_receiver(obj)
+            {
+                self.facts.field_mutations.push(FieldMutationSite {
+                    receiver,
+                    field_name: key.value.display().to_string(),
+                    line,
+                    via_collection_mutator: false,
+                });
+            } else if let Expression::StaticMemberExpression(inner) = obj
                 && !matches!(inner.object, Expression::ThisExpression(_))
                 && let Some(receiver) = self.resolve_receiver(&inner.object)
             {
@@ -916,6 +927,41 @@ pub fn analyze_file_body(
                 });
             }
             self.record_state_write(&m.object, line, false);
+        }
+
+        fn infer_var_receiver(&self, d: &VariableDeclarator<'_>) -> Option<ReceiverHint> {
+            if let Some(ta) = &d.type_annotation
+                && let Some(ty) = extract_primary_type_name(&ta.type_annotation)
+            {
+                return Some(ReceiverHint::Type(ty));
+            }
+            let init = d.init.as_ref()?;
+            if let Expression::TSAsExpression(as_e) = init
+                && let Some(ty) = extract_primary_type_name(&as_e.type_annotation)
+            {
+                return Some(ReceiverHint::Type(ty));
+            }
+            match unwrap_ts_expr(init) {
+                Expression::NewExpression(ne) => {
+                    expr_ident_name(&ne.callee).map(ReceiverHint::Type)
+                }
+                Expression::CallExpression(call) => self.infer_call_receiver(call),
+                _ => None,
+            }
+        }
+
+        fn infer_call_receiver(&self, call: &CallExpression<'_>) -> Option<ReceiverHint> {
+            let Expression::Identifier(callee_id) = unwrap_ts_expr(&call.callee) else {
+                return None;
+            };
+            if !is_root_scope_binding(self.semantic, callee_id) {
+                return None;
+            }
+            let fn_name = callee_id.name.as_str();
+            if let Some(ret_ty) = self.facts.fn_return_types.get(fn_name) {
+                return Some(ReceiverHint::Type(ret_ty.clone()));
+            }
+            Some(ReceiverHint::Factory(fn_name.to_string()))
         }
 
         fn record_write_target(&mut self, expr: &Expression<'_>, line: u32) {
@@ -995,29 +1041,14 @@ pub fn analyze_file_body(
             if let Some(name) = binding_ident_name(&d.id) {
                 self.local_types.remove(&name);
                 self.local_factories.remove(&name);
-                if let Some(ta) = &d.type_annotation
-                    && let Some(ty) = extract_primary_type_name(&ta.type_annotation)
-                {
-                    self.local_types.insert(name, ty);
-                } else if let Some(init) = &d.init {
-                    let u = unwrap_ts_expr(init);
-                    if let Expression::NewExpression(ne) = u
-                        && let Some(ty) = expr_ident_name(&ne.callee)
-                    {
+                match self.infer_var_receiver(d) {
+                    Some(ReceiverHint::Type(ty)) => {
                         self.local_types.insert(name, ty);
-                    } else if let Expression::TSAsExpression(as_e) = init
-                        && let Some(ty) = extract_primary_type_name(&as_e.type_annotation)
-                    {
-                        self.local_types.insert(name, ty);
-                    } else if let Expression::CallExpression(call) = u
-                        && let Some(fn_name) = expr_ident_name(&call.callee)
-                    {
-                        if let Some(ret_ty) = self.facts.fn_return_types.get(&fn_name).cloned() {
-                            self.local_types.insert(name, ret_ty);
-                        } else {
-                            self.local_factories.insert(name, fn_name);
-                        }
                     }
+                    Some(ReceiverHint::Factory(fn_name)) => {
+                        self.local_factories.insert(name, fn_name);
+                    }
+                    None => {}
                 }
             }
             walk::walk_variable_declarator(self, d);

@@ -3,7 +3,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use structure_lint_core::discover::SKIP_DIRS;
+use structure_lint_core::discover::{IgnoreFilter, SKIP_DIRS};
 
 const TS_ENDS: &[&str] = &[
     ".ts",
@@ -59,9 +59,9 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn discover(root: &Path) -> Self {
+    pub fn discover(root: &Path, filter: &IgnoreFilter) -> Self {
         let mut manifests = Vec::new();
-        walk_manifests(root, &mut manifests);
+        walk_manifests(root, root, filter, &mut manifests);
         manifests.sort_by(|a, b| {
             let da = a.dir.components().count();
             let db = b.dir.components().count();
@@ -223,7 +223,13 @@ impl Workspace {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 let first = rel_str.split('/').next().unwrap_or("");
                 if BUILT_DIRS.contains(&first) {
-                    return pick_source_file(&pkg.dir, &[rel_str], false);
+                    if let Some(hit) =
+                        pick_source_file(&pkg.dir, std::slice::from_ref(&rel_str), false)
+                        && !self.is_built_output_path(&hit)
+                    {
+                        return Some(hit);
+                    }
+                    return resolve_declared_source_for_built_entry(pkg, &rel_str);
                 }
                 return None;
             }
@@ -261,7 +267,7 @@ pub fn package_name_of(spec: &str) -> &str {
     spec.split('/').next().unwrap_or(spec)
 }
 
-fn walk_manifests(dir: &Path, out: &mut Vec<PackageManifest>) {
+fn walk_manifests(root: &Path, dir: &Path, filter: &IgnoreFilter, out: &mut Vec<PackageManifest>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -270,9 +276,15 @@ fn walk_manifests(dir: &Path, out: &mut Vec<PackageManifest>) {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if path.is_dir() {
-            if !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') {
-                dirs.push(path);
+            if SKIP_DIRS.contains(&name.as_str()) || name.starts_with('.') {
+                continue;
             }
+            if let Ok(rel_path) = path.strip_prefix(root)
+                && filter.is_ignored_path_with_kind(rel_path, true)
+            {
+                continue;
+            }
+            dirs.push(path);
             continue;
         }
         if name == "package.json"
@@ -283,7 +295,7 @@ fn walk_manifests(dir: &Path, out: &mut Vec<PackageManifest>) {
     }
     dirs.sort();
     for sub in dirs {
-        walk_manifests(&sub, out);
+        walk_manifests(root, &sub, filter, out);
     }
 }
 
@@ -380,85 +392,136 @@ fn detect_committed_build_dirs(
     out
 }
 
-fn resolve_entry(pkg: &PackageManifest, sub: &str) -> Option<PathBuf> {
-    let exports_obj = pkg.exports.as_ref().and_then(Value::as_object);
-    let keyed = exports_obj
-        .map(|map| map.keys().any(|k| k.starts_with('.')))
-        .unwrap_or(false);
+fn resolve_declared_source_for_built_entry(
+    pkg: &PackageManifest,
+    rel_built: &str,
+) -> Option<PathBuf> {
+    let src_val = pkg.source.as_ref()?;
+    if !is_declared_root_built_entry(pkg, rel_built) {
+        return None;
+    }
+    let mut src_targets = Vec::new();
+    collect_leaves(src_val, &mut src_targets);
+    pick_source_file(&pkg.dir, &src_targets, true)
+}
 
-    if sub.is_empty() {
-        let mut targets = Vec::new();
-        if let Some(exp) = &pkg.exports {
-            if keyed {
-                if let Some(root_exp) = exports_obj.and_then(|m| m.get(".")) {
-                    collect_leaves(root_exp, &mut targets);
-                }
-            } else {
-                collect_leaves(exp, &mut targets);
-            }
-        }
-        for field in [
-            &pkg.source,
-            &pkg.types,
-            &pkg.typings,
-            &pkg.module,
-            &pkg.main,
-        ]
+fn is_declared_root_built_entry(pkg: &PackageManifest, rel_built: &str) -> bool {
+    let wanted = rel_built.trim_start_matches("./");
+    let mut declared = Vec::new();
+    if let Some(exp) = &pkg.exports {
+        collect_root_export_targets(exp, &mut declared);
+    }
+    for field in [&pkg.types, &pkg.typings, &pkg.module, &pkg.main]
         .into_iter()
         .flatten()
-        {
-            collect_leaves(field, &mut targets);
-        }
-        targets.push("index".to_string());
-        targets.push("src/index".to_string());
-        return pick_source_file(&pkg.dir, &targets, true);
+    {
+        collect_leaves(field, &mut declared);
     }
+    declared
+        .iter()
+        .any(|t| t.trim_start_matches("./") == wanted)
+}
 
-    let wanted = format!("./{sub}");
-    let mut targets = Vec::new();
-    if pkg.exports.is_some() {
-        if !keyed {
-            // Single-entry `exports` string/conditions object does not expose arbitrary subpaths.
-            return None;
-        }
-        let map = exports_obj?;
-        if let Some(exact) = map.get(&wanted) {
-            if exact.is_null() {
-                return None;
-            }
-            collect_leaves(exact, &mut targets);
-        } else {
-            for (pattern, val) in map {
-                let Some(star) = pattern.find('*') else {
-                    continue;
-                };
-                let prefix = &pattern[..star];
-                let suffix = &pattern[star + 1..];
-                if !wanted.starts_with(prefix)
-                    || !wanted.ends_with(suffix)
-                    || wanted.len() < pattern.len() - 1
-                {
-                    continue;
-                }
-                if val.is_null() {
-                    return None;
-                }
-                let middle = &wanted[star..wanted.len() - suffix.len()];
-                let mut sub_targets = Vec::new();
-                collect_leaves(val, &mut sub_targets);
-                for t in sub_targets {
-                    targets.push(t.replace('*', middle));
-                }
-            }
-        }
+fn collect_root_export_targets(exp: &Value, out: &mut Vec<String>) {
+    let Some(map) = exp.as_object() else {
+        collect_leaves(exp, out);
+        return;
+    };
+    let keyed = map.keys().any(|k| k.starts_with('.'));
+    if !keyed {
+        collect_leaves(exp, out);
+        return;
+    }
+    if let Some(root_exp) = map.get(".")
+        && !root_exp.is_null()
+    {
+        collect_leaves(root_exp, out);
+    }
+}
+
+fn resolve_entry(pkg: &PackageManifest, sub: &str) -> Option<PathBuf> {
+    if sub.is_empty() {
+        return resolve_root_entry(pkg);
+    }
+    resolve_subpath_entry(pkg, sub)
+}
+
+fn resolve_root_entry(pkg: &PackageManifest) -> Option<PathBuf> {
+    if let Some(exp) = &pkg.exports {
+        let mut targets = Vec::new();
+        collect_root_export_targets(exp, &mut targets);
         if targets.is_empty() {
             return None;
         }
-        return pick_source_file(&pkg.dir, &targets, false);
+        return pick_source_file(&pkg.dir, &targets, true);
     }
-    targets.push(sub.to_string());
-    targets.push(format!("src/{sub}"));
+    let mut targets = Vec::new();
+    for field in [
+        &pkg.source,
+        &pkg.types,
+        &pkg.typings,
+        &pkg.module,
+        &pkg.main,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        collect_leaves(field, &mut targets);
+    }
+    targets.push("index".to_string());
+    targets.push("src/index".to_string());
+    pick_source_file(&pkg.dir, &targets, true)
+}
+
+fn resolve_subpath_entry(pkg: &PackageManifest, sub: &str) -> Option<PathBuf> {
+    let Some(exp) = &pkg.exports else {
+        let targets = vec![sub.to_string(), format!("src/{sub}")];
+        return pick_source_file(&pkg.dir, &targets, false);
+    };
+    let map = exp.as_object()?;
+    if !map.keys().any(|k| k.starts_with('.')) {
+        // Single-entry `exports` string/conditions object does not expose arbitrary subpaths.
+        return None;
+    }
+    let wanted = format!("./{sub}");
+    let targets = match_export_subpath(map, &wanted)?;
+    if targets.is_empty() {
+        return None;
+    }
     pick_source_file(&pkg.dir, &targets, false)
+}
+
+fn match_export_subpath(map: &serde_json::Map<String, Value>, wanted: &str) -> Option<Vec<String>> {
+    if let Some(exact) = map.get(wanted) {
+        if exact.is_null() {
+            return None;
+        }
+        let mut targets = Vec::new();
+        collect_leaves(exact, &mut targets);
+        return Some(targets);
+    }
+    let mut targets = Vec::new();
+    for (pattern, val) in map {
+        let Some((prefix, suffix)) = pattern.split_once('*') else {
+            continue;
+        };
+        if !wanted.starts_with(prefix)
+            || !wanted.ends_with(suffix)
+            || wanted.len() < prefix.len() + suffix.len()
+        {
+            continue;
+        }
+        if val.is_null() {
+            return None;
+        }
+        let middle = &wanted[prefix.len()..wanted.len() - suffix.len()];
+        let mut sub_targets = Vec::new();
+        collect_leaves(val, &mut sub_targets);
+        for t in sub_targets {
+            targets.push(t.replace('*', middle));
+        }
+    }
+    Some(targets)
 }
 
 fn collect_leaves(val: &Value, out: &mut Vec<String>) {
@@ -470,13 +533,16 @@ fn collect_leaves(val: &Value, out: &mut Vec<String>) {
             }
         }
         Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by_key(|(k, _)| {
-                CONDITIONS
-                    .iter()
-                    .position(|c| *c == k.as_str())
-                    .unwrap_or(CONDITIONS.len())
-            });
+            let mut entries: Vec<(usize, &Value)> = map
+                .iter()
+                .filter_map(|(k, v)| {
+                    CONDITIONS
+                        .iter()
+                        .position(|c| *c == k.as_str())
+                        .map(|rank| (rank, v))
+                })
+                .collect();
+            entries.sort_by_key(|(rank, _)| *rank);
             for (_, inner) in entries {
                 collect_leaves(inner, out);
             }

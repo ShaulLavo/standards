@@ -7,6 +7,7 @@ use crate::facts::*;
 use crate::sfc::{extract_sfc_script, is_sfc_path};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
+use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
@@ -137,7 +138,15 @@ pub fn extract_file(
         component_wrappers: FxHashMap::default(),
     };
 
-    extract_top_level(&parsed.program, &source_text, &lines, &semantic, &mut facts);
+    let literal_spans = collect_literal_spans(&parsed.program);
+    extract_top_level(
+        &parsed.program,
+        &source_text,
+        &lines,
+        &semantic,
+        &literal_spans,
+        &mut facts,
+    );
     analyze_file_body(&parsed.program, &source_text, &lines, &semantic, &mut facts);
     if !facts.is_module {
         facts.type_shapes.clear();
@@ -163,11 +172,32 @@ fn is_symbol_value_used(semantic: &Semantic<'_>, sym_id: Option<oxc_semantic::Sy
         .any(|reference| reference.is_value())
 }
 
+fn collect_literal_spans(program: &Program<'_>) -> Vec<(usize, usize)> {
+    struct LiteralSpanCollector {
+        spans: Vec<(usize, usize)>,
+    }
+    impl<'a> Visit<'a> for LiteralSpanCollector {
+        fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
+            self.spans
+                .push((it.span.start as usize, it.span.end as usize));
+        }
+        fn visit_template_element(&mut self, it: &TemplateElement<'a>) {
+            self.spans
+                .push((it.span.start as usize, it.span.end as usize));
+        }
+    }
+    let mut collector = LiteralSpanCollector { spans: Vec::new() };
+    collector.visit_program(program);
+    collector.spans.sort_unstable();
+    collector.spans
+}
+
 fn extract_top_level(
     program: &Program<'_>,
     source: &str,
     lines: &LineIndex,
     semantic: &Semantic<'_>,
+    literal_spans: &[(usize, usize)],
     facts: &mut FileFacts,
 ) {
     let metadata_used = collect_decorator_metadata_type_names(program);
@@ -179,7 +209,15 @@ fn extract_top_level(
             }
             Statement::ExportDeclaration(exp) => {
                 facts.is_module = true;
-                record_declaration(&exp.declaration, source, lines, semantic, Some(true), facts);
+                record_declaration(
+                    &exp.declaration,
+                    source,
+                    lines,
+                    semantic,
+                    literal_spans,
+                    Some(true),
+                    facts,
+                );
             }
             Statement::ExportNamedDeclaration(exp) => {
                 facts.is_module = true;
@@ -231,7 +269,7 @@ fn extract_top_level(
             }
             _ => {
                 if let Some(decl) = stmt.as_declaration() {
-                    record_declaration(decl, source, lines, semantic, None, facts);
+                    record_declaration(decl, source, lines, semantic, literal_spans, None, facts);
                 }
             }
         }
@@ -305,12 +343,12 @@ fn record_import(
         }
     }
 
-    let all_type_only = imp.import_kind.is_type()
-        || (!bindings.is_empty() && bindings.iter().all(|b| b.is_type_only));
+    // Keep declaration-level `import type` distinct from `import { type T }` so
+    // `verbatimModuleSyntax: true` preserves the emitted `import {} from "..."` runtime edge.
     facts.imports.push(ImportSpec {
         specifier: spec,
         line: lines.line_of(imp.span.start),
-        is_type_only: all_type_only,
+        is_type_only: imp.import_kind.is_type(),
         is_side_effect_only: bindings.is_empty(),
         is_reexport: false,
         is_export_all: false,
@@ -441,6 +479,7 @@ fn record_declaration(
     source: &str,
     lines: &LineIndex,
     semantic: &Semantic<'_>,
+    literal_spans: &[(usize, usize)],
     exported: Option<bool>,
     facts: &mut FileFacts,
 ) {
@@ -480,7 +519,7 @@ fn record_declaration(
             let line = lines.line_of(iface.span.start);
             record_local_decl(&name, DeclKind::Interface, line, is_exported, facts);
             if !iface.declare {
-                record_interface(iface, source, line, facts);
+                record_interface(iface, source, literal_spans, line, facts);
             }
         }
         Declaration::TSTypeAliasDeclaration(alias) => {
@@ -488,7 +527,7 @@ fn record_declaration(
             let line = lines.line_of(alias.span.start);
             record_local_decl(&name, DeclKind::TypeAlias, line, is_exported, facts);
             if !alias.declare {
-                record_type_alias(alias, source, line, facts);
+                record_type_alias(alias, source, literal_spans, line, facts);
             }
         }
         Declaration::TSEnumDeclaration(en) => {
@@ -501,7 +540,7 @@ fn record_declaration(
             };
             record_local_decl(&name, kind, line, is_exported, facts);
             if !en.declare {
-                record_enum_shape(en, source, line, facts);
+                record_enum_shape(en, source, literal_spans, line, facts);
             }
         }
         _ => {}
@@ -1038,6 +1077,7 @@ fn collect_ctor_assignments(
 fn record_interface(
     iface: &TSInterfaceDeclaration<'_>,
     source: &str,
+    literal_spans: &[(usize, usize)],
     line: u32,
     facts: &mut FileFacts,
 ) {
@@ -1048,7 +1088,7 @@ fn record_interface(
 
     for sig in &iface.body.body {
         has_any = true;
-        parts.push(normalize_type_text(sig.span(), source));
+        parts.push(normalize_type_text(sig.span(), source, literal_spans));
         match sig {
             TSSignature::TSCallSignatureDeclaration(_) => {}
             TSSignature::TSMethodSignature(m) => {
@@ -1077,7 +1117,7 @@ fn record_interface(
     let mut extends = Vec::new();
     let mut heritage_parts = Vec::new();
     for h in &iface.extends {
-        heritage_parts.push(normalize_type_text(h.span, source));
+        heritage_parts.push(normalize_type_text(h.span, source, literal_spans));
         if let Some(n) = ts_type_name_root(&h.type_name) {
             extends.push(n);
         }
@@ -1101,7 +1141,7 @@ fn record_interface(
             .map(|tp| {
                 tp.params
                     .iter()
-                    .map(|p| normalize_type_text(p.span, source))
+                    .map(|p| normalize_type_text(p.span, source, literal_spans))
                     .collect::<Vec<_>>()
                     .join(",")
             })
@@ -1123,6 +1163,7 @@ fn record_interface(
 fn record_type_alias(
     alias: &TSTypeAliasDeclaration<'_>,
     source: &str,
+    literal_spans: &[(usize, usize)],
     line: u32,
     facts: &mut FileFacts,
 ) {
@@ -1155,7 +1196,7 @@ fn record_type_alias(
                         }
                         _ => all_callable = false,
                     }
-                    normalize_type_text(m.span(), source)
+                    normalize_type_text(m.span(), source, literal_spans)
                 })
                 .collect();
             facts.interfaces.insert(
@@ -1173,7 +1214,7 @@ fn record_type_alias(
             "union",
             u.types
                 .iter()
-                .map(|t| normalize_type_text(t.span(), source))
+                .map(|t| normalize_type_text(t.span(), source, literal_spans))
                 .collect(),
         ),
         TSType::TSFunctionType(_) => {
@@ -1201,7 +1242,7 @@ fn record_type_alias(
         .map(|tp| {
             tp.params
                 .iter()
-                .map(|p| normalize_type_text(p.span, source))
+                .map(|p| normalize_type_text(p.span, source, literal_spans))
                 .collect::<Vec<_>>()
                 .join(",")
         })
@@ -1214,7 +1255,13 @@ fn record_type_alias(
     });
 }
 
-fn record_enum_shape(en: &TSEnumDeclaration<'_>, source: &str, line: u32, facts: &mut FileFacts) {
+fn record_enum_shape(
+    en: &TSEnumDeclaration<'_>,
+    source: &str,
+    literal_spans: &[(usize, usize)],
+    line: u32,
+    facts: &mut FileFacts,
+) {
     if en.body.members.is_empty() {
         return;
     }
@@ -1222,7 +1269,7 @@ fn record_enum_shape(en: &TSEnumDeclaration<'_>, source: &str, line: u32, facts:
         .body
         .members
         .iter()
-        .map(|m| normalize_type_text(m.span, source))
+        .map(|m| normalize_type_text(m.span, source, literal_spans))
         .collect();
     parts.sort();
     facts.type_shapes.push(TypeShapeInfo {
@@ -1486,48 +1533,56 @@ fn is_state_rune_call(expr: &Expression<'_>) -> bool {
     STATE_RUNES.contains(&root)
 }
 
-fn normalize_type_text(span: Span, source: &str) -> String {
-    let raw = source
-        .get(span.start as usize..span.end as usize)
-        .unwrap_or("");
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    let mut quote: Option<char> = None;
+/// Collapses whitespace outside Oxc-parsed string and template literal spans while preserving
+/// exact literal contents (including nested template literal types such as `` `${`show  all`}` ``).
+fn normalize_type_text(span: Span, source: &str, literal_spans: &[(usize, usize)]) -> String {
+    let start = span.start as usize;
+    let end = (span.end as usize).min(source.len());
+    if start >= end {
+        return String::new();
+    }
+    let mut out = String::with_capacity(end - start);
     let mut pending_space = false;
+    let mut pos = start;
+    let first = literal_spans.partition_point(|&(_, lit_end)| lit_end <= start);
 
-    while let Some(ch) = chars.next() {
-        if let Some(q) = quote {
-            out.push(ch);
-            if ch == '\\'
-                && let Some(escaped) = chars.next()
-            {
-                out.push(escaped);
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
+    for &(lit_start, lit_end) in &literal_spans[first..] {
+        if lit_start >= end {
+            break;
         }
-        if matches!(ch, '\'' | '"' | '`') {
+        let seg_start = lit_start.max(pos);
+        let seg_end = lit_end.min(end);
+        if seg_start > pos {
+            append_collapsed_text(&source[pos..seg_start], &mut out, &mut pending_space);
+        }
+        if seg_end > seg_start {
             if pending_space && !out.is_empty() {
                 out.push(' ');
             }
             pending_space = false;
-            quote = Some(ch);
-            out.push(ch);
-            continue;
+            out.push_str(&source[seg_start..seg_end]);
+            pos = seg_end;
         }
-        if ch.is_whitespace() {
-            pending_space = true;
-            continue;
-        }
-        if pending_space && !out.is_empty() {
-            out.push(' ');
-        }
-        pending_space = false;
-        out.push(ch);
+    }
+    if pos < end {
+        append_collapsed_text(&source[pos..end], &mut out, &mut pending_space);
     }
 
     out.trim_end_matches([';', ',']).trim().to_string()
+}
+
+fn append_collapsed_text(text: &str, out: &mut String, pending_space: &mut bool) {
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            *pending_space = true;
+            continue;
+        }
+        if *pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        *pending_space = false;
+        out.push(ch);
+    }
 }
 
 pub fn starts_uppercase(s: &str) -> bool {

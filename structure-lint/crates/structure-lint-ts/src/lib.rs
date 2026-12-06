@@ -8,7 +8,7 @@ pub mod workspace;
 
 use std::path::Path;
 use structure_lint_core::config::Config;
-use structure_lint_core::engine::{LanguageFrontend, ScanError};
+use structure_lint_core::engine::{CollectMode, LanguageFrontend, ScanError};
 use structure_lint_core::model::Model;
 use structure_lint_core::rules::Language;
 
@@ -19,7 +19,13 @@ impl LanguageFrontend for TsFrontend {
         Language::Ts
     }
 
-    fn collect(&self, root: &Path, config: &Config, model: &mut Model) -> Result<(), ScanError> {
-        analyze::collect_ts(root, config, model)
+    fn collect(
+        &self,
+        root: &Path,
+        config: &Config,
+        model: &mut Model,
+        mode: CollectMode,
+    ) -> Result<(), ScanError> {
+        analyze::collect_ts(root, config, model, mode)
     }
 }

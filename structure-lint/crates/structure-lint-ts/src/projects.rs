@@ -65,7 +65,6 @@ pub struct TsProject {
     pub config_path: PathBuf,
     pub dir: PathBuf,
     pub is_jsconfig: bool,
-    pub is_solution: bool,
     pub emit: EmitFlags,
     pub path_patterns: Vec<PathPattern>,
     pub has_paths: bool,
@@ -77,6 +76,7 @@ struct ExtraConfigContext {
     emit: EmitFlags,
     has_paths: bool,
     resolver: Resolver,
+    borrowed_resolver: Resolver,
 }
 
 pub struct ProjectPlan {
@@ -90,14 +90,15 @@ pub struct ProjectPlan {
     pub seeds: Vec<PathBuf>,
     /// All known `compilerOptions.paths` patterns across projects and enclosing configs.
     pub path_patterns: Vec<PathPattern>,
-    /// Cached per-project resolvers (`TsconfigDiscovery::Manual`) and one `Auto` resolver.
+    /// Cached per-project resolvers (`TsconfigDiscovery::Manual`), borrowed resolvers (`References::Disabled`), and one `Auto` resolver.
     manual_resolvers: Vec<Resolver>,
+    borrowed_project_resolvers: Vec<Resolver>,
     auto_resolver: Resolver,
-    /// Validated nearest enclosing configs discovered lazily for loose / closure-added files.
+    /// Validated enclosing / solution configs available for loose files and ancestor alias borrowing.
     extra_contexts: Vec<ExtraConfigContext>,
     extra_by_config: FxHashMap<PathBuf, usize>,
     file_extra_context: FxHashMap<PathBuf, usize>,
-    nearest_config_by_dir: FxHashMap<PathBuf, Option<PathBuf>>,
+    enclosing_configs_by_dir: FxHashMap<PathBuf, Vec<PathBuf>>,
 }
 
 impl ProjectPlan {
@@ -121,6 +122,8 @@ impl ProjectPlan {
         };
 
         let mut projects = Vec::new();
+        let mut solution_alias_configs: Vec<(PathBuf, PathBuf, EmitFlags, Vec<PathPattern>)> =
+            Vec::new();
         let mut seen_configs: FxHashSet<PathBuf> = FxHashSet::default();
         let mut ref_stack: Vec<PathBuf> = Vec::new();
         for cfg_path in &config_paths {
@@ -133,6 +136,7 @@ impl ProjectPlan {
                 &mut seen_configs,
                 &mut ref_stack,
                 &mut projects,
+                &mut solution_alias_configs,
             )?;
         }
 
@@ -203,11 +207,32 @@ impl ProjectPlan {
             }
         }
 
+        let mut extra_contexts = Vec::new();
+        let mut extra_by_config: FxHashMap<PathBuf, usize> = FxHashMap::default();
+        for (cfg_path, dir, emit, pats) in solution_alias_configs {
+            for pat in &pats {
+                pattern_set.insert(pat.clone());
+            }
+            let ctx_idx = extra_contexts.len();
+            extra_contexts.push(ExtraConfigContext {
+                dir,
+                emit,
+                has_paths: true,
+                resolver: build_resolver(Some(cfg_path.clone()), true),
+                borrowed_resolver: build_resolver(Some(cfg_path.clone()), false),
+            });
+            extra_by_config.insert(cfg_path, ctx_idx);
+        }
+
         let manual_resolvers: Vec<Resolver> = projects
             .iter()
-            .map(|proj| build_resolver(Some(proj.config_path.clone())))
+            .map(|proj| build_resolver(Some(proj.config_path.clone()), true))
             .collect();
-        let auto_resolver = build_resolver(None);
+        let borrowed_project_resolvers: Vec<Resolver> = projects
+            .iter()
+            .map(|proj| build_resolver(Some(proj.config_path.clone()), false))
+            .collect();
+        let auto_resolver = build_resolver(None, true);
 
         Ok(Self {
             projects,
@@ -217,39 +242,59 @@ impl ProjectPlan {
             seeds: seed_set.into_iter().collect(),
             path_patterns: pattern_set.into_iter().collect(),
             manual_resolvers,
+            borrowed_project_resolvers,
             auto_resolver,
-            extra_contexts: Vec::new(),
-            extra_by_config: FxHashMap::default(),
+            extra_contexts,
+            extra_by_config,
             file_extra_context: FxHashMap::default(),
-            nearest_config_by_dir: FxHashMap::default(),
+            enclosing_configs_by_dir: FxHashMap::default(),
         })
     }
 
-    /// Validates and binds the nearest enclosing `tsconfig.json` / `jsconfig.json` for any
-    /// loose or import-closure file not already owned by a discovered project.
+    /// Validates and binds enclosing `tsconfig.json` / `jsconfig.json` contexts for every admitted
+    /// file: unowned files fail closed on their nearest enclosing config, and all ancestor configs
+    /// above any file are indexed for alias borrowing independently of seed ownership.
     pub fn ensure_file_context(&mut self, abs_file: &Path) -> Result<(), ScanError> {
-        if self.owner.contains_key(abs_file) || self.file_extra_context.contains_key(abs_file) {
-            return Ok(());
-        }
         let Some(dir) = abs_file.parent() else {
             return Ok(());
         };
-        let Some(cfg_path) = self.find_nearest_config(dir)? else {
-            return Ok(());
-        };
-        if let Some(&proj_idx) = self.project_by_config.get(&cfg_path) {
-            self.owner.insert(abs_file.to_path_buf(), proj_idx);
-            return Ok(());
-        }
-        if let Some(&ctx_idx) = self.extra_by_config.get(&cfg_path) {
-            self.file_extra_context
-                .insert(abs_file.to_path_buf(), ctx_idx);
+        let enclosing = self.find_enclosing_configs(dir)?;
+        if enclosing.is_empty() {
             return Ok(());
         }
 
+        let needs_primary =
+            !self.owner.contains_key(abs_file) && !self.file_extra_context.contains_key(abs_file);
+        if needs_primary {
+            let primary_cfg = &enclosing[0];
+            if let Some(&proj_idx) = self.project_by_config.get(primary_cfg) {
+                self.owner.insert(abs_file.to_path_buf(), proj_idx);
+            } else {
+                let ctx_idx = self.load_extra_config(primary_cfg)?;
+                self.file_extra_context
+                    .insert(abs_file.to_path_buf(), ctx_idx);
+            }
+        }
+
+        for ancestor_cfg in enclosing {
+            if self.project_by_config.contains_key(&ancestor_cfg)
+                || self.extra_by_config.contains_key(&ancestor_cfg)
+            {
+                continue;
+            }
+            // Load valid ancestor configs (including outside scan root) for alias borrowing.
+            let _ = self.load_extra_config(&ancestor_cfg);
+        }
+        Ok(())
+    }
+
+    fn load_extra_config(&mut self, cfg_path: &Path) -> Result<usize, ScanError> {
+        if let Some(&ctx_idx) = self.extra_by_config.get(cfg_path) {
+            return Ok(ctx_idx);
+        }
         let mut extends_stack = Vec::new();
-        let merged = load_merged_tsconfig(&cfg_path, &mut extends_stack)?;
-        let mut ref_stack = vec![cfg_path.clone()];
+        let merged = load_merged_tsconfig(cfg_path, &mut extends_stack)?;
+        let mut ref_stack = vec![cfg_path.to_path_buf()];
         let mut seen = FxHashSet::default();
         validate_reference_cycles(&merged.references, &mut seen, &mut ref_stack)?;
 
@@ -258,45 +303,43 @@ impl ProjectPlan {
                 self.path_patterns.push(pat.clone());
             }
         }
-        let ctx_dir = cfg_path.parent().unwrap_or(dir).to_path_buf();
+        let ctx_dir = cfg_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
         let ctx_idx = self.extra_contexts.len();
         self.extra_contexts.push(ExtraConfigContext {
             dir: ctx_dir,
             emit: merged.emit.into_emit_flags(),
             has_paths: merged.has_paths,
-            resolver: build_resolver(Some(cfg_path.clone())),
+            resolver: build_resolver(Some(cfg_path.to_path_buf()), true),
+            borrowed_resolver: build_resolver(Some(cfg_path.to_path_buf()), false),
         });
-        self.extra_by_config.insert(cfg_path, ctx_idx);
-        self.file_extra_context
-            .insert(abs_file.to_path_buf(), ctx_idx);
-        Ok(())
+        self.extra_by_config.insert(cfg_path.to_path_buf(), ctx_idx);
+        Ok(ctx_idx)
     }
 
-    fn find_nearest_config(&mut self, start_dir: &Path) -> Result<Option<PathBuf>, ScanError> {
-        if let Some(cached) = self.nearest_config_by_dir.get(start_dir) {
+    fn find_enclosing_configs(&mut self, start_dir: &Path) -> Result<Vec<PathBuf>, ScanError> {
+        if let Some(cached) = self.enclosing_configs_by_dir.get(start_dir) {
             return Ok(cached.clone());
         }
-        let mut visited_dirs: Vec<PathBuf> = Vec::new();
-        let mut found: Option<PathBuf> = None;
+        let mut found: Vec<PathBuf> = Vec::new();
         let mut cur = Some(start_dir);
         while let Some(dir) = cur {
-            if let Some(cached) = self.nearest_config_by_dir.get(dir) {
-                found = cached.clone();
+            if let Some(cached) = self.enclosing_configs_by_dir.get(dir) {
+                found.extend(cached.iter().cloned());
                 break;
             }
-            visited_dirs.push(dir.to_path_buf());
             if let Some(cfg) = read_dir_tsconfig(dir)? {
-                found = Some(cfg);
-                break;
+                found.push(cfg);
             }
             if dir.join(".git").exists() {
                 break;
             }
             cur = dir.parent();
         }
-        for d in visited_dirs {
-            self.nearest_config_by_dir.insert(d, found.clone());
-        }
+        self.enclosing_configs_by_dir
+            .insert(start_dir.to_path_buf(), found.clone());
         Ok(found)
     }
 
@@ -336,7 +379,7 @@ impl ProjectPlan {
         if let Some(co) = self.listings.get(file) {
             for &idx in co {
                 if self.projects[idx].has_paths && seen.insert(idx) {
-                    out.push(&self.manual_resolvers[idx]);
+                    out.push(&self.borrowed_project_resolvers[idx]);
                 }
             }
         }
@@ -344,12 +387,12 @@ impl ProjectPlan {
         while let Some(dir) = cur {
             for (idx, proj) in self.projects.iter().enumerate() {
                 if proj.has_paths && proj.dir == dir && seen.insert(idx) {
-                    out.push(&self.manual_resolvers[idx]);
+                    out.push(&self.borrowed_project_resolvers[idx]);
                 }
             }
             for (idx, ctx) in self.extra_contexts.iter().enumerate() {
                 if ctx.has_paths && ctx.dir == dir && seen_extra.insert(idx) {
-                    out.push(&ctx.resolver);
+                    out.push(&ctx.borrowed_resolver);
                 }
             }
             cur = dir.parent();
@@ -370,11 +413,16 @@ fn proj_specificity(proj: &TsProject, file: &Path) -> usize {
     }
 }
 
-fn build_resolver(manual_tsconfig: Option<PathBuf>) -> Resolver {
+fn build_resolver(manual_tsconfig: Option<PathBuf>, allow_references: bool) -> Resolver {
+    let references = if allow_references {
+        TsconfigReferences::Auto
+    } else {
+        TsconfigReferences::Disabled
+    };
     let tsconfig = match manual_tsconfig {
         Some(config_file) => Some(TsconfigDiscovery::Manual(TsconfigOptions {
             config_file,
-            references: TsconfigReferences::Auto,
+            references,
         })),
         None => Some(TsconfigDiscovery::Auto),
     };
@@ -568,6 +616,7 @@ fn expand_project(
     seen: &mut FxHashSet<PathBuf>,
     ref_stack: &mut Vec<PathBuf>,
     out: &mut Vec<TsProject>,
+    solution_alias_configs: &mut Vec<(PathBuf, PathBuf, EmitFlags, Vec<PathPattern>)>,
 ) -> Result<(), ScanError> {
     let canon = config_path.canonicalize().map_err(|err| {
         ScanError::Setup(format!(
@@ -624,12 +673,20 @@ fn expand_project(
         )));
     }
 
-    if !is_solution {
+    if is_solution {
+        if merged.has_paths {
+            solution_alias_configs.push((
+                canon.clone(),
+                dir,
+                merged.emit.into_emit_flags(),
+                merged.path_patterns,
+            ));
+        }
+    } else {
         out.push(TsProject {
             config_path: canon.clone(),
             dir,
             is_jsconfig,
-            is_solution,
             emit: merged.emit.into_emit_flags(),
             path_patterns: merged.path_patterns,
             has_paths: merged.has_paths,
@@ -649,6 +706,7 @@ fn expand_project(
             seen,
             ref_stack,
             out,
+            solution_alias_configs,
         )?;
     }
     ref_stack.pop();
@@ -827,11 +885,12 @@ fn apply_parent(dst: &mut MergedTsconfig, parent: MergedTsconfig) {
 fn resolve_extends_spec(dir: &Path, spec: &str) -> Result<PathBuf, ScanError> {
     if spec.starts_with('.') || spec.starts_with('/') {
         let base = dir.join(spec);
-        for candidate in [
-            base.clone(),
-            base.with_extension("json"),
-            base.join("tsconfig.json"),
-        ] {
+        let mut candidates = vec![base.clone()];
+        if !spec.ends_with(".json") {
+            candidates.push(dir.join(format!("{spec}.json")));
+        }
+        candidates.push(base.join("tsconfig.json"));
+        for candidate in candidates {
             if candidate.is_file() {
                 return candidate.canonicalize().map_err(|err| {
                     ScanError::Setup(format!("cannot resolve extends \"{spec}\": {err}"))

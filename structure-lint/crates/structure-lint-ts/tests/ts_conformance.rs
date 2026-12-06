@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use structure_lint_core::config::Config;
 use structure_lint_core::engine::{
-    EXIT_CLEAN, EXIT_ERROR, EXIT_FINDINGS, LanguageFrontend, evaluate,
+    CollectMode, EXIT_CLEAN, EXIT_ERROR, EXIT_FINDINGS, LanguageFrontend, evaluate,
 };
 use structure_lint_core::model::Model;
 use structure_lint_core::report::{build_graph_report, render_graph_json, render_json};
@@ -24,7 +24,7 @@ fn run_ts(root: &Path) -> Result<(Model, structure_lint_core::engine::ScanOutcom
     let config = Config::load(&canon).map_err(|e| e.to_string())?;
     let mut model = Model::new(canon.clone());
     TsFrontend
-        .collect(&canon, &config, &mut model)
+        .collect(&canon, &config, &mut model, CollectMode::Full)
         .map_err(|e| e.to_string())?;
     let outcome = evaluate(&model, &config, &[]);
     Ok((model, outcome))
@@ -1030,5 +1030,338 @@ fn duplicate_type_preserves_literal_whitespace_and_gitignore_blocks_closure() {
     assert_eq!(
         out.report.files, 2,
         "gitignored file must not be admitted via import closure"
+    );
+}
+
+#[test]
+fn ancestor_aliases_solution_paths_and_dot_extends_resolve_cleanly() {
+    // 1. Owned child project scanning subdirectory borrows alias from parent root tsconfig.json.
+    let sub_scan = tempdir().unwrap();
+    write_files(
+        sub_scan.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["./app/src/*"]}}}"#,
+            ),
+            ("app/tsconfig.json", r#"{"include":["src"]}"#),
+            ("app/src/b.ts", "export const b = 1;\n"),
+            (
+                "app/src/a.ts",
+                "import { b } from '@/b';\nexport const a = b + 1;\n",
+            ),
+        ],
+    );
+    let (m1, out1) = run_ts(&sub_scan.path().join("app")).unwrap();
+    assert_eq!(out1.exit_code, EXIT_CLEAN);
+    assert!(out1.report.complete);
+    assert_eq!(m1.edges.len(), 1);
+
+    // 2. Solution root tsconfig with paths + references exposes aliases to referenced child project.
+    let sol = tempdir().unwrap();
+    write_files(
+        sol.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"files":[],"compilerOptions":{"paths":{"@/*":["./app/src/*"]}},"references":[{"path":"./app"}]}"#,
+            ),
+            ("app/tsconfig.json", r#"{"include":["src"]}"#),
+            ("app/src/b.ts", "export const b = 1;\n"),
+            (
+                "app/src/a.ts",
+                "import { b } from '@/b';\nexport const a = b + 1;\n",
+            ),
+        ],
+    );
+    let (m2, out2) = run_ts(sol.path()).unwrap();
+    assert_eq!(out2.exit_code, EXIT_CLEAN);
+    assert!(out2.report.complete);
+    assert_eq!(m2.edges.len(), 1);
+
+    // 3. Extensionless dotted extends (`./tsconfig.base`) resolves `./tsconfig.base.json`, not itself.
+    let dotted = tempdir().unwrap();
+    write_files(
+        dotted.path(),
+        &[
+            (
+                "tsconfig.base.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            ("tsconfig.json", r#"{"extends":"./tsconfig.base"}"#),
+            ("src/a.ts", "export const a = 1;\n"),
+        ],
+    );
+    let (_m3, out3) = run_ts(dotted.path()).unwrap();
+    assert_eq!(out3.exit_code, EXIT_CLEAN);
+    assert_eq!(out3.report.files, 1);
+}
+
+#[test]
+fn workspace_exports_respects_conditions_root_dot_and_custom_source_entry() {
+    // Inactive `browser` condition and absent `.` root export must fail closed.
+    let cond_dir = tempdir().unwrap();
+    write_files(
+        cond_dir.path(),
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/p/package.json",
+                r#"{"name":"p","main":"./src/index.ts","exports":{"./feature":{"browser":"./dist/feature.js"}}}"#,
+            ),
+            ("packages/p/src/index.ts", "export const root = 1;\n"),
+            ("packages/p/src/feature.ts", "export const f = 2;\n"),
+            (
+                "packages/app/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "packages/app/src/main.ts",
+                "import { f } from 'p/feature';\nimport { root } from 'p';\nexport const x = [f, root];\n",
+            ),
+        ],
+    );
+    let (_m1, out1) = run_ts(cond_dir.path()).unwrap();
+    assert_eq!(out1.exit_code, EXIT_ERROR);
+    let specs: Vec<&str> = out1
+        .report
+        .unresolved_imports
+        .iter()
+        .map(|u| u.specifier.as_str())
+        .collect();
+    assert!(specs.contains(&"p/feature"), "got: {specs:?}");
+    assert!(specs.contains(&"p"), "got: {specs:?}");
+
+    // Relative built import with `main: ./dist/index.js` + `source: ./src/main.ts` works identically
+    // before and after `dist/index.js` exists on disk.
+    let custom_src = tempdir().unwrap();
+    write_files(
+        custom_src.path(),
+        &[
+            (
+                "packages/p/package.json",
+                r#"{"name":"p","main":"./dist/index.js","source":"./src/main.ts"}"#,
+            ),
+            ("packages/p/src/main.ts", "export const val = 1;\n"),
+            (
+                "consumer/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "consumer/a.ts",
+                "import { val } from '../packages/p/dist/index.js';\nexport const a = val;\n",
+            ),
+        ],
+    );
+    let (m_clean, out_clean) = run_ts(custom_src.path()).unwrap();
+    assert_eq!(out_clean.exit_code, EXIT_CLEAN);
+    assert_eq!(m_clean.edges.len(), 1);
+    let g_clean = render_graph_json(&build_graph_report(&m_clean));
+    assert!(g_clean.contains("\"to\": \"packages/p/src/main.ts\""));
+
+    write_files(
+        custom_src.path(),
+        &[("packages/p/dist/index.js", "export const val = 1;\n")],
+    );
+    let (m_built, out_built) = run_ts(custom_src.path()).unwrap();
+    assert_eq!(out_built.exit_code, EXIT_CLEAN);
+    assert_eq!(m_built.edges.len(), 1);
+    assert_eq!(g_clean, render_graph_json(&build_graph_report(&m_built)));
+}
+
+#[test]
+fn verbatim_module_syntax_preserves_inline_type_import_and_graph_only_skips_ts_rules() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","verbatimModuleSyntax":true}}"#,
+            ),
+            (
+                "src/a/one.ts",
+                "import { type T } from '../b/two';\nexport const n: T = 1;\nexport const a = 1;\n",
+            ),
+            (
+                "src/b/two.ts",
+                "import { a } from '../a/one';\nexport type T = number;\nexport const b = a + 1;\n",
+            ),
+        ],
+    );
+    let (_m, out) = run_ts(dir.path()).unwrap();
+    assert_eq!(
+        out.exit_code, EXIT_FINDINGS,
+        "verbatimModuleSyntax:true emits `import {{}}` for inline `import {{ type T }}`"
+    );
+    assert_eq!(out.report.findings[0].rule, "module-cycle");
+
+    // Declaration-level `import type` stays erased even with verbatimModuleSyntax: true.
+    let decl_dir = tempdir().unwrap();
+    write_files(
+        decl_dir.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","verbatimModuleSyntax":true}}"#,
+            ),
+            (
+                "src/a/one.ts",
+                "import type { T } from '../b/two';\nexport const n: T = 1;\nexport const a = 1;\n",
+            ),
+            (
+                "src/b/two.ts",
+                "import { a } from '../a/one';\nexport type T = number;\nexport const b = a + 1;\n",
+            ),
+        ],
+    );
+    let (_m2, out2) = run_ts(decl_dir.path()).unwrap();
+    assert_eq!(out2.exit_code, EXIT_CLEAN);
+
+    // GraphOnly mode skips TS-specific language rules completely.
+    let canon = dir.path().canonicalize().unwrap();
+    let cfg = Config::load(&canon).unwrap();
+    let mut graph_model = Model::new(canon.clone());
+    TsFrontend
+        .collect(&canon, &cfg, &mut graph_model, CollectMode::GraphOnly)
+        .unwrap();
+    assert!(graph_model.language_findings.is_empty());
+    assert_eq!(graph_model.edges.len(), 2);
+}
+
+#[test]
+fn sfc_comment_in_script_and_quoted_script_attr_and_shadowed_factory_and_nested_template() {
+    // 1. Comment marker inside `<script>` must not blank a second `<script setup>`.
+    let vue_comment = tempdir().unwrap();
+    write_files(
+        vue_comment.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/App.vue",
+                "<script>const html = \"<!--\";</script>\n<script setup>import \"./missing\";</script>\n",
+            ),
+        ],
+    );
+    let (_m1, out1) = run_ts(vue_comment.path()).unwrap();
+    assert_eq!(out1.exit_code, EXIT_ERROR);
+    assert_eq!(out1.report.unresolved_internal, 1);
+
+    // 2. Quoted `<script>` inside HTML attribute must not fail as unclosed script.
+    let vue_attr = tempdir().unwrap();
+    write_files(
+        vue_attr.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/Attr.vue",
+                "<template><div title=\"<script>\">Hi</div></template>\n",
+            ),
+        ],
+    );
+    let (_m2, out2) = run_ts(vue_attr.path()).unwrap();
+    assert_eq!(out2.exit_code, EXIT_CLEAN);
+
+    // 3. Shadowed local `make` parameter must not attribute writes to `Service.count`,
+    //    while computed string-key `s["count"]++` on a real instance MUST trigger field-leak.
+    let factory_dir = tempdir().unwrap();
+    write_files(
+        factory_dir.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/svc.ts",
+                "export class Service { public count = 0; public score = 0; act() { return this.count; } }\nexport function make(): Service { return new Service(); }\n",
+            ),
+            (
+                "src/shadow.ts",
+                "import { make } from './svc';\nexport function run(make: () => { count: number }) {\n  const local = make();\n  local.count++;\n}\nexport const ref = make;\n",
+            ),
+            (
+                "src/computed.ts",
+                "import { make } from './svc';\nexport function bump() {\n  const s = make();\n  s[\"score\"]++;\n}\n",
+            ),
+        ],
+    );
+    let (_m3, out3) = run_ts(factory_dir.path()).unwrap();
+    let leak_keys: Vec<&str> = out3
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "field-leak")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(
+        !leak_keys.contains(&"src/svc.ts#Service.count"),
+        "shadowed make param must not trigger field-leak: {leak_keys:?}"
+    );
+    assert!(
+        leak_keys.contains(&"src/svc.ts#Service.score"),
+        "computed string-key s[\"score\"]++ must trigger field-leak: {leak_keys:?}"
+    );
+
+    // 4. Nested template literal types preserve inner whitespace.
+    let tpl_dir = tempdir().unwrap();
+    write_files(
+        tpl_dir.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/a.ts",
+                "export interface Options { kind: `${`show all`}`; b: string; c: number; d: boolean; }\n",
+            ),
+            (
+                "src/b.ts",
+                "export interface Options { kind: `${`show  all`}`; b: string; c: number; d: boolean; }\n",
+            ),
+        ],
+    );
+    let (_m4, out4) = run_ts(tpl_dir.path()).unwrap();
+    assert!(
+        !out4
+            .report
+            .findings
+            .iter()
+            .any(|f| f.rule == "duplicate-type"),
+        "nested template literal whitespace must stay distinct: {:?}",
+        out4.report.findings
+    );
+}
+
+#[test]
+fn gitignore_parent_directory_pruning_blocks_nested_negation_in_closure() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (".gitignore", "ignored/\n"),
+            ("ignored/.gitignore", "!b.ts\n"),
+            ("ignored/b.ts", "export const b = 1;\n"),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/a.ts",
+                "import { b } from '../ignored/b';\nexport const a = b;\n",
+            ),
+        ],
+    );
+    let (_m, out) = run_ts(dir.path()).unwrap();
+    assert_eq!(
+        out.report.files, 1,
+        "nested !b.ts inside gitignored parent directory must not re-admit ignored/b.ts"
     );
 }
