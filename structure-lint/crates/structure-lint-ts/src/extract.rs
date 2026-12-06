@@ -119,6 +119,7 @@ pub fn extract_file(
         code_lines: count_code_lines(&parsed.program, &source_text, &lines),
         imports: Vec::new(),
         local_decls: FxHashMap::default(),
+        local_type_decls: FxHashSet::default(),
         local_exports: FxHashMap::default(),
         type_only_local_exports: FxHashSet::default(),
         default_export_local: None,
@@ -457,6 +458,9 @@ fn default_component_name(rel_path: &str) -> String {
 }
 
 fn record_local_decl(name: &str, kind: DeclKind, line: u32, exported: bool, facts: &mut FileFacts) {
+    if kind.is_type_decl() {
+        facts.local_type_decls.insert(name.to_string());
+    }
     let entry = facts
         .local_decls
         .entry(name.to_string())

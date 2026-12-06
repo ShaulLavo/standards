@@ -1933,6 +1933,95 @@ export class NonContractWrapper implements CyclicA {
 }
 "#,
             ),
+            // External imported type shadows built-in Readonly even without scanning its .d.ts.
+            (
+                "src/shadow_external_readonly.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+import type { Readonly } from 'external-types';
+
+type ExternalShadowed = Readonly<BaseSession & { count: number }>;
+
+export class ExternalShadowImpl implements ExternalShadowed {
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Value-only `export const Readonly = 0` must NOT shadow built-in type `Readonly<T>`.
+            (
+                "src/value_only_readonly.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+
+export const Readonly = 0;
+type ValueOnlyAlias = Readonly<BaseSession & { tag: string }>;
+
+export class ValueOnlyReadonlyImpl implements ValueOnlyAlias {
+  public tag = 'ok';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Barrel with private `interface Readonly<T>` + explicit re-export `export type { Empty as Readonly }`.
+            (
+                "src/barrel_shadow.ts",
+                r#"export type Empty<T> = { _phantom?: T };
+"#,
+            ),
+            (
+                "src/barrel_private_conflict.ts",
+                r#"interface Readonly<T> {
+  _phantom?: T;
+  open(id: string): string;
+  close(id: string): string;
+  stat(id: string): string;
+  count: number;
+}
+export type { Empty as Readonly } from './barrel_shadow';
+export const _keepPrivate: Readonly<unknown> | null = null;
+"#,
+            ),
+            (
+                "src/barrel_consumer.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+import type { Readonly } from './barrel_private_conflict';
+
+type BarrelShadowed = Required<Readonly<BaseSession & { count: number }>>;
+
+export class BarrelShadowImpl implements BarrelShadowed {
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            (
+                "src/external_writer_extra.ts",
+                r#"import { ExternalShadowImpl } from './shadow_external_readonly';
+import { ValueOnlyReadonlyImpl } from './value_only_readonly';
+import { BarrelShadowImpl } from './barrel_consumer';
+
+export function rewriteExtra(
+  ext: ExternalShadowImpl,
+  val: ValueOnlyReadonlyImpl,
+  barrel: BarrelShadowImpl,
+) {
+  ext.count = 1;
+  val.tag = 'changed';
+  barrel.count = 2;
+}
+"#,
+            ),
         ],
     );
 
@@ -1956,10 +2045,25 @@ export class NonContractWrapper implements CyclicA {
         !shallow_keys.contains(&"src/shadow_member_readonly.ts"),
         "local Readonly<T> declaring members must be resolved normally: {shallow_keys:?}"
     );
+    // Value-only `const Readonly = 0` must NOT shadow built-in `Readonly<BaseSession>`.
+    assert!(
+        !shallow_keys.contains(&"src/value_only_readonly.ts"),
+        "value-only const Readonly must not shadow built-in Readonly type: {shallow_keys:?}"
+    );
     // Shadowed empty local `Readonly<T>` must NOT unwrap BaseSession's members.
     assert!(
         shallow_keys.contains(&"src/shadow_empty_readonly.ts"),
         "shadowed empty Readonly<T> must not unwrap BaseSession: {shallow_keys:?}"
+    );
+    // External imported `Readonly` must shadow built-in even when unscanned.
+    assert!(
+        shallow_keys.contains(&"src/shadow_external_readonly.ts"),
+        "external imported Readonly must shadow built-in: {shallow_keys:?}"
+    );
+    // Barrel private `interface Readonly` must not override explicit `export type { Empty as Readonly }`.
+    assert!(
+        shallow_keys.contains(&"src/barrel_consumer.ts"),
+        "explicit re-export in barrel must beat private local declaration: {shallow_keys:?}"
     );
     // Qualified `Models.Contract` and generic `<T>` must NOT collide with local `Contract` or `T`.
     assert!(
@@ -1977,16 +2081,23 @@ export class NonContractWrapper implements CyclicA {
         .find(|f| f.key == "src/uncontracted.ts")
         .expect("non-contract forwarding methods must be flagged");
     assert_eq!(uncontracted.measure, 3);
-    let notes = uncontracted.notes.join("\n");
-    assert!(notes.contains("extra"));
-    assert!(notes.contains("extra2"));
-    assert!(notes.contains("extra3"));
-    assert!(
-        !notes.contains(".open"),
-        "cyclic contract method `open` must be excluded from notes: {notes}"
+    let reported_methods: Vec<&str> = uncontracted
+        .notes
+        .iter()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .collect();
+    assert_eq!(
+        reported_methods,
+        vec![
+            "NonContractWrapper.extra",
+            "NonContractWrapper.extra2",
+            "NonContractWrapper.extra3",
+        ],
+        "expected exact non-contract methods, got notes: {:?}",
+        uncontracted.notes
     );
 
-    // Field-leak: contract field `SessionAdapter.tag` is exempt; collision fields remain flagged.
+    // Field-leak: contract fields are exempt; shadowed/collision fields remain flagged.
     let field_leaks: Vec<&str> = outcome
         .report
         .findings
@@ -1995,6 +2106,18 @@ export class NonContractWrapper implements CyclicA {
         .map(|f| f.key.as_str())
         .collect();
     assert!(!field_leaks.contains(&"src/adapter.ts#SessionAdapter.tag"));
+    assert!(
+        !field_leaks.contains(&"src/value_only_readonly.ts#ValueOnlyReadonlyImpl.tag"),
+        "value-only const Readonly must not block contract field exemption: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/shadow_external_readonly.ts#ExternalShadowImpl.count"),
+        "external imported Readonly must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/barrel_consumer.ts#BarrelShadowImpl.count"),
+        "barrel private Readonly must not suppress field-leak: {field_leaks:?}"
+    );
     assert!(
         field_leaks.contains(&"src/qualified_collision.ts#QualifiedCollision.count"),
         "Models.Contract must not suppress field-leak: {field_leaks:?}"

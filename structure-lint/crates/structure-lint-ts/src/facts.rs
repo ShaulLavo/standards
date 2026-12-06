@@ -20,6 +20,17 @@ impl DeclKind {
             DeclKind::Interface | DeclKind::TypeAlias => false,
         }
     }
+
+    pub fn is_type_decl(self) -> bool {
+        matches!(
+            self,
+            DeclKind::Class
+                | DeclKind::Enum
+                | DeclKind::ConstEnum
+                | DeclKind::Interface
+                | DeclKind::TypeAlias
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +244,8 @@ pub struct FileFacts {
     pub code_lines: u32,
     pub imports: Vec<ImportSpec>,
     pub local_decls: FxHashMap<String, LocalDecl>,
+    /// Local declarations that bind in TypeScript's type space (class/enum/interface/type alias).
+    pub local_type_decls: FxHashSet<String>,
     /// Exported local symbol name -> original local name (for `export { a as b }`).
     pub local_exports: FxHashMap<String, String>,
     /// Export names explicitly marked type-only (`export type { a as b }`).
