@@ -93,6 +93,7 @@ fn index_target_edges<'a>(
         if include_module
             && from_node.language == to_node.language
             && mod_spec.supports(from_node.language)
+            && !is_nested_module(from_node.language, &from_node.key, &to_node.key)
         {
             module_edges
                 .entry((from_node.language, target))
@@ -104,7 +105,12 @@ fn index_target_edges<'a>(
         }
         let from_file = model.file(edge.from_file);
         let to_file = model.file(edge.to_file);
-        if from_file.language == to_file.language && imp_spec.supports(from_file.language) {
+        let same_scoped_vertex =
+            from_node.key == to_node.key && from_file.rel_path == to_file.rel_path;
+        if !same_scoped_vertex
+            && from_file.language == to_file.language
+            && imp_spec.supports(from_file.language)
+        {
             import_edges
                 .entry((from_file.language, target))
                 .or_default()
@@ -144,21 +150,14 @@ fn module_cycles_for_target(
     target: &str,
     edges: &[&ImportEdge],
 ) -> Vec<Finding> {
-    let mut filtered = Vec::with_capacity(edges.len());
-    let mut names: Vec<&str> = Vec::with_capacity(edges.len() * 2);
-
-    for &edge in edges {
-        let from_key = model.node(edge.from_node).key.as_str();
-        let to_key = model.node(edge.to_node).key.as_str();
-        if is_nested_module(language, from_key, to_key) {
-            continue;
-        }
-        names.push(from_key);
-        names.push(to_key);
-        filtered.push((from_key, to_key, edge.from_file, edge.to_file, edge.line));
-    }
-    if filtered.is_empty() {
+    if edges.is_empty() {
         return Vec::new();
+    }
+
+    let mut names: Vec<&str> = Vec::with_capacity(edges.len() * 2);
+    for &edge in edges {
+        names.push(model.node(edge.from_node).key.as_str());
+        names.push(model.node(edge.to_node).key.as_str());
     }
 
     names.sort_unstable();
@@ -167,11 +166,18 @@ fn module_cycles_for_target(
 
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
     let mut file_pairs: ModuleFilePairs = FxHashMap::default();
-    for (from_key, to_key, from_file, to_file, line) in filtered {
-        let u = id_of[from_key];
-        let v = id_of[to_key];
+    for &edge in edges {
+        let u = id_of[model.node(edge.from_node).key.as_str()];
+        let v = id_of[model.node(edge.to_node).key.as_str()];
         adj[u].push(v);
-        record_min_line(&mut file_pairs, u, v, from_file, to_file, line);
+        record_min_line(
+            &mut file_pairs,
+            u,
+            v,
+            edge.from_file,
+            edge.to_file,
+            edge.line,
+        );
     }
     dedup_adj(&mut adj);
 
@@ -486,27 +492,20 @@ fn import_cycles_for_target(
 ) -> Vec<Finding> {
     // Vertices are `(logical_module_key, rel_path)` within a single `target` so distinct targets
     // or distinct logical module mounts of the same physical file never collide or depend on edge order.
-    let mut filtered = Vec::with_capacity(edges.len());
-    let mut vertices: Vec<ScopedFileRef<'_>> = Vec::with_capacity(edges.len() * 2);
+    if edges.is_empty() {
+        return Vec::new();
+    }
 
+    let mut vertices: Vec<ScopedFileRef<'_>> = Vec::with_capacity(edges.len() * 2);
     for &edge in edges {
-        let from_v = (
+        vertices.push((
             model.node(edge.from_node).key.as_str(),
             model.file(edge.from_file).rel_path.as_str(),
-        );
-        let to_v = (
+        ));
+        vertices.push((
             model.node(edge.to_node).key.as_str(),
             model.file(edge.to_file).rel_path.as_str(),
-        );
-        if from_v == to_v {
-            continue;
-        }
-        vertices.push(from_v);
-        vertices.push(to_v);
-        filtered.push((from_v, to_v, edge.line));
-    }
-    if filtered.is_empty() {
-        return Vec::new();
+        ));
     }
 
     vertices.sort_unstable();
@@ -517,13 +516,21 @@ fn import_cycles_for_target(
 
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); vertices.len()];
     let mut edge_lines: FxHashMap<(usize, usize), u32> = FxHashMap::default();
-    for (from_v, to_v, line) in filtered {
+    for &edge in edges {
+        let from_v = (
+            model.node(edge.from_node).key.as_str(),
+            model.file(edge.from_file).rel_path.as_str(),
+        );
+        let to_v = (
+            model.node(edge.to_node).key.as_str(),
+            model.file(edge.to_file).rel_path.as_str(),
+        );
         let u = id_of[&from_v];
         let v = id_of[&to_v];
         adj[u].push(v);
-        let entry = edge_lines.entry((u, v)).or_insert(line);
-        if line < *entry {
-            *entry = line;
+        let entry = edge_lines.entry((u, v)).or_insert(edge.line);
+        if edge.line < *entry {
+            *entry = edge.line;
         }
     }
     dedup_adj(&mut adj);
@@ -860,13 +867,10 @@ impl WitnessBfs {
 
         for &w in &adj[u] {
             let next_crossed = crossed || phys_file[w] != search.start_phys;
-            if w == search.start {
-                if next_crossed {
-                    return Some(self.reconstruct(search.start_state, state));
-                }
-                continue;
+            if w == search.start && next_crossed {
+                return Some(self.reconstruct(search.start_state, state));
             }
-            if !can_enqueue {
+            if w == search.start || !can_enqueue {
                 continue;
             }
             let next_state = (w << 1) | usize::from(next_crossed);
@@ -1591,6 +1595,48 @@ mod tests {
         );
     }
 
+    fn naive_pick_layer_node(alive: &[bool], out_deg: &[i64], in_deg: &[i64]) -> (usize, bool) {
+        let mut pick_source = None;
+        let mut pick_lightest = None;
+        for u in 0..alive.len() {
+            if !alive[u] {
+                continue;
+            }
+            if out_deg[u] == 0 {
+                return (u, false);
+            }
+            if pick_source.is_none() && in_deg[u] == 0 {
+                pick_source = Some(u);
+            }
+            let diff = out_deg[u] - in_deg[u];
+            if pick_lightest.is_none_or(|b| diff < out_deg[b] - in_deg[b]) {
+                pick_lightest = Some(u);
+            }
+        }
+        if let Some(src) = pick_source {
+            return (src, true);
+        }
+        (pick_lightest.unwrap(), false)
+    }
+
+    fn naive_decrement_neighbors(
+        pick: usize,
+        links: &[ModuleLink],
+        alive: &[bool],
+        out_deg: &mut [i64],
+        in_deg: &mut [i64],
+    ) {
+        for &(a, b, ref edges) in links {
+            let w = i64::try_from(edges.len()).unwrap();
+            if a == pick && alive[b] {
+                in_deg[b] -= w;
+            }
+            if b == pick && alive[a] {
+                out_deg[a] -= w;
+            }
+        }
+    }
+
     fn naive_greedy_layering(n: usize, links: &[ModuleLink]) -> Vec<usize> {
         let mut out_deg = vec![0i64; n];
         let mut in_deg = vec![0i64; n];
@@ -1603,50 +1649,38 @@ mod tests {
         let mut low = Vec::new();
         let mut high = Vec::new();
         for _ in 0..n {
-            let mut pick_sink = None;
-            let mut pick_source = None;
-            let mut pick_lightest = None;
-            for u in 0..n {
-                if !alive[u] {
-                    continue;
-                }
-                if out_deg[u] == 0 {
-                    pick_sink = Some(u);
-                    break;
-                }
-                if pick_source.is_none() && in_deg[u] == 0 {
-                    pick_source = Some(u);
-                }
-                let diff = out_deg[u] - in_deg[u];
-                if pick_lightest.is_none_or(|b| diff < out_deg[b] - in_deg[b]) {
-                    pick_lightest = Some(u);
-                }
-            }
-            let (pick, is_high) = if let Some(s) = pick_sink {
-                (s, false)
-            } else if let Some(s) = pick_source {
-                (s, true)
-            } else {
-                (pick_lightest.unwrap(), false)
-            };
+            let (pick, is_high) = naive_pick_layer_node(&alive, &out_deg, &in_deg);
             if is_high {
                 high.insert(0, pick);
             } else {
                 low.push(pick);
             }
             alive[pick] = false;
-            for &(a, b, ref edges) in links {
-                let w = i64::try_from(edges.len()).unwrap();
-                if a == pick && alive[b] {
-                    in_deg[b] -= w;
-                }
-                if b == pick && alive[a] {
-                    out_deg[a] -= w;
-                }
-            }
+            naive_decrement_neighbors(pick, links, &alive, &mut out_deg, &mut in_deg);
         }
         low.extend(high);
         low
+    }
+
+    fn make_random_module_links(n: usize, next_u64: &mut impl FnMut() -> u64) -> Vec<ModuleLink> {
+        let mut links: Vec<ModuleLink> = Vec::new();
+        for a in 0..n {
+            for b in 0..n {
+                if a == b || (next_u64() % 10) >= 4 {
+                    continue;
+                }
+                let weight = 1 + usize::try_from(next_u64() % 4).unwrap();
+                let dummy: Vec<CrossEdge> = (0..weight)
+                    .map(|i| CrossEdge {
+                        from_file: format!("a{a}.ts"),
+                        to_file: format!("b{b}_{i}.ts"),
+                        line: 1,
+                    })
+                    .collect();
+                links.push((a, b, dummy));
+            }
+        }
+        links
     }
 
     #[test]
@@ -1659,68 +1693,60 @@ mod tests {
 
         for case in 0..40 {
             let n = 3 + (case % 18);
-            let mut links: Vec<ModuleLink> = Vec::new();
-            for a in 0..n {
-                for b in 0..n {
-                    if a == b || (next_u64() % 10) >= 4 {
-                        continue;
-                    }
-                    let weight = 1 + usize::try_from(next_u64() % 4).unwrap();
-                    let dummy: Vec<CrossEdge> = (0..weight)
-                        .map(|i| CrossEdge {
-                            from_file: format!("a{a}.ts"),
-                            to_file: format!("b{b}_{i}.ts"),
-                            line: 1,
-                        })
-                        .collect();
-                    links.push((a, b, dummy));
-                }
-            }
+            let links = make_random_module_links(n, &mut next_u64);
             let expected = naive_greedy_layering(n, &links);
             let actual = greedy_layering(n, &links);
             assert_eq!(actual, expected, "mismatch on random graph case {case}");
         }
     }
 
+    fn reconstruct_unbounded_cycle(
+        start: usize,
+        end: (usize, bool),
+        prev: &FxHashMap<(usize, bool), (usize, bool)>,
+    ) -> Vec<usize> {
+        let mut path = vec![end.0];
+        let mut cur = end;
+        while cur != (start, false) {
+            cur = prev[&cur];
+            path.push(cur.0);
+        }
+        path.reverse();
+        path
+    }
+
+    fn unbounded_bfs_from(start: usize, adj: &[Vec<usize>], phys: &[usize]) -> Option<Vec<usize>> {
+        let mut prev: FxHashMap<(usize, bool), (usize, bool)> = FxHashMap::default();
+        let mut q = VecDeque::new();
+        q.push_back((start, false));
+        while let Some((u, crossed)) = q.pop_front() {
+            for &w in &adj[u] {
+                let next_crossed = crossed || phys[w] != phys[start];
+                if w == start && next_crossed {
+                    return Some(reconstruct_unbounded_cycle(start, (u, crossed), &prev));
+                }
+                if w == start {
+                    continue;
+                }
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    prev.entry((w, next_crossed))
+                {
+                    slot.insert((u, crossed));
+                    q.push_back((w, next_crossed));
+                }
+            }
+        }
+        None
+    }
+
     fn unbounded_shortest_cross_file_loop(adj: &[Vec<usize>], phys: &[usize]) -> Vec<usize> {
         let n = adj.len();
         let mut best: Option<Vec<usize>> = None;
         for start in 0..n.min(200) {
-            let mut prev: FxHashMap<(usize, bool), (usize, bool)> = FxHashMap::default();
-            let mut q = VecDeque::new();
-            q.push_back((start, false));
-            let mut found = None;
-            while let Some((u, crossed)) = q.pop_front() {
-                for &w in &adj[u] {
-                    let next_crossed = crossed || phys[w] != phys[start];
-                    if w == start && next_crossed {
-                        let mut path = vec![u];
-                        let mut cur = (u, crossed);
-                        while cur != (start, false) {
-                            cur = prev[&cur];
-                            path.push(cur.0);
-                        }
-                        path.reverse();
-                        found = Some(path);
-                        break;
-                    }
-                    if w == start {
-                        continue;
-                    }
-                    if let std::collections::hash_map::Entry::Vacant(slot) =
-                        prev.entry((w, next_crossed))
-                    {
-                        slot.insert((u, crossed));
-                        q.push_back((w, next_crossed));
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-            if let Some(path) = found
-                && best.as_ref().is_none_or(|b| path.len() < b.len())
-            {
+            let Some(path) = unbounded_bfs_from(start, adj, phys) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|b| path.len() < b.len()) {
                 best = Some(path);
             }
             if best.as_ref().is_some_and(|b| b.len() == 2) {
@@ -1728,6 +1754,22 @@ mod tests {
             }
         }
         best.unwrap_or_else(|| (0..n).collect())
+    }
+
+    fn make_random_scc_adj(n: usize, next_u64: &mut impl FnMut() -> u64) -> Vec<Vec<usize>> {
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, slot) in adj.iter_mut().enumerate() {
+            slot.push((i + 1) % n);
+        }
+        for (u, slot) in adj.iter_mut().enumerate() {
+            for v in 0..n {
+                if u != v && (next_u64() % 10) < 3 {
+                    slot.push(v);
+                }
+            }
+        }
+        dedup_adj(&mut adj);
+        adj
     }
 
     #[test]
@@ -1742,20 +1784,7 @@ mod tests {
             let n = 4 + (case % 16);
             let num_files = 2 + (case % 5);
             let phys: Vec<usize> = (0..n).map(|i| i % num_files).collect();
-            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-            // Base ring ensures strong connectivity.
-            for (i, slot) in adj.iter_mut().enumerate() {
-                slot.push((i + 1) % n);
-            }
-            // Add decoy same-file edges and chords of varying lengths.
-            for (u, slot) in adj.iter_mut().enumerate() {
-                for v in 0..n {
-                    if u != v && (next_u64() % 10) < 3 {
-                        slot.push(v);
-                    }
-                }
-            }
-            dedup_adj(&mut adj);
+            let adj = make_random_scc_adj(n, &mut next_u64);
             let expected = unbounded_shortest_cross_file_loop(&adj, &phys);
             let actual = shortest_cross_file_loop(&adj, &phys);
             assert_eq!(actual, expected, "witness mismatch on case {case}");
