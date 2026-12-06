@@ -1,9 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import {
   chmodSync,
+  close as fsClose,
+  createReadStream,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  open as fsOpen,
+  read as fsRead,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -13,7 +17,13 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readReportDir } from '../src/report.ts'
-import { measureArtifacts, readSizeFile, renderSizeTable, summarizeSizes } from '../src/size.ts'
+import {
+  measureArtifacts,
+  measureGzipStream,
+  readSizeFile,
+  renderSizeTable,
+  summarizeSizes,
+} from '../src/size.ts'
 import { REPO_ROOT, runCmd } from './copier.ts'
 
 const CLI = join(REPO_ROOT, 'dist/cli.js')
@@ -202,6 +212,23 @@ describe('size table and measurements', () => {
     const badCli = runCmd(['node', CLI, 'size', 'unknown'], dir)
     expect(badCli.exitCode).toBe(2)
     expect(badCli.stderr).toContain('unknown subcommand')
+
+    const delayedCloseFile = join(dir, 'delayed-close.js')
+    writeFileSync(delayedCloseFile, 'export const delayed = true;\n')
+    const failingStream = createReadStream(delayedCloseFile, {
+      fs: {
+        open: fsOpen,
+        read: fsRead,
+        close(fd, callback) {
+          fsClose(fd, () => {
+            setTimeout(() => callback(new Error('delayed close failure')), 15)
+          })
+        },
+      },
+    })
+    await expect(
+      measureGzipStream(failingStream, 'delayed-close.js', delayedCloseFile),
+    ).rejects.toThrow('cannot measure gzip size of "delayed-close.js"')
 
     expect(summarizeSizes(new Map([['a', 100]]), new Map([['a', 100]]))).toContain('0 B vs base')
   })

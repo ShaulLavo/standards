@@ -161,27 +161,36 @@ function isFunctionOwnerNode(node: AstNode, parent: AstNode | undefined): boolea
   return true
 }
 
+function reportedName(node: AstNode | undefined): {
+  readonly reported: string
+  readonly nameNode: AstNode | undefined
+} {
+  if (node === undefined) return { reported: '<anonymous>', nameNode: undefined }
+  const isNamed =
+    node.type === 'Identifier' ||
+    node.type === 'PrivateIdentifier' ||
+    (node.type === 'Literal' && typeof node.value === 'string')
+  const name = isNamed ? propertyName(node) : undefined
+  return name !== undefined
+    ? { reported: name, nameNode: node }
+    : { reported: '<anonymous>', nameNode: undefined }
+}
+
 function functionNameInfo(
   node: AstNode,
   parent: AstNode | undefined,
-): { readonly reported: string | undefined; readonly nameNode: AstNode | undefined } {
+): { readonly reported: string; readonly nameNode: AstNode | undefined } {
   if (node.type === 'MethodDefinition') {
     if (node.kind === 'constructor') return { reported: 'constructor', nameNode: undefined }
-    const key = staticKeyNode(node)
-    return { reported: key ? propertyName(key) : '<anonymous>', nameNode: key }
+    return reportedName(staticKeyNode(node))
   }
-  if (isMethodProperty(node)) {
-    const key = staticKeyNode(node)
-    return { reported: key ? propertyName(key) : '<anonymous>', nameNode: key }
-  }
+  if (isMethodProperty(node)) return reportedName(staticKeyNode(node))
   if (node.type === 'FunctionDeclaration' || node.type === 'TSDeclareFunction') {
-    const id = asAstNode(node.id)
-    return { reported: id ? propertyName(id) : '<anonymous>', nameNode: id }
+    return reportedName(asAstNode(node.id))
   }
   const explicitId = node.type === 'FunctionExpression' ? asAstNode(node.id) : undefined
-  if (explicitId) return { reported: propertyName(explicitId), nameNode: explicitId }
-  const binding = bindingNameFor(node, parent)
-  return { reported: binding ? propertyName(binding) : '<anonymous>', nameNode: binding }
+  if (explicitId) return reportedName(explicitId)
+  return reportedName(bindingNameFor(node, parent))
 }
 
 function ownerSegment(

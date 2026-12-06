@@ -4,6 +4,8 @@
  */
 import { createReadStream, lstatSync, readFileSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
+import { Writable, type Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { createGzip } from 'node:zlib'
 import { GateError } from './gate.ts'
 import { escapeTableCell } from './report.ts'
@@ -30,7 +32,7 @@ export async function measureArtifacts(
     }
     setUniqueSize(sizes, label, rawBytes)
     if (options.gzip && !/\.(?:gz|tgz)$/i.test(filePath)) {
-      const compressedBytes = await measureGzipBytes(filePath, label)
+      const compressedBytes = await measureGzipStream(createReadStream(filePath), label, filePath)
       setUniqueSize(sizes, `${label} (gzip)`, compressedBytes)
     }
   }
@@ -166,28 +168,27 @@ function statRegularArtifact(filePath: string, label: string): number {
   return stat.size
 }
 
-async function measureGzipBytes(filePath: string, label: string): Promise<number> {
-  return new Promise<number>((resolveBytes, rejectBytes) => {
-    let total = 0
-    const input = createReadStream(filePath)
-    const gzip = createGzip({ level: 9 })
-    const fail = (error: unknown) => {
-      input.destroy()
-      gzip.destroy()
-      rejectBytes(
-        new GateError(
-          `cannot measure gzip size of "${label}" (${filePath}): ${error instanceof Error ? error.message : String(error)}.`,
-        ),
-      )
-    }
-    input.on('error', fail)
-    gzip.on('error', fail)
-    gzip.on('data', (chunk: Buffer) => {
-      total += chunk.length
-    })
-    gzip.on('end', () => resolveBytes(total))
-    input.pipe(gzip)
+/** Measures gzipped byte length of a readable stream via `pipeline`, failing closed on any stream or close error. */
+export async function measureGzipStream(
+  input: Readable,
+  label: string,
+  source: string,
+): Promise<number> {
+  let total = 0
+  const counter = new Writable({
+    write(chunk, _encoding, callback) {
+      total += Buffer.byteLength(chunk)
+      callback()
+    },
   })
+  try {
+    await pipeline(input, createGzip({ level: 9 }), counter)
+  } catch (error) {
+    throw new GateError(
+      `cannot measure gzip size of "${label}" (${source}): ${error instanceof Error ? error.message : String(error)}.`,
+    )
+  }
+  return total
 }
 
 function setUniqueSize(sizes: Map<string, number>, label: string, bytes: number): void {

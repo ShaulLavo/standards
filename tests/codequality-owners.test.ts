@@ -73,3 +73,30 @@ test('only TypeScript and JavaScript paths are parsed', () => {
     expect(ownerScriptKind(path)).toBeUndefined()
   }
 })
+
+test('numeric keys keep owner identity while matching cccc anonymous function names', () => {
+  const parsed = owners(
+    [
+      'export class Box {',
+      '  [42]() { return 1; }',
+      '  [43] = () => 1;',
+      '}',
+      'const table = {',
+      '  [42]: {',
+      '    run() { return 1; },',
+      '  },',
+      '  [44]() { return 1; },',
+      '};',
+    ].join('\n'),
+  )
+  const box: OwnerSegment = { kind: 'class', name: 'Box', line: 1 }
+  expect(parsed.at(2, '<anonymous>', 1)).toEqual([box])
+  expect(parsed.at(2, '42', 1)).toBeUndefined()
+  expect(parsed.at(3, '<anonymous>', 1)).toEqual([box])
+  expect(parsed.at(3, '43', 1)).toBeUndefined()
+  expect(parsed.at(7, 'run', 1)).toEqual([
+    { kind: 'object', name: 'table', line: 5 },
+    { kind: 'object', name: '42', line: 6 },
+  ])
+  expect(parsed.at(9, '<anonymous>', 1)).toEqual([{ kind: 'object', name: 'table', line: 5 }])
+})

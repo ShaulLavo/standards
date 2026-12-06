@@ -1045,14 +1045,30 @@ test('CLI uses built-in default config when cccc.toml is absent, rejects missing
   })
 })
 
-test('CLI does not pair computed methods across renamed classes or functions across renamed dotted namespaces', () => {
+test('CLI does not pair string or numeric computed methods/fields across renamed owners or dotted namespaces', () => {
   fixture((root) => {
     const computedClass = (name: string) => [
       `export class ${name} {`,
       "  ['computed']() {",
       '    return 1;',
       '  }',
+      '  [42]() {',
+      '    return 1;',
+      '  }',
+      '  [43] = () => {',
+      '    return 1;',
+      '  };',
       '}',
+    ]
+    const computedObject = (name: string) => [
+      `export const ${name} = {`,
+      '  [42]() {',
+      '    return 1;',
+      '  },',
+      '  [43]: () => {',
+      '    return 1;',
+      '  },',
+      '};',
     ]
     const dottedNs = (inner: string) => [
       `namespace Outer.${inner} {`,
@@ -1062,20 +1078,24 @@ test('CLI does not pair computed methods across renamed classes or functions acr
       '}',
     ]
     writeLines(root, 'computed.ts', computedClass('OldReader'))
+    writeLines(root, 'object.ts', computedObject('oldHandlers'))
     writeLines(root, 'dotted.ts', dottedNs('Old'))
     const base = commitFixture(root)
 
     writeLines(root, 'computed.ts', computedClass('NewReader'))
+    writeLines(root, 'object.ts', computedObject('newHandlers'))
     writeLines(root, 'dotted.ts', dottedNs('New'))
     const { matched, baseOnly, currentOnly } = pathChangeRows(runComparisonJson(root, base).changes)
     expect(matched).toEqual([])
-    expect(baseOnly).toEqual([
+    const expected = [
       ['computed.ts', 'computed', 2, 'unmatched-owner'],
+      ['computed.ts', '<anonymous>', 5, 'unmatched-owner'],
+      ['computed.ts', '<anonymous>', 8, 'unmatched-owner'],
       ['dotted.ts', 'run', 2, 'unmatched-owner'],
-    ])
-    expect(currentOnly).toEqual([
-      ['computed.ts', 'computed', 2, 'unmatched-owner'],
-      ['dotted.ts', 'run', 2, 'unmatched-owner'],
-    ])
+      ['object.ts', '<anonymous>', 2, 'unmatched-owner'],
+      ['object.ts', '<anonymous>', 5, 'unmatched-owner'],
+    ]
+    expect(baseOnly).toEqual(expected)
+    expect(currentOnly).toEqual(expected)
   })
 })
