@@ -23,7 +23,7 @@ const fetchPullRequestAdvice = "Check out the pull request's merge commit (actio
 //   - push: event.before, or HEAD^ for a newly created branch;
 //   - otherwise: merge-base of HEAD and origin/main.
 func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
-	realCwd, err := resolveWorkingDir(cwd)
+	realCwd, err := ResolveWorkingDir(cwd)
 	if err != nil {
 		return nil, err
 	}
@@ -67,14 +67,15 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 	return []byte(blob), nil
 }
 
-func resolveWorkingDir(cwd string) (string, error) {
+// ResolveWorkingDir resolves cwd to its real directory path without lexically collapsing `..` before symlinks.
+func ResolveWorkingDir(cwd string) (string, error) {
 	raw := cwd
 	if !filepath.IsAbs(raw) {
 		wd, err := os.Getwd()
 		if err != nil {
 			return "", fmt.Errorf("cannot determine working directory: %w", err)
 		}
-		raw = joinRawPath(wd, cwd)
+		raw = JoinRawPath(wd, cwd)
 	}
 	real, err := filepath.EvalSymlinks(raw)
 	if err != nil {
@@ -83,7 +84,8 @@ func resolveWorkingDir(cwd string) (string, error) {
 	return real, nil
 }
 
-func joinRawPath(baseDir, file string) string {
+// JoinRawPath combines baseDir and file while preserving `..` order after symlinks and Windows drive-relative semantics.
+func JoinRawPath(baseDir, file string) string {
 	if filepath.IsAbs(file) {
 		return file
 	}
@@ -104,7 +106,7 @@ func joinRawPath(baseDir, file string) string {
 }
 
 func repoRelativePath(realTop, realCwd, file string) (string, error) {
-	rawPath := joinRawPath(realCwd, file)
+	rawPath := JoinRawPath(realCwd, file)
 	resolved, err := resolvePathAllowMissing(rawPath)
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve baseline path %s: %w", file, err)

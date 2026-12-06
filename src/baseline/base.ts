@@ -36,7 +36,7 @@ export function readAtBase(cwd: string, file: string, env: Env = process.env): s
 
 export function joinRawPath(baseDir: string, file: string, ops: PathOps = path): string {
   if (ops.isAbsolute(file)) return file
-  if (/^[A-Za-z]:/.test(file)) {
+  if (ops.sep === '\\' && /^[A-Za-z]:/.test(file)) {
     if (/^[A-Za-z]:/.test(baseDir) && file[0]!.toUpperCase() === baseDir[0]!.toUpperCase()) {
       const rest = file.slice(2)
       return rest === '' ? baseDir : `${baseDir}${ops.sep}${rest}`

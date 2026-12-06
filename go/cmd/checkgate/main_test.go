@@ -245,22 +245,30 @@ func TestCLICompareDotDotAfterSymlink(t *testing.T) {
 	}
 
 	t.Setenv("GITHUB_ACTIONS", "")
-	scan := `{"inputs":2,"coverage":"full","records":[{"key":"actual-only","measure":1}]}` + "\n"
+	rootScan := `{"inputs":2,"coverage":"full","records":[{"key":"root-only","measure":1}]}` + "\n"
+	actualScan := `{"inputs":2,"coverage":"full","records":[{"key":"actual-only","measure":1}]}` + "\n"
+	if err := os.WriteFile(filepath.Join(repo, "scan.json"), []byte(rootScan), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "actual", "scan.json"), []byte(actualScan), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	rawAbs := linkDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "gates.json"
+	rawAbsScan := linkDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "scan.json"
 	linkParentCwd := linkDir + string(filepath.Separator) + ".."
 	for _, tc := range []struct {
 		name string
 		args []string
 	}{
-		{"absolute link/../gates.json", []string{"compare", "--cwd", repo, "--baseline", rawAbs}},
-		{"relative link/../gates.json from repo", []string{"compare", "--cwd", repo, "--baseline", "link/../gates.json"}},
-		{"relative ../gates.json from repo/link", []string{"compare", "--cwd", linkDir, "--baseline", "../gates.json"}},
-		{"relative gates.json from repo/link/..", []string{"compare", "--cwd", linkParentCwd, "--baseline", "gates.json"}},
+		{"absolute link/../gates.json", []string{"compare", "--cwd", repo, "--baseline", rawAbs, "--scan", rawAbsScan}},
+		{"relative link/../gates.json from repo", []string{"compare", "--cwd", repo, "--baseline", "link/../gates.json", "--scan", "link/../scan.json"}},
+		{"relative ../gates.json from repo/link", []string{"compare", "--cwd", linkDir, "--baseline", "../gates.json", "--scan", "../scan.json"}},
+		{"relative gates.json from repo/link/..", []string{"compare", "--cwd", linkParentCwd, "--baseline", "gates.json", "--scan", "scan.json"}},
 	} {
 		var stdout, stderr bytes.Buffer
-		code := run(tc.args, strings.NewReader(scan), &stdout, &stderr)
+		code := run(tc.args, strings.NewReader(""), &stdout, &stderr)
 		if code != baseline.ExitPass {
-			t.Fatalf("%s: expected pass against actual/gates.json, got code=%d stdout=%q stderr=%q", tc.name, code, stdout.String(), stderr.String())
+			t.Fatalf("%s: expected pass against actual/gates.json and actual/scan.json, got code=%d stdout=%q stderr=%q", tc.name, code, stdout.String(), stderr.String())
 		}
 	}
 }

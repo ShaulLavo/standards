@@ -140,17 +140,29 @@ test('readAtBase preserves filesystem order when .. follows a symlink', () => {
     expect(readAtBase(dir, rawAbs, {})).toBe(actualBlob)
     expect(readAtBase(linkParentCwd, 'gates.json', {})).toBe(actualBlob)
 
+    // POSIX filename with a colon prefix (e.g. C:link) must not be treated as a Windows drive path.
+    if (path.sep === '/') {
+      symlinkSync(join(dir, 'actual', 'sub'), join(dir, 'C:link'))
+      expect(readAtBase(dir, 'C:link/../gates.json', {})).toBe(actualBlob)
+    }
+
     // Missing working-tree file: same filesystem path order holds.
     rmSync(join(dir, 'actual', 'gates.json'))
     expect(readAtBase(linkDir, '../gates.json', {})).toBe(actualBlob)
     expect(readAtBase(dir, rawAbs, {})).toBe(actualBlob)
     expect(readAtBase(linkParentCwd, 'gates.json', {})).toBe(actualBlob)
+    if (path.sep === '/') {
+      expect(readAtBase(dir, 'C:link/../gates.json', {})).toBe(actualBlob)
+    }
   } finally {
     rmSync(outer, { recursive: true, force: true })
   }
 })
 
-test('joinRawPath handles Windows drive-relative and cross-drive paths', () => {
+test('joinRawPath handles Windows drive-relative paths and preserves POSIX colon names', () => {
+  expect(joinRawPath('/repo', 'C:link/../gates.json', path.posix)).toBe(
+    '/repo/C:link/../gates.json',
+  )
   expect(joinRawPath('C:\\repo', 'C:gates.json', path.win32)).toBe('C:\\repo\\gates.json')
   expect(joinRawPath('C:\\repo', 'C:link\\..\\gates.json', path.win32)).toBe(
     'C:\\repo\\link\\..\\gates.json',
