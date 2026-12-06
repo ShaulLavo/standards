@@ -2751,3 +2751,178 @@ pub struct Holder {
         "glob-reexported external alias must resolve and preserve ::Copy suffix: {wide_ge:?}"
     );
 }
+
+#[test]
+fn round6_restricted_visibility_nonterminal_value_shadow_and_external_value_reexport() {
+    // 1. `pub(self) use` and `pub(super) struct` must not shadow outer modules outside their scope.
+    let vis_cases = [
+        (
+            "pub-self-use",
+            "pub(self) use crate::v::PublicType as item;\n",
+            "use crate::b::*;",
+        ),
+        (
+            "pub-super-struct",
+            "pub mod inner { pub(super) struct item; }\n",
+            "use crate::b::inner::*;",
+        ),
+        (
+            "external-value-reexport",
+            "pub use core::mem::drop as item;\n",
+            "use crate::b::*;",
+        ),
+    ];
+    for (label, b_src, glob_use) in vis_cases {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"r6-vis\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub mod a;\npub mod b;\npub mod v;\npub mod caller;\n",
+                ),
+                ("src/a.rs", "pub mod item;\n"),
+                ("src/a/item.rs", "pub mod leaf;\n"),
+                ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+                ("src/v.rs", "pub struct PublicType;\n"),
+                ("src/b.rs", b_src),
+                (
+                    "src/caller.rs",
+                    &format!(
+                        "pub fn call() {{ use crate::a::item; {{ {glob_use} item::leaf::g(); }} }}\n"
+                    ),
+                ),
+            ],
+        );
+        let (m, out) = run_rust(dir.path(), &Config::default()).unwrap();
+        assert!(out.report.complete, "{label} must complete cleanly");
+        let cid = m
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/caller.rs")
+            .unwrap()
+            .id;
+        let lid = m
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/a/item/leaf.rs")
+            .unwrap()
+            .id;
+        assert!(
+            m.edges
+                .iter()
+                .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
+            "{label} must preserve runtime edge from caller.rs to a/item/leaf.rs"
+        );
+    }
+
+    // 2. Positive control: `pub(super) struct item;` IS visible to a sibling inside `b` and shadows
+    //    `use crate::a::item;` (so `item::only_on_inner()` does NOT fail as missing in `a::item`).
+    let vis_pos = tempdir().unwrap();
+    write_files(
+        vis_pos.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r6-vis-pos\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod leaf;\n"),
+            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+            (
+                "src/b.rs",
+                "pub mod inner { pub(super) struct item; impl item { pub fn only_on_inner() {} } }\npub mod sibling;\n",
+            ),
+            (
+                "src/b/sibling.rs",
+                "pub fn call() { use crate::a::item; { use super::inner::*; item::only_on_inner(); } }\n",
+            ),
+        ],
+    );
+    let (_m_vp, out_vp) = run_rust(vis_pos.path(), &Config::default()).unwrap();
+    assert!(
+        out_vp.report.complete,
+        "pub(super) struct item must be visible to b::sibling and shadow outer a::item"
+    );
+
+    // 2b. External module re-export fallback: `pub use core::marker as item;` + `item::PhantomData`
+    //     completes cleanly even when outer `use crate::a::item;` does not have `PhantomData`.
+    let ext_mod_fb = tempdir().unwrap();
+    write_files(
+        ext_mod_fb.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r6-ext-fb\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub fn g() {}\n"),
+            ("src/b.rs", "pub use core::marker as item;\n"),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::a::item; { use crate::b::*; let _: item::PhantomData<u8> = item::PhantomData; } }\n",
+            ),
+        ],
+    );
+    let (_m_ef, out_ef) = run_rust(ext_mod_fb.path(), &Config::default()).unwrap();
+    assert!(
+        out_ef.report.complete,
+        "external module re-export fallback must not fail closed when outer internal module lacks symbol"
+    );
+
+    // 3. Same-named local function `pub fn m() {}` must not hide glob external module alias `m::Copy`.
+    let fn_ext = tempdir().unwrap();
+    write_files(
+        fn_ext.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r6-fn-ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod bridge;\npub mod glob;\npub mod consumer;\n",
+            ),
+            ("src/bridge.rs", "pub use core::marker as m;\n"),
+            ("src/glob.rs", "pub use crate::bridge::*;\npub fn m() {}\n"),
+            (
+                "src/consumer.rs",
+                r#"use crate::glob::m::Copy as Real;
+#[derive(Clone)] pub struct R0; impl R0 { pub fn f(&self) {} } impl Real for R0 {}
+#[derive(Clone)] pub struct R1; impl R1 { pub fn f(&self) {} } impl Real for R1 {}
+#[derive(Clone)] pub struct R2; impl R2 { pub fn f(&self) {} } impl Real for R2 {}
+#[derive(Clone)] pub struct R3; impl R3 { pub fn f(&self) {} } impl Real for R3 {}
+#[derive(Clone)] pub struct R4; impl R4 { pub fn f(&self) {} } impl Real for R4 {}
+#[derive(Clone)] pub struct R5; impl R5 { pub fn f(&self) {} } impl Real for R5 {}
+#[derive(Clone)] pub struct R6; impl R6 { pub fn f(&self) {} } impl Real for R6 {}
+#[derive(Clone)] pub struct R7; impl R7 { pub fn f(&self) {} } impl Real for R7 {}
+#[derive(Clone)] pub struct R8; impl R8 { pub fn f(&self) {} } impl Real for R8 {}
+#[derive(Clone)] pub struct R9; impl R9 { pub fn f(&self) {} } impl Real for R9 {}
+pub struct Holder {
+    pub r0: R0, pub r1: R1, pub r2: R2, pub r3: R3, pub r4: R4,
+    pub r5: R5, pub r6: R6, pub r7: R7, pub r8: R8, pub r9: R9,
+}
+"#,
+            ),
+        ],
+    );
+    let (_m_fe, out_fe) = run_rust(fn_ext.path(), &Config::default()).unwrap();
+    assert!(out_fe.report.complete);
+    let wide_fe: Vec<&str> = out_fe
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "wide-injection")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(
+        wide_fe.is_empty(),
+        "local value fn m() must not hide glob external module alias m::Copy: {wide_fe:?}"
+    );
+}

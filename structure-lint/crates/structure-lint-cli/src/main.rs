@@ -175,16 +175,10 @@ fn run(cli: Cli) -> Result<i32, String> {
 
     let mut model = Model::new(root.clone());
     for frontend in selected {
-        let fe_config = match &routed_projects {
-            Some(routes) => {
-                let Some(entries) = routes.get(&frontend.language()) else {
-                    continue;
-                };
-                let mut cloned = config.clone();
-                cloned.projects = Some(entries.clone());
-                cloned
-            }
-            None => config.clone(),
+        let Some(fe_config) =
+            frontend_config(&config, routed_projects.as_ref(), frontend.language())
+        else {
+            continue;
         };
         frontend
             .collect(&root, &fe_config, &mut model, mode)
@@ -233,6 +227,20 @@ fn parse_cli_languages(raw: &[String]) -> Result<Option<Vec<Language>>, String> 
         }
     }
     Ok(Some(out))
+}
+
+fn frontend_config(
+    config: &Config,
+    routed: Option<&BTreeMap<Language, Vec<String>>>,
+    lang: Language,
+) -> Option<Config> {
+    let Some(routes) = routed else {
+        return Some(config.clone());
+    };
+    let entries = routes.get(&lang)?;
+    let mut cloned = config.clone();
+    cloned.projects = Some(entries.clone());
+    Some(cloned)
 }
 
 fn route_explicit_projects(

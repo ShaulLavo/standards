@@ -161,13 +161,27 @@ const STATIC_WRITE_METHODS: &[&str] = &[
     "retain",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemVis {
+    Crate,
+    Private,
+    Super,
+    In(Vec<String>),
+}
+
+impl ItemVis {
+    pub fn is_cross_module(&self) -> bool {
+        !matches!(self, ItemVis::Private)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FlatUse {
     pub segments: Vec<String>,
     pub leading_colon: bool,
     pub alias: Option<String>,
     pub is_glob: bool,
-    pub is_pub: bool,
+    pub vis: ItemVis,
     pub line: u32,
 }
 
@@ -175,7 +189,7 @@ pub struct FlatUse {
 pub struct ExternalModDecl {
     pub name: String,
     pub path_attr: Option<String>,
-    pub is_pub: bool,
+    pub vis: ItemVis,
     pub line: u32,
 }
 
@@ -183,7 +197,7 @@ pub struct ExternalModDecl {
 pub struct InlineModData {
     pub name: String,
     pub path_attr: Option<String>,
-    pub is_pub: bool,
+    pub vis: ItemVis,
     pub line: u32,
     pub module: ExtractedModule,
 }
@@ -331,7 +345,7 @@ pub struct ExtractedModule {
     pub opaque_includes: u32,
     pub has_item_opaque_include: bool,
     pub local_defs: Vec<String>,
-    pub local_type_defs: Vec<(String, bool)>,
+    pub local_type_defs: Vec<(String, ItemVis)>,
     pub local_macros: Vec<String>,
     pub external_aliases: Vec<String>,
     pub has_macro_item: bool,
@@ -505,11 +519,7 @@ fn extract_single_item(
     match item {
         Item::Mod(item_mod) => extract_mod_item(item_mod, profile, collect_rules, out),
         Item::Use(item_use) => {
-            flatten_item_use(
-                item_use,
-                !matches!(item_use.vis, Visibility::Inherited),
-                &mut out.uses,
-            );
+            flatten_item_use(item_use, &parse_item_vis(&item_use.vis), &mut out.uses);
         }
         Item::ExternCrate(ec) => record_extern_crate(ec, out),
         Item::Struct(s) => extract_struct_item(item, s, profile, collect_rules, out),
@@ -517,23 +527,20 @@ fn extract_single_item(
         Item::Union(u) => {
             let name = strip_raw_ident(&u.ident.to_string());
             out.local_defs.push(name.clone());
-            out.local_type_defs
-                .push((name, is_cross_module_vis(&u.vis)));
+            out.local_type_defs.push((name, parse_item_vis(&u.vis)));
             collect_paths_and_includes(item, profile, out);
         }
         Item::Trait(t) => extract_trait_item(item, t, profile, collect_rules, out),
         Item::TraitAlias(t) => {
             let name = strip_raw_ident(&t.ident.to_string());
             out.local_defs.push(name.clone());
-            out.local_type_defs
-                .push((name, is_cross_module_vis(&t.vis)));
+            out.local_type_defs.push((name, parse_item_vis(&t.vis)));
             collect_paths_and_includes(item, profile, out);
         }
         Item::Type(t) => {
             let name = strip_raw_ident(&t.ident.to_string());
             out.local_defs.push(name.clone());
-            out.local_type_defs
-                .push((name, is_cross_module_vis(&t.vis)));
+            out.local_type_defs.push((name, parse_item_vis(&t.vis)));
             collect_paths_and_includes(item, profile, out);
         }
         Item::Fn(f) => extract_fn_item(item, f, profile, collect_rules, out),
@@ -570,8 +577,7 @@ fn extract_struct_item(
 ) {
     let name = strip_raw_ident(&s.ident.to_string());
     out.local_defs.push(name.clone());
-    out.local_type_defs
-        .push((name, is_cross_module_vis(&s.vis)));
+    out.local_type_defs.push((name, parse_item_vis(&s.vis)));
     collect_paths_and_includes(item, profile, out);
     if collect_rules {
         extract_struct_facts(s, profile, &mut out.rule_facts);
@@ -587,8 +593,7 @@ fn extract_enum_item(
 ) {
     let name = strip_raw_ident(&e.ident.to_string());
     out.local_defs.push(name.clone());
-    out.local_type_defs
-        .push((name, is_cross_module_vis(&e.vis)));
+    out.local_type_defs.push((name, parse_item_vis(&e.vis)));
     collect_paths_and_includes(item, profile, out);
     if collect_rules {
         extract_enum_facts(e, profile, &mut out.rule_facts);
@@ -605,7 +610,7 @@ fn extract_trait_item(
     let name = strip_raw_ident(&t.ident.to_string());
     out.local_defs.push(name.clone());
     out.local_type_defs
-        .push((name.clone(), is_cross_module_vis(&t.vis)));
+        .push((name.clone(), parse_item_vis(&t.vis)));
     if collect_rules {
         out.rule_facts.traits.push(name);
     }
@@ -679,7 +684,7 @@ fn extract_mod_item(
         return;
     }
     let name = strip_raw_ident(&item_mod.ident.to_string());
-    let is_pub = is_cross_module_vis(&item_mod.vis);
+    let vis = parse_item_vis(&item_mod.vis);
     let line = u32::try_from(item_mod.ident.span().start().line).unwrap_or(1);
 
     if let Some((_, inner_items)) = &item_mod.content {
@@ -687,7 +692,7 @@ fn extract_mod_item(
         out.inline_mods.push(InlineModData {
             name,
             path_attr: eff.path,
-            is_pub,
+            vis,
             line,
             module: sub,
         });
@@ -697,7 +702,7 @@ fn extract_mod_item(
     out.external_mods.push(ExternalModDecl {
         name,
         path_attr: eff.path,
-        is_pub,
+        vis,
         line,
     });
 }
@@ -727,7 +732,11 @@ impl<'ast> Visit<'ast> for ItemGraphVisitor<'_> {
         }
         if let Item::Use(item_use) = item {
             if let Some(scope_idx) = self.cur_block {
-                flatten_item_use(item_use, false, &mut self.out.block_scopes[scope_idx].uses);
+                flatten_item_use(
+                    item_use,
+                    &ItemVis::Private,
+                    &mut self.out.block_scopes[scope_idx].uses,
+                );
             }
             return;
         }
@@ -2154,32 +2163,25 @@ fn unwrap_smart_ptr_inner(tp: &syn::TypePath) -> Option<&Type> {
     }
 }
 
-fn flatten_item_use(item_use: &ItemUse, is_pub: bool, out: &mut Vec<FlatUse>) {
+fn flatten_item_use(item_use: &ItemUse, vis: &ItemVis, out: &mut Vec<FlatUse>) {
     let line = u32::try_from(item_use.span().start().line).unwrap_or(1);
     let leading_colon = item_use.leading_colon.is_some();
     let mut prefix = Vec::new();
-    flatten_use_tree(
-        &item_use.tree,
-        &mut prefix,
-        leading_colon,
-        is_pub,
-        line,
-        out,
-    );
+    flatten_use_tree(&item_use.tree, &mut prefix, leading_colon, vis, line, out);
 }
 
 fn flatten_use_tree(
     tree: &UseTree,
     prefix: &mut Vec<String>,
     leading_colon: bool,
-    is_pub: bool,
+    vis: &ItemVis,
     line: u32,
     out: &mut Vec<FlatUse>,
 ) {
     match tree {
         UseTree::Path(p) => {
             prefix.push(strip_raw_ident(&p.ident.to_string()));
-            flatten_use_tree(&p.tree, prefix, leading_colon, is_pub, line, out);
+            flatten_use_tree(&p.tree, prefix, leading_colon, vis, line, out);
             prefix.pop();
         }
         UseTree::Name(n) => {
@@ -2190,7 +2192,7 @@ fn flatten_use_tree(
                 leading_colon,
                 alias: None,
                 is_glob: false,
-                is_pub,
+                vis: vis.clone(),
                 line,
             });
         }
@@ -2204,7 +2206,7 @@ fn flatten_use_tree(
                 leading_colon,
                 alias,
                 is_glob: false,
-                is_pub,
+                vis: vis.clone(),
                 line,
             });
         }
@@ -2214,12 +2216,12 @@ fn flatten_use_tree(
                 leading_colon,
                 alias: None,
                 is_glob: true,
-                is_pub,
+                vis: vis.clone(),
                 line,
             });
         }
         UseTree::Group(g) => {
-            flatten_use_group(&g.items, prefix, leading_colon, is_pub, line, out);
+            flatten_use_group(&g.items, prefix, leading_colon, vis, line, out);
         }
     }
 }
@@ -2228,12 +2230,12 @@ fn flatten_use_group(
     items: &syn::punctuated::Punctuated<UseTree, syn::Token![,]>,
     prefix: &mut Vec<String>,
     leading_colon: bool,
-    is_pub: bool,
+    vis: &ItemVis,
     line: u32,
     out: &mut Vec<FlatUse>,
 ) {
     for item in items {
-        flatten_use_tree(item, prefix, leading_colon, is_pub, line, out);
+        flatten_use_tree(item, prefix, leading_colon, vis, line, out);
     }
 }
 
@@ -2263,8 +2265,7 @@ fn record_single_foreign_item(
         ForeignItem::Type(t) => {
             let name = strip_raw_ident(&t.ident.to_string());
             out.local_defs.push(name.clone());
-            out.local_type_defs
-                .push((name, is_cross_module_vis(&t.vis)));
+            out.local_type_defs.push((name, parse_item_vis(&t.vis)));
         }
         _ => {}
     }
@@ -2608,6 +2609,22 @@ fn method_takes_mut_self(sig: &syn::Signature) -> bool {
     sig.inputs
         .first()
         .is_some_and(|arg| matches!(arg, FnArg::Receiver(r) if r.mutability.is_some()))
+}
+
+fn parse_item_vis(vis: &Visibility) -> ItemVis {
+    match vis {
+        Visibility::Public(_) => ItemVis::Crate,
+        Visibility::Inherited => ItemVis::Private,
+        Visibility::Restricted(r) => {
+            let segs = path_to_segs(&r.path);
+            match segs.as_slice() {
+                [s] if s == "crate" => ItemVis::Crate,
+                [s] if s == "self" => ItemVis::Private,
+                [s] if s == "super" => ItemVis::Super,
+                _ => ItemVis::In(segs),
+            }
+        }
+    }
 }
 
 fn is_cross_module_vis(vis: &Visibility) -> bool {
