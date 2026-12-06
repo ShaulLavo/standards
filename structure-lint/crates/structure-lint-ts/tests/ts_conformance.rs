@@ -2276,6 +2276,28 @@ export class DefaultParenConsumer implements ParenDefaultAlias {
 }
 "#,
             ),
+            // Anonymous default class public constructor parameter property IS a contract field.
+            (
+                "src/default_anon_ctor_prop.ts",
+                r#"export default class {
+  constructor(public tag: string) {}
+}
+"#,
+            ),
+            (
+                "src/default_anon_ctor_consumer.ts",
+                r#"import type AnonCtorContract from './default_anon_ctor_prop';
+
+type AnonCtorAlias = AnonCtorContract;
+
+export class DefaultAnonCtorConsumer implements AnonCtorAlias {
+  public tag = 'ok';
+  public bump() {
+    this.tag = 'bumped';
+  }
+}
+"#,
+            ),
             (
                 "src/external_writer_extra.ts",
                 r#"import { ExternalShadowImpl } from './shadow_external_readonly';
@@ -2290,6 +2312,7 @@ import { DefaultValueExprConsumer } from './default_value_expr_consumer';
 import { DefaultAnonStaticConsumer } from './default_anon_static_consumer';
 import { StarDefaultConsumer } from './star_default_consumer';
 import { DefaultParenConsumer } from './default_paren_consumer';
+import { DefaultAnonCtorConsumer } from './default_anon_ctor_consumer';
 
 export function rewriteExtra(
   ext: ExternalShadowImpl,
@@ -2304,6 +2327,7 @@ export function rewriteExtra(
   defAnonStatic: DefaultAnonStaticConsumer,
   starDef: StarDefaultConsumer,
   defParen: DefaultParenConsumer,
+  defAnonCtor: DefaultAnonCtorConsumer,
 ) {
   ext.count = 1;
   val.tag = 'changed';
@@ -2317,6 +2341,7 @@ export function rewriteExtra(
   defAnonStatic.tag = 'changed';
   starDef.tag = 'changed';
   defParen.tag = 'changed';
+  defAnonCtor.tag = 'changed';
 }
 "#,
             ),
@@ -2460,6 +2485,10 @@ export function rewriteExtra(
     assert!(
         !field_leaks.contains(&"src/ns_import_consumer.ts#NsImportConsumer.tag"),
         "namespace import must not block built-in Readonly field exemption: {field_leaks:?}"
+    );
+    assert!(
+        !field_leaks.contains(&"src/default_anon_ctor_consumer.ts#DefaultAnonCtorConsumer.tag"),
+        "anonymous default class public constructor parameter property must exempt field-leak: {field_leaks:?}"
     );
     assert!(
         field_leaks.contains(&"src/shadow_external_readonly.ts#ExternalShadowImpl.count"),
