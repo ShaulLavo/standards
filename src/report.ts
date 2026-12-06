@@ -8,8 +8,10 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { parseDocument } from 'htmlparser2'
+import { marked, type Token } from 'marked'
 
-type GateStatus = 'pass' | 'findings' | 'failed'
+export type GateStatus = 'pass' | 'findings' | 'failed'
 export type ReportStatus = 'success' | 'failure' | 'cancelled'
 
 export interface GateRecord {
@@ -21,6 +23,7 @@ export interface GateRecord {
   readonly timestamp: number
   readonly summary?: string
   readonly excerpt?: string
+  readonly details?: string
 }
 
 interface InvalidRecord {
@@ -36,6 +39,7 @@ interface LoadedReportRecords {
 interface GateNote {
   readonly summary: string
   readonly excerpt?: string
+  readonly details?: string
 }
 
 interface RenderReportInput {
@@ -47,11 +51,20 @@ interface RenderReportInput {
   readonly repo?: string
   readonly serverUrl?: string
   readonly runUrl?: string
+  readonly maxChars?: number
 }
 
+const MAX_SUMMARY_CHARS = 500
 const MAX_EXCERPT_LINES = 30
 const MAX_EXCERPT_CHARS = 2000
+export const MAX_DETAILS_LINES = 200
+export const MAX_DETAILS_CHARS = 16_000
+export const MAX_COMMENT_CHARS = 60_000
 const TRUNCATION_SUFFIX = '\n... (truncated)'
+const REPORT_BOT_LOGIN = 'github-actions[bot]'
+const REPORT_APP_SLUG = 'github-actions'
+const REPORT_MARKER_LINE = /^<!-- standards:ci-report:[a-z0-9._-]+ -->$/
+const DETAIL_PROBE_SENTINEL = 'standards-detail-probe-cell'
 const GATE_STATUSES = new Set<string>(['pass', 'findings', 'failed'])
 
 function isGateStatus(value: unknown): value is GateStatus {
@@ -102,19 +115,61 @@ export function gateStatusFromExit(exitCode: number): GateStatus {
   return 'failed'
 }
 
+function capSummary(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined
+  const flat = flattenLine(raw)
+  if (flat === '') return undefined
+  if (flat.length <= MAX_SUMMARY_CHARS) return flat
+  return `${flat.slice(0, MAX_SUMMARY_CHARS - 3).trimEnd()}...`
+}
+
 /** Caps an excerpt to at most 30 lines and 2000 characters, trimming surrounding blank lines. */
 export function capExcerpt(raw: string | undefined): string | undefined {
+  return capText(raw, MAX_EXCERPT_LINES, MAX_EXCERPT_CHARS)?.text
+}
+
+function capDetails(raw: string | undefined): string | undefined {
+  return capText(raw, MAX_DETAILS_LINES, MAX_DETAILS_CHARS)?.text
+}
+
+function capText(
+  raw: string | undefined,
+  maxLines: number,
+  maxChars: number,
+): { readonly text: string; readonly truncated: boolean } | undefined {
   if (raw === undefined) return undefined
   const trimmed = raw.trim()
   if (trimmed === '') return undefined
-  const lines = trimmed.split(/\r?\n/)
-  const clippedLines =
-    lines.length > MAX_EXCERPT_LINES
-      ? `${lines.slice(0, MAX_EXCERPT_LINES).join('\n')}${TRUNCATION_SUFFIX}`
-      : lines.join('\n')
-  if (clippedLines.length <= MAX_EXCERPT_CHARS) return clippedLines
-  const head = clippedLines.slice(0, MAX_EXCERPT_CHARS - TRUNCATION_SUFFIX.length).trimEnd()
-  return `${head}${TRUNCATION_SUFFIX}`
+  const lines = trimmed.split(/\r\n|\n|\r/)
+  let truncated = false
+  let body = lines.join('\n')
+  if (lines.length > maxLines) {
+    body = `${lines.slice(0, maxLines).join('\n')}${TRUNCATION_SUFFIX}`
+    truncated = true
+  }
+  if (body.length > maxChars) {
+    const head = body.slice(0, maxChars - TRUNCATION_SUFFIX.length).trimEnd()
+    body = `${head}${TRUNCATION_SUFFIX}`
+    truncated = true
+  }
+  return { text: body, truncated }
+}
+
+/** Returns true when a GitHub issue comment is owned by `standards report` (bot + first-line marker). */
+export function isReportOwnedComment(item: Record<string, unknown>, marker?: string): boolean {
+  if (!isPlainObject(item.user)) return false
+  if (item.user.login !== REPORT_BOT_LOGIN || item.user.type !== 'Bot') return false
+  if (!isActionsApp(item.performed_via_github_app)) return false
+  if (typeof item.body !== 'string') return false
+  const firstLine = item.body.split(/\r\n|\n|\r/, 1)[0] ?? ''
+  return marker !== undefined
+    ? firstLine === markerComment(marker)
+    : REPORT_MARKER_LINE.test(firstLine)
+}
+
+function isActionsApp(value: unknown): boolean {
+  if (value === undefined || value === null) return true
+  return isPlainObject(value) && value.slug === REPORT_APP_SLUG
 }
 
 /** Writes one GateRecord JSON file into `dir` when `dir` is set and non-empty. */
@@ -125,7 +180,9 @@ export function writeGateRecord(
   const targetDir = dir?.trim()
   if (!targetDir) return undefined
   mkdirSync(targetDir, { recursive: true })
+  const summary = capSummary(input.summary)
   const excerpt = capExcerpt(input.excerpt)
+  const details = capDetails(input.details)
   const record: GateRecord = {
     kind: 'gate',
     gate: input.gate,
@@ -133,8 +190,9 @@ export function writeGateRecord(
     exitCode: input.exitCode,
     durationMs: Math.max(0, Math.round(input.durationMs)),
     timestamp: input.timestamp,
-    ...(input.summary !== undefined ? { summary: input.summary } : {}),
+    ...(summary !== undefined ? { summary } : {}),
     ...(excerpt !== undefined ? { excerpt } : {}),
+    ...(details !== undefined ? { details } : {}),
   }
   const safeGate = input.gate.replace(/[^a-z0-9._-]/gi, '_')
   const id = randomBytes(4).toString('hex')
@@ -177,16 +235,20 @@ export function markerComment(marker: string): string {
 
 /** Renders a complete CI summary comment/step summary in Markdown. */
 export function renderReport(input: RenderReportInput): string {
-  const blocks: string[] = [markerComment(input.marker), renderHeading(input.status, input.gates)]
+  const header: string[] = [markerComment(input.marker), renderHeading(input.status, input.gates)]
   const meta = renderMetadata(input)
-  if (meta !== undefined) blocks.push(meta)
-  if (input.gates.length > 0) blocks.push(renderGateTable(input.gates))
+  if (meta !== undefined) header.push(meta)
+
+  const core = Array.from(header)
+  if (input.gates.length > 0) core.push(renderGateTable(input.gates))
   const statusNote = renderStatusNote(input.status, input.gates, input.runUrl)
-  if (statusNote !== undefined) blocks.push(statusNote)
+  if (statusNote !== undefined) core.push(statusNote)
   const excerpts = renderFailureExcerpts(input.gates)
-  if (excerpts.length > 0) blocks.push(excerpts.join('\n\n'))
-  if (input.invalid.length > 0) blocks.push(renderInvalidRecords(input.invalid))
-  return `${blocks.join('\n\n')}\n`
+  if (excerpts.length > 0) core.push(excerpts.join('\n\n'))
+  if (input.invalid.length > 0) core.push(renderInvalidRecords(input.invalid))
+
+  const detailBlocks = renderGateDetails(input.gates)
+  return fitReportText(header, core, detailBlocks, input.maxChars, input.runUrl)
 }
 
 function renderHeading(status: ReportStatus, gates: readonly GateRecord[]): string {
@@ -271,7 +333,12 @@ function validateGateRecord(
   if (raw.excerpt !== undefined && typeof raw.excerpt !== 'string') {
     return { ok: false, reason: 'excerpt must be a string when present' }
   }
+  if (raw.details !== undefined && typeof raw.details !== 'string') {
+    return { ok: false, reason: 'details must be a string when present' }
+  }
+  const summary = capSummary(raw.summary)
   const excerpt = capExcerpt(raw.excerpt)
+  const details = capDetails(raw.details)
   return {
     ok: true,
     record: {
@@ -281,8 +348,9 @@ function validateGateRecord(
       exitCode: raw.exitCode,
       durationMs: raw.durationMs,
       timestamp: raw.timestamp,
-      ...(raw.summary !== undefined ? { summary: raw.summary } : {}),
+      ...(summary !== undefined ? { summary } : {}),
       ...(excerpt !== undefined ? { excerpt } : {}),
+      ...(details !== undefined ? { details } : {}),
     },
   }
 }
@@ -316,8 +384,8 @@ function renderGateTable(gates: readonly GateRecord[]): string {
   const rows = gates.map((gate) => {
     const icon = GATE_STATUS_ICON[gate.status]
     const name = `**${escapeTableCell(gate.gate)}**`
-    const details =
-      gate.summary !== undefined && gate.summary.trim() !== '' ? escapeTableCell(gate.summary) : '—'
+    const summary = capSummary(gate.summary)
+    const details = summary !== undefined ? escapeTableCell(summary) : '—'
     const duration = formatDuration(gate.durationMs)
     return `| ${icon} | ${name} | ${details} | ${duration} |`
   })
@@ -354,7 +422,7 @@ function renderFailureExcerpts(gates: readonly GateRecord[]): string[] {
     const excerpt = capExcerpt(gate.excerpt)
     if (excerpt === undefined) continue
     const summaryText = escapeHtml(
-      `Failure output: ${gate.gate} (${GATE_STATUS_LABEL[gate.status]})`,
+      flattenLine(`Failure output: ${gate.gate} (${GATE_STATUS_LABEL[gate.status]})`),
     )
     blocks.push(
       [
@@ -368,6 +436,188 @@ function renderFailureExcerpts(gates: readonly GateRecord[]): string[] {
     )
   }
   return blocks
+}
+
+function renderGateDetails(gates: readonly GateRecord[]): string[] {
+  const blocks: string[] = []
+  for (const gate of gates) {
+    const capped = capText(gate.details, MAX_DETAILS_LINES, MAX_DETAILS_CHARS)
+    if (capped === undefined) continue
+    const summaryText = escapeHtml(flattenLine(`Details: ${gate.gate}`))
+    const safeBody = isSafeMarkdownDetails(capped.text, capped.truncated)
+      ? capped.text
+      : fencedCodeBlock(capped.text)
+    blocks.push(
+      ['<details>', `<summary>${summaryText}</summary>`, '', safeBody, '', '</details>'].join('\n'),
+    )
+  }
+  return blocks
+}
+
+type DomNode = ReturnType<typeof parseDocument>['children'][number]
+
+function isSafeMarkdownDetails(text: string, truncated: boolean): boolean {
+  if (truncated || text.endsWith(TRUNCATION_SUFFIX)) return false
+  if (hasRawHtmlToken(marked.lexer(text, { gfm: true }))) return false
+  const probe = [
+    '<details>',
+    '<summary>probe</summary>',
+    '',
+    text,
+    '',
+    '</details>',
+    '',
+    '<details>',
+    '<summary>next</summary>',
+    '',
+    '| col | val |',
+    '| --- | --- |',
+    `| ${DETAIL_PROBE_SENTINEL} | ok |`,
+    '',
+    '</details>',
+  ].join('\n')
+  const doc = parseDocument(marked.parse(probe, { gfm: true, async: false }))
+  const top = doc.children.filter(isSignificantDomNode)
+  if (top.length !== 2) return false
+  const [first, second] = top
+  if (first === undefined || second === undefined) return false
+  if (!isTagNode(first, 'details') || !isTagNode(second, 'details')) return false
+  return containsSentinelTable(second)
+}
+
+function hasRawHtmlToken(tokens: readonly Token[]): boolean {
+  for (const token of tokens) {
+    if (tokenHasRawHtml(token)) return true
+  }
+  return false
+}
+
+function tokenHasRawHtml(token: Token): boolean {
+  if (token.type === 'html') return true
+  if ('tokens' in token && Array.isArray(token.tokens) && hasRawHtmlToken(token.tokens)) {
+    return true
+  }
+  if ('items' in token && Array.isArray(token.items) && hasRawHtmlToken(token.items)) {
+    return true
+  }
+  if (token.type === 'table') {
+    return tableHasRawHtml(token.header, token.rows)
+  }
+  return false
+}
+
+function tableHasRawHtml(
+  header: readonly { readonly tokens: readonly Token[] }[],
+  rows: readonly (readonly { readonly tokens: readonly Token[] }[])[],
+): boolean {
+  if (header.some((cell) => hasRawHtmlToken(cell.tokens))) return true
+  return rows.some((row) => row.some((cell) => hasRawHtmlToken(cell.tokens)))
+}
+
+function isSignificantDomNode(node: DomNode): boolean {
+  if (node.type === 'tag' || node.type === 'comment') return true
+  return node.type === 'text' && node.data.trim() !== ''
+}
+
+function isTagNode(node: DomNode | undefined, name: string): boolean {
+  return node !== undefined && node.type === 'tag' && node.name === name
+}
+
+function containsSentinelTable(node: DomNode): boolean {
+  if (node.type === 'tag' && node.name === 'table') {
+    return containsSentinelCell(node)
+  }
+  if (!('children' in node) || !Array.isArray(node.children)) return false
+  return node.children.some(containsSentinelTable)
+}
+
+function containsSentinelCell(node: DomNode): boolean {
+  if (node.type === 'tag' && node.name === 'td') {
+    return extractDomText(node).trim() === DETAIL_PROBE_SENTINEL
+  }
+  if (!('children' in node) || !Array.isArray(node.children)) return false
+  return node.children.some(containsSentinelCell)
+}
+
+function extractDomText(node: DomNode): string {
+  if (node.type === 'text') return node.data
+  if (!('children' in node) || !Array.isArray(node.children)) return ''
+  return node.children.map(extractDomText).join('')
+}
+
+function fitReportText(
+  header: readonly string[],
+  core: readonly string[],
+  detailBlocks: readonly string[],
+  maxChars: number | undefined,
+  runUrl: string | undefined,
+): string {
+  const all = core.concat(detailBlocks)
+  if (maxChars === undefined) return formatBlocks(all)
+  if (maxChars <= 0) return ''
+  if (joinedLength(all) <= maxChars) return formatBlocks(all)
+  const runSuffix =
+    runUrl !== undefined && runUrl !== ''
+      ? ` See the [workflow run](${runUrl}) for full output.`
+      : ''
+  if (joinedLength(core) > maxChars) {
+    return renderCompactFallback(header, maxChars, runSuffix)
+  }
+  const omittedNote = `> **Note:** Additional gate details were omitted to stay within the comment size limit.${runSuffix}`
+  return formatBlocks(appendFittingDetails(core, detailBlocks, maxChars, omittedNote))
+}
+
+function appendFittingDetails(
+  core: readonly string[],
+  detailBlocks: readonly string[],
+  maxChars: number,
+  omittedNote: string,
+): string[] {
+  const out = Array.from(core)
+  let length = joinedLength(out)
+  const noteOverhead = omittedNote.length + 2
+  for (const block of detailBlocks) {
+    if (length + block.length + 2 + noteOverhead > maxChars) {
+      return appendIfFits(out, omittedNote, length, maxChars)
+    }
+    out.push(block)
+    length += block.length + 2
+  }
+  return appendIfFits(out, omittedNote, length, maxChars)
+}
+
+function appendIfFits(out: string[], note: string, length: number, maxChars: number): string[] {
+  if (length + note.length + 2 <= maxChars) out.push(note)
+  return out
+}
+
+function renderCompactFallback(
+  header: readonly string[],
+  maxChars: number,
+  runSuffix: string,
+): string {
+  const note = `> **Note:** CI report exceeded the comment size limit.${runSuffix}`
+  const heading = header[1] ?? ''
+  const candidates: readonly (readonly string[])[] = [
+    header.concat([note]),
+    header,
+    header.slice(0, 2),
+    header.slice(0, 1),
+    [heading],
+  ]
+  for (const candidate of candidates) {
+    if (joinedLength(candidate) <= maxChars) return formatBlocks(candidate)
+  }
+  if (maxChars === 1) return heading.slice(0, 1)
+  return `${heading.slice(0, maxChars - 1)}\n`
+}
+
+function formatBlocks(blocks: readonly string[]): string {
+  return `${blocks.join('\n\n')}\n`
+}
+
+function joinedLength(blocks: readonly string[]): number {
+  return blocks.join('\n\n').length + 1
 }
 
 function renderInvalidRecords(invalid: readonly InvalidRecord[]): string {

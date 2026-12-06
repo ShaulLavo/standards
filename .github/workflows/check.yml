@@ -131,11 +131,35 @@ jobs:
             exit 1
           fi
 
-      - name: Append code quality summary
+      - name: Fallback code quality summary
         if: always() && inputs.codequality && steps.codequality.outcome != 'skipped'
         shell: bash
+        env:
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
         run: |
           set -euo pipefail
+          recorded=$(node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = process.env.STANDARDS_REPORT_DIR;
+            if (!dir || !fs.existsSync(dir)) { console.log("none"); process.exit(0); }
+            let entries;
+            try { entries = fs.readdirSync(dir); } catch { console.log("none"); process.exit(0); }
+            for (const f of entries) {
+              if (!f.endsWith(".json")) continue;
+              try {
+                const r = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+                if (r.kind === "gate" && r.gate === "codequality") {
+                  console.log(r.details || r.status !== "pass" ? "complete" : "summary-only");
+                  process.exit(0);
+                }
+              } catch {}
+            }
+            console.log("none");
+          ')
+          if [ "$recorded" = "complete" ]; then
+            exit 0
+          fi
           report="$RUNNER_TEMP/codequality-summary.md"
           if [ -s "$report" ]; then
             cat "$report" >> "$GITHUB_STEP_SUMMARY"

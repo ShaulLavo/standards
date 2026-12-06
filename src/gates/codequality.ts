@@ -13,6 +13,7 @@ import { summarizeBreakdowns } from '../codequality/breakdown.ts'
 import { summarizeChanges } from '../codequality/changes.ts'
 import { readGitComparison, readLineMaps } from '../codequality/git.ts'
 import {
+  renderCodequalityDetails,
   renderCodequalityReport,
   renderCodequalitySummary,
   type Comparison,
@@ -20,7 +21,7 @@ import {
 import { parseReport, type Report } from '../codequality/report.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { extractBinary, platformTool, verifiedArchive } from '../native-tool.ts'
-import { recordGateNote } from '../report.ts'
+import { MAX_DETAILS_CHARS, MAX_DETAILS_LINES, recordGateNote } from '../report.ts'
 
 const execute = promisify(execFile)
 const MAX_BUFFER = 64 * 1024 * 1024
@@ -350,7 +351,10 @@ async function executeCodequality(
     )
   }
 
-  recordGateNote({ summary: summarizeNote(expectedVersion, current, comparison) })
+  recordGateNote({
+    summary: summarizeNote(expectedVersion, current, comparison),
+    details: renderCodequalityDetails(current, comparison, MAX_DETAILS_LINES, MAX_DETAILS_CHARS),
+  })
   const output = options.json ? json : renderCodequalitySummary(current, comparison)
   process.stdout.write(`${output}\n`)
   return EXIT.pass

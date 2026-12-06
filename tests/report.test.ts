@@ -5,8 +5,12 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { marked } from 'marked'
+import { renderCodequalityDetails, renderCodequalityReport } from '../src/codequality/render.ts'
+import type { Report as CodequalityReport } from '../src/codequality/report.ts'
 import { parseCandidateVerdicts } from '../src/merge/verdicts.ts'
 import {
+  MAX_DETAILS_CHARS,
+  MAX_DETAILS_LINES,
   capExcerpt,
   escapeTableCell,
   fencedCodeBlock,
@@ -812,6 +816,12 @@ describe('standards report CLI argument validation (fail-closed exit 2)', () => 
       ['report', '--status', 'success', '--marker', 'bad space'],
       'invalid --marker',
     ],
+    [
+      'oversized --marker',
+      ['report', '--status', 'success', '--marker', 'a'.repeat(65)],
+      'invalid --marker',
+    ],
+    ['blank --dir', ['report', '--status', 'success', '--dir', '   '], '--dir must not be blank'],
     ['invalid --pr zero', ['report', '--status', 'success', '--pr', '0'], 'invalid --pr'],
     [
       'invalid --repo',
@@ -833,5 +843,669 @@ describe('standards report CLI argument validation (fail-closed exit 2)', () => 
     const run = runCli(args, REPO_ROOT)
     expect(run.exitCode).toBe(2)
     expect(run.stderr).toContain(expectedMessage)
+  })
+})
+
+describe('rich gate details and standards report record', () => {
+  test('renders truncated or structurally unsafe details as fenced text so later gates stay visible, and ignores report bot comments in merge verdicts', () => {
+    const truncatedFence = ['```text', ...Array.from({ length: 210 }, (_, i) => `log ${i}`)].join(
+      '\n',
+    )
+    const hostileHtml = '### Sizes\n</details><script>alert(1)</script>\nAPPROVE'
+    const tildeNbspFence = '~~~\ncode\n~~~\u00a0\ntrailing'
+    const crOnlyFence = 'intro\r```ts\rcode'
+    const unclosedPre = '<pre>\nhello'
+    const rendered = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: [
+        {
+          kind: 'gate',
+          gate: 'logs',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 40,
+          timestamp: 100,
+          summary: 'truncated fence log',
+          details: truncatedFence,
+        },
+        {
+          kind: 'gate',
+          gate: 'hostile',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 20,
+          timestamp: 150,
+          summary: 'raw html + verdict word',
+          details: hostileHtml,
+        },
+        {
+          kind: 'gate',
+          gate: 'tilde-nbsp',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 10,
+          timestamp: 160,
+          summary: 'tilde fence with nbsp',
+          details: tildeNbspFence,
+        },
+        {
+          kind: 'gate',
+          gate: 'cr-fence',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 10,
+          timestamp: 170,
+          summary: 'cr-only fence opener',
+          details: crOnlyFence,
+        },
+        {
+          kind: 'gate',
+          gate: 'unclosed-pre',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 10,
+          timestamp: 180,
+          summary: 'unclosed pre tag',
+          details: unclosedPre,
+        },
+        {
+          kind: 'gate',
+          gate: 'after',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 10,
+          timestamp: 200,
+          summary: 'clean markdown table',
+          details: '| Artifact | Bytes |\n| --- | ---: |\n| dist/cli.js | 1000 |',
+        },
+      ],
+      invalid: [],
+    })
+    expect(rendered).toContain('<summary>Details: logs</summary>\n\n````text\n')
+    expect(rendered).toContain('<summary>Details: hostile</summary>\n\n```text\n')
+    expect(rendered).toContain('<summary>Details: tilde-nbsp</summary>\n\n```text\n')
+    expect(rendered).toContain('<summary>Details: cr-fence</summary>\n\n````text\n')
+    expect(rendered).toContain('<summary>Details: unclosed-pre</summary>\n\n```text\n')
+    expect(rendered).toContain('<summary>Details: after</summary>\n\n| Artifact | Bytes |')
+    const html = String(marked.parse(rendered, { gfm: true, async: false }))
+    expect(html).toContain('<summary>Details: after</summary>')
+    expect(html).toContain('<td>dist/cli.js</td>')
+    expect(html).not.toContain('<script>')
+
+    // Even when a gate detail mentions APPROVE, report-owned bot comments produce zero merge verdicts.
+    const parsed = parseCandidateVerdicts(
+      [
+        {
+          data: {
+            repository: {
+              pullRequest: {
+                reviews: { pageInfo: { hasNextPage: false }, nodes: [] },
+              },
+            },
+          },
+        },
+      ],
+      [
+        {
+          id: 99,
+          author_association: 'OWNER',
+          body: rendered,
+          user: { login: 'github-actions[bot]', type: 'Bot' },
+          performed_via_github_app: { slug: 'github-actions' },
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z',
+        },
+      ],
+    )
+    expect(parsed).toEqual({ ok: true, candidates: [] })
+  })
+
+  test('bounds the entire comment strictly within maxChars including oversized summaries and cores', () => {
+    const hugeSummary = 'x'.repeat(70_000)
+    const dir = join(scratch, 'huge-summary-dir')
+    const rec = runCli(
+      ['report', 'record', '--gate', 'big', '--status', 'pass', '--summary', hugeSummary],
+      REPO_ROOT,
+      { STANDARDS_REPORT_DIR: dir },
+    )
+    expect(rec.exitCode).toBe(0)
+    const loaded = readReportDir(dir)
+    expect((loaded.gates[0]?.summary ?? '').length).toBeLessThanOrEqual(500)
+
+    const manyGates: GateRecord[] = Array.from({ length: 120 }, (_, index) => ({
+      kind: 'gate',
+      gate: `gate-${index}`,
+      status: 'pass',
+      exitCode: 0,
+      durationMs: 10,
+      timestamp: index,
+      summary: 's'.repeat(400),
+      details: 'd'.repeat(500),
+    }))
+    const boundedCore = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: manyGates,
+      invalid: [],
+      runUrl: 'https://github.com/example/widget/actions/runs/88',
+      maxChars: 1200,
+    })
+    expect(boundedCore.length).toBeLessThanOrEqual(1200)
+    expect(boundedCore).toContain('CI report exceeded the comment size limit')
+    expect(boundedCore).toContain('https://github.com/example/widget/actions/runs/88')
+
+    const boundedDetails = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: [
+        {
+          kind: 'gate',
+          gate: 'size',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 40,
+          timestamp: 100,
+          summary: '2 artifacts measured',
+          details: '| Artifact | Bytes |\n| --- | ---: |\n| dist/cli.js | 1000 |',
+        },
+        {
+          kind: 'gate',
+          gate: 'codequality',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 250,
+          timestamp: 200,
+          summary: 'cccc 1.9.1: 4 files',
+          details: 'x'.repeat(2000),
+        },
+      ],
+      invalid: [],
+      runUrl: 'https://github.com/example/widget/actions/runs/88',
+      maxChars: 750,
+    })
+    expect(boundedDetails.length).toBeLessThanOrEqual(750)
+    expect(boundedDetails).toContain('<summary>Details: size</summary>')
+    expect(boundedDetails).not.toContain('<summary>Details: codequality</summary>')
+    expect(boundedDetails).toContain('Additional gate details were omitted')
+
+    // Exact-fit multi-detail report keeps all detail blocks without reserving an omission note.
+    const twoShortGates: GateRecord[] = [
+      {
+        kind: 'gate',
+        gate: 'first',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 10,
+        timestamp: 1,
+        summary: 'ok',
+        details: 'alpha',
+      },
+      {
+        kind: 'gate',
+        gate: 'second',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 10,
+        timestamp: 2,
+        summary: 'ok',
+        details: 'beta',
+      },
+    ]
+    const fullExact = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: twoShortGates,
+      invalid: [],
+    })
+    const fittedExact = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: twoShortGates,
+      invalid: [],
+      maxChars: fullExact.length,
+    })
+    expect(fittedExact).toBe(fullExact)
+    expect(fittedExact).toContain('<summary>Details: first</summary>')
+    expect(fittedExact).toContain('<summary>Details: second</summary>')
+    expect(fittedExact).not.toContain('omitted')
+
+    // Tiny maxChars bounds strictly, keeping the marker only when it fits.
+    for (const budget of [0, 1, 10, 32, 40]) {
+      const tiny = renderReport({
+        status: 'success',
+        marker: 'check',
+        gates: manyGates,
+        invalid: [],
+        maxChars: budget,
+      })
+      expect(tiny.length).toBeLessThanOrEqual(budget)
+    }
+    const markerFits = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: manyGates,
+      invalid: [],
+      maxChars: 40,
+    })
+    expect(markerFits).toContain('<!-- standards:ci-report:check -->')
+    const markerTooBig = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: manyGates,
+      invalid: [],
+      maxChars: 32,
+    })
+    expect(markerTooBig.length).toBeLessThanOrEqual(32)
+    expect(markerTooBig).not.toContain('<!-- standards:ci-report:check -->')
+  })
+
+  test('standards report record appends custom rows and details files, and no-ops without STANDARDS_REPORT_DIR', () => {
+    const dir = join(scratch, 'custom-record')
+    const detailsPath = join(scratch, 'custom-details.md')
+    writeFileSync(detailsPath, '| Suite | Passed |\n| --- | ---: |\n| unit | 42 |\n')
+    const excerptPath = join(scratch, 'custom-excerpt.txt')
+    writeFileSync(excerptPath, 'assertion failed on line 12\n')
+
+    // Local no-op when STANDARDS_REPORT_DIR is unset and --dir is omitted.
+    const noop = runCli(
+      ['report', 'record', '--gate', 'tests', '--status', 'pass', '--summary', '42 passed'],
+      REPO_ROOT,
+      { STANDARDS_REPORT_DIR: '' },
+    )
+    expect(noop.exitCode).toBe(0)
+
+    const recordedPass = runCli(
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--status',
+        'pass',
+        '--summary',
+        '42 passed',
+        '--duration-ms',
+        '1800',
+        '--details-file',
+        detailsPath,
+      ],
+      REPO_ROOT,
+      { STANDARDS_REPORT_DIR: dir },
+    )
+    expect(recordedPass.exitCode).toBe(0)
+
+    const recordedFail = runCli(
+      [
+        'report',
+        'record',
+        '--gate',
+        'e2e',
+        '--status',
+        'findings',
+        '--summary',
+        '1 failed',
+        '--excerpt-file',
+        excerptPath,
+      ],
+      REPO_ROOT,
+      { STANDARDS_REPORT_DIR: dir },
+    )
+    expect(recordedFail.exitCode).toBe(0)
+
+    const summaryFile = join(scratch, 'custom-summary.md')
+    const renderedRun = runCli(
+      ['report', '--status', 'failure', '--dir', dir, '--summary-file', summaryFile],
+      REPO_ROOT,
+    )
+    expect(renderedRun.exitCode).toBe(0)
+    const summary = readFileSync(summaryFile, 'utf8')
+    expect(summary).toContain('| ✅ | **tests** | 42 passed | 1.8s |')
+    expect(summary).toContain('| ❌ | **e2e** | 1 failed | 0ms |')
+    expect(summary).toContain('<summary>Failure output: e2e (Findings)</summary>')
+    expect(summary).toContain('assertion failed on line 12')
+    expect(summary).toContain('<summary>Details: tests</summary>')
+    expect(summary).toContain('| unit | 42 |')
+  })
+
+  test('standards size records its Markdown table as collapsible details in the unified report', () => {
+    const dir = join(scratch, 'size-details-report')
+    const artifact = join(scratch, 'sample.bin')
+    writeFileSync(artifact, 'hello world\n')
+    const measured = runCli(['size', 'measure', `sample=${artifact}`], REPO_ROOT, {
+      STANDARDS_REPORT_DIR: dir,
+    })
+    expect(measured.exitCode).toBe(0)
+
+    const summaryFile = join(scratch, 'size-details-summary.md')
+    const rendered = runCli(
+      ['report', '--status', 'success', '--dir', dir, '--summary-file', summaryFile],
+      REPO_ROOT,
+    )
+    expect(rendered.exitCode).toBe(0)
+    const body = readFileSync(summaryFile, 'utf8')
+    expect(body).toContain('| ✅ | **size** | 1 artifact measured (12 B total) |')
+    expect(body).toContain('<summary>Details: size</summary>')
+    expect(body).toContain('| sample | 12 |')
+  })
+
+  test('standards codequality records its bounded complexity breakdown as collapsible details', () => {
+    const dir = join(scratch, 'codequality-details-report')
+    const sampleRoot = join(scratch, 'codequality-sample-src')
+    mkdirSync(sampleRoot, { recursive: true })
+    writeFileSync(
+      join(sampleRoot, 'demo.ts'),
+      'export function add(a: number, b: number): number {\n  return a + b\n}\n',
+    )
+    const cq = runCli(['codequality', '--root', sampleRoot], REPO_ROOT, {
+      STANDARDS_REPORT_DIR: dir,
+    })
+    expect(cq.exitCode).toBe(0)
+
+    const summaryFile = join(scratch, 'codequality-details-summary.md')
+    const rendered = runCli(
+      ['report', '--status', 'success', '--dir', dir, '--summary-file', summaryFile],
+      REPO_ROOT,
+    )
+    expect(rendered.exitCode).toBe(0)
+    const body = readFileSync(summaryFile, 'utf8')
+    expect(body).toContain('| ✅ | **codequality** | cccc 1.9.1:')
+    expect(body).toContain('<summary>Details: codequality</summary>')
+    expect(body).toContain('# Code quality')
+    expect(body).toContain('Highest cognitive complexity')
+    const html = String(marked.parse(body, { gfm: true, async: false }))
+    expect(html).toContain('<table>')
+    expect(html).not.toContain('<code class="language-text"># Code quality')
+  })
+
+  test('flattens multiline gate names in detail and failure headings so later tables render as HTML', () => {
+    const dir = join(scratch, 'multiline-gate-name')
+    const multilineGate = 'check\n\n~~~\nstill-open'
+    const first = runCli(
+      [
+        'report',
+        'record',
+        '--gate',
+        multilineGate,
+        '--status',
+        'findings',
+        '--summary',
+        'failed step',
+        '--details',
+        'first details',
+        '--excerpt',
+        'boom',
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(first.exitCode).toBe(0)
+    const second = runCli(
+      [
+        'report',
+        'record',
+        '--gate',
+        'size',
+        '--status',
+        'pass',
+        '--summary',
+        '1 artifact',
+        '--details',
+        '| Artifact | Bytes |\n| --- | ---: |\n| dist/cli.js | 1000 |',
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(second.exitCode).toBe(0)
+
+    const summaryFile = join(scratch, 'multiline-gate-summary.md')
+    const rendered = runCli(
+      ['report', '--status', 'failure', '--dir', dir, '--summary-file', summaryFile],
+      REPO_ROOT,
+    )
+    expect(rendered.exitCode).toBe(0)
+    const body = readFileSync(summaryFile, 'utf8')
+    expect(body).toContain('<summary>Failure output: check ~~~ still-open (Findings)</summary>')
+    expect(body).toContain('<summary>Details: check ~~~ still-open</summary>')
+    const html = String(marked.parse(body, { gfm: true, async: false }))
+    expect(html).toContain('<summary>Details: size</summary>')
+    expect(html).toContain('<td>dist/cli.js</td>')
+  })
+
+  test('fits oversized codequality Markdown within detail limits so tables stay rendered', () => {
+    const functions = Array.from({ length: 40 }, (_, index) => ({
+      name: `veryLongComplexFunctionName_${index}_${'segment'.repeat(8)}`,
+      kind: 'function',
+      line: index * 10 + 1,
+      cognitive: 40 - (index % 15),
+      cyclomatic: 12,
+      halstead_volume: 100,
+      sloc: 30,
+      ancestors: [],
+    }))
+    const metric = (max: number, p95: number) => ({ sum: max * 10, max, median: 10, p90: p95, p95 })
+    const files = Array.from({ length: 20 }, (_, index) => ({
+      path: `packages/module-${index}/src/deep/nested/feature-${index}.ts`,
+      language: 'ts',
+      cognitive: 40,
+      cyclomatic: 12,
+      functions,
+    }))
+    const largeReport: CodequalityReport = {
+      files,
+      summary: {
+        file_count: files.length,
+        function_count: files.length * functions.length,
+        parse_error_count: 0,
+        parse_error_file_count: 0,
+        cognitive: metric(40, 38),
+        cyclomatic: metric(12, 12),
+      },
+    }
+    const comparison = {
+      base: largeReport,
+      changes: {
+        files: files.map((file) => ({
+          path: file.path,
+          status: 'modified' as const,
+          baseMeasured: true,
+          currentMeasured: true,
+          baseFunctions: functions.length,
+          currentFunctions: functions.length,
+        })),
+        matched: functions.map((fn, index) => {
+          const path = files[index % files.length]?.path ?? ''
+          return {
+            before: { ...fn, path },
+            after: { ...fn, path, cognitive: fn.cognitive + 1 },
+            evidence: 'unchanged-declaration-line' as const,
+          }
+        }),
+        currentOnly: functions.slice(0, 15).map((fn, index) => ({
+          entry: { ...fn, path: files[index % files.length]?.path ?? '' },
+          reason: 'added-file' as const,
+        })),
+        baseOnly: functions.slice(15, 30).map((fn, index) => ({
+          entry: { ...fn, path: files[index % files.length]?.path ?? '' },
+          reason: 'deleted-file' as const,
+        })),
+      },
+      sources: {
+        repositoryUrl: 'https://github.com/example/very-long-repository-name',
+        baseRevision: HEAD_SHA,
+        currentRevision: HEAD_SHA,
+      },
+    }
+
+    // Confirm the default limit=10 report would exceed MAX_DETAILS_CHARS and trigger truncation.
+    const rawLimit10 = renderCodequalityReport(largeReport, comparison, 10)
+    expect(rawLimit10.length).toBeGreaterThan(MAX_DETAILS_CHARS)
+
+    // Fitted details must stay within limits and render as real HTML tables, never fenced text.
+    const fitted = renderCodequalityDetails(
+      largeReport,
+      comparison,
+      MAX_DETAILS_LINES,
+      MAX_DETAILS_CHARS,
+    )
+    expect(fitted.length).toBeLessThanOrEqual(MAX_DETAILS_CHARS)
+    expect(fitted.trim().split('\n').length).toBeLessThanOrEqual(MAX_DETAILS_LINES)
+
+    const comment = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: [
+        {
+          kind: 'gate',
+          gate: 'codequality',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 200,
+          timestamp: 100,
+          summary: 'cccc 1.9.1: 20 files',
+          details: fitted,
+        },
+      ],
+      invalid: [],
+    })
+    expect(comment).not.toContain('... (truncated)')
+    expect(comment).not.toContain('```text\n# Code quality')
+    const html = String(marked.parse(comment, { gfm: true, async: false }))
+    expect(html).toContain('<table>')
+    expect(html).toContain('Project summary (background)')
+  })
+
+  test.each([
+    [
+      'missing --gate',
+      ['report', 'record', '--status', 'pass', '--summary', 'ok'],
+      'missing --gate',
+    ],
+    [
+      'missing --status',
+      ['report', 'record', '--gate', 'tests', '--summary', 'ok'],
+      'missing --status',
+    ],
+    [
+      'missing --summary',
+      ['report', 'record', '--gate', 'tests', '--status', 'pass'],
+      'missing --summary',
+    ],
+    [
+      'invalid --status',
+      ['report', 'record', '--gate', 'tests', '--status', 'warn', '--summary', 'ok'],
+      'invalid --status',
+    ],
+    [
+      'conflicting details flags',
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--details',
+        'a',
+        '--details-file',
+        'b',
+      ],
+      'either --details or --details-file',
+    ],
+    [
+      'missing details file',
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--dir',
+        join(scratch, 'missing-dir'),
+        '--details-file',
+        join(scratch, 'does-not-exist.md'),
+      ],
+      'cannot read --details-file',
+    ],
+    [
+      'negative duration',
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--duration-ms=-5',
+      ],
+      'invalid --duration-ms',
+    ],
+    [
+      'bare --summary before another flag',
+      ['report', 'record', '--gate', 'tests', '--status', 'pass', '--summary', '--details', 'foo'],
+      "Option '--summary' argument is ambiguous",
+    ],
+    [
+      'whitespace-only --summary',
+      ['report', 'record', '--gate', 'tests', '--status', 'pass', '--summary', '   '],
+      '--summary must not be blank',
+    ],
+    [
+      'blank --dir',
+      ['report', 'record', '--gate', 'tests', '--status', 'pass', '--summary', 'ok', '--dir', ' '],
+      '--dir must not be blank',
+    ],
+    [
+      'duplicate --gate',
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--gate',
+        'other',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+      ],
+      'duplicate --gate',
+    ],
+  ])('report record %s fails closed with exit 2', (_label, args, expectedMessage) => {
+    const run = runCli(args, REPO_ROOT)
+    expect(run.exitCode).toBe(2)
+    expect(run.stderr).toContain(expectedMessage)
+  })
+
+  test('report record fails closed with exit 2 when --dir is occupied by a file', () => {
+    const filePath = join(scratch, 'occupied-file')
+    writeFileSync(filePath, 'not a dir\n')
+    const run = runCli(
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--dir',
+        filePath,
+      ],
+      REPO_ROOT,
+    )
+    expect(run.exitCode).toBe(2)
+    expect(run.stderr).toContain('cannot write gate record')
+    expect(run.stderr).not.toContain('at writeGateRecord')
   })
 })

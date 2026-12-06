@@ -355,3 +355,33 @@ export function renderCodequalitySummary(current: Report, comparison?: Compariso
   }
   throw new Error('Code quality summary exceeds the output budget')
 }
+
+/**
+ * Renders codequality Markdown fitted to the collapsible report detail limits so tables stay
+ * rendered instead of falling back to truncated plain text.
+ */
+export function renderCodequalityDetails(
+  current: Report,
+  comparison: Comparison | undefined,
+  maxLines: number,
+  maxChars: number,
+): string {
+  for (const limit of [10, 5, 3, 1, 0]) {
+    const markdown = renderCodequalityReport(current, comparison, limit)
+    if (fitsDetailsBudget(markdown, maxLines, maxChars)) return markdown
+  }
+  const lines = [
+    '# Code quality',
+    '',
+    'Full per-function tables exceeded the inline detail limit; see the `codequality-report` artifact for complete tables.',
+    '',
+  ]
+  projectSummary(lines, current, comparison?.base)
+  return lines.join('\n')
+}
+
+function fitsDetailsBudget(raw: string, maxLines: number, maxChars: number): boolean {
+  const trimmed = raw.trim()
+  if (trimmed.length > maxChars) return false
+  return trimmed.split(/\r\n|\n|\r/).length <= maxLines
+}

@@ -38,7 +38,7 @@ async function runMeasure(cwd: string, args: readonly string[]): Promise<number>
   }
   const table = renderSizeTable(sizes, undefined, parsed.title)
   if (parsed.stepSummary) appendStepSummary(table)
-  recordGateNote({ summary: summarizeSizes(sizes) })
+  recordGateNote({ summary: summarizeSizes(sizes), details: table })
   if (parsed.json) {
     process.stdout.write(json)
   } else {
@@ -54,7 +54,7 @@ function runReport(cwd: string, args: readonly string[]): number {
     parsed.basePath !== undefined ? readSizeFile(resolve(cwd, parsed.basePath)) : undefined
   const table = renderSizeTable(head, base, parsed.title)
   if (parsed.stepSummary) appendStepSummary(table)
-  recordGateNote({ summary: summarizeSizes(head, base) })
+  recordGateNote({ summary: summarizeSizes(head, base), details: table })
   process.stdout.write(`${table}\n`)
   return EXIT.pass
 }

@@ -68,7 +68,7 @@ Gates:
   doctor        run every preflight and repo-contract check together
   merge         verify approval and checks, then squash-merge  <pr> [--repo <owner/repo>] [--dry-run]
   new           create a new project from the template  <dir> [--preset ts-library]
-  report        summarize recorded gates to step summary or PR comment  --status <success|failure|cancelled> [--comment]
+  report        summarize recorded gates (or record custom rows)  --status <success|failure|cancelled> [--comment] | record ...
   skills        validate skill manifests/frontmatter or install skills  <validate|install> [options]
   tools         native tools this package owns       [--json]
 `
@@ -109,6 +109,7 @@ function recordCompletion(name: string, exitCode: number, startedAt: number): vo
     timestamp: Date.now(),
     summary: note?.summary,
     excerpt: note?.excerpt,
+    details: note?.details,
   })
 }
 

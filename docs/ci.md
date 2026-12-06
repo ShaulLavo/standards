@@ -21,9 +21,15 @@ jobs:
 
 ## Sticky PR comments and `standards report`
 
-When `STANDARDS_REPORT_DIR` is set to a directory path, every gate command writes a JSON record of its status, summary, failure excerpt, and duration into that directory. Local runs leave `STANDARDS_REPORT_DIR` unset and write nothing.
+When `STANDARDS_REPORT_DIR` is set to a directory path, every gate command writes a JSON record of its status, summary, failure excerpt, optional collapsible details Markdown (such as `size` artifact tables and `codequality` complexity breakdowns), and duration into that directory. Local runs leave `STANDARDS_REPORT_DIR` unset and write nothing.
 
-`standards report` reads that directory, writes the Markdown table to `GITHUB_STEP_SUMMARY` (or `--summary-file`), and with `--comment` creates or updates one sticky PR comment identified by `<!-- standards:ci-report:<marker> -->` (default marker `check`). Fork pull requests, non-PR runs, missing `GITHUB_TOKEN`, and read-only comment API errors skip or warn without failing CI.
+Custom repo steps (unit/browser tests, benchmarks, bundle checks) can append their own row and optional Markdown details to the same table:
+
+```sh
+standards report record --gate tests --status pass --summary "501 passed" --duration-ms 4200 --details-file tests-summary.md
+```
+
+`standards report` reads that directory, writes the unified Markdown table and collapsible detail sections to `GITHUB_STEP_SUMMARY` (or `--summary-file`), and with `--comment` creates or updates one sticky PR comment identified by `<!-- standards:ci-report:<marker> -->` (default marker `check`). PR comments cap trailing detail sections to stay within GitHub's comment size limit while preserving the main table and failure excerpts. Fork pull requests, non-PR runs, missing `GITHUB_TOKEN`, and read-only comment API errors skip or warn without failing CI.
 
 Jobs that use `uses: ShaulLavo/standards/actions/setup@<sha>` instead of `check.yml` can add the same report in two steps:
 
