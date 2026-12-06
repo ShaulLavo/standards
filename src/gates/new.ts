@@ -15,7 +15,6 @@ import validateNpmPackageName from 'validate-npm-package-name'
 import { STANDARDS_CONFIG, checkMinVersion, compareSemver, parseSemver } from '../compatibility.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { PACKAGE_VERSION, runProcess } from '../package.ts'
-import { preflightTemplateSource } from '../template-preflight.ts'
 
 export const DEFAULT_TEMPLATE = 'https://github.com/ShaulLavo/standards.git'
 const PINNED_COPIER = '9.19.1'
@@ -62,12 +61,8 @@ export async function newProject(cwd: string, args: readonly string[]): Promise<
   validatePackageName(projectName)
 
   const templateSource = options.template ?? DEFAULT_TEMPLATE
-  const vcsRef = preflightTemplateSource({
-    cwd,
-    source: templateSource,
-    explicitVcsRef: options.vcsRef,
-    usingDefaultTemplate: options.template === undefined,
-  })
+  const vcsRef =
+    options.vcsRef ?? (options.template === undefined ? `v${PACKAGE_VERSION}` : undefined)
 
   const ran: CommandRecord[] = []
   await renderIntoTarget({ cwd, options, templateSource, vcsRef, projectName, targetDir })

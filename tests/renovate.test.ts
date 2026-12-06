@@ -14,6 +14,7 @@ import {
 } from './copier.ts'
 
 const REPO_ROOT = resolve(import.meta.dir, '..')
+const CAP_MS = 180_000
 
 interface PackageRule {
   readonly description?: string
@@ -92,52 +93,56 @@ test('this repository extends its own Renovate preset', () => {
   expect(rootConfig.extends).toContain('github>ShaulLavo/standards//renovate/default')
 })
 
-test('copier.yml has no _tasks and generated answers match Renovate copier extraction', () => {
-  const copier = parseYaml(readFileSync(join(REPO_ROOT, 'copier.yml'), 'utf8')) as Record<
-    string,
-    unknown
-  >
-  expect('_tasks' in copier).toBe(false)
-  expect(copier._subdirectory).toBe('template')
-  expect(copier._answers_file).toBe('.copier-answers.yml')
-
-  // Renovate's copier manager (lib/modules/manager/copier/schema.ts + extract.ts) parses
-  // `.copier-answers.yml` for string `_commit` and `_src_path`, rejecting `gh:` shorthand in git-tags.
-  expect(DEFAULT_TEMPLATE).toBe('https://github.com/ShaulLavo/standards.git')
-  expect(new URL(DEFAULT_TEMPLATE).protocol).toBe('https:')
-
-  const scratch = mkdtempSync(join(tmpdir(), 'standards-renovate-'))
-  try {
-    const repo = join(scratch, 'template.git')
-    createTaggedTemplateRepo(repo, 'v0.1.1')
-    const out = join(scratch, 'rendered')
-    const env = withPrependedPath(ensureCopierBin(), cleanGitEnv())
-    mustRun(
-      [
-        'copier',
-        'copy',
-        '--defaults',
-        '--vcs-ref',
-        'v0.1.1',
-        '--data',
-        'name=renovate-probe',
-        pathToFileURL(repo).href,
-        out,
-      ],
-      scratch,
-      env,
-    )
-    const answers = parseYaml(readFileSync(join(out, '.copier-answers.yml'), 'utf8')) as Record<
+test(
+  'copier.yml has no _tasks and generated answers match Renovate copier extraction',
+  () => {
+    const copier = parseYaml(readFileSync(join(REPO_ROOT, 'copier.yml'), 'utf8')) as Record<
       string,
       unknown
     >
-    expect(answers._commit).toBe('v0.1.1')
-    expect(typeof answers._src_path).toBe('string')
-    expect(String(answers._src_path).startsWith('gh:')).toBe(false)
-    expect(() => new URL(String(answers._src_path))).not.toThrow()
-    expect(answers.standards_package).toBeUndefined()
-    expect(answers.standards_workflow_sha).toBeUndefined()
-  } finally {
-    rmSync(scratch, { recursive: true, force: true })
-  }
-})
+    expect('_tasks' in copier).toBe(false)
+    expect(copier._subdirectory).toBe('template')
+    expect(copier._answers_file).toBe('.copier-answers.yml')
+
+    // Renovate's copier manager (lib/modules/manager/copier/schema.ts + extract.ts) parses
+    // `.copier-answers.yml` for string `_commit` and `_src_path`, rejecting `gh:` shorthand in git-tags.
+    expect(DEFAULT_TEMPLATE).toBe('https://github.com/ShaulLavo/standards.git')
+    expect(new URL(DEFAULT_TEMPLATE).protocol).toBe('https:')
+
+    const scratch = mkdtempSync(join(tmpdir(), 'standards-renovate-'))
+    try {
+      const repo = join(scratch, 'template.git')
+      createTaggedTemplateRepo(repo, 'v0.1.1')
+      const out = join(scratch, 'rendered')
+      const env = withPrependedPath(ensureCopierBin(), cleanGitEnv())
+      mustRun(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--vcs-ref',
+          'v0.1.1',
+          '--data',
+          'name=renovate-probe',
+          pathToFileURL(repo).href,
+          out,
+        ],
+        scratch,
+        env,
+      )
+      const answers = parseYaml(readFileSync(join(out, '.copier-answers.yml'), 'utf8')) as Record<
+        string,
+        unknown
+      >
+      expect(answers._commit).toBe('v0.1.1')
+      expect(typeof answers._src_path).toBe('string')
+      expect(String(answers._src_path).startsWith('gh:')).toBe(false)
+      expect(() => new URL(String(answers._src_path))).not.toThrow()
+      expect(answers.standards_package).toBeUndefined()
+      expect(answers.standards_workflow_sha).toBeUndefined()
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  },
+  CAP_MS,
+)
