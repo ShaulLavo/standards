@@ -215,18 +215,26 @@ function publishOwnedSkills(input: PublishInput): void {
   const backupDir = mkdtempSync(join(stagingParent, '.standards-skills-backup-'))
   const backedUp: string[] = []
   const placed: string[] = []
+  let preserveBackupDir = false
 
   try {
     if (createdDest) mkdirSync(destDir, { recursive: true })
     backupExistingOwned(destDir, backupDir, ownedNames, force, backedUp)
     placeStagedOwned(stagingDir, destDir, ownedNames, renameFn, placed)
   } catch (error) {
-    rollbackPublish(destDir, backupDir, placed, backedUp, createdDest)
+    const rollbackErrors = rollbackPublish(destDir, backupDir, placed, backedUp, createdDest)
+    if (rollbackErrors.length > 0) {
+      preserveBackupDir = true
+      throw new GateError(
+        `failed to publish skills into ${destDir}: ${formatError(error)}; rollback incomplete (${rollbackErrors.join('; ')}); unrecovered backups preserved at ${backupDir}`,
+      )
+    }
     if (error instanceof GateError) throw error
-    const detail = error instanceof Error ? error.message : String(error)
-    throw new GateError(`failed to publish skills into ${destDir} (rolled back): ${detail}`)
+    throw new GateError(
+      `failed to publish skills into ${destDir} (rolled back): ${formatError(error)}`,
+    )
   } finally {
-    rmSync(backupDir, { recursive: true, force: true })
+    if (!preserveBackupDir) rmSync(backupDir, { recursive: true, force: true })
   }
 }
 
@@ -271,15 +279,48 @@ function rollbackPublish(
   placed: readonly string[],
   backedUp: readonly string[],
   createdDest: boolean,
-): void {
+): string[] {
+  const errors: string[] = []
+  removePlacedForRollback(destDir, placed, errors)
+  restoreBackupsForRollback(destDir, backupDir, backedUp, errors)
+  if (createdDest && errors.length === 0) tryRemoveEmptyDir(destDir)
+  return errors
+}
+
+function removePlacedForRollback(destDir: string, placed: readonly string[], out: string[]): void {
   for (const name of placed.toReversed()) {
-    rmSync(join(destDir, name), { recursive: true, force: true })
+    try {
+      rmSync(join(destDir, name), { recursive: true, force: true })
+    } catch (error) {
+      out.push(`remove "${name}": ${formatError(error)}`)
+    }
   }
+}
+
+function restoreBackupsForRollback(
+  destDir: string,
+  backupDir: string,
+  backedUp: readonly string[],
+  out: string[],
+): void {
   for (const name of backedUp.toReversed()) {
     const from = join(backupDir, name)
-    if (pathExistsOrSymlink(from)) renameSync(from, join(destDir, name))
+    const to = join(destDir, name)
+    if (!pathExistsOrSymlink(from)) continue
+    if (pathExistsOrSymlink(to)) {
+      out.push(`restore "${name}": destination still occupied at ${to}`)
+      continue
+    }
+    try {
+      renameSync(from, to)
+    } catch (error) {
+      out.push(`restore "${name}": ${formatError(error)}`)
+    }
   }
-  if (createdDest) tryRemoveEmptyDir(destDir)
+}
+
+function formatError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 function tryRemoveEmptyDir(dir: string): void {

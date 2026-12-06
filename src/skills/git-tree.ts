@@ -21,7 +21,13 @@ import {
   resolveContainedPath,
 } from './paths.ts'
 
-const TAR_BLOCK = 512
+const GIT_OID_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/
+
+interface PinnedBlobEntry {
+  readonly mode: '100644' | '100755'
+  readonly oid: string
+  readonly path: string
+}
 
 export interface ExtractPinnedGitTreeInput {
   readonly repoDir: string
@@ -30,23 +36,23 @@ export interface ExtractPinnedGitTreeInput {
   readonly extractDir: string
 }
 
-/** Verifies the pinned commit in `repoDir`, rejects symlinks/submodules, and unpacks only pinned files via `git archive`. */
+/** Verifies the pinned commit in `repoDir`, rejects symlinks/submodules, and writes exact Git blobs directly. */
 export async function extractPinnedGitTree(input: ExtractPinnedGitTreeInput): Promise<void> {
   const { repoDir, source, skillPaths, extractDir } = input
   assertRepoDirectory(repoDir, source)
   await verifyPinnedCommitExists(repoDir, source)
 
-  const archivePaths = [source.licensePath].concat(skillPaths)
-  for (const relPath of archivePaths) {
+  const pinnedPaths = [source.licensePath].concat(skillPaths)
+  for (const relPath of pinnedPaths) {
     if (!isSafeRelativePath(relPath)) {
       throw new GateError(`upstream "${source.id}": unsafe pinned path "${relPath}".`)
     }
   }
 
-  await verifyPinnedTreeEntries(repoDir, source, archivePaths, skillPaths)
-  const archive = await runGitArchive(repoDir, source.commit, archivePaths)
+  const entries = await listPinnedBlobs(repoDir, source, pinnedPaths, skillPaths)
+  const blobs = await readGitBlobs(repoDir, source, entries)
   mkdirSync(extractDir, { recursive: true })
-  unpackSafeTar(archive, extractDir, `upstream "${source.id}"`)
+  writeExtractedBlobs(entries, blobs, extractDir, `upstream "${source.id}"`)
   assertNoSymlinks(extractDir, `upstream "${source.id}"`)
 }
 
@@ -97,57 +103,60 @@ async function verifyPinnedCommitExists(repoDir: string, source: UpstreamSource)
   }
 }
 
-async function verifyPinnedTreeEntries(
+async function listPinnedBlobs(
   repoDir: string,
   source: UpstreamSource,
-  archivePaths: readonly string[],
+  pinnedPaths: readonly string[],
   skillPaths: readonly string[],
-): Promise<void> {
-  const args = ['-C', repoDir, 'ls-tree', '-r', '-z', source.commit, '--'].concat(archivePaths)
+): Promise<PinnedBlobEntry[]> {
+  const args = ['-C', repoDir, 'ls-tree', '-r', '-z', source.commit, '--'].concat(pinnedPaths)
   const listing = await runProcess('git', 'git', args, repoDir)
   if (listing.exitCode !== 0) {
     throw new GateError(
       `upstream "${source.id}" @ ${source.commit}: git ls-tree failed:\n${(listing.stderr + listing.stdout).trim()}`,
     )
   }
-  const blobs = parseAndCheckLsTree(listing.stdout, source)
-  if (!blobs.has(source.licensePath)) {
+  const byPath = parseAndCheckLsTree(listing.stdout, source)
+  if (!byPath.has(source.licensePath)) {
     throw new GateError(
       `upstream source "${source.id}" @ ${source.commit} is missing license file "${source.licensePath}".`,
     )
   }
   for (const skillPath of skillPaths) {
     const skillFile = `${skillPath}/SKILL.md`
-    if (!blobs.has(skillFile)) {
+    if (!byPath.has(skillFile)) {
       throw new GateError(
         `upstream source "${source.id}" @ ${source.commit} is missing "${skillFile}".`,
       )
     }
   }
+  return Array.from(byPath.values())
 }
 
-function parseAndCheckLsTree(stdout: string, source: UpstreamSource): Set<string> {
-  const blobs = new Set<string>()
+function parseAndCheckLsTree(stdout: string, source: UpstreamSource): Map<string, PinnedBlobEntry> {
+  const entries = new Map<string, PinnedBlobEntry>()
   const records = stdout.split('\0').filter((record) => record !== '')
   for (const record of records) {
     const tab = record.indexOf('\t')
     if (tab === -1) {
       throw new GateError(`upstream "${source.id}": malformed git ls-tree record.`)
     }
-    const [mode, kind] = record.slice(0, tab).split(' ')
+    const header = record.slice(0, tab).split(' ')
+    const [mode, kind, oid] = header
     const entryPath = record.slice(tab + 1)
-    assertSafeGitTreeEntry(mode, kind, entryPath, source)
-    blobs.add(entryPath)
+    const entry = assertSafeGitTreeEntry(mode, kind, oid, entryPath, source)
+    entries.set(entry.path, entry)
   }
-  return blobs
+  return entries
 }
 
 function assertSafeGitTreeEntry(
   mode: string | undefined,
   kind: string | undefined,
+  oid: string | undefined,
   entryPath: string,
   source: UpstreamSource,
-): void {
+): PinnedBlobEntry {
   if (mode === '120000') {
     throw new GateError(
       `upstream "${source.id}" @ ${source.commit}: symlink "${entryPath}" is not allowed in skill trees.`,
@@ -158,20 +167,39 @@ function assertSafeGitTreeEntry(
       `upstream "${source.id}" @ ${source.commit}: unsupported git tree entry "${entryPath}" (${mode ?? '?'} ${kind ?? '?'}).`,
     )
   }
+  if (oid === undefined || !GIT_OID_PATTERN.test(oid)) {
+    throw new GateError(
+      `upstream "${source.id}" @ ${source.commit}: invalid git blob OID for "${entryPath}".`,
+    )
+  }
   if (!isSafeRelativePath(entryPath)) {
     throw new GateError(
       `upstream "${source.id}" @ ${source.commit}: unsafe path "${entryPath}" in pinned tree.`,
     )
   }
+  return { mode, oid, path: entryPath }
 }
 
-async function runGitArchive(
+async function readGitBlobs(
   repoDir: string,
-  commit: string,
-  archivePaths: readonly string[],
-): Promise<Buffer> {
-  const args = ['-C', repoDir, 'archive', '--format=tar', commit, '--'].concat(archivePaths)
-  const child = spawn('git', args, { cwd: repoDir, stdio: ['ignore', 'pipe', 'pipe'] })
+  source: UpstreamSource,
+  entries: readonly PinnedBlobEntry[],
+): Promise<Map<string, Buffer>> {
+  const uniqueOids = Array.from(new Set(entries.map((entry) => entry.oid)))
+  if (uniqueOids.length === 0) return new Map()
+  const raw = await runGitCatFileBatch(repoDir, uniqueOids)
+  return parseCatFileBatch(raw, uniqueOids, `upstream "${source.id}" @ ${source.commit}`)
+}
+
+async function runGitCatFileBatch(repoDir: string, oids: readonly string[]): Promise<Buffer> {
+  const child = spawn('git', ['-C', repoDir, 'cat-file', '--batch'], {
+    cwd: repoDir,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  child.stdin.on('error', () => {
+    // Process exit status and stderr capture any failure cleanly.
+  })
+  child.stdin.end(`${oids.join('\n')}\n`)
   const closed = once(child, 'close') as Promise<[number | null, NodeJS.Signals | null]>
   const [[code, signal], stdoutBuf, stderr] = await Promise.all([
     closed,
@@ -179,14 +207,80 @@ async function runGitArchive(
     text(child.stderr),
   ]).catch((error: unknown) => {
     throw new GateError(
-      `cannot run git archive: ${error instanceof Error ? error.message : error}.`,
+      `cannot run git cat-file --batch: ${error instanceof Error ? error.message : error}.`,
     )
   })
-  if (code === null) throw new GateError(`git archive was killed by ${signal ?? 'a signal'}.`)
+  if (code === null) {
+    throw new GateError(`git cat-file --batch was killed by ${signal ?? 'a signal'}.`)
+  }
   if (code !== 0) {
-    throw new GateError(`git archive failed (exit ${code}):\n${stderr.trim()}`)
+    throw new GateError(`git cat-file --batch failed (exit ${code}):\n${stderr.trim()}`)
   }
   return stdoutBuf
+}
+
+function parseCatFileBatch(
+  raw: Buffer,
+  expectedOids: readonly string[],
+  label: string,
+): Map<string, Buffer> {
+  const blobs = new Map<string, Buffer>()
+  let cursor = 0
+  for (const expectedOid of expectedOids) {
+    const { payload, nextCursor } = parseOneCatFileRecord(raw, cursor, expectedOid, label)
+    blobs.set(expectedOid, payload)
+    cursor = nextCursor
+  }
+  if (cursor !== raw.length) {
+    throw new GateError(`${label}: unexpected trailing data from git cat-file --batch.`)
+  }
+  return blobs
+}
+
+function parseOneCatFileRecord(
+  raw: Buffer,
+  cursor: number,
+  expectedOid: string,
+  label: string,
+): { readonly payload: Buffer; readonly nextCursor: number } {
+  const headerEnd = raw.indexOf(0x0a, cursor)
+  if (headerEnd === -1) {
+    throw new GateError(`${label}: truncated git cat-file header for ${expectedOid}.`)
+  }
+  const headerLine = raw.subarray(cursor, headerEnd).toString('utf8')
+  const parts = headerLine.split(' ')
+  if (parts.length !== 3 || parts[0] !== expectedOid || parts[1] !== 'blob') {
+    throw new GateError(`${label}: unexpected git cat-file header "${headerLine}".`)
+  }
+  const sizeText = parts[2] ?? ''
+  if (!/^\d+$/.test(sizeText)) {
+    throw new GateError(`${label}: invalid blob size "${sizeText}" for ${expectedOid}.`)
+  }
+  const size = Number.parseInt(sizeText, 10)
+  const dataStart = headerEnd + 1
+  const dataEnd = dataStart + size
+  if (dataEnd >= raw.length || raw[dataEnd] !== 0x0a) {
+    throw new GateError(`${label}: truncated git blob payload for ${expectedOid}.`)
+  }
+  return { payload: raw.subarray(dataStart, dataEnd), nextCursor: dataEnd + 1 }
+}
+
+function writeExtractedBlobs(
+  entries: readonly PinnedBlobEntry[],
+  blobs: ReadonlyMap<string, Buffer>,
+  extractDir: string,
+  label: string,
+): void {
+  for (const entry of entries) {
+    const payload = blobs.get(entry.oid)
+    if (payload === undefined) {
+      throw new GateError(`${label}: missing blob ${entry.oid} for "${entry.path}".`)
+    }
+    const targetFile = resolveContainedPath(extractDir, entry.path, label)
+    mkdirSync(dirname(targetFile), { recursive: true })
+    writeFileSync(targetFile, payload)
+    chmodSync(targetFile, entry.mode === '100755' ? 0o755 : 0o644)
+  }
 }
 
 async function mustGit(cwd: string, args: readonly string[]): Promise<string> {
@@ -195,143 +289,6 @@ async function mustGit(cwd: string, args: readonly string[]): Promise<string> {
     throw new GateError(`git ${args.join(' ')} failed:\n${(run.stderr + run.stdout).trim()}`)
   }
   return run.stdout
-}
-
-interface PaxOverrides {
-  readonly path: string | undefined
-  readonly size: number | undefined
-}
-
-function unpackSafeTar(archive: Buffer, destDir: string, label: string): void {
-  let offset = 0
-  let pendingPax: PaxOverrides | undefined
-  while (offset + TAR_BLOCK <= archive.length) {
-    const header = archive.subarray(offset, offset + TAR_BLOCK)
-    if (isZeroBlock(header)) break
-    const typeFlag = String.fromCharCode(header[156] ?? 0)
-    const rawSize = parseOctal(header.subarray(124, 136), label)
-    const dataStart = offset + TAR_BLOCK
-
-    if (typeFlag === 'g') {
-      offset = advanceTarBlock(dataStart, rawSize, archive.length, label)
-      continue
-    }
-    if (typeFlag === 'x') {
-      offset = advanceTarBlock(dataStart, rawSize, archive.length, label)
-      pendingPax = parsePaxHeader(archive.subarray(dataStart, dataStart + rawSize), label)
-      continue
-    }
-
-    const size = pendingPax?.size ?? rawSize
-    const entryPath = pendingPax?.path ?? readTarHeaderPath(header)
-    pendingPax = undefined
-    const nextOffset = advanceTarBlock(dataStart, size, archive.length, label)
-    const payload = archive.subarray(dataStart, dataStart + size)
-    const mode = parseOctal(header.subarray(100, 108), label)
-    extractTarEntry(typeFlag, entryPath, mode, payload, destDir, label)
-    offset = nextOffset
-  }
-}
-
-function extractTarEntry(
-  typeFlag: string,
-  entryPath: string,
-  mode: number,
-  payload: Buffer,
-  destDir: string,
-  label: string,
-): void {
-  if (typeFlag === '5') {
-    const cleaned = entryPath.replace(/\/+$/, '')
-    if (cleaned === '' || cleaned === '.') return
-    const targetDir = resolveContainedPath(destDir, cleaned, label)
-    mkdirSync(targetDir, { recursive: true })
-    return
-  }
-  if (typeFlag !== '0' && typeFlag !== '\0') {
-    throw new GateError(
-      `${label}: unsupported tar entry type "${typeFlag}" for "${entryPath}" (symlinks and special entries are forbidden).`,
-    )
-  }
-  const targetFile = resolveContainedPath(destDir, entryPath, label)
-  mkdirSync(dirname(targetFile), { recursive: true })
-  writeFileSync(targetFile, payload)
-  chmodSync(targetFile, (mode & 0o111) !== 0 ? 0o755 : 0o644)
-}
-
-function isZeroBlock(block: Buffer): boolean {
-  for (const byte of block) {
-    if (byte !== 0) return false
-  }
-  return true
-}
-
-function readTarHeaderPath(header: Buffer): string {
-  const name = readNullTerminated(header.subarray(0, 100))
-  const prefix = readNullTerminated(header.subarray(345, 500))
-  return prefix === '' ? name : `${prefix}/${name}`
-}
-
-function readNullTerminated(slice: Buffer): string {
-  const zero = slice.indexOf(0)
-  return (zero === -1 ? slice : slice.subarray(0, zero)).toString('utf8')
-}
-
-function parseOctal(slice: Buffer, label: string): number {
-  const textValue = readNullTerminated(slice).trim()
-  if (textValue === '') return 0
-  if (!/^[0-7]+$/.test(textValue)) {
-    throw new GateError(`${label}: invalid octal value "${textValue}" in tar header.`)
-  }
-  return Number.parseInt(textValue, 8)
-}
-
-function advanceTarBlock(
-  dataStart: number,
-  size: number,
-  totalLength: number,
-  label: string,
-): number {
-  if (size < 0 || dataStart + size > totalLength) {
-    throw new GateError(`${label}: truncated tar archive payload.`)
-  }
-  return dataStart + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK
-}
-
-function parsePaxHeader(data: Buffer, label: string): PaxOverrides {
-  let path: string | undefined
-  let size: number | undefined
-  let cursor = 0
-  while (cursor < data.length) {
-    const record = parsePaxRecord(data, cursor, label)
-    if (record.key === 'path') path = record.value
-    if (record.key === 'size') size = parsePaxSize(record.value, label)
-    cursor = record.nextCursor
-  }
-  return { path, size }
-}
-
-function parsePaxRecord(
-  data: Buffer,
-  cursor: number,
-  label: string,
-): { readonly key: string; readonly value: string; readonly nextCursor: number } {
-  const space = data.indexOf(0x20, cursor)
-  if (space === -1) throw new GateError(`${label}: malformed pax header record.`)
-  const recordLength = Number.parseInt(data.subarray(cursor, space).toString('ascii'), 10)
-  if (!Number.isInteger(recordLength) || recordLength <= 0 || cursor + recordLength > data.length) {
-    throw new GateError(`${label}: invalid pax header record length.`)
-  }
-  const body = data.subarray(space + 1, cursor + recordLength - 1).toString('utf8')
-  const eq = body.indexOf('=')
-  const nextCursor = cursor + recordLength
-  if (eq === -1) return { key: '', value: '', nextCursor }
-  return { key: body.slice(0, eq), value: body.slice(eq + 1), nextCursor }
-}
-
-function parsePaxSize(raw: string, label: string): number {
-  if (!/^\d+$/.test(raw)) throw new GateError(`${label}: invalid pax size "${raw}".`)
-  return Number.parseInt(raw, 10)
 }
 
 function readRegularFileTree(dir: string, label: string): Map<string, Buffer> {

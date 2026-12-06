@@ -66,7 +66,7 @@
       "path": "pstack/skills/arena",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": ["subagents", "shell"],
       "siblingSkills": [
@@ -75,7 +75,18 @@
         "principle-redesign-from-first-principles",
         "principle-separate-before-serializing-shared-state"
       ],
-      "helperScripts": []
+      "helperScripts": [],
+      "unsupported": {
+        "claude-code": [
+          "reads ~/.cursor/rules/pstack-models.mdc and spawns Cursor Task subagents (generalPurpose, run_in_background, Cursor model slugs) without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "reads ~/.cursor/rules/pstack-models.mdc and spawns Cursor Task subagents (generalPurpose, run_in_background, Cursor model slugs) without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "reads ~/.cursor/rules/pstack-models.mdc and spawns Cursor Task subagents (generalPurpose, run_in_background, Cursor model slugs) without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "benchmark-checklist",
@@ -136,11 +147,22 @@
       "path": "pstack/skills/create-verification-skill",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": ["shell"],
       "siblingSkills": ["maintain-verification-skill"],
-      "helperScripts": []
+      "helperScripts": [],
+      "unsupported": {
+        "claude-code": [
+          "writes generated verification skills to .cursor/skills/verify-<app>/ without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "writes generated verification skills to .cursor/skills/verify-<app>/ without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "writes generated verification skills to .cursor/skills/verify-<app>/ without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "figure-it-out",
@@ -149,7 +171,7 @@
       "path": "pstack/skills/figure-it-out",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": ["subagents"],
       "siblingSkills": [
@@ -165,7 +187,18 @@
         "principle-sequence-verifiable-units",
         "show-me-your-work"
       ],
-      "helperScripts": []
+      "helperScripts": [],
+      "unsupported": {
+        "claude-code": [
+          "delegates audit logging to show-me-your-work and subagent rules to poteto-mode without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "delegates audit logging to show-me-your-work and subagent rules to poteto-mode without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "delegates audit logging to show-me-your-work and subagent rules to poteto-mode without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "how",
@@ -174,11 +207,22 @@
       "path": "pstack/skills/how",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": ["subagents"],
       "siblingSkills": [],
-      "helperScripts": []
+      "helperScripts": [],
+      "unsupported": {
+        "claude-code": [
+          "spawns Cursor Task with subagent_type: generalPurpose and readonly: true without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "spawns Cursor Task with subagent_type: generalPurpose and readonly: true without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "spawns Cursor Task with subagent_type: generalPurpose and readonly: true without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "in-your-own-words",
@@ -200,11 +244,22 @@
       "path": "pstack/skills/interrogate",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": ["subagents"],
       "siblingSkills": ["arena", "in-your-own-words"],
-      "helperScripts": []
+      "helperScripts": [],
+      "unsupported": {
+        "claude-code": [
+          "delegates to arena and reads ~/.cursor/rules/pstack-models.mdc with Cursor Task parameters (generalPurpose) without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "delegates to arena and reads ~/.cursor/rules/pstack-models.mdc with Cursor Task parameters (generalPurpose) without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "delegates to arena and reads ~/.cursor/rules/pstack-models.mdc with Cursor Task parameters (generalPurpose) without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "ketchup",
@@ -273,11 +328,22 @@
       "path": "pstack/skills/no-prose",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": ["shell"],
       "siblingSkills": ["poteto-mode", "principle-encode-lessons-in-structure"],
-      "helperScripts": []
+      "helperScripts": [],
+      "unsupported": {
+        "claude-code": [
+          "step 3 delegates to poteto-mode's eval playbook, which relies on Cursor agent-transcripts paths and arena Task subagents without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "step 3 delegates to poteto-mode's eval playbook, which relies on Cursor agent-transcripts paths and arena Task subagents without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "step 3 delegates to poteto-mode's eval playbook, which relies on Cursor agent-transcripts paths and arena Task subagents without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "poteto-mode",
@@ -655,11 +721,22 @@
       "path": "pstack/skills/reflect",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": [],
       "siblingSkills": [],
-      "helperScripts": []
+      "helperScripts": [],
+      "unsupported": {
+        "claude-code": [
+          "targets .cursor/skills/<skill>/ and ~/.cursor/skills/<skill>/ and guards against Cursor plugins/cache/ paths without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "targets .cursor/skills/<skill>/ and ~/.cursor/skills/<skill>/ and guards against Cursor plugins/cache/ paths without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "targets .cursor/skills/<skill>/ and ~/.cursor/skills/<skill>/ and guards against Cursor plugins/cache/ paths without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "show-me-your-work",
@@ -668,11 +745,22 @@
       "path": "pstack/skills/show-me-your-work",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": ["subagents", "shell"],
       "siblingSkills": ["poteto-mode", "principle-encode-lessons-in-structure", "unslop"],
-      "helperScripts": ["scripts/log.sh"]
+      "helperScripts": ["scripts/log.sh"],
+      "unsupported": {
+        "claude-code": [
+          "audits logs against the active workspace's Cursor agent-transcripts directory without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "audits logs against the active workspace's Cursor agent-transcripts directory without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "audits logs against the active workspace's Cursor agent-transcripts directory without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "swarm",
@@ -681,11 +769,22 @@
       "path": "pstack/skills/swarm",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": ["subagents"],
       "siblingSkills": ["poteto-mode"],
-      "helperScripts": []
+      "helperScripts": [],
+      "unsupported": {
+        "claude-code": [
+          "reads ~/.cursor/rules/pstack-models.mdc and spawns Cursor Task workers (subagent_type: generalPurpose, environment: cloud, run_in_background: true) without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "reads ~/.cursor/rules/pstack-models.mdc and spawns Cursor Task workers (subagent_type: generalPurpose, environment: cloud, run_in_background: true) without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "reads ~/.cursor/rules/pstack-models.mdc and spawns Cursor Task workers (subagent_type: generalPurpose, environment: cloud, run_in_background: true) without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "tdd",
@@ -707,11 +806,22 @@
       "path": "pstack/skills/teach",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": [],
       "siblingSkills": ["how", "unslop", "why"],
-      "helperScripts": []
+      "helperScripts": [],
+      "unsupported": {
+        "claude-code": [
+          "requires running the how skill, which uses Cursor Task parameters without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "requires running the how skill, which uses Cursor Task parameters without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "requires running the how skill, which uses Cursor Task parameters without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "technical-writing",

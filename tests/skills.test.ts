@@ -77,6 +77,47 @@ function runSkills(args: readonly string[], cwd = REPO_ROOT) {
   return runCmd(['node', CLI, 'skills'].concat(args), cwd)
 }
 
+function mustInstallCli(workspace: string, upstream: string, dest: string): void {
+  const res = runSkills([
+    'install',
+    '--dest',
+    dest,
+    '--skills-dir',
+    join(workspace, 'skills'),
+    '--upstream-dir',
+    upstream,
+  ])
+  expect({ exitCode: res.exitCode, output: res.output }).toMatchObject({ exitCode: 0 })
+}
+
+async function setupInstalledFixture(prefix: string) {
+  const upstream = join(scratch, `${prefix}-up`)
+  const commit = createSyntheticUpstream(upstream)
+  const workspace = join(scratch, `${prefix}-ws`)
+  createSyntheticWorkspace(workspace, commit)
+  const dest = join(scratch, `${prefix}-dest`)
+  const manifest = readSkillsManifest(join(workspace, 'skills/sources.json'))
+  await installSkills({
+    manifest,
+    localSkillsDir: join(workspace, 'skills'),
+    repoRoot: workspace,
+    destDir: dest,
+    upstreamDirs: {},
+    defaultUpstreamDir: upstream,
+    force: false,
+  })
+  return { upstream, workspace, dest, manifest }
+}
+
+async function captureErrorMessage(fn: () => Promise<unknown>): Promise<string> {
+  try {
+    await fn()
+    return ''
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+}
+
 function writeTree(root: string, files: Readonly<Record<string, string>>): void {
   for (const [relPath, content] of Object.entries(files)) {
     const full = join(root, relPath)
@@ -400,6 +441,55 @@ describe('Format gate (skills-ref and standards skills validate)', () => {
     expect(badToolsNumber.exitCode).toBe(2)
     expect(badToolsNumber.stderr).toContain('frontmatter "allowed-tools" must be a non-empty')
   })
+
+  test('rejects non-string YAML keys in metadata before JS coercion while allowing quoted string keys', () => {
+    const upstream = join(scratch, 'meta-keys-up')
+    const commit = createSyntheticUpstream(upstream)
+    const workspace = join(scratch, 'meta-keys-ws')
+    createSyntheticWorkspace(workspace, commit)
+
+    const badKeys = ['1: one', 'true: yes', 'null: empty']
+    for (const line of badKeys) {
+      writeFileSync(
+        join(workspace, 'skills/alpha/SKILL.md'),
+        [
+          '---',
+          'name: alpha',
+          'description: Invalid metadata key type.',
+          'metadata:',
+          `  ${line}`,
+          '---',
+          '',
+          '# Alpha',
+          '',
+          'Use the **gamma** skill.',
+          '',
+        ].join('\n'),
+      )
+      const res = runSkills(['validate', workspace])
+      expect(res.exitCode).toBe(2)
+      expect(res.stderr).toContain('frontmatter "metadata" keys must be strings')
+    }
+
+    writeFileSync(
+      join(workspace, 'skills/alpha/SKILL.md'),
+      [
+        '---',
+        'name: alpha',
+        'description: Quoted numeric key is a valid YAML string.',
+        'metadata:',
+        '  "1": one',
+        '---',
+        '',
+        '# Alpha',
+        '',
+        'Use the **gamma** skill.',
+        '',
+      ].join('\n'),
+    )
+    const quoted = runSkills(['validate', workspace])
+    expect({ exitCode: quoted.exitCode, output: quoted.output }).toMatchObject({ exitCode: 0 })
+  })
 })
 
 describe('Trust boundary and pinned Git-tree gate', () => {
@@ -570,18 +660,7 @@ describe('Trust boundary and pinned Git-tree gate', () => {
     writeFileSync(join(upstream, 'pstack/skills/gamma/injected.txt'), 'untracked payload\n')
 
     const dest = join(scratch, 'dirty-dest')
-    const installed = runSkills([
-      'install',
-      '--dest',
-      dest,
-      '--skills-dir',
-      join(workspace, 'skills'),
-      '--upstream-dir',
-      upstream,
-    ])
-    expect({ exitCode: installed.exitCode, output: installed.output }).toMatchObject({
-      exitCode: 0,
-    })
+    mustInstallCli(workspace, upstream, dest)
     expect(readFileSync(join(dest, 'gamma/SKILL.md'), 'utf8')).toBe(pinnedGamma)
     expect(readFileSync(join(dest, 'gamma/LICENSE'), 'utf8')).toBe(pinnedLicense)
     expect(existsSync(join(dest, 'gamma/injected.txt'))).toBe(false)
@@ -606,6 +685,69 @@ describe('Trust boundary and pinned Git-tree gate', () => {
     }).toMatchObject({
       exitCode: 0,
     })
+  })
+
+  test('extracts exact Git blobs ignoring .gitattributes export-ignore and export-subst', () => {
+    const upstream = join(scratch, 'gitattrs-up')
+    createSyntheticUpstream(upstream)
+    const literalSubst = 'Keep literal $Format:%H$ without export-subst.\n'
+    const refContent = '# Reference\n\nTracked reference doc.\n'
+    writeTree(upstream, {
+      '.gitattributes': [
+        'pstack/skills/gamma/references/ref.md export-ignore',
+        'pstack/skills/gamma/SKILL.md export-subst',
+        '',
+      ].join('\n'),
+      'pstack/skills/gamma/SKILL.md': [
+        '---',
+        'name: gamma',
+        'description: Upstream gamma skill with export-subst and export-ignore fixtures.',
+        'disable-model-invocation: true',
+        '---',
+        '',
+        '# Gamma',
+        '',
+        'Use `scripts/run.sh` and the **delta** skill when checking outputs.',
+        '',
+        literalSubst,
+      ].join('\n'),
+      'pstack/skills/gamma/references/ref.md': refContent,
+    })
+    const gitEnv = cleanGitEnv()
+    mustRun(['git', 'add', '.'], upstream, gitEnv)
+    mustRun(['git', 'commit', '-q', '-m', 'Add export-ignore and export-subst'], upstream, gitEnv)
+    const commit = mustRun(['git', 'rev-parse', 'HEAD'], upstream, gitEnv).stdout.trim()
+
+    const workspace = join(scratch, 'gitattrs-ws')
+    createSyntheticWorkspace(workspace, commit)
+    const dest = join(scratch, 'gitattrs-dest')
+
+    mustInstallCli(workspace, upstream, dest)
+    expect(readFileSync(join(dest, 'gamma/references/ref.md'), 'utf8')).toBe(refContent)
+    expect(readFileSync(join(dest, 'gamma/SKILL.md'), 'utf8')).toContain(literalSubst)
+
+    const valid = runSkills([
+      'validate',
+      workspace,
+      '--installed',
+      dest,
+      '--upstream-dir',
+      upstream,
+    ])
+    expect({ exitCode: valid.exitCode, output: valid.output }).toMatchObject({ exitCode: 0 })
+
+    // Removing the export-ignored tracked file must fail parity validation.
+    rmSync(join(dest, 'gamma/references/ref.md'))
+    const missingRef = runSkills([
+      'validate',
+      workspace,
+      '--installed',
+      dest,
+      '--upstream-dir',
+      upstream,
+    ])
+    expect(missingRef.exitCode).toBe(2)
+    expect(missingRef.stderr).toContain('installed tree is missing "references/ref.md"')
   })
 
   test('validate --upstream-dir fails closed when --upstream-dir does not contain the pinned commit', () => {
@@ -759,22 +901,7 @@ describe('Cold-install, preservation, and rollback gate', () => {
   })
 
   test('rolls back cleanly on mid-publication failure, restoring previous owned skills and preserving unrelated skills', async () => {
-    const upstream = join(scratch, 'rollback-up')
-    const commit = createSyntheticUpstream(upstream)
-    const workspace = join(scratch, 'rollback-ws')
-    createSyntheticWorkspace(workspace, commit)
-    const dest = join(scratch, 'rollback-dest')
-
-    const manifest = readSkillsManifest(join(workspace, 'skills/sources.json'))
-    await installSkills({
-      manifest,
-      localSkillsDir: join(workspace, 'skills'),
-      repoRoot: workspace,
-      destDir: dest,
-      upstreamDirs: {},
-      defaultUpstreamDir: upstream,
-      force: false,
-    })
+    const { upstream, workspace, dest, manifest } = await setupInstalledFixture('rollback')
 
     // Mark the previous installed alpha so we can prove rollback restored the exact prior state.
     writeFileSync(join(dest, 'alpha/MARKER.txt'), 'previous-install-v1\n')
@@ -800,6 +927,54 @@ describe('Cold-install, preservation, and rollback gate', () => {
     ).rejects.toThrow('rolled back')
 
     expect(snapshotTree(dest)).toEqual(beforeFailure)
+  })
+
+  test('restores remaining backups and preserves recovery directory when rollback hits a permission error', async () => {
+    const { upstream, workspace, dest, manifest } = await setupInstalledFixture('partial-rb')
+
+    writeFileSync(join(dest, 'alpha/MARKER.txt'), 'prior-alpha-v1\n')
+    writeFileSync(join(dest, 'beta/MARKER.txt'), 'prior-beta-v1\n')
+
+    let renameCount = 0
+    let lockedDir = ''
+    try {
+      const caughtMessage = await captureErrorMessage(() =>
+        installSkills({
+          manifest,
+          localSkillsDir: join(workspace, 'skills'),
+          repoRoot: workspace,
+          destDir: dest,
+          upstreamDirs: {},
+          defaultUpstreamDir: upstream,
+          force: true,
+          publishRename: (from, to) => {
+            renameCount += 1
+            if (renameCount === 1) {
+              renameSync(from, to)
+              lockedDir = to
+              chmodSync(to, 0o555)
+              return
+            }
+            throw new Error('simulated second-skill publish failure')
+          },
+        }),
+      )
+
+      expect(caughtMessage).toContain('rollback incomplete')
+      expect(caughtMessage).toContain('unrecovered backups preserved at ')
+      const match = /unrecovered backups preserved at (.+)$/.exec(caughtMessage)
+      const recoveryDir = match?.[1]?.trim() ?? ''
+      expect(recoveryDir).not.toBe('')
+      expect(existsSync(recoveryDir)).toBe(true)
+
+      // The unaffected prior skill (beta) was restored into dest, and alpha's prior copy survived in recoveryDir.
+      expect(readFileSync(join(dest, 'beta/MARKER.txt'), 'utf8')).toBe('prior-beta-v1\n')
+      expect(readFileSync(join(recoveryDir, 'alpha/MARKER.txt'), 'utf8')).toBe('prior-alpha-v1\n')
+
+      rmSync(recoveryDir, { recursive: true, force: true })
+    } finally {
+      if (lockedDir !== '' && existsSync(lockedDir)) chmodSync(lockedDir, 0o755)
+    }
   })
 
   test('cold install fails closed on mismatched upstream commit SHA', () => {

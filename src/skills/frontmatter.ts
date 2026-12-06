@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { parse } from 'yaml'
+import { isMap, isScalar, parseDocument, type YAMLMap } from 'yaml'
 import { isRecord } from '../files.ts'
 import { GateError } from '../gate.ts'
 import { assertNoSymlinks, assertRegularFileInRoot, isValidSkillName } from './paths.ts'
@@ -100,17 +100,40 @@ export function verifyHelperScriptsExist(
 }
 
 function parseFrontmatterYaml(yamlSource: string, skillFile: string): Record<string, unknown> {
-  let parsed: unknown
-  try {
-    parsed = parse(yamlSource)
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
+  const doc = parseDocument(yamlSource)
+  if (doc.errors.length > 0) {
+    const detail = doc.errors.map((err) => err.message).join('; ')
     throw new GateError(`${skillFile}: malformed YAML frontmatter (${detail}).`)
   }
+  if (!isMap(doc.contents)) {
+    throw new GateError(`${skillFile}: YAML frontmatter must be a mapping.`)
+  }
+  assertStringMappingKeys(doc.contents, 'frontmatter', skillFile)
+  assertMetadataAst(doc.contents, skillFile)
+  const parsed: unknown = doc.toJS()
   if (!isRecord(parsed)) {
     throw new GateError(`${skillFile}: YAML frontmatter must be a mapping.`)
   }
   return parsed
+}
+
+function assertStringMappingKeys(map: YAMLMap, label: string, skillFile: string): void {
+  for (const pair of map.items) {
+    if (isScalar(pair.key) && typeof pair.key.value === 'string') continue
+    throw new GateError(`${skillFile}: ${label} keys must be strings.`)
+  }
+}
+
+function assertMetadataAst(root: YAMLMap, skillFile: string): void {
+  for (const pair of root.items) {
+    if (!isScalar(pair.key) || pair.key.value !== 'metadata') continue
+    if (!isMap(pair.value)) {
+      throw new GateError(
+        `${skillFile}: frontmatter "metadata" must be a mapping of string keys and string values.`,
+      )
+    }
+    assertStringMappingKeys(pair.value, 'frontmatter "metadata"', skillFile)
+  }
 }
 
 function checkAllowedKeys(
