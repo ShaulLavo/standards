@@ -1,4 +1,6 @@
-use crate::model::{EdgeKind, FileId, Finding, Model, dir_of, escape_key_atom, plural, scoped_key};
+use crate::model::{
+    EdgeKind, FileId, Finding, ImportEdge, Model, dir_of, escape_key_atom, plural, scoped_key,
+};
 use crate::rules::{Language, find_rule};
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -63,160 +65,147 @@ fn is_dependency_edge(kind: EdgeKind) -> bool {
     !matches!(kind, EdgeKind::TypeOnly | EdgeKind::ModDecl)
 }
 
-struct ModuleTargetBuilder<'a> {
-    id_of: FxHashMap<&'a str, usize>,
-    names: Vec<&'a str>,
-    file_pairs: ModuleFilePairs,
+#[derive(Clone, Copy)]
+enum TargetEdges<'a> {
+    All(&'a [ImportEdge]),
+    Indexed(&'a [ImportEdge], &'a [u32]),
 }
 
-impl<'a> ModuleTargetBuilder<'a> {
+impl<'a> TargetEdges<'a> {
+    fn iter(self) -> TargetEdgeIter<'a> {
+        match self {
+            TargetEdges::All(edges) => TargetEdgeIter::All(edges.iter()),
+            TargetEdges::Indexed(edges, indices) => TargetEdgeIter::Indexed {
+                edges,
+                indices: indices.iter(),
+            },
+        }
+    }
+}
+
+enum TargetEdgeIter<'a> {
+    All(std::slice::Iter<'a, ImportEdge>),
+    Indexed {
+        edges: &'a [ImportEdge],
+        indices: std::slice::Iter<'a, u32>,
+    },
+}
+
+impl<'a> Iterator for TargetEdgeIter<'a> {
+    type Item = &'a ImportEdge;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            TargetEdgeIter::All(iter) => iter.next(),
+            TargetEdgeIter::Indexed { edges, indices } => {
+                indices.next().map(|&idx| &edges[idx as usize])
+            }
+        }
+    }
+}
+
+fn lang_bit(language: Language) -> u8 {
+    1u8 << (language as u8)
+}
+
+fn single_target_summary(model: &Model) -> Option<(&str, u8)> {
+    let mut only_target: Option<&str> = None;
+    let mut lang_mask = 0u8;
+    for node in &model.nodes {
+        let target = node.target.as_str();
+        if let Some(prev) = only_target
+            && prev != target
+        {
+            return None;
+        }
+        only_target = Some(target);
+        lang_mask |= lang_bit(node.language);
+    }
+    for file in &model.files {
+        lang_mask |= lang_bit(file.language);
+    }
+    only_target.map(|target| (target, lang_mask))
+}
+
+struct TargetSlot {
+    mod_langs: u8,
+    imp_langs: u8,
+    edges: Vec<u32>,
+}
+
+impl TargetSlot {
     fn new() -> Self {
         Self {
-            id_of: FxHashMap::default(),
-            names: Vec::new(),
-            file_pairs: FxHashMap::default(),
-        }
-    }
-
-    fn intern(&mut self, key: &'a str) -> usize {
-        if let Some(&id) = self.id_of.get(key) {
-            return id;
-        }
-        let id = self.names.len();
-        self.names.push(key);
-        self.id_of.insert(key, id);
-        id
-    }
-
-    fn push_edge(
-        &mut self,
-        from_key: &'a str,
-        to_key: &'a str,
-        from_file: FileId,
-        to_file: FileId,
-        line: u32,
-    ) {
-        let u = self.intern(from_key);
-        let v = self.intern(to_key);
-        record_min_line(&mut self.file_pairs, u, v, from_file, to_file, line);
-    }
-
-    fn into_canonical(self) -> (Vec<&'a str>, Vec<Vec<usize>>, ModuleFilePairs) {
-        let n = self.names.len();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_unstable_by(|&a, &b| self.names[a].cmp(self.names[b]));
-        let mut remap = vec![0usize; n];
-        let mut names = Vec::with_capacity(n);
-        for (canon, &raw) in order.iter().enumerate() {
-            remap[raw] = canon;
-            names.push(self.names[raw]);
-        }
-
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut file_pairs: ModuleFilePairs =
-            FxHashMap::with_capacity_and_hasher(self.file_pairs.len(), Default::default());
-        for ((raw_u, raw_v), pairs) in self.file_pairs {
-            let u = remap[raw_u];
-            let v = remap[raw_v];
-            adj[u].push(v);
-            file_pairs.insert((u, v), pairs);
-        }
-        for neighbors in &mut adj {
-            neighbors.sort_unstable();
-        }
-        (names, adj, file_pairs)
-    }
-}
-
-struct ImportTargetBuilder<'a> {
-    id_of: FxHashMap<ScopedFileRef<'a>, usize>,
-    vertices: Vec<ScopedFileRef<'a>>,
-    edge_lines: FxHashMap<(usize, usize), u32>,
-}
-
-struct CanonicalImportGraph<'a> {
-    vertices: Vec<ScopedFileRef<'a>>,
-    adj: Vec<Vec<usize>>,
-    edge_lines: FxHashMap<(usize, usize), u32>,
-}
-
-impl<'a> ImportTargetBuilder<'a> {
-    fn new() -> Self {
-        Self {
-            id_of: FxHashMap::default(),
-            vertices: Vec::new(),
-            edge_lines: FxHashMap::default(),
-        }
-    }
-
-    fn intern(&mut self, vertex: ScopedFileRef<'a>) -> usize {
-        if let Some(&id) = self.id_of.get(&vertex) {
-            return id;
-        }
-        let id = self.vertices.len();
-        self.vertices.push(vertex);
-        self.id_of.insert(vertex, id);
-        id
-    }
-
-    fn push_edge(&mut self, from_v: ScopedFileRef<'a>, to_v: ScopedFileRef<'a>, line: u32) {
-        let u = self.intern(from_v);
-        let v = self.intern(to_v);
-        let entry = self.edge_lines.entry((u, v)).or_insert(line);
-        if line < *entry {
-            *entry = line;
-        }
-    }
-
-    fn into_canonical(self) -> CanonicalImportGraph<'a> {
-        let n = self.vertices.len();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_unstable_by(|&a, &b| self.vertices[a].cmp(&self.vertices[b]));
-        let mut remap = vec![0usize; n];
-        let mut vertices = Vec::with_capacity(n);
-        for (canon, &raw) in order.iter().enumerate() {
-            remap[raw] = canon;
-            vertices.push(self.vertices[raw]);
-        }
-
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut edge_lines: FxHashMap<(usize, usize), u32> =
-            FxHashMap::with_capacity_and_hasher(self.edge_lines.len(), Default::default());
-        for ((raw_u, raw_v), line) in self.edge_lines {
-            let u = remap[raw_u];
-            let v = remap[raw_v];
-            adj[u].push(v);
-            edge_lines.insert((u, v), line);
-        }
-        for neighbors in &mut adj {
-            neighbors.sort_unstable();
-        }
-        CanonicalImportGraph {
-            vertices,
-            adj,
-            edge_lines,
+            mod_langs: 0,
+            imp_langs: 0,
+            edges: Vec::new(),
         }
     }
 }
 
-struct TargetEdgeBuckets<'a> {
-    module_targets: BTreeMap<(Language, &'a str), ModuleTargetBuilder<'a>>,
-    import_targets: BTreeMap<(Language, &'a str), ImportTargetBuilder<'a>>,
+fn edge_matches_module<'a>(
+    model: &'a Model,
+    edge: &ImportEdge,
+    language: Language,
+    target: &str,
+) -> Option<(&'a str, &'a str)> {
+    if !is_dependency_edge(edge.kind) {
+        return None;
+    }
+    let from_node = model.node(edge.from_node);
+    let to_node = model.node(edge.to_node);
+    if from_node.language != language
+        || to_node.language != language
+        || from_node.target != target
+        || to_node.target != target
+    {
+        return None;
+    }
+    let from_key = from_node.key.as_str();
+    let to_key = to_node.key.as_str();
+    if is_nested_module(language, from_key, to_key) {
+        return None;
+    }
+    Some((from_key, to_key))
 }
 
-fn index_target_edges<'a>(
+fn edge_matches_import<'a>(
+    model: &'a Model,
+    edge: &ImportEdge,
+    language: Language,
+    target: &str,
+) -> Option<(ScopedFileRef<'a>, ScopedFileRef<'a>)> {
+    if !is_dependency_edge(edge.kind) {
+        return None;
+    }
+    let from_node = model.node(edge.from_node);
+    let to_node = model.node(edge.to_node);
+    if from_node.target != target || to_node.target != target {
+        return None;
+    }
+    let from_file = model.file(edge.from_file);
+    let to_file = model.file(edge.to_file);
+    if from_file.language != language || to_file.language != language {
+        return None;
+    }
+    let from_v = (from_node.key.as_str(), from_file.rel_path.as_str());
+    let to_v = (to_node.key.as_str(), to_file.rel_path.as_str());
+    if from_v == to_v {
+        return None;
+    }
+    Some((from_v, to_v))
+}
+
+fn index_multi_target_edges<'a>(
     model: &'a Model,
     include_module: bool,
     include_import: bool,
-) -> TargetEdgeBuckets<'a> {
+) -> BTreeMap<&'a str, TargetSlot> {
     let mod_spec = find_rule("module-cycle").expect("module-cycle spec exists");
     let imp_spec = find_rule("import-cycle").expect("import-cycle spec exists");
-    let mut module_targets: BTreeMap<(Language, &'a str), ModuleTargetBuilder<'a>> =
-        BTreeMap::new();
-    let mut import_targets: BTreeMap<(Language, &'a str), ImportTargetBuilder<'a>> =
-        BTreeMap::new();
+    let mut by_target: BTreeMap<&'a str, TargetSlot> = BTreeMap::new();
 
-    for edge in &model.edges {
+    for (idx, edge) in model.edges.iter().enumerate() {
         if !is_dependency_edge(edge.kind) {
             continue;
         }
@@ -225,87 +214,232 @@ fn index_target_edges<'a>(
         if from_node.target != to_node.target {
             continue;
         }
-        let target = from_node.target.as_str();
-        if include_module
+        let mod_ok = include_module
             && from_node.language == to_node.language
             && mod_spec.supports(from_node.language)
-            && !is_nested_module(from_node.language, &from_node.key, &to_node.key)
-        {
-            module_targets
-                .entry((from_node.language, target))
-                .or_insert_with(ModuleTargetBuilder::new)
-                .push_edge(
-                    from_node.key.as_str(),
-                    to_node.key.as_str(),
-                    edge.from_file,
-                    edge.to_file,
-                    edge.line,
-                );
-        }
-        if !include_import {
-            continue;
-        }
+            && !is_nested_module(from_node.language, &from_node.key, &to_node.key);
         let from_file = model.file(edge.from_file);
         let to_file = model.file(edge.to_file);
-        let from_v = (from_node.key.as_str(), from_file.rel_path.as_str());
-        let to_v = (to_node.key.as_str(), to_file.rel_path.as_str());
-        if from_v != to_v
+        let imp_ok = include_import
             && from_file.language == to_file.language
             && imp_spec.supports(from_file.language)
-        {
-            import_targets
-                .entry((from_file.language, target))
-                .or_insert_with(ImportTargetBuilder::new)
-                .push_edge(from_v, to_v, edge.line);
+            && (from_node.key != to_node.key || from_file.rel_path != to_file.rel_path);
+        if !mod_ok && !imp_ok {
+            continue;
+        }
+        let slot = by_target
+            .entry(from_node.target.as_str())
+            .or_insert_with(TargetSlot::new);
+        if mod_ok {
+            slot.mod_langs |= lang_bit(from_node.language);
+        }
+        if imp_ok {
+            slot.imp_langs |= lang_bit(from_file.language);
+        }
+        slot.edges
+            .push(u32::try_from(idx).expect("edge index fits in u32"));
+    }
+    by_target
+}
+
+fn run_single_target_cycles(
+    model: &Model,
+    target: &str,
+    lang_mask: u8,
+    include_module: bool,
+    include_import: bool,
+) -> Vec<Finding> {
+    let mod_spec = find_rule("module-cycle").expect("module-cycle spec exists");
+    let imp_spec = find_rule("import-cycle").expect("import-cycle spec exists");
+    let edges = TargetEdges::All(&model.edges);
+    let mut findings = Vec::new();
+    for language in Language::ALL {
+        if include_module && (lang_mask & lang_bit(language)) != 0 && mod_spec.supports(language) {
+            findings.extend(module_cycles_for_target(model, language, target, edges));
         }
     }
+    for language in Language::ALL {
+        if include_import && (lang_mask & lang_bit(language)) != 0 && imp_spec.supports(language) {
+            findings.extend(import_cycles_for_target(model, language, target, edges));
+        }
+    }
+    findings
+}
 
-    TargetEdgeBuckets {
-        module_targets,
-        import_targets,
+fn run_target_slot_cycles(
+    model: &Model,
+    target: &str,
+    slot: &TargetSlot,
+    module_out: &mut Vec<Finding>,
+    import_out: &mut Vec<Finding>,
+) {
+    let edges = TargetEdges::Indexed(&model.edges, &slot.edges);
+    for language in Language::ALL {
+        let bit = lang_bit(language);
+        if (slot.mod_langs & bit) != 0 {
+            module_out.extend(module_cycles_for_target(model, language, target, edges));
+        }
+        if (slot.imp_langs & bit) != 0 {
+            import_out.extend(import_cycles_for_target(model, language, target, edges));
+        }
     }
 }
 
-/// Evaluates `module-cycle` and/or `import-cycle` using one shared `(language, target)` edge index.
+/// Evaluates `module-cycle` and/or `import-cycle` using one compact shared target index.
 pub fn run_cycle_rules(model: &Model, include_module: bool, include_import: bool) -> Vec<Finding> {
-    if !include_module && !include_import {
+    if (!include_module && !include_import) || model.edges.is_empty() {
         return Vec::new();
     }
-    let buckets = index_target_edges(model, include_module, include_import);
-    let mut findings = Vec::new();
-    for ((language, target), builder) in buckets.module_targets {
-        findings.extend(module_cycles_for_target(model, language, target, builder));
+    if let Some((target, lang_mask)) = single_target_summary(model) {
+        return run_single_target_cycles(model, target, lang_mask, include_module, include_import);
     }
-    for ((language, target), builder) in buckets.import_targets {
-        findings.extend(import_cycles_for_target(language, target, builder));
+    let by_target = index_multi_target_edges(model, include_module, include_import);
+    let mut module_findings = Vec::new();
+    let mut import_findings = Vec::new();
+    for (target, slot) in &by_target {
+        run_target_slot_cycles(
+            model,
+            target,
+            slot,
+            &mut module_findings,
+            &mut import_findings,
+        );
     }
-    findings
+    module_findings.extend(import_findings);
+    module_findings
 }
 
 pub fn run_module_cycles(model: &Model) -> Vec<Finding> {
     run_cycle_rules(model, true, false)
 }
 
+struct CanonicalTopology<T> {
+    items: Vec<T>,
+    id_of: FxHashMap<T, usize>,
+    adj: Vec<Vec<usize>>,
+}
+
+fn canonicalize_topology<T: Ord + Copy + std::hash::Hash>(
+    raw_items: Vec<T>,
+    mut id_of: FxHashMap<T, usize>,
+    raw_edges: FxHashSet<(usize, usize)>,
+) -> CanonicalTopology<T> {
+    let n = raw_items.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by(|&a, &b| raw_items[a].cmp(&raw_items[b]));
+    let mut remap = vec![0usize; n];
+    let mut items = Vec::with_capacity(n);
+    for (canon, &raw) in order.iter().enumerate() {
+        remap[raw] = canon;
+        items.push(raw_items[raw]);
+    }
+    for slot in id_of.values_mut() {
+        *slot = remap[*slot];
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (raw_u, raw_v) in raw_edges {
+        adj[remap[raw_u]].push(remap[raw_v]);
+    }
+    for neighbors in &mut adj {
+        neighbors.sort_unstable();
+    }
+    CanonicalTopology { items, id_of, adj }
+}
+
+fn intern_item<T: Eq + Copy + std::hash::Hash>(
+    item: T,
+    id_of: &mut FxHashMap<T, usize>,
+    items: &mut Vec<T>,
+) -> usize {
+    if let Some(&id) = id_of.get(&item) {
+        return id;
+    }
+    let id = items.len();
+    items.push(item);
+    id_of.insert(item, id);
+    id
+}
+
+fn mark_scc_membership(num_nodes: usize, sccs: &[Vec<usize>]) -> Vec<usize> {
+    let mut scc_of = vec![usize::MAX; num_nodes];
+    for (scc_idx, comp) in sccs.iter().enumerate() {
+        for &v in comp {
+            scc_of[v] = scc_idx;
+        }
+    }
+    scc_of
+}
+
+fn collect_scc_module_file_pairs(
+    model: &Model,
+    language: Language,
+    target: &str,
+    edges: TargetEdges<'_>,
+    id_of: &FxHashMap<&str, usize>,
+    scc_of: &[usize],
+) -> ModuleFilePairs {
+    let mut file_pairs: ModuleFilePairs = FxHashMap::default();
+    for edge in edges.iter() {
+        let Some((from_key, to_key)) = edge_matches_module(model, edge, language, target) else {
+            continue;
+        };
+        let u = id_of[from_key];
+        let v = id_of[to_key];
+        if scc_of[u] != usize::MAX && scc_of[u] == scc_of[v] {
+            record_min_line(
+                &mut file_pairs,
+                u,
+                v,
+                edge.from_file,
+                edge.to_file,
+                edge.line,
+            );
+        }
+    }
+    file_pairs
+}
+
 fn module_cycles_for_target(
     model: &Model,
     language: Language,
     target: &str,
-    builder: ModuleTargetBuilder<'_>,
+    edges: TargetEdges<'_>,
 ) -> Vec<Finding> {
-    if builder.names.is_empty() {
+    let mut id_of: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut raw_names: Vec<&str> = Vec::new();
+    let mut raw_edges: FxHashSet<(usize, usize)> = FxHashSet::default();
+
+    for edge in edges.iter() {
+        let Some((from_key, to_key)) = edge_matches_module(model, edge, language, target) else {
+            continue;
+        };
+        let u = intern_item(from_key, &mut id_of, &mut raw_names);
+        let v = intern_item(to_key, &mut id_of, &mut raw_names);
+        raw_edges.insert((u, v));
+    }
+    if raw_edges.is_empty() {
         return Vec::new();
     }
-    let (names, adj, file_pairs) = builder.into_canonical();
-    let sccs = compute_sccs_indexed(names.len(), &adj);
+
+    let topo = canonicalize_topology(raw_names, id_of, raw_edges);
+    let sccs = compute_sccs_indexed(topo.items.len(), &topo.adj);
+    if sccs.is_empty() {
+        return Vec::new();
+    }
+
+    let scc_of = mark_scc_membership(topo.items.len(), &sccs);
+    let file_pairs =
+        collect_scc_module_file_pairs(model, language, target, edges, &topo.id_of, &scc_of);
     let ctx = ModuleTargetCtx {
         model,
         language,
         target,
-        names: &names,
-        adj: &adj,
+        names: &topo.items,
+        adj: &topo.adj,
         file_pairs: &file_pairs,
     };
-    let mut local_of = vec![usize::MAX; names.len()];
+    let mut local_of = vec![usize::MAX; topo.items.len()];
     let mut findings = Vec::with_capacity(sccs.len());
     for comp in sccs {
         findings.push(build_module_cycle_finding(&ctx, &comp, &mut local_of));
@@ -607,37 +741,77 @@ pub fn run_import_cycles(model: &Model) -> Vec<Finding> {
     run_cycle_rules(model, false, true)
 }
 
-fn import_cycles_for_target(
+fn collect_scc_import_lines(
+    model: &Model,
     language: Language,
     target: &str,
-    builder: ImportTargetBuilder<'_>,
+    edges: TargetEdges<'_>,
+    id_of: &FxHashMap<ScopedFileRef<'_>, usize>,
+    scc_of: &[usize],
+) -> FxHashMap<(usize, usize), u32> {
+    let mut edge_lines: FxHashMap<(usize, usize), u32> = FxHashMap::default();
+    for edge in edges.iter() {
+        let Some((from_v, to_v)) = edge_matches_import(model, edge, language, target) else {
+            continue;
+        };
+        let u = id_of[&from_v];
+        let v = id_of[&to_v];
+        if scc_of[u] == usize::MAX || scc_of[u] != scc_of[v] {
+            continue;
+        }
+        let entry = edge_lines.entry((u, v)).or_insert(edge.line);
+        *entry = (*entry).min(edge.line);
+    }
+    edge_lines
+}
+
+fn import_cycles_for_target(
+    model: &Model,
+    language: Language,
+    target: &str,
+    edges: TargetEdges<'_>,
 ) -> Vec<Finding> {
     // Vertices are `(logical_module_key, rel_path)` within a single `target` so distinct targets
     // or distinct logical module mounts of the same physical file never collide or depend on edge order.
-    if builder.vertices.is_empty() {
+    let mut id_of: FxHashMap<ScopedFileRef<'_>, usize> = FxHashMap::default();
+    let mut raw_vertices: Vec<ScopedFileRef<'_>> = Vec::new();
+    let mut raw_edges: FxHashSet<(usize, usize)> = FxHashSet::default();
+
+    for edge in edges.iter() {
+        let Some((from_v, to_v)) = edge_matches_import(model, edge, language, target) else {
+            continue;
+        };
+        let u = intern_item(from_v, &mut id_of, &mut raw_vertices);
+        let v = intern_item(to_v, &mut id_of, &mut raw_vertices);
+        raw_edges.insert((u, v));
+    }
+    if raw_edges.is_empty() {
         return Vec::new();
     }
-    let CanonicalImportGraph {
-        vertices,
-        adj,
-        edge_lines,
-    } = builder.into_canonical();
-    let phys_file = intern_physical_files(&vertices);
 
+    let topo = canonicalize_topology(raw_vertices, id_of, raw_edges);
+    let phys_file = intern_physical_files(&topo.items);
+    let sccs: Vec<Vec<usize>> = compute_sccs_indexed(topo.items.len(), &topo.adj)
+        .into_iter()
+        .filter(|comp| has_multiple_physical_files(comp, &phys_file))
+        .collect();
+    if sccs.is_empty() {
+        return Vec::new();
+    }
+
+    let scc_of = mark_scc_membership(topo.items.len(), &sccs);
+    let edge_lines = collect_scc_import_lines(model, language, target, edges, &topo.id_of, &scc_of);
     let ctx = ImportTargetCtx {
         language,
         target,
-        vertices: &vertices,
+        vertices: &topo.items,
         phys_file: &phys_file,
-        adj: &adj,
+        adj: &topo.adj,
         edge_lines: &edge_lines,
     };
-    let mut local_of = vec![usize::MAX; vertices.len()];
+    let mut local_of = vec![usize::MAX; topo.items.len()];
     let mut findings = Vec::new();
-    for comp in compute_sccs_indexed(vertices.len(), &adj) {
-        if !has_multiple_physical_files(&comp, &phys_file) {
-            continue;
-        }
+    for comp in sccs {
         emit_unexplained_import_cycles(&ctx, &comp, &mut local_of, &mut findings);
     }
     findings

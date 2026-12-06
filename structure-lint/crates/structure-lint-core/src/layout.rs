@@ -52,11 +52,7 @@ pub fn run_wide_directories(model: &Model, config: &Config) -> Vec<Finding> {
         let file_dir = dir_of(file_path);
         first_file
             .entry((lang, file_dir))
-            .and_modify(|existing| {
-                if file_path < *existing {
-                    *existing = file_path;
-                }
-            })
+            .and_modify(|existing| *existing = (*existing).min(file_path))
             .or_insert(file_path);
         record_directory_ancestors(lang, file_path, file_dir, members);
     }
