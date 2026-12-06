@@ -1,0 +1,411 @@
+import { afterAll, expect, test } from 'bun:test'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { judgeBaseline } from '../src/baseline/gate.ts'
+import { parseReport } from '../src/gates/structure.ts'
+import { isolatedPath } from './harness/case.ts'
+
+// `standards structure` against the real pinned `structure-lint` release. The first run downloads
+// the archive into a scratch cache and verifies its SHA-256; later runs reuse that cached archive.
+const CLI = resolve(import.meta.dir, '../dist/cli.js')
+const DOWNLOAD_CAP_MS = 120_000
+const scratch = mkdtempSync(join(tmpdir(), 'standards-structure-'))
+const cache = join(scratch, 'cache')
+
+afterAll(() => rmSync(scratch, { recursive: true, force: true }))
+
+function writeFiles(dir: string, files: Readonly<Record<string, string>>): void {
+  for (const [relPath, content] of Object.entries(files)) {
+    const full = join(dir, relPath)
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, content)
+  }
+}
+
+function initGitRepo(dir: string): void {
+  const env = {
+    PATH: isolatedPath(),
+    HOME: scratch,
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  }
+  const runGit = (args: string[]) => {
+    const res = Bun.spawnSync(['git'].concat(args), {
+      cwd: dir,
+      env,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    if (res.exitCode !== 0) {
+      throw new Error(`git ${args.join(' ')} failed: ${res.stderr.toString()}`)
+    }
+  }
+  runGit(['init', '-q', '-b', 'main'])
+  runGit(['add', '-A'])
+  runGit(['commit', '-q', '-m', 'base'])
+  runGit(['update-ref', 'refs/remotes/origin/main', 'HEAD'])
+}
+
+function runStructure(cwd: string, extraArgs: readonly string[] = []) {
+  const { exitCode, stdout, stderr } = Bun.spawnSync(['node', CLI, 'structure'].concat(extraArgs), {
+    cwd,
+    env: { PATH: isolatedPath(), HOME: scratch, XDG_CACHE_HOME: cache },
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  return { exitCode, stdout: stdout.toString(), stderr: stderr.toString() }
+}
+
+const TS_CONFIG = JSON.stringify(
+  { compilerOptions: { module: 'ESNext', moduleResolution: 'Bundler', strict: true } },
+  null,
+  2,
+)
+
+test(
+  'downloads and verifies the pinned archive, then passes a clean TypeScript project',
+  () => {
+    const dir = join(scratch, 'clean')
+    writeFiles(dir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/a.ts': "import { b } from './b.ts'\nexport const a = b + 1\n",
+      'src/b.ts': 'export const b = 41\n',
+    })
+    const result = runStructure(dir)
+    expect(result).toMatchObject({ exitCode: 0 })
+    expect(result.stdout).toContain(
+      'standards structure: structure-lint 0.1.0 checked 2 files, no findings.',
+    )
+    expect(existsSync(join(cache, 'standards'))).toBe(true)
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
+  'structure-lint.toml may select scope with ignore patterns',
+  () => {
+    const dir = join(scratch, 'config-scope')
+    writeFiles(dir, {
+      'tsconfig.json': TS_CONFIG,
+      'structure-lint.toml': 'ignore = ["src/legacy/**"]\n',
+      'src/ok.ts': 'export const ok = 1\n',
+      'src/legacy/a/x.ts': "import { y } from '../b/y.ts'\nexport const x = y + 1\n",
+      'src/legacy/b/y.ts': "import { x } from '../a/x.ts'\nexport const y = x + 1\n",
+    })
+    const result = runStructure(dir)
+    expect(result).toMatchObject({ exitCode: 0 })
+    expect(result.stdout).toContain('structure-lint 0.1.0 checked 1 file, no findings.')
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
+  'a directory with zero TypeScript sources fails closed with exit 2 and leaves baseline untouched',
+  () => {
+    const dir = join(scratch, 'zero-inputs')
+    const baseline = `${JSON.stringify({ entries: [{ key: 'long-file src/a.ts', allowance: 1600, reason: 'existing file' }] }, null, 2)}\n`
+    writeFiles(dir, {
+      'README.md': '# empty\n',
+      '.baselines/structure.json': baseline,
+    })
+    initGitRepo(dir)
+    const result = runStructure(dir, ['--shrink'])
+    expect(result.exitCode).toBe(2)
+    expect(result.stderr).toContain('structure-lint failed with exit code 2')
+    expect(readFileSync(join(dir, '.baselines/structure.json'), 'utf8')).toBe(baseline)
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
+  'module-cycle reports monotonic cross-module file edge measure, allows pure line shifts, and rejects same-key edge growth',
+  () => {
+    const dir = join(scratch, 'module-cycle-baseline')
+    writeFiles(dir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/a/one.ts': "import { b } from '../b/one.ts'\nexport const a = b + 1\n",
+      'src/b/one.ts': "import { a } from '../a/one.ts'\nexport const b = a + 1\n",
+    })
+    const unbaselined = runStructure(dir)
+    expect(unbaselined.exitCode).toBe(1)
+    expect(unbaselined.stdout).toContain(
+      'module-cycle src/a <-> src/b: measures 2 and has no baseline entry',
+    )
+
+    // Seed baseline allowing the 2 cross-module file edges.
+    writeFiles(dir, {
+      '.baselines/structure.json': `${JSON.stringify(
+        {
+          entries: [
+            {
+              key: 'module-cycle src/a <-> src/b',
+              allowance: 2,
+              reason: 'modules merge in next refactor',
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+    })
+    initGitRepo(dir)
+    const allowed = runStructure(dir)
+    expect(allowed.exitCode).toBe(0)
+    expect(allowed.stdout).toContain('1 allowed by .baselines/structure.json')
+    expect(allowed.stdout).toContain(
+      'standards structure: structure-lint 0.1.0 checked 2 files, no findings.',
+    )
+
+    // Pure line shift inside the cycle keeps the same key and edge measure -> still passes.
+    writeFiles(dir, {
+      'src/a/one.ts':
+        "\n\n// shifted comment\nimport { b } from '../b/one.ts'\nexport const a = b + 1\n",
+    })
+    const shifted = runStructure(dir)
+    expect(shifted.exitCode).toBe(0)
+
+    // Adding a new cross-module file edge inside the same SCC grows measure from 2 -> 3 -> fails.
+    writeFiles(dir, {
+      'src/a/two.ts': "import { b } from '../b/one.ts'\nexport const a2 = b + 2\n",
+    })
+    const grown = runStructure(dir)
+    expect(grown.exitCode).toBe(1)
+    expect(grown.stdout).toContain(
+      'module-cycle src/a <-> src/b: measures 3, above its allowance of 2',
+    )
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
+  '--shrink lowers shrinkable duplicate-type copy counts cleanly and preserves baseline on broken inherited tsconfig',
+  () => {
+    const dir = join(scratch, 'shrink-duplicate-type')
+    const sharedType =
+      'export interface UserProfile {\n  id: string\n  name: string\n  email: string\n  role: string\n}\n'
+    writeFiles(dir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/a.ts': sharedType,
+      'src/b.ts': sharedType,
+      'src/c.ts': sharedType,
+    })
+
+    // Discover the exact shrinkable duplicate-type key from the real binary output.
+    const initial = runStructure(dir)
+    expect(initial.exitCode).toBe(1)
+    const match = /(duplicate-type \S+): measures 3 and has no baseline entry/.exec(initial.stdout)
+    expect(match).not.toBeNull()
+    const key = match?.[1] ?? ''
+
+    writeFiles(dir, {
+      '.baselines/structure.json': `${JSON.stringify(
+        {
+          entries: [{ key, allowance: 3, reason: 'deduplicate user profile type across modules' }],
+        },
+        null,
+        2,
+      )}\n`,
+    })
+    initGitRepo(dir)
+    expect(runStructure(dir).exitCode).toBe(0)
+
+    // Removing one copy drops copies 3 -> 2 while keeping the same shrinkable key.
+    rmSync(join(dir, 'src/c.ts'))
+    const shrunk = runStructure(dir, ['--shrink'])
+    expect(shrunk.exitCode).toBe(0)
+    const updatedBaseline = readFileSync(join(dir, '.baselines/structure.json'), 'utf8')
+    expect(updatedBaseline).toContain('"allowance": 2')
+    expect(updatedBaseline).toContain(`"key": "${key}"`)
+
+    // A broken inherited tsconfig exits 2 and must leave the baseline untouched even under --shrink.
+    writeFiles(dir, {
+      'tsconfig.json': JSON.stringify({ extends: './missing-base.json' }, null, 2),
+    })
+    const broken = runStructure(dir, ['--shrink'])
+    expect(broken.exitCode).toBe(2)
+    expect(broken.stderr).toContain('structure-lint failed with exit code 2')
+    expect(readFileSync(join(dir, '.baselines/structure.json'), 'utf8')).toBe(updatedBaseline)
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+// Report shapes the real binary never prints, verified directly against `parseReport` and `judgeBaseline`.
+function validReport(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    schema_version: 2,
+    tool: { name: 'structure-lint', version: '0.1.0' },
+    complete: true,
+    files: 2,
+    languages: { ts: 2 },
+    unresolved_internal: 0,
+    unresolved_imports: [],
+    external_unresolved: 0,
+    opaque_includes: 0,
+    findings: [],
+    ...overrides,
+  })
+}
+
+const VALID_FINDING = {
+  rule: 'module-cycle',
+  language: 'ts',
+  key: 'src/a <-> src/b',
+  measure: 2,
+  unit: 'edges',
+  title: '2 modules import each other across 2 file edges',
+  at: 'src/a/one.ts:1',
+  notes: ['upward import: src/a/one.ts:1 -> src/b/one.ts'],
+  body: ['layers, lowest first: src/b ◀ src/a'],
+}
+
+test('parseReport accepts valid schema v2 clean and finding reports', () => {
+  const clean = parseReport(
+    { exitCode: 0, stdout: validReport(), stderr: '' },
+    'structure-lint 0.1.0',
+  )
+  expect(clean.scan).toEqual({ inputs: 2, coverage: 'full', records: [] })
+
+  const withFinding = parseReport(
+    { exitCode: 1, stdout: validReport({ findings: [VALID_FINDING] }), stderr: '' },
+    'structure-lint 0.1.0',
+  )
+  expect(withFinding.scan.records).toEqual([{ key: 'module-cycle src/a <-> src/b', measure: 2 }])
+})
+
+test.each([
+  ['fatal exit code', 4, '', 'panic: boom', 'structure-lint failed with exit code 4'],
+  ['malformed JSON', 0, '{truncated', '', 'truncated or malformed JSON report'],
+  [
+    'wrong schema_version',
+    0,
+    validReport({ schema_version: 1 }),
+    '',
+    'schema_version 1, expected 2',
+  ],
+  ['incomplete scan', 0, validReport({ complete: false }), '', 'incomplete scan'],
+  [
+    'unresolved internal imports',
+    0,
+    validReport({ unresolved_internal: 1 }),
+    '',
+    'unresolved internal imports',
+  ],
+  [
+    'zero files',
+    0,
+    validReport({ files: 0, languages: { ts: 0 } }),
+    '',
+    'invalid scanned file count',
+  ],
+  ['negative file count', 0, validReport({ files: -1 }), '', 'invalid scanned file count'],
+  ['missing languages map', 0, validReport({ languages: null }), '', 'without a "languages" map'],
+  [
+    'out-of-scope language in map',
+    0,
+    validReport({ languages: { ts: 1, rust: 1 } }),
+    '',
+    'outside the requested scope',
+  ],
+  [
+    'language count sum mismatch',
+    0,
+    validReport({ files: 3, languages: { ts: 2 } }),
+    '',
+    'language file counts sum to 2, but report.files is 3',
+  ],
+  ['non-object finding', 1, validReport({ findings: ['bad'] }), '', 'finding missing a valid'],
+  [
+    'finding missing fields',
+    1,
+    validReport({ findings: [{ rule: 'long-file', key: 'a.ts' }] }),
+    '',
+    'finding missing a valid',
+  ],
+  [
+    'finding with zero measure',
+    1,
+    validReport({ findings: [{ ...VALID_FINDING, measure: 0 }] }),
+    '',
+    'finding missing a valid',
+  ],
+  [
+    'unknown rule',
+    1,
+    validReport({ findings: [{ ...VALID_FINDING, rule: 'knot-of-the-future' }] }),
+    '',
+    'has no spec for',
+  ],
+  [
+    'mismatched unit',
+    1,
+    validReport({ findings: [{ ...VALID_FINDING, unit: 'modules' }] }),
+    '',
+    'with unit "modules", expected "edges"',
+  ],
+  [
+    'unsupported finding language',
+    1,
+    validReport({
+      findings: [{ ...VALID_FINDING, rule: 'import-cycle', unit: 'files', language: 'ts' }],
+    }),
+    '',
+    'unsupported or out-of-scope language',
+  ],
+  [
+    'out-of-scope finding language',
+    1,
+    validReport({ findings: [{ ...VALID_FINDING, language: 'rust' }] }),
+    '',
+    'unsupported or out-of-scope language',
+  ],
+  [
+    'finding for zero-file language',
+    1,
+    validReport({ files: 2, languages: { ts: 0 } }),
+    '',
+    'language file counts sum to 0',
+  ],
+  [
+    'findings with exit 0',
+    0,
+    validReport({ findings: [VALID_FINDING] }),
+    '',
+    'exited 0 but reported 1 findings',
+  ],
+  [
+    'no findings with exit 1',
+    1,
+    validReport({ findings: [] }),
+    '',
+    'exited 1 but reported 0 findings',
+  ],
+])('%s fails closed', (_name, exitCode, stdout, stderr, message) => {
+  expect(() => parseReport({ exitCode, stdout, stderr }, 'structure-lint 0.1.0')).toThrow(message)
+})
+
+test('requesting an unshipped language fails closed', () => {
+  expect(() =>
+    parseReport({ exitCode: 0, stdout: validReport(), stderr: '' }, 'structure-lint 0.1.0', [
+      'rust',
+    ]),
+  ).toThrow('does not ship language "rust"')
+})
+
+test('repeated finding keys fail closed at judgeBaseline without touching an existing baseline', () => {
+  const dir = join(scratch, 'repeated-key')
+  const baseline = `${JSON.stringify({ entries: [{ key: 'module-cycle src/a <-> src/b', allowance: 2, reason: 'existing' }] }, null, 2)}\n`
+  writeFiles(dir, { '.baselines/structure.json': baseline })
+  initGitRepo(dir)
+  const produced = parseReport(
+    { exitCode: 1, stdout: validReport({ findings: [VALID_FINDING, VALID_FINDING] }), stderr: '' },
+    'structure-lint 0.1.0',
+  )
+  expect(() => judgeBaseline(produced, dir, join(dir, '.baselines/structure.json'), true)).toThrow(
+    'the scan lists it more than once',
+  )
+  expect(readFileSync(join(dir, '.baselines/structure.json'), 'utf8')).toBe(baseline)
+})

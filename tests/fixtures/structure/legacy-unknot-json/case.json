@@ -1,0 +1,12 @@
+{
+  "description": "legacy .unknot.json fails closed instead of being silently ignored",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "structure"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    ".unknot.json is no longer read by structure-lint"
+  ]
+}

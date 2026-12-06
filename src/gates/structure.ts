@@ -1,38 +1,49 @@
-import { existsSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { agreeingExit, EXIT, GateError, isCount } from '../gate.ts'
-import { isRecord, readRecord } from '../files.ts'
-import { binPath, ownDependency, runTool, type ToolRun } from '../package.ts'
+import { parse as parseToml } from 'smol-toml'
 import { judgeBaseline, type Produced } from '../baseline/gate.ts'
+import { isRecord } from '../files.ts'
+import { agreeingExit, GateError, isCount } from '../gate.ts'
+import { extractBinary, platformTool, verifiedArchive } from '../native-tool.ts'
+import { runProcess, type ToolRun } from '../package.ts'
 
-// `.unknot.json` may only select scope. Rule settings are allowances, and allowances live in a baseline.
+// `structure-lint.toml` may only select scope. Rule settings are allowances, and allowances live in a baseline.
 const SCOPE_KEYS = new Set(['projects', 'ignore'])
-// Unknot reads its allow file only from the directory it scans.
+const CONFIG_FILE = 'structure-lint.toml'
+const LEGACY_CONFIG_FILE = '.unknot.json'
 const EXEMPTION_FILE = '.unknot.allow'
-const NO_SOURCES = 'no TypeScript or JavaScript sources'
 const STRUCTURE_BASELINE = join('.baselines', 'structure.json')
+const DEFAULT_LANGUAGES = ['ts'] as const
+const SHIPPED_LANGUAGES = new Set<string>(DEFAULT_LANGUAGES)
 
-// How each rule's measure reads from its title. A rule that only marks presence measures 1. A rule
-// missing here fails the run, so an Unknot update that adds one can't slip past the baseline.
-const MEASURES: Readonly<Record<string, RegExp | null>> = {
-  'module-cycle': /^(\d+) modules? import each other/,
-  'import-cycle': /^(\d+) files? import each other/,
-  tangle: null,
-  'field-leak': /: (\d+) files? in \d+ modules?$/,
-  'shallow-module': / has (\d+) functions? that only pass their arguments on$/,
-  'wide-injection': / depends on (\d+) collaborators/,
-  'forward-ref': null,
-  'prop-drilling': / passes through (\d+) components? that never use it$/,
-  'wide-directory': / it holds (\d+) files and directories/,
-  'long-file': / it has (\d+) lines/,
+interface RuleSpec {
+  readonly unit: string
+  readonly languages: readonly string[]
+}
+
+const RULE_SPEC: Readonly<Record<string, RuleSpec>> = {
+  'module-cycle': { unit: 'edges', languages: ['ts', 'rust', 'zig'] },
+  'import-cycle': { unit: 'files', languages: ['rust', 'zig'] },
+  tangle: { unit: 'pair', languages: ['ts'] },
+  'field-leak': { unit: 'files', languages: ['ts'] },
+  'shared-state': { unit: 'files', languages: ['ts'] },
+  'shallow-module': { unit: 'forwards', languages: ['ts'] },
+  'wide-injection': { unit: 'collaborators', languages: ['ts'] },
+  'forward-ref': { unit: 'occurrences', languages: ['ts'] },
+  'prop-drilling': { unit: 'hops', languages: ['ts'] },
+  'wide-component': { unit: 'hooks', languages: ['ts'] },
+  'duplicate-type': { unit: 'copies', languages: ['ts'] },
+  'wide-directory': { unit: 'entries', languages: ['ts', 'rust', 'go', 'zig'] },
+  'long-file': { unit: 'lines', languages: ['ts', 'rust', 'go', 'zig'] },
 }
 
 /**
- * `standards structure [dir] [--shrink]`: runs Unknot with its default rules and compares its findings
- * with `<dir>/.baselines/structure.json`, or requires zero findings when that file doesn't exist. A
- * record's key is the rule and Unknot's own key for the finding (the file, for file rules), and its
- * measure is the value the rule measured, such as a long file's line count.
- * Every Unknot flag is rejected: they write or apply allowances, narrow the rules or change the output.
+ * `standards structure [dir] [--shrink]`: runs the pinned native `structure-lint` binary with its
+ * default rules and compares its findings with `<dir>/.baselines/structure.json`, or requires zero
+ * findings when that file doesn't exist. A record's key is `<rule> <finding.key>` and its measure
+ * comes directly from the schema v2 JSON report.
+ * Every analyzer flag is rejected: they narrow rules, change output, or bypass the shared contract.
  */
 export async function structure(cwd: string, args: readonly string[]): Promise<number> {
   const shrinking = args.includes('--shrink')
@@ -46,67 +57,218 @@ export async function structure(cwd: string, args: readonly string[]): Promise<n
 }
 
 export function structurePreflight(dir: string): string {
+  const tool = platformTool('structure-lint')
   if (existsSync(join(dir, EXEMPTION_FILE))) {
     throw new GateError(
       `${EXEMPTION_FILE} is an exemption file. standards structure requires zero findings; fix them instead.`,
     )
   }
-  const config = join(dir, '.unknot.json')
-  if (!existsSync(config)) return 'Unknot default rules, no exemption files'
-  const key = Object.keys(readRecord(config)).find((name) => !SCOPE_KEYS.has(name))
-  if (key)
+  if (existsSync(join(dir, LEGACY_CONFIG_FILE))) {
     throw new GateError(
-      `.unknot.json sets "${key}". It may only select scope ("projects", "ignore").`,
+      `${LEGACY_CONFIG_FILE} is no longer read by structure-lint. Migrate scope settings ("projects", "ignore") to ${CONFIG_FILE} and remove ${LEGACY_CONFIG_FILE}.`,
     )
-  return 'Unknot default rules, .unknot.json selects scope only'
+  }
+  const config = join(dir, CONFIG_FILE)
+  if (!existsSync(config)) {
+    return `structure-lint ${tool.version} (${tool.platform}), default rules, no exemption files`
+  }
+  const key = Object.keys(readTomlRecord(config)).find((name) => !SCOPE_KEYS.has(name))
+  if (key) {
+    throw new GateError(
+      `${CONFIG_FILE} sets "${key}". It may only select scope ("projects", "ignore").`,
+    )
+  }
+  return `structure-lint ${tool.version} (${tool.platform}), default rules, ${CONFIG_FILE} selects scope only`
+}
+
+function readTomlRecord(path: string): Record<string, unknown> {
+  let raw: unknown
+  try {
+    raw = parseToml(readFileSync(path, 'utf8'))
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new GateError(`${CONFIG_FILE} is not valid TOML: ${detail}`)
+  }
+  if (isRecord(raw)) return raw
+  throw new GateError(`${CONFIG_FILE} must be a TOML table.`)
 }
 
 function scanDir(cwd: string, args: readonly string[]): string {
   const flag = args.find((arg) => arg.startsWith('-'))
-  if (flag)
+  if (flag) {
     throw new GateError(
       `rejected argument ${flag}: standards structure only accepts a directory and --shrink.`,
     )
-  if (args.length > 1)
+  }
+  if (args.length > 1) {
     throw new GateError(
       `rejected arguments ${args.join(' ')}: standards structure accepts one directory.`,
     )
+  }
   const dir = resolve(cwd, args[0] ?? '.')
   if (!existsSync(dir)) throw new GateError(`${dir} does not exist.`)
   return dir
 }
 
 async function scanStructure(dir: string): Promise<Produced> {
-  const tool = ownDependency('unknot')
-  const run = await runTool('unknot', binPath(tool, 'unknot'), [dir, '--json'], dir)
-  return parseReport(run, `unknot ${tool.version}`)
+  const tool = platformTool('structure-lint')
+  const archive = await verifiedArchive(tool)
+  const tempDir = mkdtempSync(join(tmpdir(), 'standards-structure-lint-'))
+  try {
+    const bin = extractBinary(archive, tool, tempDir)
+    const run = await runProcess(
+      'structure-lint',
+      bin,
+      [dir, '--lang', DEFAULT_LANGUAGES.join(','), '--json'],
+      dir,
+    )
+    return parseReport(run, `structure-lint ${tool.version}`, DEFAULT_LANGUAGES)
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
 }
 
 interface Finding {
   readonly rule: string
+  readonly language: string
   readonly key: string
+  readonly measure: number
+  readonly unit: string
   readonly title: string
   readonly at: string
   readonly notes?: readonly string[]
+  readonly body?: readonly string[]
 }
 
-function parseReport(run: ToolRun, tool: string): Produced {
+/**
+ * Turns a `structure-lint --json` run into a baseline `Produced` scan. Exported for unit tests
+ * covering malformed, incomplete, or inconsistent report shapes the real binary never emits.
+ */
+export function parseReport(
+  run: ToolRun,
+  tool: string,
+  requestedLanguages: readonly string[] = DEFAULT_LANGUAGES,
+): Produced {
+  const requestedSet = validateRequestedLanguages(requestedLanguages)
   const output = (run.stdout + run.stderr).trim()
-  if (run.exitCode === EXIT.failed && run.stderr.includes(NO_SOURCES)) return produced(tool, 0, [])
-  if (run.exitCode !== 0 && run.exitCode !== 1)
-    throw new GateError(`unknot failed with exit code ${run.exitCode}:\n${output}`)
+  if (run.exitCode !== 0 && run.exitCode !== 1) {
+    throw new GateError(`structure-lint failed with exit code ${run.exitCode}:\n${output}`)
+  }
   const report = parseJson(run.stdout)
-  const files = report.files
-  const findings = report.findings
-  if (!isCount(files) || !Array.isArray(findings)) {
+  if (report.schema_version !== 2) {
     throw new GateError(
-      'unknot printed a JSON report without a "files" count and a "findings" list.',
+      `structure-lint reported schema_version ${String(report.schema_version)}, expected 2.`,
     )
   }
-  if (!findings.every(isFinding))
-    throw new GateError('unknot printed a finding without a rule, key, title and location.')
-  agreeingExit('unknot', run.exitCode, findings.length)
+  if (report.complete !== true) {
+    throw new GateError('structure-lint reported an incomplete scan (complete !== true).')
+  }
+  if (report.unresolved_internal !== 0) {
+    throw new GateError(
+      `structure-lint reported ${String(report.unresolved_internal)} unresolved internal imports.`,
+    )
+  }
+  const files = report.files
+  if (!isCount(files) || files <= 0) {
+    throw new GateError(`structure-lint reported an invalid scanned file count (${String(files)}).`)
+  }
+  const languages = parseLanguages(report.languages, requestedSet, files)
+  const findings = parseFindings(report.findings, requestedSet, languages)
+  agreeingExit('structure-lint', run.exitCode, findings.length)
   return produced(tool, files, findings)
+}
+
+function validateRequestedLanguages(requested: readonly string[]): Set<string> {
+  if (requested.length === 0) {
+    throw new GateError('standards structure requires at least one requested language.')
+  }
+  const out = new Set<string>()
+  for (const lang of requested) {
+    if (!SHIPPED_LANGUAGES.has(lang)) {
+      throw new GateError(`standards structure does not ship language "${lang}" yet.`)
+    }
+    out.add(lang)
+  }
+  return out
+}
+
+function parseLanguages(
+  value: unknown,
+  requestedSet: ReadonlySet<string>,
+  expectedFiles: number,
+): Readonly<Record<string, number>> {
+  if (!isRecord(value)) {
+    throw new GateError('structure-lint printed a JSON report without a "languages" map.')
+  }
+  const parsed: Record<string, number> = {}
+  let total = 0
+  for (const [lang, count] of Object.entries(value)) {
+    if (!requestedSet.has(lang)) {
+      throw new GateError(`structure-lint reported language "${lang}" outside the requested scope.`)
+    }
+    if (!isCount(count)) {
+      throw new GateError(
+        `structure-lint reported an invalid file count for language "${lang}": ${String(count)}.`,
+      )
+    }
+    parsed[lang] = count
+    total += count
+  }
+  if (total !== expectedFiles) {
+    throw new GateError(
+      `structure-lint language file counts sum to ${total}, but report.files is ${expectedFiles}.`,
+    )
+  }
+  return parsed
+}
+
+function parseFindings(
+  value: unknown,
+  requestedSet: ReadonlySet<string>,
+  languages: Readonly<Record<string, number>>,
+): Finding[] {
+  if (!Array.isArray(value)) {
+    throw new GateError('structure-lint printed a JSON report without a "findings" list.')
+  }
+  const findings: Finding[] = []
+  for (const item of value) {
+    if (!isFinding(item)) {
+      throw new GateError(
+        'structure-lint printed a finding missing a valid rule, language, key, measure, unit, title, or location.',
+      )
+    }
+    validateFinding(item, requestedSet, languages)
+    findings.push(item)
+  }
+  return findings
+}
+
+function validateFinding(
+  finding: Finding,
+  requestedSet: ReadonlySet<string>,
+  languages: Readonly<Record<string, number>>,
+): void {
+  const spec = RULE_SPEC[finding.rule]
+  if (spec === undefined) {
+    throw new GateError(
+      `structure-lint reported rule ${finding.rule}, which standards structure has no spec for.`,
+    )
+  }
+  if (finding.unit !== spec.unit) {
+    throw new GateError(
+      `structure-lint reported rule ${finding.rule} with unit "${finding.unit}", expected "${spec.unit}".`,
+    )
+  }
+  if (!spec.languages.includes(finding.language) || !requestedSet.has(finding.language)) {
+    throw new GateError(
+      `structure-lint reported rule ${finding.rule} for unsupported or out-of-scope language "${finding.language}".`,
+    )
+  }
+  if ((languages[finding.language] ?? 0) <= 0) {
+    throw new GateError(
+      `structure-lint reported a ${finding.rule} finding for "${finding.language}", which has zero scanned files.`,
+    )
+  }
 }
 
 function produced(tool: string, files: number, findings: readonly Finding[]): Produced {
@@ -116,7 +278,7 @@ function produced(tool: string, files: number, findings: readonly Finding[]): Pr
   )
   const records = findings.map((finding) => ({
     key: `${finding.rule} ${finding.key}`,
-    measure: measureOf(finding),
+    measure: finding.measure,
   }))
   return {
     command: 'structure',
@@ -127,21 +289,6 @@ function produced(tool: string, files: number, findings: readonly Finding[]): Pr
   }
 }
 
-function measureOf(finding: Finding): number {
-  const pattern = MEASURES[finding.rule]
-  if (pattern === undefined) {
-    throw new GateError(
-      `unknot reported rule ${finding.rule}, which standards structure has no measure for.`,
-    )
-  }
-  if (pattern === null) return 1
-  const value = Number(pattern.exec(finding.title)?.[1])
-  if (Number.isSafeInteger(value) && value > 0) return value
-  throw new GateError(
-    `unknot reported a ${finding.rule} finding without its measure: ${finding.title}`,
-  )
-}
-
 function parseJson(text: string): Record<string, unknown> {
   try {
     const value: unknown = JSON.parse(text)
@@ -149,18 +296,27 @@ function parseJson(text: string): Record<string, unknown> {
   } catch {
     // Reported below with the same message as a non-object value.
   }
-  throw new GateError('unknot printed a truncated or malformed JSON report.')
+  throw new GateError('structure-lint printed a truncated or malformed JSON report.')
+}
+
+function isStringList(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === 'string')
 }
 
 function isFinding(value: unknown): value is Finding {
   if (!isRecord(value)) return false
-  const notes = value.notes
-  const validNotes =
-    notes === undefined || (Array.isArray(notes) && notes.every((note) => typeof note === 'string'))
-  return validNotes && ['rule', 'key', 'title', 'at'].every((key) => typeof value[key] === 'string')
+  const validNotes = value.notes === undefined || isStringList(value.notes)
+  const validBody = value.body === undefined || isStringList(value.body)
+  const validMeasure =
+    typeof value.measure === 'number' && Number.isSafeInteger(value.measure) && value.measure > 0
+  const validStrings = ['rule', 'language', 'key', 'unit', 'title', 'at'].every(
+    (key) => typeof value[key] === 'string',
+  )
+  return validNotes && validBody && validMeasure && validStrings
 }
 
 function render(finding: Finding): string {
   const notes = (finding.notes ?? []).map((note) => `\n  note: ${note}`).join('')
-  return `${finding.at}: error[${finding.rule}]: ${finding.title}${notes}`
+  const body = (finding.body ?? []).map((line) => `\n  ${line}`).join('')
+  return `${finding.at}: error[${finding.rule}]: ${finding.title}${notes}${body}`
 }

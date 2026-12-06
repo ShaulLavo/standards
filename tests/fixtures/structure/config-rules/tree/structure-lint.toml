@@ -1,0 +1,2 @@
+[rules.long-file]
+max = 2000

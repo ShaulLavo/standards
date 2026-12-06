@@ -63,5 +63,5 @@ This document defines the rules every repository built on `@shaulavo/standards` 
 `ShaulLavo/standards` runs the same `doctor` checks against itself, with three explicit exceptions where the repository is the provider rather than a consumer:
 
 - **No `.copier-answers.yml` or `.standards.json` at the repo root.** This repository is the template source (`copier.yml` and `template/`), not a rendered copy of itself.
-- **Pinned analyzers in `dependencies`.** `package.json` declares `oxlint`, `oxfmt`, `knip`, `jscpd`, `unknot`, `publint`, and `oxc-plugin-react-compiler` in `dependencies` because this package ships them. `doctor` skips `owned-tools` for `@shaulavo/standards`.
+- **Pinned analyzers in `dependencies`.** `package.json` declares `oxlint`, `oxfmt`, `knip`, `jscpd`, `publint`, and `oxc-plugin-react-compiler` in `dependencies` because this package ships them (while `actionlint`, `cccc`, and `structure-lint` are pinned native binaries in `standards tools --json`). `doctor` skips `owned-tools` for `@shaulavo/standards`.
 - **Local preset paths.** `.oxlintrc.json` and `tsconfig.json` extend `./config/oxlint/base.json` and `./config/tsconfig/bun.json` directly instead of resolving through `node_modules/@shaulavo/standards`.
