@@ -1,0 +1,6 @@
+{
+  "description": "invalid pull request number fails closed",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "merge", "0"],
+  "exitCode": 2,
+  "stderr": ["invalid pull request number \"0\""]
+}

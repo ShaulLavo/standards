@@ -60,6 +60,7 @@ The base preset allows three levels of nesting counting the function body (`max-
 - `standards publint <file.tgz>` checks the metadata of a packed package with the pinned publint. Errors and warnings fail; suggestions print. Pass the tarball your build already packed; it never packs or builds one itself.
 - `standards actionlint` lints `.github/workflows` with the pinned actionlint. The release archive is downloaded once into `$XDG_CACHE_HOME/standards` (default `~/.cache/standards`), and its SHA-256 is checked against the pin before every run; a cached archive that doesn't match fails. The ShellCheck and pyflakes integrations are off, because they would run whatever version is on `PATH`. Settings and narrow ignores, each with a reason comment, go in `.github/actionlint.yaml`. It takes no arguments.
 - `standards doctor` runs every preflight together, checks each pinned tool resolves at its pinned version, and checks the lockfile records the installed standards version and its pins. It summarizes; each gate still checks itself.
+- `standards merge <pr> [--repo <owner/repo>] [--dry-run]` verifies PR state, effective writer approval at `head` (or Markdown-only commits on top of it), merge-queue absence, and required status checks from branch protection, rulesets and GraphQL `statusCheckRollup` before running `gh pr merge <pr> --squash --match-head-commit <head>` ([merge guard](merge.md)).
 - `standards tools --json` lists the native tools this package owns, one archive per platform with its pinned SHA-256.
 
 ## CI
