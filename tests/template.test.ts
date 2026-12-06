@@ -399,8 +399,11 @@ describe('Copier template rendering (no Git history)', () => {
         expect(renderedStandards.minVersion).toBe('0.1.2')
 
         const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+        const escapedVersion = version.replaceAll('.', '\\.')
         expect(ci).toMatch(
-          /uses:\s+ShaulLavo\/standards\/\.github\/workflows\/check\.yml@[0-9a-f]{40}\s+#\s+v0\.1\.2/,
+          new RegExp(
+            `uses:\\s+ShaulLavo/standards/\\.github/workflows/check\\.yml@[0-9a-f]{40}\\s+#\\s+v${escapedVersion}`,
+          ),
         )
         expect(ci).toContain('pull-requests: write')
         expect(ci).toContain('comment: true')
