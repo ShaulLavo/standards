@@ -83,8 +83,8 @@ go_module:
   when: "{{ 'go' in languages }}"
   default: "github.com/ShaulLavo/{{ name.split('/')[-1] }}"
   validator: >-
-    {%- if not (go_module | regex_search('\A[^\s/]+(?:/[^\s/]+)+\Z')) -%}
-    must be a valid Go module path without whitespace (for example github.com/owner/repo)
+    {%- if not (go_module | regex_search('\A[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[A-Za-z0-9._~-]+)+\Z')) or '..' in go_module -%}
+    must be a valid Go module path (for example github.com/owner/repo)
     {%- endif -%}
 
 go_package:
@@ -93,9 +93,9 @@ go_package:
   when: "{{ 'go' in languages and surface not in ['cli', 'service'] }}"
   default: "{{ name.split('/')[-1] | replace('-', '') | replace('_', '') | replace('.', '') }}"
   validator: >-
-    {%- set keywords = ['break', 'case', 'chan', 'const', 'continue', 'default', 'defer', 'else', 'fallthrough', 'for', 'func', 'go', 'goto', 'if', 'import', 'interface', 'map', 'package', 'range', 'return', 'select', 'struct', 'switch', 'type', 'var'] -%}
+    {%- set keywords = ['break', 'case', 'chan', 'const', 'continue', 'default', 'defer', 'else', 'fallthrough', 'for', 'func', 'go', 'goto', 'if', 'import', 'interface', 'main', 'map', 'package', 'range', 'return', 'select', 'struct', 'switch', 'type', 'var'] -%}
     {%- if not (go_package | regex_search('\A[a-z][a-z0-9_]*\Z')) or go_package in keywords -%}
-    must be a lowercase Go package identifier (starts with a-z, only a-z0-9_, and not a Go keyword)
+    must be a lowercase Go library package identifier (starts with a-z, only a-z0-9_, and not main or a Go keyword)
     {%- endif -%}
 
 ts_runtime:

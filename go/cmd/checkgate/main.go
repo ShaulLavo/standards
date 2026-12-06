@@ -158,41 +158,38 @@ func runGolangci(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "checkgate golangci: %v\n", err)
 		return baseline.ExitError
 	}
-	sel := tools.ParseGolangciSelection(extraArgs)
-	count, err := tools.CountGoInputs(absCwd, sel.Packages, sel.BuildTags)
+	tmpDir, err := os.MkdirTemp("", "checkgate-golangci-*")
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "checkgate golangci: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "checkgate golangci: cannot create temporary report directory: %v\n", err)
 		return baseline.ExitError
 	}
-	reportFile, cleanupReport, err := prepareJSONReportPath(absCwd, sel.JSONOutput)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "checkgate golangci: %v\n", err)
-		return baseline.ExitError
-	}
-	defer cleanupReport()
-	runArgs := []string{"run", "-c", configPath}
-	if sel.JSONOutput == "" {
-		runArgs = append(runArgs, "--output.text.path=stdout", "--output.json.path="+reportFile)
-	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	reportFile := filepath.Join(tmpDir, "report.json")
+	runArgs := []string{"run", "-c", configPath, "--output.text.path=stdout", "--output.json.path=" + reportFile}
 	runArgs = append(runArgs, extraArgs...)
-	if len(sel.Packages) == 0 {
-		runArgs = append(runArgs, "./...")
-	}
 	cmd := exec.CommandContext(context.Background(), bin, runArgs...) // #nosec G204 G702 -- Verified pinned golangci-lint binary.
 	cmd.Dir = absCwd
-	var outBuf bytes.Buffer
+	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	cmd.Stderr = &errBuf
 	runErr := cmd.Run()
 	if outBuf.Len() > 0 {
 		_, _ = stdout.Write(outBuf.Bytes())
 	}
+	if errBuf.Len() > 0 {
+		_, _ = stderr.Write(errBuf.Bytes())
+	}
 	if runErr == nil {
-		if err := verifyCompletionReport(reportFile, outBuf.Bytes()); err != nil {
+		raw, readErr := os.ReadFile(reportFile) // #nosec G304 -- Private report written by verified golangci-lint run.
+		if readErr != nil {
+			_, _ = fmt.Fprintf(stderr, "checkgate golangci: analyzer exited 0 without writing its completion report: %v\n", readErr)
+			return baseline.ExitError
+		}
+		if err := tools.VerifyGolangciReport(raw); err != nil {
 			_, _ = fmt.Fprintf(stderr, "checkgate golangci: %v\n", err)
 			return baseline.ExitError
 		}
-		_, _ = fmt.Fprintf(stdout, "checkgate golangci: golangci-lint %s checked %d files, no findings.\n", tools.GolangciLintVersion, count)
+		_, _ = fmt.Fprintf(stdout, "checkgate golangci: golangci-lint %s passed, no findings.\n", tools.GolangciLintVersion)
 		return baseline.ExitPass
 	}
 	var exitErr *exec.ExitError
@@ -201,35 +198,6 @@ func runGolangci(args []string, stdout, stderr io.Writer) int {
 	}
 	_, _ = fmt.Fprintf(stderr, "checkgate golangci: analyzer failed: %v\n", runErr)
 	return baseline.ExitError
-}
-
-func prepareJSONReportPath(absCwd, callerJSON string) (string, func(), error) {
-	if callerJSON == "stdout" || callerJSON == "stderr" {
-		return callerJSON, func() {}, nil
-	}
-	if callerJSON != "" {
-		resolved := callerJSON
-		if !filepath.IsAbs(resolved) {
-			resolved = filepath.Join(absCwd, resolved)
-		}
-		return resolved, func() {}, nil
-	}
-	tmpDir, err := os.MkdirTemp("", "checkgate-golangci-*")
-	if err != nil {
-		return "", func() {}, fmt.Errorf("cannot create temporary report directory: %w", err)
-	}
-	return filepath.Join(tmpDir, "report.json"), func() { _ = os.RemoveAll(tmpDir) }, nil
-}
-
-func verifyCompletionReport(reportFile string, combinedOutput []byte) error {
-	if reportFile == "stdout" || reportFile == "stderr" {
-		return tools.VerifyGolangciReport(combinedOutput)
-	}
-	raw, err := os.ReadFile(reportFile) // #nosec G304 -- Report written by verified golangci-lint run.
-	if err != nil {
-		return fmt.Errorf("golangci-lint exited 0 without writing its completion report: %w", err)
-	}
-	return tools.VerifyGolangciReport(raw)
 }
 
 func parseGolangciArgs(args []string) (string, []string, error) {

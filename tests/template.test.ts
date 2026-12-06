@@ -261,9 +261,9 @@ describe('Template source tree integrity', () => {
   })
 
   test(
-    'copier.yml validates Go package identifiers and derives valid packages for scoped names',
+    'copier.yml validates Go package identifiers and module paths and derives valid packages for scoped names',
     () => {
-      for (const badName of ['123tool', 'map']) {
+      for (const badName of ['123tool', 'map', 'main']) {
         const dir = join(scratch, `bad-go-pkg-${badName}`)
         const failed = runCmd(
           [
@@ -285,8 +285,48 @@ describe('Template source tree integrity', () => {
           copierEnv(),
         )
         expect(failed.exitCode).not.toBe(0)
-        expect(failed.output).toContain('Go package identifier')
+        expect(failed.output).toContain('Go library package identifier')
       }
+
+      const badMod = runCmd(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--vcs-ref',
+          'HEAD',
+          '--data',
+          'languages=["go"]',
+          '--data',
+          'name=goodpkg',
+          '--data',
+          'go_module=example.com/repo@invalid',
+          REPO_ROOT,
+          join(scratch, 'bad-go-mod'),
+        ],
+        scratch,
+        copierEnv(),
+      )
+      expect(badMod.exitCode).not.toBe(0)
+      expect(badMod.output).toContain('valid Go module path')
+
+      const mixedTarballDir = join(scratch, 'mixed-tarball-gomod')
+      renderCombination(
+        REPO_ROOT,
+        mixedTarballDir,
+        {
+          name: 'mixed-tarball',
+          languages: '["ts", "go"]',
+          go_module: 'example.com/mixed-tarball',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'false',
+        },
+        'HEAD',
+      )
+      const goMod = readFileSync(join(mixedTarballDir, 'go.mod'), 'utf8')
+      expect(goMod).toMatch(/require github\.com\/ShaulLavo\/standards\/go v\d+\.\d+\.\d+/)
+      expect(goMod).not.toContain('vfile:')
 
       const scopedDir = join(scratch, 'scoped-go-lib')
       renderCombination(

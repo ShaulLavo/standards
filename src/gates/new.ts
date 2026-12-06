@@ -94,6 +94,11 @@ export async function newProject(cwd: string, args: readonly string[]): Promise<
 
 async function installDependencies(targetDir: string, ran: CommandRecord[]): Promise<void> {
   if (existsSync(join(targetDir, 'package.json'))) {
+    if (!probeTool('bun', targetDir).ok) {
+      throw new GateError(
+        'bun is missing from PATH. Install Bun: curl -fsSL https://bun.sh/install | bash (or pass --no-install).',
+      )
+    }
     const install = await runProcess('bun', 'bun', ['install'], targetDir)
     if (install.exitCode !== 0) {
       throw new GateError(
@@ -289,7 +294,7 @@ function checkPrerequisites(cwd: string, preset: string | undefined): void {
   const problems: string[] = []
   const copierError = checkCopierPrerequisite(cwd)
   if (copierError) problems.push(copierError)
-  if (preset !== 'go-library' && !probeTool('bun', cwd).ok) {
+  if (preset === 'ts-library' && !probeTool('bun', cwd).ok) {
     problems.push('bun is missing from PATH. Install Bun: curl -fsSL https://bun.sh/install | bash')
   }
   if (!probeTool('git', cwd).ok) {

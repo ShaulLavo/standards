@@ -640,9 +640,15 @@ describe('standards new', () => {
   })
 
   test(
-    'scaffolds --preset go-library without requiring .standards.json or bun install',
+    'scaffolds --preset go-library without requiring .standards.json or bun on PATH',
     () => {
       const target = join(scratch, 'my-go-lib')
+      const baseEnv = envWithCopier()
+      const pathWithoutBun = (baseEnv.PATH ?? '')
+        .split(':')
+        .filter((dir) => dir.length > 0 && !existsSync(join(dir, 'bun')))
+        .join(':')
+      const envNoBun = { ...baseEnv, PATH: pathWithoutBun }
       const created = runCmd(
         [
           'node',
@@ -658,7 +664,7 @@ describe('standards new', () => {
           '--no-install',
         ],
         scratch,
-        envWithCopier(),
+        envNoBun,
       )
       expect({ exitCode: created.exitCode, output: created.output }).toMatchObject({ exitCode: 0 })
       expect(existsSync(join(target, 'go.mod'))).toBe(true)

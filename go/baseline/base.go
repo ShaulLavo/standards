@@ -55,7 +55,7 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 		return nil, fmt.Errorf("cannot compute relative path for %s: %w", absFile, err)
 	}
 	relSlash := filepath.ToSlash(rel)
-	listed, ok, err := gitOutput(absCwd, []string{"ls-tree", "--name-only", base, "--", relSlash}, true)
+	listed, ok, err := gitOutput(realTop, []string{"ls-tree", "--full-tree", "--name-only", base, "--", relSlash}, true)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +65,7 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 	if listed == "" {
 		return nil, nil
 	}
-	blob, ok, err := gitOutput(absCwd, []string{"cat-file", "blob", base + ":" + relSlash}, false)
+	blob, ok, err := gitOutput(realTop, []string{"cat-file", "blob", base + ":" + relSlash}, false)
 	if err != nil {
 		return nil, err
 	}

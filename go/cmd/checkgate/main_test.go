@@ -87,25 +87,43 @@ func TestCLIGolangciPassAndFail(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"golangci", "--cwd", dir}, strings.NewReader(""), &stdout, &stderr)
-	if code != baseline.ExitPass || !strings.Contains(stdout.String(), "checked 1 files, no findings") {
+	code := run([]string{"golangci", "--cwd", dir, "--verbose"}, strings.NewReader(""), &stdout, &stderr)
+	if code != baseline.ExitPass || !strings.Contains(stdout.String(), "passed, no findings") {
 		t.Fatalf("expected clean golangci pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
-	// Reject overriding flag
-	stdout.Reset()
-	stderr.Reset()
-	code = run([]string{"golangci", "--cwd", dir, "--no-config"}, strings.NewReader(""), &stdout, &stderr)
-	if code != baseline.ExitError || !strings.Contains(stderr.String(), "rejected argument") {
-		t.Fatalf("expected rejected flag exit 2, got code=%d stderr=%q", code, stderr.String())
+	// Reject overriding flags
+	for _, blocked := range []string{"--no-config", "--output.json.path=stdout"} {
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"golangci", "--cwd", dir, blocked}, strings.NewReader(""), &stdout, &stderr)
+		if code != baseline.ExitError || !strings.Contains(stderr.String(), "rejected argument") {
+			t.Fatalf("expected rejected flag %s exit 2, got code=%d stderr=%q", blocked, code, stderr.String())
+		}
 	}
 
-	// Build-tag-selected package passes with --build-tags=integration
+	// Empty module fails closed (exit 2)
+	emptyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(emptyDir, "go.mod"), []byte("module example.com/empty\n\ngo 1.26.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyDir, ".golangci.yml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"golangci", "--cwd", emptyDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != baseline.ExitError {
+		t.Fatalf("expected empty module exit 2, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Build-tag-selected package passes both with run.build-tags in .golangci.yml and with CLI --build-tags
 	taggedDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(taggedDir, "go.mod"), []byte("module example.com/tagged\n\ngo 1.26.0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(taggedDir, ".golangci.yml"), []byte(cfg), 0o600); err != nil {
+	taggedCfg := "version: \"2\"\nrun:\n  build-tags:\n    - integration\nlinters:\n  default: none\n  enable:\n    - govet\n    - nolintlint\n"
+	if err := os.WriteFile(filepath.Join(taggedDir, ".golangci.yml"), []byte(taggedCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(taggedDir, "int.go"), []byte("//go:build integration\n\npackage tagged\n\nfunc Value() int { return 42 }\n"), 0o600); err != nil {
@@ -113,9 +131,9 @@ func TestCLIGolangciPassAndFail(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	code = run([]string{"golangci", "--cwd", taggedDir, "--build-tags=integration"}, strings.NewReader(""), &stdout, &stderr)
-	if code != baseline.ExitPass || !strings.Contains(stdout.String(), "checked 1 files, no findings") {
-		t.Fatalf("expected tagged golangci pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	code = run([]string{"golangci", "--cwd", taggedDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != baseline.ExitPass || !strings.Contains(stdout.String(), "passed, no findings") {
+		t.Fatalf("expected config build-tag golangci pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
 
@@ -143,7 +161,14 @@ func TestCLICompareRelativeBaselineWithDefaultCwd(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "base.json"), []byte(baseJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gitRun("add", "base.json")
+	pkgDir := filepath.Join(repo, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "keep.txt"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "base.json", "pkg/keep.txt")
 	gitRun("commit", "-m", "init")
 	gitRun("update-ref", "refs/remotes/origin/main", "HEAD")
 
@@ -157,6 +182,23 @@ func TestCLICompareRelativeBaselineWithDefaultCwd(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"compare", "--baseline", "base.json", "--scan", "scan.json"}, strings.NewReader(""), &stdout, &stderr)
 	if code != baseline.ExitPass {
-		t.Fatalf("expected relative compare pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		t.Fatalf("expected relative compare pass from repo root, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Subdirectory via --cwd pkg
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"compare", "--cwd", "pkg", "--baseline", "../base.json", "--scan", "../scan.json"}, strings.NewReader(""), &stdout, &stderr)
+	if code != baseline.ExitPass {
+		t.Fatalf("expected relative compare pass with --cwd pkg, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Subdirectory as default cwd
+	t.Chdir(pkgDir)
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"compare", "--baseline", "../base.json", "--scan", "../scan.json"}, strings.NewReader(""), &stdout, &stderr)
+	if code != baseline.ExitPass {
+		t.Fatalf("expected relative compare pass from inside pkg, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }

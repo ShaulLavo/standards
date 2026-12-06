@@ -1,3 +1,5 @@
+{%- set default_go_version = '0.1.4' -%}
+{%- set go_version = standards_package if (standards_package | regex_search('\A\d+\.\d+\.\d+\Z')) else default_go_version -%}
 module {{ go_module }}
 
 go 1.26.0
@@ -9,5 +11,5 @@ require github.com/ShaulLavo/standards/go v0.0.0
 
 replace github.com/ShaulLavo/standards/go => {{ standards_go_replace }}
 {%- else -%}
-require github.com/ShaulLavo/standards/go v{{ standards_package }}
+require github.com/ShaulLavo/standards/go v{{ go_version }}
 {%- endif %}
