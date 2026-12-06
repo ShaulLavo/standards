@@ -188,12 +188,47 @@ pub fn plural(count: usize, singular: &str, plural_word: &str) -> String {
 }
 
 /// Formats an unambiguous finding key across languages and build targets.
-/// Unscoped TypeScript keys stay bare (`src/a <-> src/b`) for baseline compatibility;
-/// all other languages or non-empty targets include an explicit `[lang]` or `[lang:target]` prefix.
+/// Unscoped TypeScript keys stay bare (`src/a <-> src/b`) unless they start with `[`
+/// (which enters the reserved scope prefix namespace and is escaped as `[ts] ...`).
+/// All other languages or non-empty targets include an explicit `[lang]` or `[lang:target]` prefix,
+/// with `%` and `]` percent-escaped in `target` so the `[...]` header is always prefix-free.
 pub fn scoped_key(language: Language, target: &str, raw_key: String) -> String {
     match (language, target.is_empty()) {
-        (Language::Ts, true) => raw_key,
+        (Language::Ts, true) if !raw_key.starts_with('[') => raw_key,
         (_, true) => format!("[{}] {raw_key}", language.as_str()),
-        (_, false) => format!("[{}:{target}] {raw_key}", language.as_str()),
+        (_, false) => format!(
+            "[{}:{}] {raw_key}",
+            language.as_str(),
+            escape_scope_target(target)
+        ),
     }
+}
+
+fn escape_scope_target(target: &str) -> String {
+    let mut out = String::with_capacity(target.len());
+    for ch in target.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ']' => out.push_str("%5D"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Escapes boundary characters (`%`, `<`, `>`, `(`, `)`) in a single cycle member atom so
+/// `" <-> "` member separators and `"path (module)"` pair wrappers are strictly unambiguous.
+pub fn escape_key_atom(atom: &str) -> String {
+    let mut out = String::with_capacity(atom.len());
+    for ch in atom.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            other => out.push(other),
+        }
+    }
+    out
 }

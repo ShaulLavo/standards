@@ -165,6 +165,32 @@ mod tests {
     }
 
     #[test]
+    fn literal_bracket_ts_directory_never_collides_with_zig_wide_directory() {
+        let mut model = Model::new(PathBuf::from("/repo"));
+        let config =
+            Config::parse_toml("[rules.wide-directory]\nmax = 2\n", "structure-lint.toml").unwrap();
+        for i in 0..3 {
+            model.add_file(
+                format!("[zig] scripts/t{i}.ts"),
+                Language::Ts,
+                PackageId(0),
+                10,
+            );
+            model.add_file(format!("scripts/z{i}.zig"), Language::Zig, PackageId(1), 10);
+        }
+        let outcome = crate::engine::evaluate(&model, &config, &[]);
+        let mut keys: Vec<String> = outcome
+            .report
+            .findings
+            .into_iter()
+            .filter(|f| f.rule == "wide-directory")
+            .map(|f| f.key)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["[ts] [zig] scripts", "[zig] scripts"]);
+    }
+
+    #[test]
     fn long_file_flags_files_above_threshold() {
         let mut model = Model::new(PathBuf::from("/repo"));
         model.add_file("src/ok.ts", Language::Ts, PackageId(0), 1500);

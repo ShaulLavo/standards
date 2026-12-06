@@ -1,4 +1,4 @@
-use crate::model::{EdgeKind, FileId, Finding, Model, plural, scoped_key};
+use crate::model::{EdgeKind, FileId, Finding, Model, dir_of, escape_key_atom, plural, scoped_key};
 use crate::rules::{Language, find_rule};
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::DiGraph;
@@ -51,6 +51,14 @@ fn internal_edges<'a, K: Ord + std::hash::Hash>(
         );
     }
     edges
+}
+
+fn join_cycle_members<S: AsRef<str>>(members: &[S]) -> String {
+    members
+        .iter()
+        .map(|m| escape_key_atom(m.as_ref()))
+        .collect::<Vec<_>>()
+        .join(SEPARATOR)
 }
 
 fn unique_physical_files(comp: &[ScopedFileKey]) -> Vec<String> {
@@ -233,7 +241,7 @@ fn build_module_cycle_finding(
     Finding {
         rule: "module-cycle".to_string(),
         language,
-        key: scoped_key(language, target, comp.join(SEPARATOR)),
+        key: scoped_key(language, target, join_cycle_members(&comp)),
         measure,
         unit: "edges".to_string(),
         title,
@@ -414,22 +422,29 @@ fn import_cycles_for_target(model: &Model, language: Language, target: &str) -> 
         if unique_physical_files(&comp).len() < 2 {
             continue;
         }
-        let remaining = unexplained_edges_for_comp(language, &comp, &adj);
-        let comp_set: BTreeSet<ScopedFileKey> = comp.iter().cloned().collect();
-        for inner in compute_sccs(&comp_set, &remaining) {
-            if unique_physical_files(&inner).len() < 2 {
-                continue;
-            }
-            findings.push(build_import_cycle_finding(
-                language,
-                target,
-                inner,
-                &remaining,
-                &edge_lines,
-            ));
-        }
+        emit_unexplained_import_cycles(language, target, &comp, &adj, &edge_lines, &mut findings);
     }
     findings
+}
+
+fn emit_unexplained_import_cycles(
+    language: Language,
+    target: &str,
+    comp: &[ScopedFileKey],
+    adj: &BTreeMap<ScopedFileKey, BTreeSet<ScopedFileKey>>,
+    edge_lines: &BTreeMap<(ScopedFileKey, ScopedFileKey), u32>,
+    findings: &mut Vec<Finding>,
+) {
+    let remaining = unexplained_edges_for_comp(language, comp, adj);
+    let comp_set: BTreeSet<ScopedFileKey> = comp.iter().cloned().collect();
+    for inner in compute_sccs(&comp_set, &remaining) {
+        if unique_physical_files(&inner).len() < 2 {
+            continue;
+        }
+        findings.push(build_import_cycle_finding(
+            language, target, inner, &remaining, edge_lines,
+        ));
+    }
 }
 
 /// Removes only the edges inside `comp` that are already explained by a reported `module-cycle` SCC
@@ -479,7 +494,12 @@ fn unexplained_edges_for_comp(
 }
 
 fn format_import_cycle_key(language: Language, target: &str, comp: &[ScopedFileKey]) -> String {
-    if language == Language::Rust || !target.is_empty() {
+    let needs_module_pairs = language == Language::Rust
+        || !target.is_empty()
+        || comp
+            .iter()
+            .any(|(module_key, rel_path)| module_key != dir_of(rel_path));
+    if needs_module_pairs {
         let mut vertices: Vec<(&str, &str)> = comp
             .iter()
             .map(|(module_key, rel_path)| (rel_path.as_str(), module_key.as_str()))
@@ -487,7 +507,13 @@ fn format_import_cycle_key(language: Language, target: &str, comp: &[ScopedFileK
         vertices.sort();
         let raw = vertices
             .into_iter()
-            .map(|(rel_path, module_key)| format!("{rel_path} ({module_key})"))
+            .map(|(rel_path, module_key)| {
+                format!(
+                    "{} ({})",
+                    escape_key_atom(rel_path),
+                    escape_key_atom(module_key)
+                )
+            })
             .collect::<Vec<_>>()
             .join(SEPARATOR);
         return scoped_key(language, target, raw);
@@ -495,7 +521,7 @@ fn format_import_cycle_key(language: Language, target: &str, comp: &[ScopedFileK
     scoped_key(
         language,
         target,
-        unique_physical_files(comp).join(SEPARATOR),
+        join_cycle_members(&unique_physical_files(comp)),
     )
 }
 
@@ -1106,6 +1132,131 @@ mod tests {
             .collect();
         keys.sort();
         assert_eq!(keys, vec!["[zig] src/a <-> src/b", "src/a <-> src/b"]);
+    }
+
+    #[test]
+    fn literal_bracket_ts_paths_never_collide_with_scoped_language_keys() {
+        let mut model = Model::new(PathBuf::from("/repo"));
+        let ta = model.add_file("[zig] src/a/x.ts", Language::Ts, PackageId(0), 10);
+        let tb = model.add_file("src/b/y.ts", Language::Ts, PackageId(0), 10);
+        let nta = model.add_node("[zig] src/a", Language::Ts, None);
+        let ntb = model.add_node("src/b", Language::Ts, None);
+        model.add_edge(ImportEdge {
+            from_file: ta,
+            to_file: tb,
+            from_node: nta,
+            to_node: ntb,
+            kind: EdgeKind::Runtime,
+            line: 1,
+        });
+        model.add_edge(ImportEdge {
+            from_file: tb,
+            to_file: ta,
+            from_node: ntb,
+            to_node: nta,
+            kind: EdgeKind::Runtime,
+            line: 2,
+        });
+
+        let za = model.add_file("src/a/x.zig", Language::Zig, PackageId(1), 10);
+        let zb = model.add_file("src/b/y.zig", Language::Zig, PackageId(1), 10);
+        let nza = model.add_node("src/a", Language::Zig, None);
+        let nzb = model.add_node("src/b", Language::Zig, None);
+        model.add_edge(ImportEdge {
+            from_file: za,
+            to_file: zb,
+            from_node: nza,
+            to_node: nzb,
+            kind: EdgeKind::Runtime,
+            line: 1,
+        });
+        model.add_edge(ImportEdge {
+            from_file: zb,
+            to_file: za,
+            from_node: nzb,
+            to_node: nza,
+            kind: EdgeKind::Runtime,
+            line: 2,
+        });
+
+        let outcome = crate::engine::evaluate(&model, &crate::config::Config::default(), &[]);
+        let mut keys: Vec<String> = outcome
+            .report
+            .findings
+            .into_iter()
+            .filter(|f| f.rule == "module-cycle")
+            .map(|f| f.key)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["[ts] [zig] src/a <-> src/b", "[zig] src/a <-> src/b"]
+        );
+    }
+
+    #[test]
+    fn separator_and_paren_characters_in_file_names_never_collide_across_sccs() {
+        let mut model = Model::new(PathBuf::from("/repo"));
+        let f1a = model.add_file("dir/a.zig", Language::Zig, PackageId(0), 10);
+        let f1b = model.add_file("dir/b.zig <-> dir/c.zig", Language::Zig, PackageId(0), 10);
+        let f2a = model.add_file("dir/a.zig <-> dir/b.zig", Language::Zig, PackageId(0), 10);
+        let f2b = model.add_file("dir/c.zig", Language::Zig, PackageId(0), 10);
+        let ndir = model.add_node("dir", Language::Zig, None);
+
+        for (from, to, line) in [(f1a, f1b, 1), (f1b, f1a, 2), (f2a, f2b, 3), (f2b, f2a, 4)] {
+            model.add_edge(ImportEdge {
+                from_file: from,
+                to_file: to,
+                from_node: ndir,
+                to_node: ndir,
+                kind: EdgeKind::Runtime,
+                line,
+            });
+        }
+
+        // Also check Rust scoped path/module pair escaping against adversarial file names.
+        let r1 = model.add_file("src/a.rs (crate::m)", Language::Rust, PackageId(1), 10);
+        let r2 = model.add_file("src/b.rs", Language::Rust, PackageId(1), 10);
+        let nr1 = model.add_scoped_node("lib", "crate::a", Language::Rust, Some(r1));
+        let nr2 = model.add_scoped_node("lib", "crate::a::b", Language::Rust, Some(r2));
+        model.add_edge(ImportEdge {
+            from_file: r1,
+            to_file: r2,
+            from_node: nr1,
+            to_node: nr2,
+            kind: EdgeKind::Runtime,
+            line: 1,
+        });
+        model.add_edge(ImportEdge {
+            from_file: r2,
+            to_file: r1,
+            from_node: nr2,
+            to_node: nr1,
+            kind: EdgeKind::Runtime,
+            line: 2,
+        });
+
+        let outcome = crate::engine::evaluate(&model, &crate::config::Config::default(), &[]);
+        let zig_imports: Vec<_> = outcome
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "import-cycle" && f.language == Language::Zig)
+            .collect();
+        assert_eq!(zig_imports.len(), 2);
+        assert_ne!(zig_imports[0].key, zig_imports[1].key);
+        assert_eq!(zig_imports[0].measure, 2);
+        assert_eq!(zig_imports[1].measure, 2);
+
+        let rust_imports: Vec<_> = outcome
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "import-cycle" && f.language == Language::Rust)
+            .collect();
+        assert_eq!(rust_imports.len(), 1);
+        assert!(rust_imports[0].key.contains("%28crate::m%29"));
+        assert_eq!(rust_imports[0].measure, 2);
     }
 
     #[test]
