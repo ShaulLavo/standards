@@ -1723,6 +1723,46 @@
         "verdict": "invalid",
         "contains": ["review 1.lastEditedAt must be an ISO timestamp string or null"]
       }
+    },
+    {
+      "name": "image alt text mentioning <details> leaves following verdict paragraph visible",
+      "overrides": {
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 118,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:00:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": {
+                        "oid": "1111111111111111111111111111111111111111"
+                      },
+                      "body": "![screenshot of <details> widget](https://example.com/shot.png)\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "verdict": "allow",
+        "head": "1111111111111111111111111111111111111111",
+        "approvedSha": "1111111111111111111111111111111111111111"
+      }
     }
   ]
 }

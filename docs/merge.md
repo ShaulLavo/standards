@@ -9,7 +9,7 @@ When `--repo` is omitted, the command resolves `<owner>/<repo>` from the current
 A pull request merges only when all five conditions hold:
 
 1. **Open and ready.** The pull request is `open` and not a draft.
-2. **Valid writer approval.** All submitted, non-dismissed pull request reviews (fetched via paginated GraphQL `PullRequestReview` so `lastEditedAt` is preserved) and issue comments are lexed as CommonMark (`marked`), with `<details>` disclosure depth tracked by an HTML tokenizer (`htmlparser2`) that ignores HTML comments and attribute values.
+2. **Valid writer approval.** All submitted, non-dismissed pull request reviews (fetched via paginated GraphQL `PullRequestReview` so `lastEditedAt` is preserved) and issue comments are rendered as CommonMark (`marked`) and parsed into an HTML DOM (`htmlparser2`), so escaped Markdown text (such as code and image alt text), HTML comments, `<details>` blocks, and blockquotes are handled by standard parsers rather than custom scanners.
    - Only a visible, top-level verdict paragraph whose sole inline content is `(?:Verdict:\s*)?APPROVE @ ([0-9a-f]{40})` or `(?:Verdict:\s*)?CHANGES REQUESTED @ ([0-9a-f]{40})` counts as a text verdict. Text inside blockquotes (including lazy continuations), code blocks, HTML comments, `<details>` blocks, lists, or mixed inline markup is ignored.
    - A review with `state: "CHANGES_REQUESTED"` also counts as a `CHANGES REQUESTED` verdict even without a text verdict paragraph.
    - If a single review or comment body contains conflicting verdicts (disagreeing kinds or SHAs), it is treated as an ambiguous veto rather than guessing.

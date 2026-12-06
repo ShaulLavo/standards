@@ -1,5 +1,5 @@
-import { Parser } from 'htmlparser2'
-import { Lexer, marked, type Token } from 'marked'
+import { parseDocument } from 'htmlparser2'
+import { marked } from 'marked'
 import { isRecord } from '../files.ts'
 
 type CandidateKind = 'approve' | 'changes-requested' | 'ambiguous'
@@ -278,47 +278,31 @@ function noWriterApprovalReason(ignored: readonly VerifiedVerdict[], head: strin
   return `no valid approval from a writer (permission write, maintain, or admin); ignored approval(s) from non-writer(s): ${listed} (head ${head})`
 }
 
-/** Extracts visible top-level CommonMark verdict paragraphs from a review or comment body. */
+/**
+ * Renders the CommonMark body to HTML and extracts standalone top-level `<p>` verdict nodes.
+ * Rendering first ensures Markdown escapes code, image alt/title text, and attribute values, while
+ * `htmlparser2` builds the DOM so blockquotes, `<details>`, HTML comments, and styled elements
+ * never appear as plain top-level verdict paragraphs.
+ */
 function extractBodyVerdicts(body: string): BodyVerdict[] {
-  const tokens = Lexer.lex(body, { gfm: true })
+  const html = marked.parse(body, { gfm: true, async: false })
+  const document = parseDocument(html, { decodeEntities: false })
   const verdicts: BodyVerdict[] = []
-  let detailsDepth = 0
-  const htmlParser = new Parser(
-    {
-      onopentagname(name) {
-        if (name === 'details') detailsDepth += 1
-      },
-      onclosetag(name, isImplied) {
-        if (name === 'details' && !isImplied) detailsDepth = Math.max(0, detailsDepth - 1)
-      },
-    },
-    { decodeEntities: false },
-  )
-  for (const token of tokens) {
-    const found =
-      token.type === 'paragraph' && detailsDepth === 0 ? verdictFromParagraph(token) : null
-    if (found !== null) {
-      verdicts.push(found)
-      continue
-    }
-    feedHtmlTokens(token, htmlParser)
+  for (const node of document.children) {
+    const found = verdictFromNode(node)
+    if (found !== null) verdicts.push(found)
   }
-  htmlParser.end()
   return verdicts
 }
 
-function feedHtmlTokens(token: Token, htmlParser: Parser): void {
-  marked.walkTokens([token], (nested) => {
-    if (nested.type === 'html' && typeof nested.raw === 'string') htmlParser.write(nested.raw)
-  })
-}
-
-function verdictFromParagraph(token: Token): BodyVerdict | null {
-  if (token.type !== 'paragraph') return null
-  if (!('tokens' in token) || !Array.isArray(token.tokens) || token.tokens.length !== 1) return null
-  const sole = token.tokens[0]
-  if (sole === undefined || sole.type !== 'text' || typeof sole.text !== 'string') return null
-  const match = VERDICT_LINE.exec(sole.text.trim())
+function verdictFromNode(
+  node: ReturnType<typeof parseDocument>['children'][number],
+): BodyVerdict | null {
+  if (node.type !== 'tag' || node.name !== 'p') return null
+  if (Object.keys(node.attribs).length > 0 || node.children.length !== 1) return null
+  const sole = node.children[0]
+  if (sole === undefined || sole.type !== 'text') return null
+  const match = VERDICT_LINE.exec(sole.data.trim())
   if (!match) return null
   return {
     kind: match[1] === 'APPROVE' ? 'approve' : 'changes-requested',
