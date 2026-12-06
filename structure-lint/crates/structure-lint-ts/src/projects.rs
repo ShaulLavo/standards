@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use structure_lint_core::config::Config;
 use structure_lint_core::discover::{
     IgnoreFilter, SKIP_DIRS, has_generated_header, is_excluded_rel_path, normalize_rel_path,
-    walk_product_files,
+    walk_product_files_matching,
 };
 use structure_lint_core::engine::ScanError;
 
@@ -174,12 +174,9 @@ impl ProjectPlan {
                 .filter(|p| !p.listed_files.is_empty() && !p.is_jsconfig)
                 .map(|p| p.dir.as_path())
                 .collect();
-            let walked = walk_product_files(root, filter)
+            let walked = walk_product_files_matching(root, filter, is_admittable_ts_file)
                 .map_err(|err| ScanError::Setup(err.to_string()))?;
             for (rel, abs) in walked {
-                if !is_admittable_ts_file(&rel) {
-                    continue;
-                }
                 let Ok(canon) = abs.canonicalize() else {
                     continue;
                 };

@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::graph::{run_import_cycles, run_module_cycles};
+use crate::graph::run_cycle_rules;
 use crate::layout::{run_long_files, run_wide_directories};
 use crate::model::{Finding, Model};
 use crate::report::JsonReport;
@@ -52,12 +52,11 @@ pub fn evaluate(model: &Model, config: &Config, rule_filter: &[String]) -> ScanO
     };
 
     let mut findings: Vec<Finding> = Vec::new();
-    if active("module-cycle") {
-        findings.extend(run_module_cycles(model));
-    }
-    if active("import-cycle") {
-        findings.extend(run_import_cycles(model));
-    }
+    findings.extend(run_cycle_rules(
+        model,
+        active("module-cycle"),
+        active("import-cycle"),
+    ));
     if active("wide-directory") {
         findings.extend(run_wide_directories(model, config));
     }

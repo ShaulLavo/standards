@@ -385,6 +385,12 @@ fn is_excluded_dir_chain(dirs: &[&str], file_name: &str) -> bool {
     false
 }
 
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix.as_bytes();
+    h.len() >= s.len() && h[h.len() - s.len()..].eq_ignore_ascii_case(s)
+}
+
 fn is_beside_product_dir(dir: &str, depth: usize) -> bool {
     if BESIDE_PRODUCT_DIRS.contains(&dir) {
         return true;
@@ -392,8 +398,7 @@ fn is_beside_product_dir(dir: &str, depth: usize) -> bool {
     if depth != 0 {
         return false;
     }
-    let lower = dir.to_ascii_lowercase();
-    [
+    const SUFFIXES: &[&str] = &[
         "-example",
         "-examples",
         "_example",
@@ -406,9 +411,10 @@ fn is_beside_product_dir(dir: &str, depth: usize) -> bool {
         "-samples",
         "_sample",
         "_samples",
-    ]
-    .iter()
-    .any(|suffix| lower.ends_with(suffix))
+    ];
+    SUFFIXES
+        .iter()
+        .any(|suffix| ends_with_ignore_ascii_case(dir, suffix))
 }
 
 fn is_excluded_file_name(name: &str) -> bool {
@@ -435,8 +441,7 @@ fn is_excluded_file_name(name: &str) -> bool {
 }
 
 fn is_test_support_stem(stem: &str) -> bool {
-    let lower = stem.to_ascii_lowercase();
-    [
+    const MARKERS: &[&str] = &[
         "test-support",
         "test-utils",
         "test-util",
@@ -452,13 +457,22 @@ fn is_test_support_stem(stem: &str) -> bool {
         "test_helpers",
         "test_utils",
         "test_support",
-    ]
-    .iter()
-    .any(|marker| {
-        lower == *marker
-            || lower.ends_with(&format!("-{marker}"))
-            || lower.ends_with(&format!(".{marker}"))
-    })
+    ];
+    let bytes = stem.as_bytes();
+    for &marker in MARKERS {
+        let m = marker.as_bytes();
+        if bytes.len() < m.len() {
+            continue;
+        }
+        let split = bytes.len() - m.len();
+        if !bytes[split..].eq_ignore_ascii_case(m) {
+            continue;
+        }
+        if split == 0 || matches!(bytes[split - 1], b'-' | b'.') {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn has_generated_header(path: &Path) -> bool {
@@ -503,6 +517,19 @@ pub fn walk_product_files(
     root: &Path,
     filter: &IgnoreFilter,
 ) -> Result<Vec<(String, PathBuf)>, DiscoverError> {
+    walk_product_files_matching(root, filter, |_| true)
+}
+
+/// Walks `root` deterministically and applies `include_file` before running path exclusions and
+/// generated-header disk reads, so frontends only probe candidate source files.
+pub fn walk_product_files_matching<F>(
+    root: &Path,
+    filter: &IgnoreFilter,
+    mut include_file: F,
+) -> Result<Vec<(String, PathBuf)>, DiscoverError>
+where
+    F: FnMut(&str) -> bool,
+{
     let mut builder = WalkBuilder::new(root);
     builder
         .standard_filters(false)
@@ -551,6 +578,9 @@ pub fn walk_product_files(
         let Some(rel) = normalize_rel_path(root, entry.path())? else {
             continue;
         };
+        if !include_file(&rel) {
+            continue;
+        }
         if is_excluded_rel_path(&rel, filter) {
             continue;
         }
@@ -686,5 +716,36 @@ mod tests {
         let files = walk_product_files(dir.path(), &filter).unwrap();
         let names: Vec<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
         assert_eq!(names, vec!["src/ok.zig"]);
+    }
+
+    #[test]
+    fn test_support_stem_matches_case_insensitively_on_boundaries_only() {
+        assert!(is_test_support_stem("test-utils"));
+        assert!(is_test_support_stem("TEST-UTILS"));
+        assert!(is_test_support_stem("auth-test-helpers"));
+        assert!(is_test_support_stem("auth.Test-Support"));
+        assert!(is_test_support_stem("foo-test_utils"));
+        assert!(!is_test_support_stem("mytest-utils"));
+        assert!(!is_test_support_stem("test-utility"));
+        assert!(!is_test_support_stem("index"));
+    }
+
+    #[test]
+    fn walk_product_files_matching_filters_before_header_reads() {
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/app.ts"), "export const x = 1;\n").unwrap();
+        fs::write(dir.path().join("src/readme.md"), "# docs\n").unwrap();
+        fs::write(
+            dir.path().join("src/gen.ts"),
+            "// @generated\nexport const g = 1;\n",
+        )
+        .unwrap();
+
+        let filter = IgnoreFilter::build(&[]).unwrap();
+        let files =
+            walk_product_files_matching(dir.path(), &filter, |rel| rel.ends_with(".ts")).unwrap();
+        let names: Vec<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
+        assert_eq!(names, vec!["src/app.ts"]);
     }
 }
