@@ -5,20 +5,17 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  readFileSync,
   renameSync,
   rmdirSync,
   rmSync,
   statSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import validateNpmPackageName from 'validate-npm-package-name'
-import { parse as parseYaml } from 'yaml'
 import { STANDARDS_CONFIG, checkMinVersion, compareSemver, parseSemver } from '../compatibility.ts'
-import { isRecord } from '../files.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { PACKAGE_VERSION, runProcess } from '../package.ts'
+import { preflightTemplateSource } from '../template-preflight.ts'
 
 export const DEFAULT_TEMPLATE = 'https://github.com/ShaulLavo/standards.git'
 const PINNED_COPIER = '9.19.1'
@@ -65,19 +62,12 @@ export async function newProject(cwd: string, args: readonly string[]): Promise<
   validatePackageName(projectName)
 
   const templateSource = options.template ?? DEFAULT_TEMPLATE
-  const initialVcsRef = resolveVcsRef(options.template, options.vcsRef)
-  // Interactive mode preflights Copier's own defaults snapshot before prompting and pins
-  // the interactive render to the same resolved revision.
-  const vcsRef =
-    options.preset === undefined
-      ? await preflightTemplate({
-          cwd,
-          options,
-          templateSource,
-          vcsRef: initialVcsRef,
-          projectName,
-        })
-      : initialVcsRef
+  const vcsRef = preflightTemplateSource({
+    cwd,
+    source: templateSource,
+    explicitVcsRef: options.vcsRef,
+    usingDefaultTemplate: options.template === undefined,
+  })
 
   const ran: CommandRecord[] = []
   await renderIntoTarget({ cwd, options, templateSource, vcsRef, projectName, targetDir })
@@ -112,53 +102,6 @@ function validatePackageName(name: string): void {
   if (result.validForNewPackages) return
   const reasons = (result.errors ?? []).concat(result.warnings ?? [])
   throw new GateError(`invalid package name "${name}": ${reasons.join('; ')}.`)
-}
-
-function resolveVcsRef(
-  template: string | undefined,
-  explicitVcsRef: string | undefined,
-): string | undefined {
-  if (explicitVcsRef !== undefined) return explicitVcsRef
-  if (template === undefined) return `v${PACKAGE_VERSION}`
-  return undefined
-}
-
-async function preflightTemplate(input: {
-  readonly cwd: string
-  readonly options: NewOptions
-  readonly templateSource: string
-  readonly vcsRef: string | undefined
-  readonly projectName: string
-}): Promise<string | undefined> {
-  const tempRoot = mkdtempSync(join(tmpdir(), 'standards-preflight-'))
-  const preflightDir = join(tempRoot, 'snapshot')
-  try {
-    const copierArgs = buildCopierArgs({
-      options: input.options,
-      templateSource: input.templateSource,
-      vcsRef: input.vcsRef,
-      projectName: input.projectName,
-      targetDir: preflightDir,
-      useDefaults: true,
-    })
-    const output = await runCopier(input.cwd, copierArgs, true)
-    requireRenderedMinVersion(preflightDir)
-    if (input.vcsRef !== undefined) return input.vcsRef
-    if (output.includes('DirtyLocalWarning')) return 'HEAD'
-    return readResolvedCommit(preflightDir)
-  } finally {
-    rmSync(tempRoot, { recursive: true, force: true })
-  }
-}
-
-function readResolvedCommit(dir: string): string | undefined {
-  const answersPath = join(dir, '.copier-answers.yml')
-  if (!existsSync(answersPath)) return undefined
-  const parsed: unknown = parseYaml(readFileSync(answersPath, 'utf8'))
-  if (!isRecord(parsed)) return undefined
-  const commit = parsed._commit
-  if (typeof commit !== 'string' || commit.trim() === '') return undefined
-  return commit
 }
 
 async function renderIntoTarget(input: {
@@ -392,10 +335,9 @@ function buildCopierArgs(input: {
   readonly vcsRef: string | undefined
   readonly projectName: string
   readonly targetDir: string
-  readonly useDefaults?: boolean
 }): string[] {
   const args: string[] = ['copy']
-  if (input.useDefaults ?? input.options.preset !== undefined) args.push('--defaults')
+  if (input.options.preset !== undefined) args.push('--defaults')
   if (input.vcsRef !== undefined) args.push('--vcs-ref', input.vcsRef)
   const data = presetData(input.options.preset, input.projectName, input.options)
   for (const [key, value] of Object.entries(data)) {

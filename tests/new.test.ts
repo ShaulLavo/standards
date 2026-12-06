@@ -319,7 +319,7 @@ describe('standards new', () => {
       envWithCopier(),
     )
     expect(result.exitCode).toBe(2)
-    expect(result.stderr).toContain('rendered template is missing .standards.json')
+    expect(result.stderr).toContain('is missing template/.standards.json')
     expect(existsSync(target)).toBe(false)
   })
 
@@ -449,61 +449,107 @@ describe('standards new', () => {
     }
   })
 
-  test('interactive preflight avoids preset answers and pins the interactive copy to the preflighted tag', () => {
+  test('interactive preflight handles default-less required questions, custom answers files, and branch advances', () => {
     const baseEnv = envWithCopier()
     const realCopier = locateBinary('copier', baseEnv)
 
-    // Custom template whose surface choices omit "library" (only "cli" and "service").
+    // 1. Custom template: surface has NO default (choices cli/service only) and custom _answers_file.
     const customRepo = join(scratch, 'interactive-custom-repo')
     createTaggedTemplateRepo(customRepo, 'v0.1.1')
     const customCopierYml = readFileSync(join(customRepo, 'copier.yml'), 'utf8')
+      .replace('_answers_file: .copier-answers.yml', '_answers_file: .custom-answers.yml')
       .replace('    - library\n    - web\n', '')
-      .replace('  default: library', '  default: cli')
+      .replace('  default: library\n', '')
     writeFileSync(join(customRepo, 'copier.yml'), customCopierYml)
     mustRun(['git', 'add', '-A'], customRepo, baseEnv)
-    mustRun(['git', 'commit', '-q', '-m', 'Drop library surface'], customRepo, baseEnv)
+    mustRun(
+      ['git', 'commit', '-q', '-m', 'Custom answers file and required surface without default'],
+      customRepo,
+      baseEnv,
+    )
     mustRun(['git', 'tag', '-f', 'v0.1.1'], customRepo, baseEnv)
 
-    // Shim copier: on the second (interactive) invocation, pass --defaults (no TTY in test) and
-    // verify that adding an incompatible v9.0.0 tag right after preflight does not hijack the render.
-    const shimDir = join(scratch, 'interactive-shim')
-    mkdirSync(shimDir, { recursive: true })
-    const countFile = join(scratch, 'interactive-shim-count')
-    const shimPath = join(shimDir, 'copier')
+    // Shim adds an incompatible v9.0.0 tag right before copier executes (after preflight returned).
+    const tagShimDir = join(scratch, 'interactive-tag-shim')
+    mkdirSync(tagShimDir, { recursive: true })
+    const tagShim = join(tagShimDir, 'copier')
     writeFileSync(
-      shimPath,
+      tagShim,
       [
         '#!/usr/bin/env bash',
         'set -euo pipefail',
-        `COUNT_FILE=${JSON.stringify(countFile)}`,
         `REPO=${JSON.stringify(customRepo)}`,
         `REAL_COPIER=${JSON.stringify(realCopier)}`,
         'if [ "${1:-}" = "--version" ]; then exec "$REAL_COPIER" "$@"; fi',
-        'if [ ! -f "$COUNT_FILE" ]; then',
-        '  echo 1 > "$COUNT_FILE"',
-        '  "$REAL_COPIER" "$@"',
-        '  printf \'{\\n  "minVersion": "9.0.0"\\n}\\n\' > "$REPO/template/.standards.json"',
-        '  git -C "$REPO" add template/.standards.json',
-        '  git -C "$REPO" commit -q -m "Incompatible release"',
-        '  git -C "$REPO" tag v9.0.0',
-        '  exit 0',
-        'fi',
+        'printf \'{\\n  "minVersion": "9.0.0"\\n}\\n\' > "$REPO/template/.standards.json"',
+        'git -C "$REPO" add template/.standards.json',
+        'git -C "$REPO" commit -q -m "Incompatible tag"',
+        'git -C "$REPO" tag v9.0.0',
+        'exec "$REAL_COPIER" copy --defaults --data surface=cli "${@:2}"',
+        '',
+      ].join('\n'),
+    )
+    chmodSync(tagShim, 0o755)
+
+    const customTarget = join(scratch, 'interactive-custom-target')
+    const customResult = runCmd(
+      ['node', CLI, 'new', customTarget, '--template', customRepo, '--no-install'],
+      scratch,
+      withPrependedPath(tagShimDir, baseEnv),
+    )
+    expect({ exitCode: customResult.exitCode, output: customResult.output }).toMatchObject({
+      exitCode: 0,
+    })
+    const customAnswers = readFileSync(join(customTarget, '.custom-answers.yml'), 'utf8')
+    expect(customAnswers).toContain('_commit: v0.1.1')
+    expect(customAnswers).toContain('surface: cli')
+
+    // 2. Explicit branch (--vcs-ref main): advancing main after preflight cannot change the commit Copier renders.
+    const branchRepo = join(scratch, 'interactive-branch-repo')
+    createTaggedTemplateRepo(branchRepo, 'v0.1.1')
+    const branchShimDir = join(scratch, 'interactive-branch-shim')
+    mkdirSync(branchShimDir, { recursive: true })
+    const branchShim = join(branchShimDir, 'copier')
+    writeFileSync(
+      branchShim,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        `REPO=${JSON.stringify(branchRepo)}`,
+        `REAL_COPIER=${JSON.stringify(realCopier)}`,
+        'if [ "${1:-}" = "--version" ]; then exec "$REAL_COPIER" "$@"; fi',
+        'printf \'{\\n  "minVersion": "9.0.0"\\n}\\n\' > "$REPO/template/.standards.json"',
+        'git -C "$REPO" add template/.standards.json',
+        'git -C "$REPO" commit -q -m "Advance main to incompatible commit"',
         'exec "$REAL_COPIER" copy --defaults "${@:2}"',
         '',
       ].join('\n'),
     )
-    chmodSync(shimPath, 0o755)
+    chmodSync(branchShim, 0o755)
 
-    const target = join(scratch, 'interactive-target')
-    const result = runCmd(
-      ['node', CLI, 'new', target, '--template', customRepo, '--no-install'],
+    const branchTarget = join(scratch, 'interactive-branch-target')
+    const branchResult = runCmd(
+      [
+        'node',
+        CLI,
+        'new',
+        branchTarget,
+        '--template',
+        branchRepo,
+        '--vcs-ref',
+        'main',
+        '--no-install',
+      ],
       scratch,
-      withPrependedPath(shimDir, baseEnv),
+      withPrependedPath(branchShimDir, baseEnv),
     )
-    expect({ exitCode: result.exitCode, output: result.output }).toMatchObject({ exitCode: 0 })
-    const answers = readFileSync(join(target, '.copier-answers.yml'), 'utf8')
-    expect(answers).toContain('_commit: v0.1.1')
-    expect(answers).toContain('surface: cli')
+    expect({ exitCode: branchResult.exitCode, output: branchResult.output }).toMatchObject({
+      exitCode: 0,
+    })
+    const renderedManifest = JSON.parse(
+      readFileSync(join(branchTarget, '.standards.json'), 'utf8'),
+    ) as { readonly minVersion: string }
+    expect(renderedManifest.minVersion).toBe('0.1.1')
   })
 
   test('fails closed with install command when copier is missing from PATH', () => {
