@@ -27,10 +27,6 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve working directory %s: %w", cwd, err)
 	}
-	absFile := file
-	if !filepath.IsAbs(absFile) {
-		absFile = filepath.Join(absCwd, absFile)
-	}
 	top, ok, err := gitOutput(absCwd, []string{"rev-parse", "--show-toplevel"}, true)
 	if err != nil {
 		return nil, err
@@ -46,13 +42,9 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve repository root %s: %w", top, err)
 	}
-	realFile, err := filepath.EvalSymlinks(absFile)
+	rel, err := repoRelativePath(realTop, top, absCwd, file)
 	if err != nil {
-		return nil, fmt.Errorf("cannot resolve baseline path %s: %w", absFile, err)
-	}
-	rel, err := filepath.Rel(realTop, realFile)
-	if err != nil {
-		return nil, fmt.Errorf("cannot compute relative path for %s: %w", absFile, err)
+		return nil, err
 	}
 	relSlash := filepath.ToSlash(rel)
 	listed, ok, err := gitOutput(realTop, []string{"ls-tree", "--full-tree", "--name-only", base, "--", relSlash}, true)
@@ -73,6 +65,74 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 		return nil, fmt.Errorf("cannot read %s at the comparison base %s", relSlash, base)
 	}
 	return []byte(blob), nil
+}
+
+func repoRelativePath(realTop, top, absCwd, file string) (string, error) {
+	if !filepath.IsAbs(file) {
+		realCwd, err := filepath.EvalSymlinks(absCwd)
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve working directory %s: %w", absCwd, err)
+		}
+		target := filepath.Clean(filepath.Join(realCwd, file))
+		return requireWithinRepo(realTop, target, file)
+	}
+	clean := filepath.Clean(file)
+	if rel, ok := withinRepo(realTop, clean); ok {
+		return rel, nil
+	}
+	if rel, ok := withinRepo(filepath.Clean(top), clean); ok {
+		return rel, nil
+	}
+	resolved, err := resolveViaExistingAncestor(clean)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve baseline path %s: %w", file, err)
+	}
+	return requireWithinRepo(realTop, resolved, file)
+}
+
+func withinRepo(root, target string) (string, bool) {
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
+}
+
+func requireWithinRepo(root, target, original string) (string, error) {
+	rel, ok := withinRepo(root, target)
+	if !ok {
+		return "", fmt.Errorf("baseline path %s is outside repository root %s", original, root)
+	}
+	return rel, nil
+}
+
+func resolveViaExistingAncestor(clean string) (string, error) {
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("no existing ancestor for %s", clean)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		real, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			return joinReversedTail(real, tail), nil
+		}
+		if errors.Is(err, os.ErrPermission) {
+			return "", fmt.Errorf("eval symlinks %s: %w", cur, err)
+		}
+	}
+}
+
+func joinReversedTail(base string, tail []string) string {
+	parts := make([]string, 0, 1+len(tail))
+	parts = append(parts, base)
+	for i := len(tail) - 1; i >= 0; i-- {
+		parts = append(parts, tail[i])
+	}
+	return filepath.Join(parts...)
 }
 
 // EnvironMap converts os.Environ() into a map for ReadAtBase.

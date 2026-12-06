@@ -228,6 +228,87 @@ func TestReadAtBaseAndJudge(t *testing.T) {
 	}
 }
 
+func TestReadAtBaseIndependentOfWorkingTree(t *testing.T) {
+	outer := t.TempDir()
+	dir := filepath.Join(outer, "repo")
+	if err := os.MkdirAll(filepath.Join(dir, ".baselines"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "sub", ".baselines"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init", "-q", "-b", "main")
+	initial := "{\n  \"entries\": [\n    {\n      \"key\": \"k1\",\n      \"allowance\": 1,\n      \"reason\": \"base entry\"\n    }\n  ]\n}\n"
+	subInitial := "{\n  \"entries\": [\n    {\n      \"key\": \"sub-k1\",\n      \"allowance\": 1,\n      \"reason\": \"sub base entry\"\n    }\n  ]\n}\n"
+	baselineFile := filepath.Join(dir, ".baselines", "gates.json")
+	subBaselineFile := filepath.Join(dir, "sub", ".baselines", "gates.json")
+	if err := os.WriteFile(baselineFile, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subBaselineFile, []byte(subInitial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "base")
+	runGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+	// Symlinked repo root resolves via both relative and absolute paths even when the file is missing.
+	linkRepo := filepath.Join(outer, "repo-link")
+	if err := os.Symlink(dir, linkRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Working-tree file deleted.
+	if err := os.Remove(baselineFile); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		cwd  string
+		file string
+		want string
+	}{
+		{"relative missing file", dir, ".baselines/gates.json", initial},
+		{"absolute missing file", dir, baselineFile, initial},
+		{"symlinked cwd relative missing file", linkRepo, ".baselines/gates.json", initial},
+		{"symlinked absolute path from real cwd", dir, filepath.Join(linkRepo, ".baselines", "gates.json"), initial},
+		{"subdirectory relative", filepath.Join(dir, "sub"), ".baselines/gates.json", subInitial},
+	} {
+		got, err := baseline.ReadAtBase(tc.cwd, tc.file, map[string]string{})
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if string(got) != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.name, string(got), tc.want)
+		}
+	}
+
+	// 2. Entire parent directory deleted, then replaced with a regular file (ENOTDIR).
+	if err := os.RemoveAll(filepath.Join(dir, ".baselines")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
+	if err != nil || string(got) != initial {
+		t.Fatalf("missing parent dir: got (%q, %v), want %q", string(got), err, initial)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".baselines"), []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{".baselines/gates.json", baselineFile, filepath.Join(linkRepo, ".baselines", "gates.json")} {
+		got, err = baseline.ReadAtBase(dir, file, map[string]string{})
+		if err != nil || string(got) != initial {
+			t.Fatalf("file-replacing-dir (%s): got (%q, %v), want %q", file, string(got), err, initial)
+		}
+	}
+
+	// 3. Paths outside the repository fail closed.
+	for _, outside := range []string{"../outside.json", filepath.Join(outer, "outside.json"), "."} {
+		if _, err := baseline.ReadAtBase(dir, outside, map[string]string{}); err == nil {
+			t.Fatalf("expected error for outside path %q", outside)
+		}
+	}
+}
+
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", args...) // #nosec G204 -- Test helper invokes git with fixed arguments.

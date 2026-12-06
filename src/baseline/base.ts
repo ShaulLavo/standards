@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
-import { relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { GateError } from '../gate.ts'
 import { isRecord, readRecord } from '../files.ts'
 
@@ -18,14 +18,69 @@ export function readAtBase(cwd: string, file: string, env: Env = process.env): s
   if (top === undefined)
     throw new GateError(`baseline mode needs a Git repository; ${cwd} is not in one.`)
   const base = resolveBase(cwd, env)
-  const path = relative(realpathSync(top), realpathSync(file)).split('\\').join('/')
-  const listed = git(cwd, ['ls-tree', '--name-only', base, '--', path])
+  const realTop = realpathSync(top)
+  const path = repoRelativePath(realTop, top, cwd, file).split('\\').join('/')
+  const listed = git(realTop, ['ls-tree', '--full-tree', '--name-only', base, '--', path])
   if (listed === undefined)
     throw new GateError(`cannot list ${path} at the comparison base ${base}.`)
   if (listed === '') return null
-  const text = git(cwd, ['cat-file', 'blob', `${base}:${path}`], false)
+  const text = git(realTop, ['cat-file', 'blob', `${base}:${path}`], false)
   if (text === undefined) throw new GateError(`cannot read ${path} at the comparison base ${base}.`)
   return text
+}
+
+function repoRelativePath(realTop: string, top: string, cwd: string, file: string): string {
+  if (!isAbsolute(file)) {
+    const target = resolve(realpathSync(cwd), file)
+    return requireWithinRepo(realTop, target, file)
+  }
+  const clean = resolve(file)
+  const direct = withinRepo(realTop, clean)
+  if (direct !== undefined) return direct
+  const logical = withinRepo(resolve(top), clean)
+  if (logical !== undefined) return logical
+  return requireWithinRepo(realTop, resolveViaExistingAncestor(clean), file)
+}
+
+function withinRepo(root: string, target: string): string | undefined {
+  const rel = relative(root, target)
+  if (rel === '' || rel === '.' || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\'))
+    return undefined
+  return rel
+}
+
+function requireWithinRepo(root: string, target: string, original: string): string {
+  const rel = withinRepo(root, target)
+  if (rel === undefined)
+    throw new GateError(`baseline path ${original} is outside repository root ${root}.`)
+  return rel
+}
+
+function resolveViaExistingAncestor(absPath: string): string {
+  const tail: string[] = []
+  let current = absPath
+  while (true) {
+    const parent = dirname(current)
+    if (parent === current) throw new GateError(`cannot resolve baseline path ${absPath}.`)
+    tail.push(basename(current))
+    current = parent
+    const real = tryRealpath(current)
+    if (real !== undefined) return join(real, ...tail.toReversed())
+  }
+}
+
+function tryRealpath(path: string): string | undefined {
+  try {
+    return realpathSync(path)
+  } catch (error) {
+    if (isMissingAncestorError(error)) return undefined
+    throw error
+  }
+}
+
+function isMissingAncestorError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return false
+  return error.code === 'ENOENT' || error.code === 'ENOTDIR'
 }
 
 function resolveBase(cwd: string, env: Env): string {
