@@ -309,6 +309,107 @@ func TestReadAtBaseIndependentOfWorkingTree(t *testing.T) {
 	}
 }
 
+func TestReadAtBaseSymlinksAndLoops(t *testing.T) {
+	outer := t.TempDir()
+	dir := filepath.Join(outer, "repo")
+	if err := os.MkdirAll(filepath.Join(dir, ".baselines"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "actual"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init", "-q", "-b", "main")
+	oldBlob := "{\n  \"entries\": [\n    {\n      \"key\": \"old\",\n      \"allowance\": 1,\n      \"reason\": \"old baseline\"\n    }\n  ]\n}\n"
+	actualBlob := "{\n  \"entries\": [\n    {\n      \"key\": \"actual\",\n      \"allowance\": 1,\n      \"reason\": \"actual baseline\"\n    }\n  ]\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, ".baselines", "gates.json"), []byte(oldBlob), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "actual", "gates.json"), []byte(actualBlob), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "base")
+	runGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+	linkRepo := filepath.Join(outer, "repo-link")
+	if err := os.Symlink(dir, linkRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Live in-repo symlink (.baselines -> actual) resolves consistently to actual/gates.json
+	// across relative, real-root absolute, symlinked-root absolute, and subdirectory cwd spellings.
+	if err := os.RemoveAll(filepath.Join(dir, ".baselines")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "actual"), filepath.Join(dir, ".baselines")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		cwd  string
+		file string
+	}{
+		{"real root relative", dir, ".baselines/gates.json"},
+		{"real root absolute", dir, filepath.Join(dir, ".baselines", "gates.json")},
+		{"link root relative", linkRepo, ".baselines/gates.json"},
+		{"link root absolute from real cwd", dir, filepath.Join(linkRepo, ".baselines", "gates.json")},
+		{"symlinked subdirectory cwd", filepath.Join(dir, ".baselines"), "gates.json"},
+	} {
+		got, err := baseline.ReadAtBase(tc.cwd, tc.file, map[string]string{})
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if string(got) != actualBlob {
+			t.Fatalf("%s: got %q, want actual blob %q", tc.name, string(got), actualBlob)
+		}
+	}
+
+	// 2. Dangling symlink on the baseline file falls back to the parent directory and reads the committed path.
+	if err := os.Remove(filepath.Join(dir, ".baselines")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".baselines"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outer, "does-not-exist.json"), filepath.Join(dir, ".baselines", "gates.json")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		cwd  string
+		file string
+	}{
+		{"dangling real root", dir, ".baselines/gates.json"},
+		{"dangling link root", dir, filepath.Join(linkRepo, ".baselines", "gates.json")},
+	} {
+		got, err := baseline.ReadAtBase(tc.cwd, tc.file, map[string]string{})
+		if err != nil || string(got) != oldBlob {
+			t.Fatalf("%s: got (%q, %v), want old blob %q", tc.name, string(got), err, oldBlob)
+		}
+	}
+
+	// 3. Self-referential symlink loop fails closed across both real-root and link-root spellings.
+	if err := os.RemoveAll(filepath.Join(dir, ".baselines")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".baselines", filepath.Join(dir, ".baselines")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		cwd  string
+		file string
+	}{
+		{"loop real root relative", dir, ".baselines/gates.json"},
+		{"loop real root absolute", dir, filepath.Join(dir, ".baselines", "gates.json")},
+		{"loop link root absolute", dir, filepath.Join(linkRepo, ".baselines", "gates.json")},
+	} {
+		if _, err := baseline.ReadAtBase(tc.cwd, tc.file, map[string]string{}); err == nil {
+			t.Fatalf("%s: expected error for symlink loop", tc.name)
+		}
+	}
+}
+
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", args...) // #nosec G204 -- Test helper invokes git with fixed arguments.

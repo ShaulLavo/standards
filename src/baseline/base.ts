@@ -1,10 +1,11 @@
 import { existsSync, realpathSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import path, { basename, dirname, join, resolve } from 'node:path'
 import { GateError } from '../gate.ts'
 import { isRecord, readRecord } from '../files.ts'
 
 type Env = Readonly<Record<string, string | undefined>>
+type PathOps = Pick<typeof path, 'isAbsolute' | 'relative' | 'sep'>
 
 /**
  * Reads a baseline file as it was at the comparison base, or null when it didn't exist there.
@@ -19,44 +20,39 @@ export function readAtBase(cwd: string, file: string, env: Env = process.env): s
     throw new GateError(`baseline mode needs a Git repository; ${cwd} is not in one.`)
   const base = resolveBase(cwd, env)
   const realTop = realpathSync(top)
-  const path = repoRelativePath(realTop, top, cwd, file).split('\\').join('/')
-  const listed = git(realTop, ['ls-tree', '--full-tree', '--name-only', base, '--', path])
+  const resolved = resolvePathAllowMissing(resolve(cwd, file))
+  const rel = requireWithinRepo(realTop, resolved, file)
+  const gitPath = rel.split('\\').join('/')
+  const listed = git(realTop, ['ls-tree', '--full-tree', '--name-only', base, '--', gitPath])
   if (listed === undefined)
-    throw new GateError(`cannot list ${path} at the comparison base ${base}.`)
+    throw new GateError(`cannot list ${gitPath} at the comparison base ${base}.`)
   if (listed === '') return null
-  const text = git(realTop, ['cat-file', 'blob', `${base}:${path}`], false)
-  if (text === undefined) throw new GateError(`cannot read ${path} at the comparison base ${base}.`)
+  const text = git(realTop, ['cat-file', 'blob', `${base}:${gitPath}`], false)
+  if (text === undefined)
+    throw new GateError(`cannot read ${gitPath} at the comparison base ${base}.`)
   return text
 }
 
-function repoRelativePath(realTop: string, top: string, cwd: string, file: string): string {
-  if (!isAbsolute(file)) {
-    const target = resolve(realpathSync(cwd), file)
-    return requireWithinRepo(realTop, target, file)
-  }
-  const clean = resolve(file)
-  const direct = withinRepo(realTop, clean)
+export function requireWithinRepo(
+  root: string,
+  target: string,
+  original: string,
+  ops: PathOps = path,
+): string {
+  const rel = ops.relative(root, target)
+  const outside =
+    rel === '' ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.startsWith(`..${ops.sep}`) ||
+    ops.isAbsolute(rel)
+  if (outside) throw new GateError(`baseline path ${original} is outside repository root ${root}.`)
+  return rel
+}
+
+function resolvePathAllowMissing(absPath: string): string {
+  const direct = tryRealpath(absPath)
   if (direct !== undefined) return direct
-  const logical = withinRepo(resolve(top), clean)
-  if (logical !== undefined) return logical
-  return requireWithinRepo(realTop, resolveViaExistingAncestor(clean), file)
-}
-
-function withinRepo(root: string, target: string): string | undefined {
-  const rel = relative(root, target)
-  if (rel === '' || rel === '.' || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\'))
-    return undefined
-  return rel
-}
-
-function requireWithinRepo(root: string, target: string, original: string): string {
-  const rel = withinRepo(root, target)
-  if (rel === undefined)
-    throw new GateError(`baseline path ${original} is outside repository root ${root}.`)
-  return rel
-}
-
-function resolveViaExistingAncestor(absPath: string): string {
   const tail: string[] = []
   let current = absPath
   while (true) {
@@ -69,16 +65,16 @@ function resolveViaExistingAncestor(absPath: string): string {
   }
 }
 
-function tryRealpath(path: string): string | undefined {
+function tryRealpath(target: string): string | undefined {
   try {
-    return realpathSync(path)
+    return realpathSync(target)
   } catch (error) {
-    if (isMissingAncestorError(error)) return undefined
+    if (isMissingOrNotDirError(error)) return undefined
     throw error
   }
 }
 
-function isMissingAncestorError(error: unknown): boolean {
+function isMissingOrNotDirError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('code' in error)) return false
   return error.code === 'ENOENT' || error.code === 'ENOTDIR'
 }
