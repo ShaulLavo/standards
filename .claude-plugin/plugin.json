@@ -1,0 +1,12 @@
+{
+  "name": "standards",
+  "description": "Portable engineering skills for @shaulavo/standards: quality gates, low-nesting TypeScript style, and architectural design docs",
+  "version": "0.1.2",
+  "author": {
+    "name": "Shaul Lavo"
+  },
+  "homepage": "https://github.com/ShaulLavo/standards",
+  "repository": "https://github.com/ShaulLavo/standards",
+  "license": "MIT",
+  "keywords": ["standards", "skills", "code-quality", "typescript", "design-doc"]
+}

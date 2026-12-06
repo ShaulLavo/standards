@@ -27,4 +27,5 @@ bunx @shaulavo/standards@<version> new my-lib --preset ts-library
 - [CI, required checks and releases](docs/ci.md)
 - [Baselines](docs/baselines.md)
 - [Merge guard](docs/merge.md)
+- [Skills](docs/skills.md)
 - [Layout and fixture cases](docs/layout.md)
