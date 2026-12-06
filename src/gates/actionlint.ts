@@ -1,20 +1,10 @@
-import { createHash } from 'node:crypto'
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
-import { spawnSync } from 'node:child_process'
-import { homedir, tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
-import { agreeingExit, GateError, verdict, type Scan } from '../gate.ts'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { isRecord } from '../files.ts'
+import { agreeingExit, GateError, verdict, type Scan } from '../gate.ts'
+import { extractBinary, platformTool, verifiedArchive } from '../native-tool.ts'
 import { runProcess, type ToolRun } from '../package.ts'
-import { NATIVE_TOOLS, type NativeTool } from './tools.ts'
 
 const NO_WORKFLOWS = 'no YAML file was found'
 const COLLECTED = /^verbose: Collected (\d+) YAML files?$/m
@@ -42,74 +32,17 @@ export async function actionlint(cwd: string, args: readonly string[]): Promise<
       `rejected argument ${args[0]}: settings and ignores belong in .github/actionlint.yaml.`,
     )
   }
-  const tool = platformTool()
+  const tool = platformTool('actionlint')
   const archive = await verifiedArchive(tool)
   const dir = mkdtempSync(join(tmpdir(), 'standards-actionlint-'))
   try {
-    const bin = extract(archive, tool, dir)
+    const bin = extractBinary(archive, tool, dir)
     const flags = ['-format', '{{json .}}', '-verbose', '-no-color', '-shellcheck=', '-pyflakes=']
     const run = await runProcess('actionlint', bin, flags, cwd)
     return verdict('actionlint', parseReport(run, `actionlint ${tool.version}`))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
-}
-
-function platformTool(): NativeTool {
-  const platform = `${process.platform}-${process.arch}`
-  const tool = NATIVE_TOOLS.find(
-    (entry) => entry.name === 'actionlint' && entry.platform === platform,
-  )
-  if (tool) return tool
-  throw new GateError(`no pinned actionlint archive for ${platform}.`)
-}
-
-/** The cached archive, downloaded first if needed. Its digest must match the pin either way. */
-async function verifiedArchive(tool: NativeTool): Promise<string> {
-  const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'standards')
-  const path = join(cache, basename(tool.url))
-  if (existsSync(path)) {
-    if (sha256(readFileSync(path)) === tool.sha256) return path
-    throw new GateError(
-      `the cached archive ${path} does not match the pinned sha256 ${tool.sha256}. Delete it and run again.`,
-    )
-  }
-  const bytes = await download(tool.url)
-  const digest = sha256(bytes)
-  if (digest !== tool.sha256) {
-    throw new GateError(
-      `${tool.url} has sha256 ${digest}, but ${tool.name} ${tool.version} is pinned to ${tool.sha256}.`,
-    )
-  }
-  mkdirSync(cache, { recursive: true })
-  // Written under another name first, so an interrupted run never leaves a partial archive behind.
-  const partial = `${path}.${process.pid}.partial`
-  writeFileSync(partial, bytes)
-  renameSync(partial, path)
-  return path
-}
-
-async function download(url: string): Promise<Uint8Array> {
-  const response = await fetch(url).catch((error: unknown) => {
-    throw new GateError(
-      `cannot download ${url}: ${error instanceof Error ? error.message : error}.`,
-    )
-  })
-  if (!response.ok) throw new GateError(`cannot download ${url}: HTTP ${response.status}.`)
-  return new Uint8Array(await response.arrayBuffer())
-}
-
-function extract(archive: string, tool: NativeTool, dir: string): string {
-  const result = spawnSync('tar', ['-xzf', archive, '-C', dir, tool.bin], { encoding: 'utf8' })
-  const bin = join(dir, tool.bin)
-  if (result.status === 0 && existsSync(bin)) return bin
-  throw new GateError(
-    `cannot extract ${tool.bin} from ${archive}: ${result.stderr || result.error?.message}`,
-  )
-}
-
-function sha256(bytes: Uint8Array): string {
-  return createHash('sha256').update(bytes).digest('hex')
 }
 
 /** Turns an actionlint run into a Scan. Exported for tests: the pinned binary only ever prints well-formed reports. */
