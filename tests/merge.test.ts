@@ -181,7 +181,9 @@ const fs = require('node:fs')
 const args = process.argv.slice(2)
 fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')
 const routes = JSON.parse(fs.readFileSync(${JSON.stringify(routesFile)}, 'utf8'))
-const key = args[0] === 'api' && args[1] === 'graphql' ? 'api graphql' : args.join(' ')
+const key = args[0] === 'api' && args[1] === 'graphql'
+  ? (args.join(' ').includes('reviews(first:') ? 'api graphql reviews' : 'api graphql rollup')
+  : args.join(' ')
 const route = routes[key]
 if (!route) {
   process.stderr.write('unexpected gh call: ' + key + '\\n')
@@ -240,7 +242,7 @@ function baseRoutes(
         base: { ref: 'main' },
       },
     },
-    [`api --paginate --slurp repos/${repo}/pulls/${pr}/reviews?per_page=100`]: {
+    'api graphql reviews': {
       stdout: [fixtures.defaults.reviews],
     },
     [`api --paginate --slurp repos/${repo}/issues/${pr}/comments?per_page=100`]: {
@@ -255,7 +257,7 @@ function baseRoutes(
     [`api --paginate --slurp repos/${repo}/rules/branches/main?per_page=100`]: {
       stdout: [[]],
     },
-    'api graphql': {
+    'api graphql rollup': {
       stdout: [rollupPage(head, defaultRollupNodes())],
     },
     ...overrides,

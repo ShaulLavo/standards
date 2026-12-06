@@ -15,6 +15,33 @@ const PROTECTION_ABSENT_MESSAGES = new Set([
   'Required status checks not enabled',
 ])
 
+const REVIEWS_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      reviews(first: 100, after: $endCursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          databaseId
+          state
+          authorAssociation
+          body
+          submittedAt
+          lastEditedAt
+          author {
+            login
+          }
+          commit {
+            oid
+          }
+        }
+      }
+    }
+  }
+}`
+
 const ROLLUP_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $pr) {
@@ -112,11 +139,11 @@ export async function fetchMergeContext(
   const [owner = '', name = ''] = repo.split('/')
   const [reviews, comments, branchProtectionChecks, branchRules, statusCheckRollup] =
     await Promise.all([
-      ghApiPaginatedArray(cwd, `repos/${repo}/pulls/${prNumber}/reviews?per_page=100`),
+      fetchGraphqlPages(cwd, 'reviews', REVIEWS_QUERY, owner, name, prNumber),
       ghApiPaginatedArray(cwd, `repos/${repo}/issues/${prNumber}/comments?per_page=100`),
       fetchBranchProtectionChecks(cwd, repo, encodedBase),
       ghApiPaginatedArray(cwd, `repos/${repo}/rules/branches/${encodedBase}?per_page=100`),
-      fetchStatusCheckRollup(cwd, owner, name, prNumber),
+      fetchGraphqlPages(cwd, 'statusCheckRollup', ROLLUP_QUERY, owner, name, prNumber),
     ])
 
   const verdictResult = await resolveFetchedVerdicts(cwd, repo, reviews, comments, pr.head)
@@ -183,8 +210,10 @@ export async function executeMerge(cwd: string, args: readonly string[]): Promis
   return run.stdout
 }
 
-async function fetchStatusCheckRollup(
+async function fetchGraphqlPages(
   cwd: string,
+  label: string,
+  query: string,
   owner: string,
   name: string,
   prNumber: number,
@@ -201,16 +230,16 @@ async function fetchStatusCheckRollup(
     '-F',
     `pr=${prNumber}`,
     '-f',
-    `query=${ROLLUP_QUERY}`,
+    `query=${query}`,
   ])
   if (run.exitCode !== 0) {
     throw new GateError(
-      `gh api graphql statusCheckRollup failed (exit ${run.exitCode}): ${describeFailure(run)}`,
+      `gh api graphql ${label} failed (exit ${run.exitCode}): ${describeFailure(run)}`,
     )
   }
-  const pages = parseJson(run.stdout, 'gh api graphql statusCheckRollup')
+  const pages = parseJson(run.stdout, `gh api graphql ${label}`)
   if (!Array.isArray(pages) || pages.length === 0) {
-    throw new GateError('gh api graphql statusCheckRollup returned an empty or malformed payload.')
+    throw new GateError(`gh api graphql ${label} returned an empty or malformed payload.`)
   }
   return pages
 }

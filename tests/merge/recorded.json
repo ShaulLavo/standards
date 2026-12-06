@@ -16,28 +16,61 @@
         "ref": "main"
       }
     },
-    "reviews": [
-      {
-        "id": 101,
-        "state": "COMMENTED",
-        "author_association": "OWNER",
-        "submitted_at": "2026-12-06T10:00:00Z",
-        "user": { "login": "maintainer" },
-        "body": "Looks good.\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+    "reviews": {
+      "data": {
+        "repository": {
+          "pullRequest": {
+            "reviews": {
+              "pageInfo": {
+                "hasNextPage": false,
+                "endCursor": "MQ"
+              },
+              "nodes": [
+                {
+                  "databaseId": 101,
+                  "state": "COMMENTED",
+                  "authorAssociation": "OWNER",
+                  "submittedAt": "2026-12-06T10:00:00Z",
+                  "lastEditedAt": null,
+                  "author": {
+                    "login": "maintainer"
+                  },
+                  "commit": null,
+                  "body": "Looks good.\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+                }
+              ]
+            }
+          }
+        }
       }
-    ],
+    },
     "comments": [],
     "authorPermissions": {
-      "maintainer": { "permission": "admin" },
-      "collab": { "permission": "write" },
-      "reviewer": { "permission": "maintain" },
-      "readonly-member": { "permission": "read" },
-      "outsider": { "permission": "none" }
+      "maintainer": {
+        "permission": "admin"
+      },
+      "collab": {
+        "permission": "write"
+      },
+      "reviewer": {
+        "permission": "maintain"
+      },
+      "readonly-member": {
+        "permission": "read"
+      },
+      "outsider": {
+        "permission": "none"
+      }
     },
     "branchProtectionChecks": {
       "strict": false,
       "contexts": ["check / check"],
-      "checks": [{ "context": "check / check", "app_id": 15368 }]
+      "checks": [
+        {
+          "context": "check / check",
+          "app_id": 15368
+        }
+      ]
     },
     "branchRules": [],
     "statusCheckRollup": {
@@ -52,7 +85,10 @@
                     "statusCheckRollup": {
                       "state": "SUCCESS",
                       "contexts": {
-                        "pageInfo": { "hasNextPage": false, "endCursor": "MQ" },
+                        "pageInfo": {
+                          "hasNextPage": false,
+                          "endCursor": "MQ"
+                        },
                         "nodes": [
                           {
                             "__typename": "CheckRun",
@@ -65,8 +101,14 @@
                             "isRequired": true,
                             "checkSuite": {
                               "databaseId": 9001,
-                              "app": { "databaseId": 15368 },
-                              "workflowRun": { "workflow": { "databaseId": 701 } }
+                              "app": {
+                                "databaseId": 15368
+                              },
+                              "workflowRun": {
+                                "workflow": {
+                                  "databaseId": 701
+                                }
+                              }
                             }
                           }
                         ]
@@ -95,14 +137,30 @@
     {
       "name": "approval without Verdict prefix in comment allows merge",
       "overrides": {
-        "reviews": [],
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": []
+                }
+              }
+            }
+          }
+        },
         "comments": [
           {
             "id": 201,
             "author_association": "COLLABORATOR",
             "created_at": "2026-12-06T10:05:00Z",
             "updated_at": "2026-12-06T10:05:00Z",
-            "user": { "login": "collab" },
+            "user": {
+              "login": "collab"
+            },
             "body": "APPROVE @ 1111111111111111111111111111111111111111"
           }
         ]
@@ -120,8 +178,12 @@
           "number": 42,
           "state": "open",
           "draft": false,
-          "head": { "sha": "2222222222222222222222222222222222222222" },
-          "base": { "ref": "main" }
+          "head": {
+            "sha": "2222222222222222222222222222222222222222"
+          },
+          "base": {
+            "ref": "main"
+          }
         },
         "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
@@ -129,13 +191,22 @@
           "ahead_by": 2,
           "behind_by": 0,
           "total_commits": 2,
-          "merge_base_commit": { "sha": "1111111111111111111111111111111111111111" },
+          "merge_base_commit": {
+            "sha": "1111111111111111111111111111111111111111"
+          },
           "commits": [
-            { "sha": "3333333333333333333333333333333333333333" },
-            { "sha": "2222222222222222222222222222222222222222" }
+            {
+              "sha": "3333333333333333333333333333333333333333"
+            },
+            {
+              "sha": "2222222222222222222222222222222222222222"
+            }
           ],
           "files": [
-            { "filename": "README.md", "status": "modified" },
+            {
+              "filename": "README.md",
+              "status": "modified"
+            },
             {
               "filename": "docs/new-guide.md",
               "previous_filename": "docs/old-guide.md",
@@ -157,8 +228,12 @@
           "number": 42,
           "state": "open",
           "draft": false,
-          "head": { "sha": "2222222222222222222222222222222222222222" },
-          "base": { "ref": "main" }
+          "head": {
+            "sha": "2222222222222222222222222222222222222222"
+          },
+          "base": {
+            "ref": "main"
+          }
         },
         "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
@@ -166,11 +241,23 @@
           "ahead_by": 1,
           "behind_by": 0,
           "total_commits": 1,
-          "merge_base_commit": { "sha": "1111111111111111111111111111111111111111" },
-          "commits": [{ "sha": "2222222222222222222222222222222222222222" }],
+          "merge_base_commit": {
+            "sha": "1111111111111111111111111111111111111111"
+          },
+          "commits": [
+            {
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          ],
           "files": [
-            { "filename": "README.md", "status": "modified" },
-            { "filename": "src/index.ts", "status": "modified" }
+            {
+              "filename": "README.md",
+              "status": "modified"
+            },
+            {
+              "filename": "src/index.ts",
+              "status": "modified"
+            }
           ]
         }
       },
@@ -191,8 +278,12 @@
           "number": 42,
           "state": "open",
           "draft": false,
-          "head": { "sha": "2222222222222222222222222222222222222222" },
-          "base": { "ref": "main" }
+          "head": {
+            "sha": "2222222222222222222222222222222222222222"
+          },
+          "base": {
+            "ref": "main"
+          }
         },
         "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
@@ -200,10 +291,20 @@
           "ahead_by": 1,
           "behind_by": 0,
           "total_commits": 1,
-          "merge_base_commit": { "sha": "1111111111111111111111111111111111111111" },
-          "commits": [{ "sha": "2222222222222222222222222222222222222222" }],
+          "merge_base_commit": {
+            "sha": "1111111111111111111111111111111111111111"
+          },
+          "commits": [
+            {
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          ],
           "files": [
-            { "filename": "docs/app.md", "previous_filename": "src/app.ts", "status": "renamed" }
+            {
+              "filename": "docs/app.md",
+              "previous_filename": "src/app.ts",
+              "status": "renamed"
+            }
           ]
         }
       },
@@ -215,14 +316,30 @@
     {
       "name": "approval from a read-only org MEMBER refuses despite MEMBER association",
       "overrides": {
-        "reviews": [],
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": []
+                }
+              }
+            }
+          }
+        },
         "comments": [
           {
             "id": 202,
             "author_association": "MEMBER",
             "created_at": "2026-12-06T10:00:00Z",
             "updated_at": "2026-12-06T10:00:00Z",
-            "user": { "login": "readonly-member" },
+            "user": {
+              "login": "readonly-member"
+            },
             "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
           }
         ]
@@ -239,14 +356,30 @@
     {
       "name": "approval from a non-writer contributor refuses",
       "overrides": {
-        "reviews": [],
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": []
+                }
+              }
+            }
+          }
+        },
         "comments": [
           {
             "id": 202,
             "author_association": "CONTRIBUTOR",
             "created_at": "2026-12-06T10:00:00Z",
             "updated_at": "2026-12-06T10:00:00Z",
-            "user": { "login": "outsider" },
+            "user": {
+              "login": "outsider"
+            },
             "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
           }
         ]
@@ -269,7 +402,9 @@
             "author_association": "MEMBER",
             "created_at": "2026-12-06T10:10:00Z",
             "updated_at": "2026-12-06T10:10:00Z",
-            "user": { "login": "reviewer" },
+            "user": {
+              "login": "reviewer"
+            },
             "body": "Found a regression.\n\nVerdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111"
           }
         ]
@@ -286,25 +421,48 @@
     {
       "name": "later native CHANGES_REQUESTED review without text verdict voids earlier approval",
       "overrides": {
-        "reviews": [
-          {
-            "id": 101,
-            "state": "COMMENTED",
-            "author_association": "OWNER",
-            "submitted_at": "2026-12-06T10:00:00Z",
-            "user": { "login": "maintainer" },
-            "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
-          },
-          {
-            "id": 102,
-            "state": "CHANGES_REQUESTED",
-            "author_association": "COLLABORATOR",
-            "submitted_at": "2026-12-06T10:15:00Z",
-            "commit_id": "1111111111111111111111111111111111111111",
-            "user": { "login": "collab" },
-            "body": "Please add error handling."
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 101,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:00:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": null,
+                      "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+                    },
+                    {
+                      "databaseId": 102,
+                      "state": "CHANGES_REQUESTED",
+                      "authorAssociation": "COLLABORATOR",
+                      "submittedAt": "2026-12-06T10:15:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "collab"
+                      },
+                      "commit": {
+                        "oid": "1111111111111111111111111111111111111111"
+                      },
+                      "body": "Please add error handling."
+                    }
+                  ]
+                }
+              }
+            }
           }
-        ]
+        }
       },
       "expect": {
         "verdict": "refuse",
@@ -318,14 +476,30 @@
     {
       "name": "lazy blockquote continuation does not count as approval",
       "overrides": {
-        "reviews": [],
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": []
+                }
+              }
+            }
+          }
+        },
         "comments": [
           {
             "id": 204,
             "author_association": "OWNER",
             "created_at": "2026-12-06T10:00:00Z",
             "updated_at": "2026-12-06T10:00:00Z",
-            "user": { "login": "maintainer" },
+            "user": {
+              "login": "maintainer"
+            },
             "body": "> quoted line\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
           }
         ]
@@ -338,14 +512,30 @@
     {
       "name": "hidden HTML comment, details, code fences, and indented code do not count as approval",
       "overrides": {
-        "reviews": [],
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": []
+                }
+              }
+            }
+          }
+        },
         "comments": [
           {
             "id": 205,
             "author_association": "OWNER",
             "created_at": "2026-12-06T10:00:00Z",
             "updated_at": "2026-12-06T10:00:00Z",
-            "user": { "login": "maintainer" },
+            "user": {
+              "login": "maintainer"
+            },
             "body": "<!--\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n-->\n\nPrefix <!--\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n-->\n\n<details>\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n\n</details>\n\n```text\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n```\n\n    Verdict: APPROVE @ 1111111111111111111111111111111111111111\n"
           }
         ]
@@ -358,14 +548,30 @@
     {
       "name": "conflicting verdicts in a single comment body refuse as ambiguous",
       "overrides": {
-        "reviews": [],
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": []
+                }
+              }
+            }
+          }
+        },
         "comments": [
           {
             "id": 206,
             "author_association": "OWNER",
             "created_at": "2026-12-06T10:00:00Z",
             "updated_at": "2026-12-06T10:00:00Z",
-            "user": { "login": "maintainer" },
+            "user": {
+              "login": "maintainer"
+            },
             "body": "Verdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
           }
         ]
@@ -378,23 +584,43 @@
     {
       "name": "editing an older comment to add CHANGES REQUESTED after an approval refuses",
       "overrides": {
-        "reviews": [
-          {
-            "id": 101,
-            "state": "COMMENTED",
-            "author_association": "OWNER",
-            "submitted_at": "2026-12-06T10:05:00Z",
-            "user": { "login": "maintainer" },
-            "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 101,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:05:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": null,
+                      "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+                    }
+                  ]
+                }
+              }
+            }
           }
-        ],
+        },
         "comments": [
           {
             "id": 207,
             "author_association": "OWNER",
             "created_at": "2026-12-06T10:00:00Z",
             "updated_at": "2026-12-06T10:10:00Z",
-            "user": { "login": "maintainer" },
+            "user": {
+              "login": "maintainer"
+            },
             "body": "Verdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111"
           }
         ]
@@ -407,23 +633,43 @@
     {
       "name": "editing an older approval comment after a CHANGES REQUESTED refuses as ambiguous",
       "overrides": {
-        "reviews": [
-          {
-            "id": 102,
-            "state": "COMMENTED",
-            "author_association": "OWNER",
-            "submitted_at": "2026-12-06T10:05:00Z",
-            "user": { "login": "maintainer" },
-            "body": "Verdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111"
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 102,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:05:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": null,
+                      "body": "Verdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111"
+                    }
+                  ]
+                }
+              }
+            }
           }
-        ],
+        },
         "comments": [
           {
             "id": 208,
             "author_association": "OWNER",
             "created_at": "2026-12-06T10:00:00Z",
             "updated_at": "2026-12-06T10:10:00Z",
-            "user": { "login": "maintainer" },
+            "user": {
+              "login": "maintainer"
+            },
             "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
           }
         ]
@@ -436,31 +682,55 @@
     {
       "name": "same-second tie with both APPROVE and CHANGES REQUESTED across reviews and comments refuses",
       "overrides": {
-        "reviews": [
-          {
-            "id": 101,
-            "state": "COMMENTED",
-            "author_association": "OWNER",
-            "submitted_at": "2026-12-06T10:05:00Z",
-            "user": { "login": "maintainer" },
-            "body": "Verdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111"
-          },
-          {
-            "id": 102,
-            "state": "COMMENTED",
-            "author_association": "OWNER",
-            "submitted_at": "2026-12-06T10:05:00Z",
-            "user": { "login": "maintainer" },
-            "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 101,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:05:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": null,
+                      "body": "Verdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111"
+                    },
+                    {
+                      "databaseId": 102,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:05:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": null,
+                      "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
+                    }
+                  ]
+                }
+              }
+            }
           }
-        ],
+        },
         "comments": [
           {
             "id": 209,
             "author_association": "COLLABORATOR",
             "created_at": "2026-12-06T10:05:00Z",
             "updated_at": "2026-12-06T10:05:00Z",
-            "user": { "login": "collab" },
+            "user": {
+              "login": "collab"
+            },
             "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111"
           }
         ]
@@ -477,8 +747,12 @@
           "number": 42,
           "state": "closed",
           "draft": true,
-          "head": { "sha": "1111111111111111111111111111111111111111" },
-          "base": { "ref": "main" }
+          "head": {
+            "sha": "1111111111111111111111111111111111111111"
+          },
+          "base": {
+            "ref": "main"
+          }
         }
       },
       "expect": {
@@ -493,8 +767,12 @@
           "number": 42,
           "state": "open",
           "draft": false,
-          "head": { "sha": "2222222222222222222222222222222222222222" },
-          "base": { "ref": "main" }
+          "head": {
+            "sha": "2222222222222222222222222222222222222222"
+          },
+          "base": {
+            "ref": "main"
+          }
         },
         "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
@@ -502,9 +780,20 @@
           "ahead_by": 1,
           "behind_by": 1,
           "total_commits": 1,
-          "merge_base_commit": { "sha": "3333333333333333333333333333333333333333" },
-          "commits": [{ "sha": "2222222222222222222222222222222222222222" }],
-          "files": [{ "filename": "README.md", "status": "modified" }]
+          "merge_base_commit": {
+            "sha": "3333333333333333333333333333333333333333"
+          },
+          "commits": [
+            {
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          ],
+          "files": [
+            {
+              "filename": "README.md",
+              "status": "modified"
+            }
+          ]
         }
       },
       "expect": {
@@ -524,8 +813,12 @@
           "number": 42,
           "state": "open",
           "draft": false,
-          "head": { "sha": "2222222222222222222222222222222222222222" },
-          "base": { "ref": "main" }
+          "head": {
+            "sha": "2222222222222222222222222222222222222222"
+          },
+          "base": {
+            "ref": "main"
+          }
         },
         "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
@@ -544,7 +837,9 @@
         "branchRules": [
           {
             "type": "merge_queue",
-            "parameters": { "merge_method": "SQUASH" }
+            "parameters": {
+              "merge_method": "SQUASH"
+            }
           }
         ]
       },
@@ -558,11 +853,26 @@
       "overrides": {
         "branchProtectionChecks": {
           "checks": [
-            { "context": "failed-job", "app_id": 15368 },
-            { "context": "pending-job", "app_id": 15368 },
-            { "context": "neutral-job", "app_id": 15368 },
-            { "context": "skipped-job", "app_id": 15368 },
-            { "context": "missing-job", "app_id": 15368 }
+            {
+              "context": "failed-job",
+              "app_id": 15368
+            },
+            {
+              "context": "pending-job",
+              "app_id": 15368
+            },
+            {
+              "context": "neutral-job",
+              "app_id": 15368
+            },
+            {
+              "context": "skipped-job",
+              "app_id": 15368
+            },
+            {
+              "context": "missing-job",
+              "app_id": 15368
+            }
           ]
         },
         "rollupNodes": [
@@ -575,8 +885,14 @@
             "isRequired": true,
             "checkSuite": {
               "databaseId": 9001,
-              "app": { "databaseId": 15368 },
-              "workflowRun": { "workflow": { "databaseId": 701 } }
+              "app": {
+                "databaseId": 15368
+              },
+              "workflowRun": {
+                "workflow": {
+                  "databaseId": 701
+                }
+              }
             }
           },
           {
@@ -588,8 +904,14 @@
             "isRequired": true,
             "checkSuite": {
               "databaseId": 9001,
-              "app": { "databaseId": 15368 },
-              "workflowRun": { "workflow": { "databaseId": 701 } }
+              "app": {
+                "databaseId": 15368
+              },
+              "workflowRun": {
+                "workflow": {
+                  "databaseId": 701
+                }
+              }
             }
           },
           {
@@ -601,8 +923,14 @@
             "isRequired": true,
             "checkSuite": {
               "databaseId": 9001,
-              "app": { "databaseId": 15368 },
-              "workflowRun": { "workflow": { "databaseId": 701 } }
+              "app": {
+                "databaseId": 15368
+              },
+              "workflowRun": {
+                "workflow": {
+                  "databaseId": 701
+                }
+              }
             }
           },
           {
@@ -614,8 +942,14 @@
             "isRequired": true,
             "checkSuite": {
               "databaseId": 9001,
-              "app": { "databaseId": 15368 },
-              "workflowRun": { "workflow": { "databaseId": 701 } }
+              "app": {
+                "databaseId": 15368
+              },
+              "workflowRun": {
+                "workflow": {
+                  "databaseId": 701
+                }
+              }
             }
           }
         ]
@@ -646,8 +980,14 @@
             "isRequired": true,
             "checkSuite": {
               "databaseId": 9001,
-              "app": { "databaseId": 15368 },
-              "workflowRun": { "workflow": { "databaseId": 701 } }
+              "app": {
+                "databaseId": 15368
+              },
+              "workflowRun": {
+                "workflow": {
+                  "databaseId": 701
+                }
+              }
             }
           },
           {
@@ -661,8 +1001,14 @@
             "isRequired": true,
             "checkSuite": {
               "databaseId": 9002,
-              "app": { "databaseId": 15368 },
-              "workflowRun": { "workflow": { "databaseId": 701 } }
+              "app": {
+                "databaseId": 15368
+              },
+              "workflowRun": {
+                "workflow": {
+                  "databaseId": 701
+                }
+              }
             }
           }
         ]
@@ -685,8 +1031,14 @@
             "isRequired": true,
             "checkSuite": {
               "databaseId": 9001,
-              "app": { "databaseId": 15368 },
-              "workflowRun": { "workflow": { "databaseId": 701 } }
+              "app": {
+                "databaseId": 15368
+              },
+              "workflowRun": {
+                "workflow": {
+                  "databaseId": 701
+                }
+              }
             }
           },
           {
@@ -698,8 +1050,14 @@
             "isRequired": false,
             "checkSuite": {
               "databaseId": 9002,
-              "app": { "databaseId": 15368 },
-              "workflowRun": { "workflow": { "databaseId": 701 } }
+              "app": {
+                "databaseId": 15368
+              },
+              "workflowRun": {
+                "workflow": {
+                  "databaseId": 701
+                }
+              }
             }
           }
         ]
@@ -722,8 +1080,14 @@
             "isRequired": true,
             "checkSuite": {
               "databaseId": 9001,
-              "app": { "databaseId": 15368 },
-              "workflowRun": { "workflow": { "databaseId": 701 } }
+              "app": {
+                "databaseId": 15368
+              },
+              "workflowRun": {
+                "workflow": {
+                  "databaseId": 701
+                }
+              }
             }
           },
           {
@@ -735,8 +1099,14 @@
             "isRequired": true,
             "checkSuite": {
               "databaseId": 9001,
-              "app": { "databaseId": 15368 },
-              "workflowRun": { "workflow": { "databaseId": 701 } }
+              "app": {
+                "databaseId": 15368
+              },
+              "workflowRun": {
+                "workflow": {
+                  "databaseId": 701
+                }
+              }
             }
           }
         ]
@@ -751,7 +1121,12 @@
       "name": "app-pinned required commit status (StatusContext with isRequired=true) passes",
       "overrides": {
         "branchProtectionChecks": {
-          "checks": [{ "context": "ci/external-app", "app_id": 44444 }]
+          "checks": [
+            {
+              "context": "ci/external-app",
+              "app_id": 44444
+            }
+          ]
         },
         "rollupNodes": [
           {
@@ -776,15 +1151,26 @@
       "overrides": {
         "branchProtectionChecks": {
           "checks": [
-            { "context": "check / check", "app_id": 15368 },
-            { "context": "external-status", "app_id": -1 }
+            {
+              "context": "check / check",
+              "app_id": 15368
+            },
+            {
+              "context": "external-status",
+              "app_id": -1
+            }
           ]
         },
         "branchRules": [
           {
             "type": "required_status_checks",
             "parameters": {
-              "required_status_checks": [{ "context": "ruleset-check", "integration_id": 22222 }]
+              "required_status_checks": [
+                {
+                  "context": "ruleset-check",
+                  "integration_id": 22222
+                }
+              ]
             }
           }
         ],
@@ -801,7 +1187,10 @@
                           "statusCheckRollup": {
                             "state": "SUCCESS",
                             "contexts": {
-                              "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                              "pageInfo": {
+                                "hasNextPage": true,
+                                "endCursor": "c1"
+                              },
                               "nodes": [
                                 {
                                   "__typename": "CheckRun",
@@ -812,8 +1201,14 @@
                                   "isRequired": true,
                                   "checkSuite": {
                                     "databaseId": 9001,
-                                    "app": { "databaseId": 15368 },
-                                    "workflowRun": { "workflow": { "databaseId": 701 } }
+                                    "app": {
+                                      "databaseId": 15368
+                                    },
+                                    "workflowRun": {
+                                      "workflow": {
+                                        "databaseId": 701
+                                      }
+                                    }
                                   }
                                 }
                               ]
@@ -839,7 +1234,10 @@
                           "statusCheckRollup": {
                             "state": "SUCCESS",
                             "contexts": {
-                              "pageInfo": { "hasNextPage": false, "endCursor": "c2" },
+                              "pageInfo": {
+                                "hasNextPage": false,
+                                "endCursor": "c2"
+                              },
                               "nodes": [
                                 {
                                   "__typename": "CheckRun",
@@ -850,7 +1248,9 @@
                                   "isRequired": true,
                                   "checkSuite": {
                                     "databaseId": 9005,
-                                    "app": { "databaseId": 22222 },
+                                    "app": {
+                                      "databaseId": 22222
+                                    },
                                     "workflowRun": null
                                   }
                                 },
@@ -894,7 +1294,12 @@
           {
             "type": "required_status_checks",
             "parameters": {
-              "required_status_checks": [{ "context": "check / check", "integration_id": 99999 }]
+              "required_status_checks": [
+                {
+                  "context": "check / check",
+                  "integration_id": 99999
+                }
+              ]
             }
           }
         ]
@@ -914,8 +1319,12 @@
           "number": 42,
           "state": "open",
           "draft": false,
-          "head": { "sha": "2222222222222222222222222222222222222222" },
-          "base": { "ref": "main" }
+          "head": {
+            "sha": "2222222222222222222222222222222222222222"
+          },
+          "base": {
+            "ref": "main"
+          }
         },
         "rollupHead": "2222222222222222222222222222222222222222",
         "compare": {
@@ -923,8 +1332,17 @@
           "ahead_by": 260,
           "behind_by": 0,
           "total_commits": 260,
-          "commits": [{ "sha": "2222222222222222222222222222222222222222" }],
-          "files": [{ "filename": "README.md", "status": "modified" }]
+          "commits": [
+            {
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          ],
+          "files": [
+            {
+              "filename": "README.md",
+              "status": "modified"
+            }
+          ]
         }
       },
       "expect": {
@@ -956,7 +1374,9 @@
       "name": "unrecognized effective permission fails closed as invalid",
       "overrides": {
         "authorPermissions": {
-          "maintainer": { "permission": "mystery" }
+          "maintainer": {
+            "permission": "mystery"
+          }
         }
       },
       "expect": {
@@ -973,6 +1393,217 @@
       "expect": {
         "verdict": "invalid",
         "contains": ["no required status checks are configured on branch \"main\""]
+      }
+    },
+    {
+      "name": "editing an older review body (lastEditedAt) to add CHANGES REQUESTED after an approval refuses",
+      "overrides": {
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 101,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T09:00:00Z",
+                      "lastEditedAt": "2026-12-06T10:15:00Z",
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": {
+                        "oid": "1111111111111111111111111111111111111111"
+                      },
+                      "body": "Edited later.\n\nVerdict: CHANGES REQUESTED @ 1111111111111111111111111111111111111111\n"
+                    },
+                    {
+                      "databaseId": 102,
+                      "state": "COMMENTED",
+                      "authorAssociation": "COLLABORATOR",
+                      "submittedAt": "2026-12-06T10:00:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "collab"
+                      },
+                      "commit": {
+                        "oid": "1111111111111111111111111111111111111111"
+                      },
+                      "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["CHANGES REQUESTED", "2026-12-06T10:15:00Z"]
+      }
+    },
+    {
+      "name": "HTML comment mentioning <details> leaves following verdict paragraph visible",
+      "overrides": {
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 111,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:00:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": {
+                        "oid": "1111111111111111111111111111111111111111"
+                      },
+                      "body": "<!-- note mentioning <details> element -->\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "verdict": "allow",
+        "head": "1111111111111111111111111111111111111111",
+        "approvedSha": "1111111111111111111111111111111111111111"
+      }
+    },
+    {
+      "name": "HTML comment mentioning </details> inside open <details> keeps following verdict hidden",
+      "overrides": {
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 112,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:00:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": {
+                        "oid": "1111111111111111111111111111111111111111"
+                      },
+                      "body": "<details>\n<summary>collapsed</summary>\n<!-- </details> -->\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n\n</details>\n"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "verdict": "refuse",
+        "contains": ["no valid approval from a writer"]
+      }
+    },
+    {
+      "name": "HTML attribute containing <details> leaves following verdict paragraph visible",
+      "overrides": {
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 113,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:00:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": {
+                        "oid": "1111111111111111111111111111111111111111"
+                      },
+                      "body": "<div title=\"<details>\">note</div>\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "verdict": "allow",
+        "head": "1111111111111111111111111111111111111111",
+        "approvedSha": "1111111111111111111111111111111111111111"
+      }
+    },
+    {
+      "name": "truncated GraphQL reviews pagination (hasNextPage true) fails closed as invalid",
+      "overrides": {
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": true,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 114,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:00:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": {
+                        "oid": "1111111111111111111111111111111111111111"
+                      },
+                      "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "verdict": "invalid",
+        "contains": ["reviews pagination was truncated"]
       }
     }
   ]

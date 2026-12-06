@@ -1,3 +1,4 @@
+import { Parser } from 'htmlparser2'
 import { Lexer, type Token } from 'marked'
 import { isRecord } from '../files.ts'
 
@@ -34,8 +35,6 @@ const NON_WRITE_PERMISSIONS = new Set(['read', 'triage', 'none'])
 const SKIPPED_REVIEW_STATES = new Set(['PENDING', 'DISMISSED'])
 const FULL_SHA = /^[0-9a-f]{40}$/
 const VERDICT_LINE = /^(?:Verdict:\s*)?(APPROVE|CHANGES REQUESTED) @ ([0-9a-f]{40})$/
-const DETAILS_OPEN = /<details\b/gi
-const DETAILS_CLOSE = /<\/details\s*>/gi
 
 interface BodyVerdict {
   readonly kind: 'approve' | 'changes-requested'
@@ -284,22 +283,39 @@ function extractBodyVerdicts(body: string): BodyVerdict[] {
   const tokens = Lexer.lex(body, { gfm: true })
   const verdicts: BodyVerdict[] = []
   let detailsDepth = 0
+  const htmlParser = new Parser(
+    {
+      onopentagname(name) {
+        if (name === 'details') detailsDepth += 1
+      },
+      onclosetag(name, isImplied) {
+        if (name === 'details' && !isImplied) detailsDepth = Math.max(0, detailsDepth - 1)
+      },
+    },
+    { decodeEntities: false },
+  )
   for (const token of tokens) {
     if (token.type === 'html') {
-      detailsDepth = updateDetailsDepth(detailsDepth, token.raw)
+      htmlParser.write(token.raw)
       continue
     }
-    if (detailsDepth > 0) continue
-    const found = verdictFromParagraph(token)
-    if (found !== null) verdicts.push(found)
+    if (token.type !== 'paragraph') continue
+    const found = detailsDepth === 0 ? verdictFromParagraph(token) : null
+    if (found !== null) {
+      verdicts.push(found)
+      continue
+    }
+    feedInlineHtml(token, htmlParser)
   }
+  htmlParser.end()
   return verdicts
 }
 
-function updateDetailsDepth(depth: number, rawHtml: string): number {
-  const opens = rawHtml.match(DETAILS_OPEN)?.length ?? 0
-  const closes = rawHtml.match(DETAILS_CLOSE)?.length ?? 0
-  return Math.max(0, depth + opens - closes)
+function feedInlineHtml(token: Token, htmlParser: Parser): void {
+  if (!('tokens' in token) || !Array.isArray(token.tokens)) return
+  for (const child of token.tokens) {
+    if (child.type === 'html' && typeof child.raw === 'string') htmlParser.write(child.raw)
+  }
 }
 
 function verdictFromParagraph(token: Token): BodyVerdict | null {
@@ -343,13 +359,72 @@ function deduplicateBodyVerdicts(verdicts: readonly BodyVerdict[]): BodyVerdict[
 }
 
 function collectReviews(raw: unknown, out: CandidateVerdict[], errors: string[]): void {
-  if (!Array.isArray(raw)) {
-    errors.push('pull request reviews response must be a JSON array')
+  const pages = normalizeGraphqlPages(raw)
+  if (pages === null || pages.length === 0) {
+    errors.push('pull request reviews GraphQL response must be a non-empty array or page object')
     return
   }
-  for (let index = 0; index < raw.length; index += 1) {
-    parseOneReview(raw[index], index + 1, out, errors)
+  let position = 0
+  for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
+    const isLast = pageIndex === pages.length - 1
+    position = parseReviewsPage(pages[pageIndex], pageIndex + 1, isLast, position, out, errors)
   }
+}
+
+function normalizeGraphqlPages(raw: unknown): readonly unknown[] | null {
+  if (Array.isArray(raw)) return raw
+  if (isRecord(raw)) return [raw]
+  return null
+}
+
+function parseReviewsPage(
+  page: unknown,
+  pageNumber: number,
+  isLast: boolean,
+  startPosition: number,
+  out: CandidateVerdict[],
+  errors: string[],
+): number {
+  const label = `reviews page ${pageNumber}`
+  if (!isRecord(page)) {
+    errors.push(`${label} must be an object`)
+    return startPosition
+  }
+  if (Array.isArray(page.errors) && page.errors.length > 0) {
+    errors.push(`${label} returned GraphQL errors`)
+    return startPosition
+  }
+  const connection = readReviewsConnection(page, label, errors)
+  if (connection === undefined) return startPosition
+  if (isLast && connection.hasNextPage) {
+    errors.push('pull request reviews pagination was truncated (hasNextPage is true on final page)')
+  }
+  let position = startPosition
+  for (const node of connection.nodes) {
+    position += 1
+    parseOneReview(node, position, out, errors)
+  }
+  return position
+}
+
+function readReviewsConnection(
+  page: Record<string, unknown>,
+  label: string,
+  errors: string[],
+): { readonly nodes: readonly unknown[]; readonly hasNextPage: boolean } | undefined {
+  const data = page.data
+  const repo = isRecord(data) ? data.repository : undefined
+  const pr = isRecord(repo) ? repo.pullRequest : undefined
+  const reviews = isRecord(pr) ? pr.reviews : undefined
+  if (!isRecord(reviews) || !Array.isArray(reviews.nodes) || !isRecord(reviews.pageInfo)) {
+    errors.push(`${label} is missing data.repository.pullRequest.reviews connection`)
+    return undefined
+  }
+  if (typeof reviews.pageInfo.hasNextPage !== 'boolean') {
+    errors.push(`${label}.reviews.pageInfo.hasNextPage must be a boolean`)
+    return undefined
+  }
+  return { nodes: reviews.nodes, hasNextPage: reviews.pageInfo.hasNextPage }
 }
 
 function parseOneReview(
@@ -363,19 +438,25 @@ function parseOneReview(
     errors.push(`${label} must be an object`)
     return
   }
-  const id = safeIntField(item.id, `${label}.id`, errors)
+  const id = safeIntField(item.databaseId, `${label}.databaseId`, errors)
   const state = nonEmptyStringField(item.state, `${label}.state`, errors)
   const association = nonEmptyStringField(
-    item.author_association,
-    `${label}.author_association`,
+    item.authorAssociation,
+    `${label}.authorAssociation`,
     errors,
   )
   const body = optionalStringField(item.body, `${label}.body`, errors)
-  const author = authorLogin(item.user, `${label}.user`, errors)
-  const commitId = optionalStringField(item.commit_id, `${label}.commit_id`, errors)
+  const author = authorLogin(item.author, `${label}.author`, errors)
+  const commitId = reviewCommitOid(item.commit, `${label}.commit`, errors)
   if (state === undefined || SKIPPED_REVIEW_STATES.has(state)) return
-  const created = timestampField(item.submitted_at, `${label}.submitted_at`, errors)
-  const updated = optionalUpdatedField(item.updated_at, created, `${label}.updated_at`, errors)
+  const created = timestampField(item.submittedAt, `${label}.submittedAt`, errors)
+  const updated = optionalUpdatedField(
+    item.lastEditedAt,
+    created,
+    `${label}.lastEditedAt`,
+    errors,
+    true,
+  )
   if (
     id === undefined ||
     association === undefined ||
@@ -416,6 +497,15 @@ function parseOneReview(
     source: 'review',
     id,
   })
+}
+
+function reviewCommitOid(value: unknown, label: string, errors: string[]): string | undefined {
+  if (value === null || value === undefined) return undefined
+  if (!isRecord(value)) {
+    errors.push(`${label} must be an object or null`)
+    return undefined
+  }
+  return optionalStringField(value.oid, `${label}.oid`, errors)
 }
 
 function collectComments(raw: unknown, out: CandidateVerdict[], errors: string[]): void {
@@ -532,11 +622,13 @@ function optionalUpdatedField(
   created: { readonly raw: string; readonly ms: number } | undefined,
   label: string,
   errors: string[],
+  clampEarlier = false,
 ): { readonly raw: string; readonly ms: number } | undefined {
   if (value === null || value === undefined) return created
   const parsed = timestampField(value, label, errors)
   if (parsed === undefined || created === undefined) return parsed
   if (parsed.ms < created.ms) {
+    if (clampEarlier) return created
     errors.push(`${label} (${parsed.raw}) precedes creation timestamp (${created.raw})`)
     return undefined
   }
