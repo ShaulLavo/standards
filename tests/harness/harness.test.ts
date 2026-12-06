@@ -196,13 +196,18 @@ describe('fixture harness', () => {
     expect(() => loadCase(dir, 'c')).toThrow('must be a relative path inside the tree')
   })
 
-  test('resolves real node before isolating HOME so HOME-dependent shims do not break', async () => {
+  test('resolves real node before isolating HOME even when NODE_OPTIONS preloads log', async () => {
+    const probeEnv: NodeJS.ProcessEnv = { ...process.env }
+    delete probeEnv.NODE_OPTIONS
     const realNode = spawnSync('node', ['-p', 'process.execPath'], {
       encoding: 'utf8',
+      env: probeEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     }).stdout.trim()
     const shimDir = mkdtempSync(join(tmpdir(), 'standards-node-shim-'))
     created.push(shimDir)
+    const preload = join(shimDir, 'preload.cjs')
+    writeFileSync(preload, 'console.log("preload-noise")\n')
     const shim = join(shimDir, 'node')
     writeFileSync(
       shim,
@@ -216,7 +221,9 @@ exec ${JSON.stringify(realNode)} "$@"
     )
     chmodSync(shim, 0o755)
     const savedPath = process.env.PATH
+    const savedNodeOptions = process.env.NODE_OPTIONS
     process.env.PATH = `${shimDir}${delimiter}${savedPath ?? ''}`
+    process.env.NODE_OPTIONS = `--require ${preload}`
     try {
       const dir = writeCase({
         description: 'd',
@@ -229,6 +236,7 @@ exec ${JSON.stringify(realNode)} "$@"
       expect(result.exitCode).toBe(0)
     } finally {
       restoreEnv('PATH', savedPath)
+      restoreEnv('NODE_OPTIONS', savedNodeOptions)
     }
   })
 })

@@ -232,9 +232,11 @@ export function isolatedPath(basePath = process.env.PATH ?? '/usr/bin:/bin'): st
   const cached = resolvedPaths.get(basePath)
   if (cached !== undefined) return cached
   const prefixes: string[] = []
+  const probeEnv: NodeJS.ProcessEnv = { ...process.env, PATH: basePath }
+  delete probeEnv.NODE_OPTIONS
   const node = spawnSync('node', ['-p', 'process.execPath'], {
     encoding: 'utf8',
-    env: { ...process.env, PATH: basePath },
+    env: probeEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const nodePath = node.status === 0 ? node.stdout.trim() : ''
