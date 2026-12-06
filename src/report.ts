@@ -10,7 +10,6 @@ import {
 import { join } from 'node:path'
 
 type GateStatus = 'pass' | 'findings' | 'failed'
-type SectionStatus = GateStatus | 'info'
 export type ReportStatus = 'success' | 'failure' | 'cancelled'
 
 export interface GateRecord {
@@ -24,15 +23,6 @@ export interface GateRecord {
   readonly excerpt?: string
 }
 
-export interface SectionRecord {
-  readonly kind: 'section'
-  readonly id: string
-  readonly title: string
-  readonly status: SectionStatus
-  readonly markdown: string
-  readonly order?: number
-}
-
 interface InvalidRecord {
   readonly file: string
   readonly reason: string
@@ -40,7 +30,6 @@ interface InvalidRecord {
 
 interface LoadedReportRecords {
   readonly gates: readonly GateRecord[]
-  readonly sections: readonly SectionRecord[]
   readonly invalid: readonly InvalidRecord[]
 }
 
@@ -53,7 +42,6 @@ interface RenderReportInput {
   readonly status: ReportStatus
   readonly marker: string
   readonly gates: readonly GateRecord[]
-  readonly sections: readonly SectionRecord[]
   readonly invalid: readonly InvalidRecord[]
   readonly sha?: string
   readonly repo?: string
@@ -65,34 +53,27 @@ const MAX_EXCERPT_LINES = 30
 const MAX_EXCERPT_CHARS = 2000
 const TRUNCATION_SUFFIX = '\n... (truncated)'
 const GATE_STATUSES = new Set<string>(['pass', 'findings', 'failed'])
-const SECTION_STATUSES = new Set<string>(['pass', 'findings', 'failed', 'info'])
-const TOP_LEVEL_VERDICT = /^\s*(?:Verdict:|(?:APPROVE|CHANGES REQUESTED)\s+@\s+[0-9a-f]{40}\s*$)/i
 
 function isGateStatus(value: unknown): value is GateStatus {
   return typeof value === 'string' && GATE_STATUSES.has(value)
 }
 
-function isSectionStatus(value: unknown): value is SectionStatus {
-  return typeof value === 'string' && SECTION_STATUSES.has(value)
+const REPORT_HEADING: Readonly<Record<ReportStatus, string>> = {
+  success: '✅ CI Passed',
+  failure: '❌ CI Failed',
+  cancelled: '⚪ CI Cancelled',
 }
 
-const REPORT_HEADING: Readonly<Record<ReportStatus, string>> = {
-  success: 'CI Passed',
-  failure: 'CI Failed',
-  cancelled: 'CI Cancelled',
+const GATE_STATUS_ICON: Readonly<Record<GateStatus, string>> = {
+  pass: '✅',
+  findings: '❌',
+  failed: '⚠️',
 }
 
 const GATE_STATUS_LABEL: Readonly<Record<GateStatus, string>> = {
   pass: 'Pass',
   findings: 'Findings',
   failed: 'Failed',
-}
-
-const SECTION_STATUS_LABEL: Readonly<Record<SectionStatus, string>> = {
-  pass: 'Pass',
-  findings: 'Findings',
-  failed: 'Failed',
-  info: 'Info',
 }
 
 let activeNote: GateNote | undefined
@@ -165,18 +146,17 @@ export function writeGateRecord(
   return finalPath
 }
 
-/** Reads and strictly validates all `.json` gate and section records in `dir`. */
+/** Reads and strictly validates all `.json` gate records in `dir`. */
 export function readReportDir(dir: string | undefined): LoadedReportRecords {
-  if (!dir || !existsSync(dir)) return { gates: [], sections: [], invalid: [] }
+  if (!dir || !existsSync(dir)) return { gates: [], invalid: [] }
   const files = readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
     .map((entry) => entry.name)
     .toSorted()
   const gates: { readonly record: GateRecord; readonly file: string }[] = []
-  const sections: SectionRecord[] = []
   const invalid: InvalidRecord[] = []
   for (const file of files) {
-    loadRecordFile(join(dir, file), file, gates, sections, invalid)
+    loadRecordFile(join(dir, file), file, gates, invalid)
   }
   gates.sort((left, right) => {
     if (left.record.timestamp !== right.record.timestamp) {
@@ -184,10 +164,8 @@ export function readReportDir(dir: string | undefined): LoadedReportRecords {
     }
     return left.file.localeCompare(right.file)
   })
-  sections.sort(compareSections)
   return {
     gates: gates.map((entry) => entry.record),
-    sections,
     invalid,
   }
 }
@@ -199,7 +177,7 @@ export function markerComment(marker: string): string {
 
 /** Renders a complete CI summary comment/step summary in Markdown. */
 export function renderReport(input: RenderReportInput): string {
-  const blocks: string[] = [markerComment(input.marker), `## ${REPORT_HEADING[input.status]}`]
+  const blocks: string[] = [markerComment(input.marker), renderHeading(input.status, input.gates)]
   const meta = renderMetadata(input)
   if (meta !== undefined) blocks.push(meta)
   if (input.gates.length > 0) blocks.push(renderGateTable(input.gates))
@@ -207,16 +185,26 @@ export function renderReport(input: RenderReportInput): string {
   if (statusNote !== undefined) blocks.push(statusNote)
   const excerpts = renderFailureExcerpts(input.gates)
   if (excerpts.length > 0) blocks.push(excerpts.join('\n\n'))
-  if (input.sections.length > 0) blocks.push(renderSections(input.sections))
   if (input.invalid.length > 0) blocks.push(renderInvalidRecords(input.invalid))
   return `${blocks.join('\n\n')}\n`
+}
+
+function renderHeading(status: ReportStatus, gates: readonly GateRecord[]): string {
+  const base = `### ${REPORT_HEADING[status]}`
+  if (gates.length === 0) return base
+  const passed = gates.filter((gate) => gate.status === 'pass').length
+  const failed = gates.length - passed
+  if (failed === 0) {
+    return `${base} · ${passed}/${gates.length} ${gates.length === 1 ? 'gate' : 'gates'}`
+  }
+  const parts = [`${failed} failed`].concat(passed > 0 ? [`${passed} passed`] : [])
+  return `${base} · ${parts.join(', ')}`
 }
 
 function loadRecordFile(
   fullPath: string,
   file: string,
   gates: { readonly record: GateRecord; readonly file: string }[],
-  sections: SectionRecord[],
   invalid: InvalidRecord[],
 ): void {
   const parsed = parseJsonFile(fullPath)
@@ -229,25 +217,16 @@ function loadRecordFile(
     invalid.push({ file, reason: 'record must be a JSON object' })
     return
   }
-  if (value.kind === 'gate') {
-    const validated = validateGateRecord(value)
-    if (!validated.ok) {
-      invalid.push({ file, reason: validated.reason })
-      return
-    }
-    gates.push({ record: validated.record, file })
+  if (value.kind !== 'gate') {
+    invalid.push({ file, reason: `unknown record kind ${JSON.stringify(value.kind)}` })
     return
   }
-  if (value.kind === 'section') {
-    const validated = validateSectionRecord(value)
-    if (!validated.ok) {
-      invalid.push({ file, reason: validated.reason })
-      return
-    }
-    sections.push(validated.record)
+  const validated = validateGateRecord(value)
+  if (!validated.ok) {
+    invalid.push({ file, reason: validated.reason })
     return
   }
-  invalid.push({ file, reason: `unknown record kind ${JSON.stringify(value.kind)}` })
+  gates.push({ record: validated.record, file })
 }
 
 function parseJsonFile(
@@ -308,46 +287,6 @@ function validateGateRecord(
   }
 }
 
-function validateSectionRecord(
-  raw: Record<string, unknown>,
-):
-  | { readonly ok: true; readonly record: SectionRecord }
-  | { readonly ok: false; readonly reason: string } {
-  if (typeof raw.id !== 'string' || raw.id.trim() === '') {
-    return { ok: false, reason: 'id must be a non-empty string' }
-  }
-  if (typeof raw.title !== 'string' || raw.title.trim() === '') {
-    return { ok: false, reason: 'title must be a non-empty string' }
-  }
-  if (!isSectionStatus(raw.status)) {
-    return { ok: false, reason: 'status must be pass, findings, failed, or info' }
-  }
-  if (typeof raw.markdown !== 'string') {
-    return { ok: false, reason: 'markdown must be a string' }
-  }
-  if (raw.order !== undefined && (typeof raw.order !== 'number' || !Number.isFinite(raw.order))) {
-    return { ok: false, reason: 'order must be a finite number when present' }
-  }
-  return {
-    ok: true,
-    record: {
-      kind: 'section',
-      id: raw.id,
-      title: raw.title,
-      status: raw.status,
-      markdown: raw.markdown,
-      ...(raw.order !== undefined ? { order: raw.order } : {}),
-    },
-  }
-}
-
-function compareSections(left: SectionRecord, right: SectionRecord): number {
-  const leftOrder = left.order ?? Number.POSITIVE_INFINITY
-  const rightOrder = right.order ?? Number.POSITIVE_INFINITY
-  if (leftOrder !== rightOrder) return leftOrder - rightOrder
-  return left.id.localeCompare(right.id)
-}
-
 function renderMetadata(input: RenderReportInput): string | undefined {
   const parts: string[] = []
   if (input.sha !== undefined && input.sha !== '') {
@@ -358,9 +297,13 @@ function renderMetadata(input: RenderReportInput): string | undefined {
         : undefined
     parts.push(
       commitUrl !== undefined
-        ? `Commit [\`${escapeInlineCode(shortSha)}\`](${commitUrl})`
-        : `Commit \`${escapeInlineCode(shortSha)}\``,
+        ? `[\`${escapeInlineCode(shortSha)}\`](${commitUrl})`
+        : `\`${escapeInlineCode(shortSha)}\``,
     )
+  }
+  if (input.gates.length > 0) {
+    const totalMs = input.gates.reduce((sum, gate) => sum + gate.durationMs, 0)
+    parts.push(formatDuration(totalMs))
   }
   if (input.runUrl !== undefined && input.runUrl !== '') {
     parts.push(`[Workflow run](${input.runUrl})`)
@@ -369,14 +312,14 @@ function renderMetadata(input: RenderReportInput): string | undefined {
 }
 
 function renderGateTable(gates: readonly GateRecord[]): string {
-  const header = ['| Gate | Status | Details | Duration |', '| --- | --- | --- | --- |']
+  const header = ['| | Gate | Result | Time |', '| :-: | :--- | :--- | ---: |']
   const rows = gates.map((gate) => {
-    const name = inlineCode(escapeTableCell(gate.gate))
-    const status = GATE_STATUS_LABEL[gate.status]
+    const icon = GATE_STATUS_ICON[gate.status]
+    const name = `**${escapeTableCell(gate.gate)}**`
     const details =
       gate.summary !== undefined && gate.summary.trim() !== '' ? escapeTableCell(gate.summary) : '—'
     const duration = formatDuration(gate.durationMs)
-    return `| ${name} | ${status} | ${details} | ${duration} |`
+    return `| ${icon} | ${name} | ${details} | ${duration} |`
   })
   return header.concat(rows).join('\n')
 }
@@ -427,31 +370,11 @@ function renderFailureExcerpts(gates: readonly GateRecord[]): string[] {
   return blocks
 }
 
-function renderSections(sections: readonly SectionRecord[]): string {
-  return sections
-    .map((section) => {
-      const heading =
-        section.status === 'info'
-          ? `### ${flattenLine(section.title)}`
-          : `### ${flattenLine(section.title)} (${SECTION_STATUS_LABEL[section.status]})`
-      const body = sanitizeSectionMarkdown(section.markdown.trim())
-      return body === '' ? heading : `${heading}\n\n${body}`
-    })
-    .join('\n\n')
-}
-
 function renderInvalidRecords(invalid: readonly InvalidRecord[]): string {
-  const items = invalid.map((entry) => `- ${inlineCode(entry.file)}: ${flattenLine(entry.reason)}`)
+  const items = invalid.map(
+    (entry) => `- ${inlineCode(entry.file)}: ${escapeTableCell(entry.reason)}`,
+  )
   return ['### Invalid report records', ''].concat(items).join('\n')
-}
-
-/** Prevents custom section bodies from emitting top-level verdict paragraphs recognized by `standards merge`. */
-function sanitizeSectionMarkdown(markdown: string): string {
-  if (markdown === '') return ''
-  return markdown
-    .split(/\r?\n/)
-    .map((line) => (TOP_LEVEL_VERDICT.test(line) ? `> ${line}` : line))
-    .join('\n')
 }
 
 /** Wraps text in a fenced code block using enough backticks that embedded fences cannot close it. */
@@ -469,9 +392,9 @@ export function formatDuration(ms: number): string {
   return `${minutes}m ${seconds}s`
 }
 
-/** Escapes Markdown table cell delimiters and flattens newlines to spaces. */
+/** Escapes Markdown and HTML syntax so table cells render strictly as literal text. */
 export function escapeTableCell(text: string): string {
-  return flattenLine(text).replace(/\|/g, '\\|')
+  return escapeHtml(flattenLine(text)).replace(/[\\|`*_[\]~]/g, (char) => `\\${char}`)
 }
 
 function inlineCode(text: string): string {

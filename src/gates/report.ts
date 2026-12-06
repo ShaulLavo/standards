@@ -68,7 +68,6 @@ export async function report(_cwd: string, args: readonly string[]): Promise<num
     status: options.status,
     marker: options.marker,
     gates: loaded.gates,
-    sections: loaded.sections,
     invalid: loaded.invalid,
     sha,
     repo,
@@ -341,6 +340,9 @@ async function findStickyCommentId(
   return { ok: true, id: latestId }
 }
 
+const REPORT_BOT_LOGIN = 'github-actions[bot]'
+const REPORT_APP_SLUG = 'github-actions'
+
 function matchCommentId(
   items: readonly unknown[],
   needle: string,
@@ -350,9 +352,26 @@ function matchCommentId(
   for (const item of items) {
     if (!isRecord(item)) continue
     if (typeof item.id !== 'number' || !Number.isSafeInteger(item.id)) continue
-    if (typeof item.body === 'string' && item.body.includes(needle)) matched = item.id
+    if (!isReportOwnedComment(item)) continue
+    if (typeof item.body === 'string' && hasFirstLineMarker(item.body, needle)) matched = item.id
   }
   return matched
+}
+
+function isReportOwnedComment(item: Record<string, unknown>): boolean {
+  if (!isRecord(item.user)) return false
+  if (item.user.login !== REPORT_BOT_LOGIN || item.user.type !== 'Bot') return false
+  if (item.performed_via_github_app === undefined || item.performed_via_github_app === null) {
+    return true
+  }
+  return (
+    isRecord(item.performed_via_github_app) &&
+    item.performed_via_github_app.slug === REPORT_APP_SLUG
+  )
+}
+
+function hasFirstLineMarker(body: string, needle: string): boolean {
+  return body.split(/\r?\n/, 1)[0]?.trim() === needle
 }
 
 function nextPageUrl(linkHeader: string | null, expectedOrigin: string): string | undefined {

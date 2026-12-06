@@ -92,7 +92,7 @@ async function main(argv: readonly string[]): Promise<number> {
 function recordCompletion(name: string, exitCode: number, startedAt: number): void {
   const note = consumeGateNote()
   if (SKIP_REPORT_RECORD.has(name)) return
-  writeGateRecord(process.env.STANDARDS_REPORT_DIR, {
+  tryWriteGateRecord(name, {
     gate: name,
     status: gateStatusFromExit(exitCode),
     exitCode,
@@ -107,7 +107,7 @@ function recordGateError(name: string, message: string, startedAt: number): void
   resetGateNote()
   if (SKIP_REPORT_RECORD.has(name)) return
   const firstLine = message.split(/\r?\n/)[0]?.trim() ?? message.trim()
-  writeGateRecord(process.env.STANDARDS_REPORT_DIR, {
+  tryWriteGateRecord(name, {
     gate: name,
     status: 'failed',
     exitCode: EXIT.failed,
@@ -116,6 +116,15 @@ function recordGateError(name: string, message: string, startedAt: number): void
     summary: firstLine,
     excerpt: message,
   })
+}
+
+function tryWriteGateRecord(name: string, record: Parameters<typeof writeGateRecord>[1]): void {
+  try {
+    writeGateRecord(process.env.STANDARDS_REPORT_DIR, record)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    process.stderr.write(`standards ${name}: warning: could not write report record (${detail}).\n`)
+  }
 }
 
 process.exitCode = await main(process.argv.slice(2))

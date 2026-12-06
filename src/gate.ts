@@ -56,7 +56,7 @@ export function verdict(command: string, scan: Scan): number {
     process.stdout.write(scan.report.endsWith('\n') ? scan.report : `${scan.report}\n`)
   if (scan.inputs === 0) {
     recordGateNote({
-      summary: `scanned zero ${scan.unit} (${scan.tool})`,
+      summary: `0 ${scan.unit} scanned`,
       excerpt: scan.report,
     })
     process.stderr.write(
@@ -68,7 +68,7 @@ export function verdict(command: string, scan: Scan): number {
   const scanned = scan.tool === command ? checked : `${scan.tool} ${checked}`
   if (scan.findings > 0) {
     recordGateNote({
-      summary: `${scanned} and found ${count(scan.findings, 'problems')}`,
+      summary: `${count(scan.findings, 'problems')} (${count(scan.inputs, scan.unit)})`,
       excerpt: scan.report,
     })
     process.stderr.write(
@@ -76,7 +76,7 @@ export function verdict(command: string, scan: Scan): number {
     )
     return EXIT.findings
   }
-  recordGateNote({ summary: `${scanned}, no findings` })
+  recordGateNote({ summary: count(scan.inputs, scan.unit) })
   process.stdout.write(`standards ${command}: ${scanned}, no findings.\n`)
   return EXIT.pass
 }

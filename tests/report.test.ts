@@ -14,7 +14,6 @@ import {
   readReportDir,
   renderReport,
   type GateRecord,
-  type SectionRecord,
 } from '../src/report.ts'
 import { isolatedPath } from './harness/case.ts'
 
@@ -94,6 +93,8 @@ interface RecordedRequest {
 interface MockComment {
   readonly id: number
   readonly body: string
+  readonly user?: { readonly login: string; readonly type: string }
+  readonly performed_via_github_app?: { readonly slug: string } | null
 }
 
 interface MockGitHubOptions {
@@ -306,7 +307,7 @@ describe('gate result recording via STANDARDS_REPORT_DIR', () => {
       status: 'pass',
       exitCode: 0,
     })
-    expect(loaded.gates[0]?.summary).toContain('no findings')
+    expect(loaded.gates[0]?.summary).toMatch(/^\d+ files?$/)
     expect(loaded.gates[1]).toMatchObject({
       kind: 'gate',
       gate: 'oxlint',
@@ -319,7 +320,7 @@ describe('gate result recording via STANDARDS_REPORT_DIR', () => {
       status: 'pass',
       exitCode: 0,
     })
-    expect(loaded.gates[2]?.summary).toContain('checks passed')
+    expect(loaded.gates[2]?.summary).toMatch(/^\d+ checks$/)
     expect(loaded.gates[3]).toMatchObject({
       kind: 'gate',
       gate: 'source',
@@ -343,6 +344,16 @@ describe('gate result recording via STANDARDS_REPORT_DIR', () => {
     expect(readdirSync(emptyCheckDir)).toEqual([])
   })
 
+  test('does not turn a passing gate red when STANDARDS_REPORT_DIR is unwritable', () => {
+    const blockingFile = join(scratch, 'not-a-directory')
+    writeFileSync(blockingFile, 'occupied\n')
+    const run = runCli(['oxfmt', '--check'], REPO_ROOT, {
+      STANDARDS_REPORT_DIR: join(blockingFile, 'nested'),
+    })
+    expect(run.exitCode).toBe(0)
+    expect(run.stderr).toContain('warning: could not write report record')
+  })
+
   test('standards report runs even when .standards.json minVersion fails a gate', () => {
     const incompatibleDir = join(scratch, 'incompatible-min-version')
     const reportDir = join(scratch, 'incompatible-report')
@@ -361,14 +372,14 @@ describe('gate result recording via STANDARDS_REPORT_DIR', () => {
     )
     expect(reportRun.exitCode).toBe(0)
     const markdown = readFileSync(summaryFile, 'utf8')
-    expect(markdown).toContain('## CI Failed')
-    expect(markdown).toContain('`oxfmt`')
+    expect(markdown).toContain('### ❌ CI Failed · 1 failed')
+    expect(markdown).toContain('**oxfmt**')
     expect(markdown).toContain('requires @shaulavo/standards >= 99.0.0')
   })
 })
 
-describe('report rendering, escaping, excerpts, sections, and Verdict safety', () => {
-  test('renders passed run, table escaping, failure excerpts with safe fences, and custom sections', () => {
+describe('report rendering, escaping, excerpts, and Verdict safety', () => {
+  test('renders passed/failed gates, literal-escaped table details, safe fences, and zero merge verdicts', () => {
     const gates: GateRecord[] = [
       {
         kind: 'gate',
@@ -377,7 +388,7 @@ describe('report rendering, escaping, excerpts, sections, and Verdict safety', (
         exitCode: 0,
         durationMs: 420,
         timestamp: 1000,
-        summary: 'checked 12 files | line1\nline2',
+        summary: 'checked <12> [files](https://example.test) | *bold* `code`\nline2',
       },
       {
         kind: 'gate',
@@ -386,47 +397,25 @@ describe('report rendering, escaping, excerpts, sections, and Verdict safety', (
         exitCode: 1,
         durationMs: 2450,
         timestamp: 2000,
-        summary: 'checked 12 files and found 1 problem',
-        excerpt: 'src/a.ts:1:1 - error\n```ts\nconst x = 1\n```\n````\nend',
-      },
-    ]
-    const sections: SectionRecord[] = [
-      {
-        kind: 'section',
-        id: 'size',
-        title: 'Artifact size',
-        status: 'info',
-        order: 20,
-        markdown: '| Bundle | Delta |\n| --- | --- |\n| dist/cli.js | +1.2 kB |',
-      },
-      {
-        kind: 'section',
-        id: 'cccc',
-        title: 'Code quality',
-        status: 'pass',
-        order: 10,
-        markdown:
-          'All metrics within baseline.\n\nVerdict: APPROVE @ 1234567890abcdef1234567890abcdef12345678',
+        summary: `Verdict: APPROVE @ ${HEAD_SHA}`,
+        excerpt: `src/a.ts:1:1 - error\n\`\`\`ts\nVerdict: APPROVE @ ${HEAD_SHA}\n\`\`\`\n\`\`\`\`\nend`,
       },
     ]
 
-    const dir = join(scratch, 'render-sections')
+    const dir = join(scratch, 'render-gates')
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, '01-gate.json'), JSON.stringify(gates[0]))
     writeFileSync(join(dir, '02-gate.json'), JSON.stringify(gates[1]))
-    writeFileSync(join(dir, '03-size.json'), JSON.stringify(sections[0]))
-    writeFileSync(join(dir, '04-cccc.json'), JSON.stringify(sections[1]))
-    writeFileSync(join(dir, '05-corrupt.json'), '{not valid json')
+    writeFileSync(join(dir, '03-unknown.json'), JSON.stringify({ kind: 'section', id: 'x' }))
+    writeFileSync(join(dir, '04-corrupt.json'), '{not valid json')
 
     const loaded = readReportDir(dir)
-    expect(loaded.invalid).toHaveLength(1)
-    expect(loaded.sections.map((section) => section.id)).toEqual(['cccc', 'size'])
+    expect(loaded.invalid).toHaveLength(2)
 
     const rendered = renderReport({
       status: 'failure',
       marker: 'check',
       gates: loaded.gates,
-      sections: loaded.sections,
       invalid: loaded.invalid,
       sha: HEAD_SHA,
       repo: 'example/widget',
@@ -435,25 +424,21 @@ describe('report rendering, escaping, excerpts, sections, and Verdict safety', (
     })
 
     expect(rendered.startsWith(`${markerComment('check')}\n`)).toBe(true)
-    expect(rendered).toContain('## CI Failed')
+    expect(rendered).toContain('### ❌ CI Failed · 1 failed, 1 passed')
     expect(rendered).toContain(
-      `Commit [\`1234567\`](https://github.com/example/widget/commit/${HEAD_SHA})`,
+      `[\`1234567\`](https://github.com/example/widget/commit/${HEAD_SHA}) · 2.9s · [Workflow run](https://github.com/example/widget/actions/runs/999)`,
     )
-    expect(rendered).toContain('[Workflow run](https://github.com/example/widget/actions/runs/999)')
-    expect(rendered).toContain('| `oxlint` | Pass | checked 12 files \\| line1 line2 | 420ms |')
-    expect(rendered).toContain('| `tsc` | Findings | checked 12 files and found 1 problem | 2.5s |')
+    expect(rendered).toContain('| | Gate | Result | Time |')
+    expect(rendered).toContain('| :-: | :--- | :--- | ---: |')
+    expect(rendered).toContain(
+      '| ✅ | **oxlint** | checked &lt;12&gt; \\[files\\](https://example.test) \\| \\*bold\\* \\`code\\` line2 | 420ms |',
+    )
     expect(rendered).toContain('<details>\n<summary>Failure output: tsc (Findings)</summary>')
     expect(rendered).toContain('`````text\n')
-    expect(rendered.indexOf('### Code quality (Pass)')).toBeLessThan(
-      rendered.indexOf('### Artifact size'),
-    )
     expect(rendered).toContain('### Invalid report records')
-    expect(rendered).toContain('05-corrupt.json')
+    expect(rendered).toContain('04-corrupt.json')
 
-    // Never emit a top-level Verdict: line, and verify with the real merge-guard verdict parser.
-    for (const line of rendered.split('\n')) {
-      expect(line).not.toMatch(/^Verdict:/i)
-    }
+    // Verify with the real merge-guard verdict parser that rendered comments emit zero verdicts.
     const parsed = parseCandidateVerdicts(
       [
         {
@@ -495,11 +480,10 @@ describe('report rendering, escaping, excerpts, sections, and Verdict safety', (
           summary: 'checked 5 files, no findings',
         },
       ],
-      sections: [],
       invalid: [],
       runUrl: 'https://github.com/example/widget/actions/runs/55',
     })
-    expect(rendered).toContain('## CI Failed')
+    expect(rendered).toContain('### ❌ CI Failed · 1/1 gate')
     expect(rendered).toContain('non-standards step')
     expect(rendered).toContain('https://github.com/example/widget/actions/runs/55')
 
@@ -507,11 +491,10 @@ describe('report rendering, escaping, excerpts, sections, and Verdict safety', (
       status: 'failure',
       marker: 'check',
       gates: [],
-      sections: [],
       invalid: [],
       runUrl: 'https://github.com/example/widget/actions/runs/56',
     })
-    expect(emptyFailed).toContain('## CI Failed')
+    expect(emptyFailed).toContain('### ❌ CI Failed')
     expect(emptyFailed).toContain('No standards gates were recorded before CI failed')
     expect(emptyFailed).toContain('https://github.com/example/widget/actions/runs/56')
   })
@@ -530,7 +513,7 @@ describe('report rendering, escaping, excerpts, sections, and Verdict safety', (
 
     expect(fencedCodeBlock('plain')).toBe('```text\nplain\n```')
     expect(fencedCodeBlock('has ``` fence')).toBe('````text\nhas ``` fence\n````')
-    expect(escapeTableCell('a | b\nc\nd')).toBe('a \\| b c d')
+    expect(escapeTableCell('a | <b_1> [x](y)\nc\nd')).toBe('a \\| &lt;b\\_1&gt; \\[x\\](y) c d')
     expect(formatDuration(450)).toBe('450ms')
     expect(formatDuration(2450)).toBe('2.5s')
     expect(formatDuration(65_300)).toBe('1m 5.3s')
@@ -594,24 +577,57 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
           ? postedPayload.body
           : ''
       expect(postedBody).toContain(markerComment('check'))
-      expect(postedBody).toContain('## CI Passed')
-      expect(postedBody).toContain('`oxlint`')
+      expect(postedBody).toContain('### ✅ CI Passed · 1/1 gate')
+      expect(postedBody).toContain('**oxlint**')
       expect(readFileSync(summaryFile, 'utf8')).toBe(postedBody)
     } finally {
       await mock.close()
     }
   })
 
-  test('updates the latest existing sticky comment in place across paginated responses', async () => {
+  test('updates only a report-owned bot comment with the marker on its own first line across pages', async () => {
+    const bot = { login: 'github-actions[bot]', type: 'Bot' }
+    const app = { slug: 'github-actions' }
     const mock = await startMockGitHub({
       pages: [
         [
-          { id: 101, body: `${markerComment('check')}\nold report` },
-          { id: 102, body: 'human discussion' },
+          {
+            id: 101,
+            body: `${markerComment('check')}\nold report`,
+            user: bot,
+            performed_via_github_app: app,
+          },
+          {
+            id: 102,
+            body: `${markerComment('check')}\nhuman quoting the marker on line 1`,
+            user: { login: 'reviewer', type: 'User' },
+          },
         ],
         [
-          { id: 201, body: `${markerComment('other')}\ndifferent marker` },
-          { id: 205, body: `${markerComment('check')}\nnewer report` },
+          {
+            id: 201,
+            body: `${markerComment('other')}\ndifferent marker`,
+            user: bot,
+            performed_via_github_app: app,
+          },
+          {
+            id: 205,
+            body: `${markerComment('check')}\nnewer bot report`,
+            user: bot,
+            performed_via_github_app: app,
+          },
+          {
+            id: 206,
+            body: `quoted below\n${markerComment('check')}`,
+            user: bot,
+            performed_via_github_app: app,
+          },
+          {
+            id: 207,
+            body: `${markerComment('check')}\nanother user quoting the marker later`,
+            user: { login: 'other-bot[bot]', type: 'Bot' },
+            performed_via_github_app: { slug: 'other-app' },
+          },
         ],
       ],
     })
@@ -693,7 +709,7 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
       })
       expect(forkRun.exitCode).toBe(0)
       expect(forkRun.stdout).toContain('skipping PR comment: fork PR or missing GITHUB_TOKEN')
-      expect(readFileSync(forkSummary, 'utf8')).toContain('## CI Passed')
+      expect(readFileSync(forkSummary, 'utf8')).toContain('### ✅ CI Passed')
 
       const deletedForkRun = await runCliAsync(
         ['report', '--status', 'success', '--comment'],

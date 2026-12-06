@@ -44,7 +44,7 @@ export function doctor(cwd: string, args: readonly string[]): number {
   process.stdout.write(`${results.map((result) => result.line).join('\n')}\n`)
   const failed = results.filter((result) => !result.ok)
   if (failed.length === 0) {
-    recordGateNote({ summary: `${results.length} checks passed` })
+    recordGateNote({ summary: `${results.length} checks` })
     process.stdout.write(`standards doctor: ${results.length} checks passed.\n`)
     return EXIT.pass
   }

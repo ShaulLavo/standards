@@ -110,9 +110,13 @@ jobs:
           fi
           standards_bin="node_modules/.bin/standards"
           if [ -x "$standards_bin" ]; then
-            "$standards_bin" "${args[@]}"
+            if ! "$standards_bin" "${args[@]}"; then
+              echo "::warning::standards report exited non-zero; skipping CI summary report."
+            fi
           elif [ -f dist/cli.js ] && [ -f package.json ] && [ "$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name" 2>/dev/null || true)" = "@shaulavo/standards" ]; then
-            node dist/cli.js "${args[@]}"
+            if ! node dist/cli.js "${args[@]}"; then
+              echo "::warning::standards report exited non-zero; skipping CI summary report."
+            fi
           else
             echo "standards CLI not installed; skipping CI summary report."
           fi

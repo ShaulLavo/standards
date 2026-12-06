@@ -504,6 +504,35 @@ describe('Copier template rendering (no Git history)', () => {
       /uses:\s+ShaulLavo\/standards\/\.github\/workflows\/check\.yml@[0-9a-f]{40}\s+#\s+v0\.1\.0/,
     )
     expect(ci).not.toContain('comment: true')
+    expect(ci).not.toContain('pull-requests: write')
+
+    // An explicit standards_workflow_sha override may target an older release that predates `comment`.
+    const overridden = join(scratch, 'direct-override-sha')
+    mustRun(
+      [
+        'copier',
+        'copy',
+        '--defaults',
+        '--vcs-ref',
+        'HEAD',
+        '--data',
+        'name=override-sha-copy',
+        '--data',
+        'visibility=public',
+        '--data',
+        'standards_workflow_sha=086329a28064b8109a666a22d7678aa54fd9cd99',
+        REPO_ROOT,
+        overridden,
+      ],
+      scratch,
+      env,
+    )
+    const overriddenCi = readFileSync(join(overridden, '.github/workflows/ci.yml'), 'utf8')
+    expect(overriddenCi).toContain(
+      'ShaulLavo/standards/.github/workflows/check.yml@086329a28064b8109a666a22d7678aa54fd9cd99',
+    )
+    expect(overriddenCi).not.toContain('comment: true')
+    expect(overriddenCi).not.toContain('pull-requests: write')
   })
 })
 
