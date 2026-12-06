@@ -1129,6 +1129,7 @@ fn record_interface(
             name: iface.id.name.to_string(),
             members,
             extends,
+            utilities: Vec::new(),
             is_callback_only: has_any && all_callable,
         },
     );
@@ -1205,6 +1206,7 @@ fn record_type_alias(
                     name: alias.id.name.to_string(),
                     members,
                     extends: Vec::new(),
+                    utilities: Vec::new(),
                     is_callback_only: all_callable,
                 },
             );
@@ -1224,6 +1226,7 @@ fn record_type_alias(
                     name: alias.id.name.to_string(),
                     members: FxHashSet::default(),
                     extends: Vec::new(),
+                    utilities: Vec::new(),
                     is_callback_only: true,
                 },
             );
@@ -1232,7 +1235,7 @@ fn record_type_alias(
         TSType::TSIntersectionType(_)
         | TSType::TSTypeReference(_)
         | TSType::TSParenthesizedType(_) => {
-            record_type_alias_contract(&alias.id.name, &alias.type_annotation, facts);
+            record_type_alias_contract(alias, facts);
             return;
         }
         _ => return,
@@ -1261,19 +1264,32 @@ fn record_type_alias(
     });
 }
 
-fn record_type_alias_contract(name: &str, ty: &TSType<'_>, facts: &mut FileFacts) {
-    let mut members = FxHashSet::default();
-    let mut extends = Vec::new();
-    collect_contract_type_info(ty, &mut members, &mut extends);
-    if members.is_empty() && extends.is_empty() {
+#[derive(Default)]
+struct ContractAccum {
+    members: FxHashSet<String>,
+    extends: Vec<String>,
+    utilities: Vec<UtilityContractBranch>,
+}
+
+fn record_type_alias_contract(alias: &TSTypeAliasDeclaration<'_>, facts: &mut FileFacts) {
+    let type_params: FxHashSet<String> = alias
+        .type_parameters
+        .as_ref()
+        .map(|tp| tp.params.iter().map(|p| p.name.name.to_string()).collect())
+        .unwrap_or_default();
+    let mut acc = ContractAccum::default();
+    collect_contract_type_info(&alias.type_annotation, &type_params, &mut acc);
+    if acc.members.is_empty() && acc.extends.is_empty() && acc.utilities.is_empty() {
         return;
     }
+    let name = alias.id.name.to_string();
     facts.interfaces.insert(
-        name.to_string(),
+        name.clone(),
         InterfaceDeclInfo {
-            name: name.to_string(),
-            members,
-            extends,
+            name,
+            members: acc.members,
+            extends: acc.extends,
+            utilities: acc.utilities,
             is_callback_only: false,
         },
     );
@@ -1281,25 +1297,33 @@ fn record_type_alias_contract(name: &str, ty: &TSType<'_>, facts: &mut FileFacts
 
 fn collect_contract_type_info(
     ty: &TSType<'_>,
-    members: &mut FxHashSet<String>,
-    extends: &mut Vec<String>,
+    type_params: &FxHashSet<String>,
+    acc: &mut ContractAccum,
 ) {
     match ty {
         TSType::TSParenthesizedType(paren) => {
-            collect_contract_type_info(&paren.type_annotation, members, extends);
+            collect_contract_type_info(&paren.type_annotation, type_params, acc);
         }
         TSType::TSIntersectionType(inter) => {
-            for branch in &inter.types {
-                collect_contract_type_info(branch, members, extends);
-            }
+            collect_intersection_contract(&inter.types, type_params, acc);
         }
         TSType::TSTypeLiteral(lit) => {
-            collect_type_literal_member_names(lit, members);
+            collect_type_literal_member_names(lit, &mut acc.members);
         }
         TSType::TSTypeReference(tr) => {
-            collect_type_ref_contract(tr, members, extends);
+            collect_type_ref_contract(tr, type_params, acc);
         }
         _ => {}
+    }
+}
+
+fn collect_intersection_contract(
+    branches: &[TSType<'_>],
+    type_params: &FxHashSet<String>,
+    acc: &mut ContractAccum,
+) {
+    for branch in branches {
+        collect_contract_type_info(branch, type_params, acc);
     }
 }
 
@@ -1324,21 +1348,45 @@ fn signature_member_name(sig: &TSSignature<'_>) -> Option<String> {
 
 fn collect_type_ref_contract(
     tr: &oxc_ast::ast::TSTypeReference<'_>,
-    members: &mut FxHashSet<String>,
-    extends: &mut Vec<String>,
+    type_params: &FxHashSet<String>,
+    acc: &mut ContractAccum,
 ) {
-    let Some(root) = ts_type_name_root(&tr.type_name) else {
+    let TSTypeName::IdentifierReference(ident) = &tr.type_name else {
         return;
     };
-    if matches!(root.as_str(), "Readonly" | "Partial" | "Required") {
-        if let Some(args) = &tr.type_arguments
-            && let Some(first) = args.params.first()
-        {
-            collect_contract_type_info(first, members, extends);
-        }
+    let name = ident.name.as_str();
+    if type_params.contains(name) {
         return;
     }
-    extends.push(root);
+    if matches!(name, "Readonly" | "Partial" | "Required") {
+        collect_utility_ref_contract(name, tr, type_params, acc);
+        return;
+    }
+    acc.extends.push(name.to_string());
+}
+
+fn collect_utility_ref_contract(
+    name: &str,
+    tr: &oxc_ast::ast::TSTypeReference<'_>,
+    type_params: &FxHashSet<String>,
+    acc: &mut ContractAccum,
+) {
+    let Some(args) = &tr.type_arguments else {
+        acc.extends.push(name.to_string());
+        return;
+    };
+    if args.params.len() != 1 {
+        acc.extends.push(name.to_string());
+        return;
+    }
+    let mut inner = ContractAccum::default();
+    collect_contract_type_info(&args.params[0], type_params, &mut inner);
+    acc.utilities.push(UtilityContractBranch {
+        name: name.to_string(),
+        members: inner.members,
+        extends: inner.extends,
+        utilities: inner.utilities,
+    });
 }
 
 fn record_enum_shape(

@@ -1769,6 +1769,7 @@ fn type_alias_intersection_and_chained_contracts_exempt_shallow_methods_and_fiel
                 r#"export class Backend {
   open(id: string) { return id; }
   close(id: string) { return id; }
+  stat(id: string) { return id; }
   flush(id: string) { return id; }
   extra(id: string) { return id; }
   extra2(id: string) { return id; }
@@ -1777,10 +1778,19 @@ fn type_alias_intersection_and_chained_contracts_exempt_shallow_methods_and_fiel
 "#,
             ),
             (
+                "src/models.ts",
+                r#"export interface Contract {}
+export interface Empty {}
+"#,
+            ),
+            (
                 "src/contracts.ts",
-                r#"export interface BaseSession {
+                r#"import type * as Models from './models';
+
+export interface BaseSession {
   open(id: string): string;
   close(id: string): string;
+  stat(id: string): string;
 }
 export type ExtendedSession = Readonly<BaseSession> & {
   flush(id: string): string;
@@ -1789,6 +1799,63 @@ export type ExtendedSession = Readonly<BaseSession> & {
 export type ChainedSession = ExtendedSession;
 export type CyclicA = CyclicB & { open(id: string): string };
 export type CyclicB = CyclicA;
+
+// Collision controls: local `Contract` and `T` must NEVER be inherited via `Models.Contract` or `<T>`.
+interface Contract {
+  open(id: string): string;
+  close(id: string): string;
+  stat(id: string): string;
+  count: number;
+}
+export type QualifiedAlias = Models.Contract;
+
+interface T {
+  open(id: string): string;
+  close(id: string): string;
+  stat(id: string): string;
+  count: number;
+}
+export type GenericParamAlias<T> = T & {};
+export const _keepLocalRefs: [Contract | null, T | null] = [null, null];
+"#,
+            ),
+            (
+                "src/shadow_empty_readonly.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+
+interface Readonly<T> {
+  _phantom?: T;
+}
+type ShadowedEmpty = Readonly<BaseSession>;
+
+export class ShadowEmptyImpl implements ShadowedEmpty {
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            (
+                "src/shadow_member_readonly.ts",
+                r#"import { Backend } from './backend';
+import type { Empty } from './models';
+
+interface Readonly<T> {
+  _phantom?: T;
+  open(id: string): string;
+  close(id: string): string;
+  stat(id: string): string;
+}
+type ShadowedMembers = Readonly<Empty>;
+
+export class ShadowMembersImpl implements ShadowedMembers {
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
 "#,
             ),
             (
@@ -1801,19 +1868,54 @@ export class SessionAdapter implements ChainedSession {
   constructor(private readonly backend: Backend) {}
   open(id: string) { return this.backend.open(id); }
   close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
   flush(id: string) { return this.backend.flush(id); }
 }
+"#,
+            ),
+            (
+                "src/qualified_collision.ts",
+                r#"import { Backend } from './backend';
+import type { QualifiedAlias } from './contracts';
 
-export function touchTag(adapter: SessionAdapter) {
-  adapter.tag = 'v2';
+export class QualifiedCollision implements QualifiedAlias {
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            (
+                "src/generic_collision.ts",
+                r#"import { Backend } from './backend';
+import type { GenericParamAlias } from './contracts';
+import type { Empty } from './models';
+
+export class GenericCollision implements GenericParamAlias<Empty> {
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
 }
 "#,
             ),
             (
                 "src/external_writer.ts",
                 r#"import { SessionAdapter } from './adapter';
-export function rewrite(adapter: SessionAdapter) {
+import { QualifiedCollision } from './qualified_collision';
+import { GenericCollision } from './generic_collision';
+
+export function rewrite(
+  adapter: SessionAdapter,
+  qualified: QualifiedCollision,
+  generic: GenericCollision,
+) {
   adapter.tag = 'external';
+  qualified.count = 1;
+  generic.count = 2;
 }
 "#,
             ),
@@ -1836,21 +1938,55 @@ export class NonContractWrapper implements CyclicA {
 
     let (_model, outcome) = run_ts(dir.path()).unwrap();
     assert!(outcome.report.complete);
-    let shallow_keys: Vec<&str> = outcome
+    let shallow_findings: Vec<_> = outcome
         .report
         .findings
         .iter()
         .filter(|f| f.rule == "shallow-module")
-        .map(|f| f.key.as_str())
         .collect();
+    let shallow_keys: Vec<&str> = shallow_findings.iter().map(|f| f.key.as_str()).collect();
+
+    // Unshadowed Readonly<BaseSession> (3 methods) + inline flush exempts SessionAdapter.
     assert!(
         !shallow_keys.contains(&"src/adapter.ts"),
-        "methods satisfying chained/intersection type-alias contract must be exempt: {shallow_keys:?}"
+        "methods satisfying chained/Readonly/intersection contract must be exempt: {shallow_keys:?}"
+    );
+    // Shadowed local `Readonly<T>` declaring 3 methods exempts ShadowMembersImpl.
+    assert!(
+        !shallow_keys.contains(&"src/shadow_member_readonly.ts"),
+        "local Readonly<T> declaring members must be resolved normally: {shallow_keys:?}"
+    );
+    // Shadowed empty local `Readonly<T>` must NOT unwrap BaseSession's members.
+    assert!(
+        shallow_keys.contains(&"src/shadow_empty_readonly.ts"),
+        "shadowed empty Readonly<T> must not unwrap BaseSession: {shallow_keys:?}"
+    );
+    // Qualified `Models.Contract` and generic `<T>` must NOT collide with local `Contract` or `T`.
+    assert!(
+        shallow_keys.contains(&"src/qualified_collision.ts"),
+        "Models.Contract must not inherit local Contract: {shallow_keys:?}"
     );
     assert!(
-        shallow_keys.contains(&"src/uncontracted.ts"),
-        "non-contract forwarding methods must still be flagged even with cyclic type alias: {shallow_keys:?}"
+        shallow_keys.contains(&"src/generic_collision.ts"),
+        "GenericParamAlias<Empty> must not inherit local T: {shallow_keys:?}"
     );
+
+    // CyclicA exempts `open`, leaving exactly the 3 non-contract forwards (extra, extra2, extra3).
+    let uncontracted = shallow_findings
+        .iter()
+        .find(|f| f.key == "src/uncontracted.ts")
+        .expect("non-contract forwarding methods must be flagged");
+    assert_eq!(uncontracted.measure, 3);
+    let notes = uncontracted.notes.join("\n");
+    assert!(notes.contains("extra"));
+    assert!(notes.contains("extra2"));
+    assert!(notes.contains("extra3"));
+    assert!(
+        !notes.contains(".open"),
+        "cyclic contract method `open` must be excluded from notes: {notes}"
+    );
+
+    // Field-leak: contract field `SessionAdapter.tag` is exempt; collision fields remain flagged.
     let field_leaks: Vec<&str> = outcome
         .report
         .findings
@@ -1858,8 +1994,13 @@ export class NonContractWrapper implements CyclicA {
         .filter(|f| f.rule == "field-leak")
         .map(|f| f.key.as_str())
         .collect();
+    assert!(!field_leaks.contains(&"src/adapter.ts#SessionAdapter.tag"));
     assert!(
-        !field_leaks.contains(&"src/adapter.ts#SessionAdapter.tag"),
-        "field declared on intersection type-alias contract must be exempt from field-leak: {field_leaks:?}"
+        field_leaks.contains(&"src/qualified_collision.ts#QualifiedCollision.count"),
+        "Models.Contract must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/generic_collision.ts#GenericCollision.count"),
+        "GenericParamAlias<Empty> must not suppress field-leak: {field_leaks:?}"
     );
 }

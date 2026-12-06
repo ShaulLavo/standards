@@ -111,10 +111,19 @@ pub struct ForwardCandidate {
 }
 
 #[derive(Debug, Clone)]
+pub struct UtilityContractBranch {
+    pub name: String,
+    pub members: FxHashSet<String>,
+    pub extends: Vec<String>,
+    pub utilities: Vec<UtilityContractBranch>,
+}
+
+#[derive(Debug, Clone)]
 pub struct InterfaceDeclInfo {
     pub name: String,
     pub members: FxHashSet<String>,
     pub extends: Vec<String>,
+    pub utilities: Vec<UtilityContractBranch>,
     /// True if every member is a call signature or function-typed property (handler/callback slot).
     pub is_callback_only: bool,
 }

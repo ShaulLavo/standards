@@ -698,6 +698,9 @@ impl<'a> SymbolIndex<'a> {
             for parent in &iface.extends {
                 self.collect_contract_members(df, parent, out, visited);
             }
+            for util in &iface.utilities {
+                self.collect_utility_contract(df, util, out, visited);
+            }
         }
         if let Some(cls) = self.find_class(df, &dn) {
             for f in &cls.public_mutable_fields {
@@ -708,6 +711,26 @@ impl<'a> SymbolIndex<'a> {
                     out.insert(mn.clone());
                 }
             }
+        }
+    }
+
+    fn collect_utility_contract(
+        &self,
+        df: usize,
+        util: &UtilityContractBranch,
+        out: &mut FxHashSet<String>,
+        visited: &mut FxHashSet<(usize, String)>,
+    ) {
+        if self.resolve_local(df, &util.name).is_some() {
+            self.collect_contract_members(df, &util.name, out, visited);
+            return;
+        }
+        out.extend(util.members.iter().cloned());
+        for parent in &util.extends {
+            self.collect_contract_members(df, parent, out, visited);
+        }
+        for nested in &util.utilities {
+            self.collect_utility_contract(df, nested, out, visited);
         }
     }
 }
