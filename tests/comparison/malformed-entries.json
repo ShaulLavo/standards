@@ -43,7 +43,7 @@
       },
       {
         "code": "malformed",
-        "message": "baseline entry 2 needs a non-empty \"reason\""
+        "message": "baseline entry 2 needs a trimmed, single-line, non-empty \"reason\""
       },
       {
         "code": "malformed",

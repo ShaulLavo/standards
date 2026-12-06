@@ -8,7 +8,7 @@
   "exitCode": 2,
   "stderr": [
     "cannot compare with .baselines/dupes.json:",
-    "baseline entry 1 needs a non-empty \"reason\""
+    "baseline entry 1 needs a trimmed, single-line, non-empty \"reason\""
   ],
   "git": true
 }

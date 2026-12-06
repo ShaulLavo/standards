@@ -268,15 +268,22 @@ function parseBaseline(text: string, where: string): Parsed {
   return { baseline: { fields: value, entries } }
 }
 
+function isReason(value: unknown): boolean {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value === value.trim() &&
+    !/[\r\n\u2028\u2029]/.test(value)
+  )
+}
+
 function entryProblems(item: unknown, position: number, where: string): Diagnostic[] {
   const at = `baseline${where} entry ${position}`
   if (!isRecord(item)) return [malformedDiagnostic(`${at} must be an object`)]
   const missing = [
     typeof item.key === 'string' && item.key !== '' ? undefined : 'a non-empty "key"',
     isAllowance(item.allowance) ? undefined : 'an "allowance" that is a positive integer',
-    typeof item.reason === 'string' && item.reason.trim() !== ''
-      ? undefined
-      : 'a non-empty "reason"',
+    isReason(item.reason) ? undefined : 'a trimmed, single-line, non-empty "reason"',
   ].filter((need) => need !== undefined)
   return missing.map((need) => malformedDiagnostic(`${at} needs ${need}`))
 }

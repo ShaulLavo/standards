@@ -1,0 +1,73 @@
+{
+  "description": "baseline reasons must be trimmed, single-line, non-empty strings (rejecting leading/trailing whitespace and LF, CR, LS, PS line breaks)",
+  "scan": {
+    "inputs": 12,
+    "coverage": "full",
+    "records": [
+      {
+        "key": "6123cf1c492ee2f7",
+        "measure": 1
+      }
+    ]
+  },
+  "baseline": {
+    "entries": [
+      {
+        "key": "1111111111111111",
+        "allowance": 1,
+        "reason": " padded reason "
+      },
+      {
+        "key": "2222222222222222",
+        "allowance": 1,
+        "reason": "first line\nsecond line"
+      },
+      {
+        "key": "3333333333333333",
+        "allowance": 1,
+        "reason": "first line\rsecond line"
+      },
+      {
+        "key": "4444444444444444",
+        "allowance": 1,
+        "reason": "first line\u2028second line"
+      },
+      {
+        "key": "5555555555555555",
+        "allowance": 1,
+        "reason": "first line\u2029second line"
+      },
+      {
+        "key": "6123cf1c492ee2f7",
+        "allowance": 1,
+        "reason": "kept until the parser split lands"
+      }
+    ]
+  },
+  "baseBaseline": null,
+  "expect": {
+    "verdict": "invalid",
+    "diagnostics": [
+      {
+        "code": "malformed",
+        "message": "baseline entry 1 needs a trimmed, single-line, non-empty \"reason\""
+      },
+      {
+        "code": "malformed",
+        "message": "baseline entry 2 needs a trimmed, single-line, non-empty \"reason\""
+      },
+      {
+        "code": "malformed",
+        "message": "baseline entry 3 needs a trimmed, single-line, non-empty \"reason\""
+      },
+      {
+        "code": "malformed",
+        "message": "baseline entry 4 needs a trimmed, single-line, non-empty \"reason\""
+      },
+      {
+        "code": "malformed",
+        "message": "baseline entry 5 needs a trimmed, single-line, non-empty \"reason\""
+      }
+    ]
+  }
+}
