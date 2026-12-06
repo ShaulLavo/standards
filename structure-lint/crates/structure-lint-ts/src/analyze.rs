@@ -2,7 +2,7 @@ use crate::extract::extract_file;
 use crate::facts::*;
 use crate::projects::{ProjectPlan, accept_project_file};
 use crate::sfc::is_admittable_ts_file;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, WorkspaceResolve};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -297,12 +297,15 @@ fn resolve_specifier(
         return Ok(primary_hit);
     }
 
-    // Prefer workspace source redirect over compiled JS / node_modules output.
+    // Prefer workspace source redirect over compiled JS / node_modules output, and honor
+    // explicit `exports` blocks even when a `node_modules` symlink exists.
     let primary_is_ts = primary_hit
         .as_ref()
         .is_some_and(|p| !is_in_node_modules(p) && is_ts_file_path(p));
-    if !primary_is_ts && let Some(ws_hit) = workspace.resolve(spec, from_file) {
-        return Ok(Some(ws_hit));
+    match workspace.resolve(spec, from_file) {
+        WorkspaceResolve::Blocked => return Ok(None),
+        WorkspaceResolve::Resolved(ws_hit) if !primary_is_ts => return Ok(Some(ws_hit)),
+        WorkspaceResolve::Resolved(_) | WorkspaceResolve::NotFound => {}
     }
 
     if let Some(hit) = primary_hit {

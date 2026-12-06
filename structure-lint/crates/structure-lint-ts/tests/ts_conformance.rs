@@ -1646,4 +1646,90 @@ fn active_null_export_blocks_conditional_redirect_stays_stable_and_native_js_lib
         g_tf.contains("\"to\": \"packages/p/src/index.ts\""),
         "runtime `import` must take precedence over separate legacy `types` condition: {g_tf}"
     );
+
+    // 5. Linked `node_modules/p` still honors active `import: null` block.
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(null_dir.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(
+            null_dir.path().join("packages/p"),
+            null_dir.path().join("node_modules/p"),
+        )
+        .unwrap();
+        let (_m_null_linked, out_null_linked) = run_ts(null_dir.path()).unwrap();
+        assert_eq!(
+            out_null_linked.exit_code, EXIT_ERROR,
+            "linked workspace symlink must not bypass active `import: null` block"
+        );
+    }
+
+    // 6. Export array `[null, "./src/index.js"]` falls through to `./src/index.js` without symlink.
+    let arr_dir = tempdir().unwrap();
+    write_files(
+        arr_dir.path(),
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/p/package.json",
+                r#"{"name":"p","exports":[null,"./src/index.js"]}"#,
+            ),
+            ("packages/p/src/index.js", "export const b = 1;\n"),
+            (
+                "packages/app/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","allowJs":true}}"#,
+            ),
+            (
+                "packages/app/src/index.ts",
+                "import { b } from 'p';\nexport const x = b + 1;\n",
+            ),
+        ],
+    );
+    let (m_arr, out_arr) = run_ts(arr_dir.path()).unwrap();
+    assert_eq!(out_arr.exit_code, EXIT_CLEAN);
+    let g_arr = render_graph_json(&build_graph_report(&m_arr));
+    assert!(
+        g_arr.contains("\"to\": \"packages/p/src/index.js\""),
+        "export array must continue past `null` to `./src/index.js`: {g_arr}"
+    );
+
+    // 7. More specific suffix wildcard `./features/*.js: null` overrides broader `./features/*`.
+    let wild_dir = tempdir().unwrap();
+    write_files(
+        wild_dir.path(),
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/p/package.json",
+                r#"{"name":"p","exports":{"./features/*":"./src/broad/*","./features/*.js":null}}"#,
+            ),
+            ("packages/p/src/broad/item.js", "export const b = 1;\n"),
+            (
+                "packages/app/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","allowJs":true}}"#,
+            ),
+            (
+                "packages/app/src/index.ts",
+                "import { b } from 'p/features/item.js';\nexport const x = b + 1;\n",
+            ),
+        ],
+    );
+    let (_m_w1, out_w1) = run_ts(wild_dir.path()).unwrap();
+    assert_eq!(
+        out_w1.exit_code, EXIT_ERROR,
+        "more specific `./features/*.js: null` must block `p/features/item.js`"
+    );
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(wild_dir.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(
+            wild_dir.path().join("packages/p"),
+            wild_dir.path().join("node_modules/p"),
+        )
+        .unwrap();
+        let (_m_w2, out_w2) = run_ts(wild_dir.path()).unwrap();
+        assert_eq!(
+            out_w2.exit_code, EXIT_ERROR,
+            "linked symlink must not bypass more specific `./features/*.js: null` block"
+        );
+    }
 }

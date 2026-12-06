@@ -45,6 +45,15 @@ struct PackageManifest {
     committed_build_dirs: FxHashSet<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceResolve {
+    Resolved(PathBuf),
+    /// Package manifest explicitly blocks or does not export this entrypoint.
+    Blocked,
+    /// Not a workspace package or no source file found.
+    NotFound,
+}
+
 #[derive(Debug, Clone)]
 pub struct Workspace {
     root: PathBuf,
@@ -168,9 +177,9 @@ impl Workspace {
 
     /// Resolves a workspace package specifier (or `file:`/`link:`/`portal:` local dependency)
     /// directly to its source file without requiring a prior build or `node_modules`.
-    pub fn resolve(&self, spec: &str, from_file: &Path) -> Option<PathBuf> {
+    pub fn resolve(&self, spec: &str, from_file: &Path) -> WorkspaceResolve {
         if spec.starts_with('.') {
-            return None;
+            return WorkspaceResolve::NotFound;
         }
         let pkg_name = package_name_of(spec);
         let sub = spec
@@ -193,7 +202,7 @@ impl Workspace {
             }
             cur = dir.parent();
         }
-        None
+        WorkspaceResolve::NotFound
     }
 
     /// Resolves a relative import that targets an unbuilt workspace package output
@@ -433,10 +442,10 @@ fn select_export_target_with(val: &Value, conditions: &[&str]) -> ExportMatch {
         Value::Null => ExportMatch::Blocked,
         Value::String(s) => ExportMatch::Target(s.clone()),
         Value::Array(arr) => {
+            // Node.js export arrays try subsequent entries after `null` or inactive entries.
             for item in arr {
-                match select_export_target_with(item, conditions) {
-                    ExportMatch::NoMatch => continue,
-                    other => return other,
+                if let ExportMatch::Target(t) = select_export_target_with(item, conditions) {
+                    return ExportMatch::Target(t);
                 }
             }
             ExportMatch::NoMatch
@@ -505,31 +514,31 @@ fn is_declared_root_built_entry(pkg: &PackageManifest, rel_built: &str) -> bool 
         .any(|t| t.trim_start_matches("./") == wanted)
 }
 
-fn resolve_entry(pkg: &PackageManifest, sub: &str) -> Option<PathBuf> {
+fn resolve_entry(pkg: &PackageManifest, sub: &str) -> WorkspaceResolve {
     if sub.is_empty() {
         return resolve_root_entry(pkg);
     }
     resolve_subpath_entry(pkg, sub)
 }
 
-fn resolve_root_entry(pkg: &PackageManifest) -> Option<PathBuf> {
+fn resolve_root_entry(pkg: &PackageManifest) -> WorkspaceResolve {
     if let Some(exp) = &pkg.exports {
         let ExportMatch::Target(selected) = select_root_export_target(exp) else {
-            return None;
+            return WorkspaceResolve::Blocked;
         };
         if let Some(hit) = pick_source_file(&pkg.dir, std::slice::from_ref(&selected), true)
             && !is_pkg_built_output_file(pkg, &hit)
         {
-            return Some(hit);
+            return WorkspaceResolve::Resolved(hit);
         }
         if let Some(src_val) = &pkg.source {
             let mut src_targets = Vec::new();
             collect_leaves(src_val, &mut src_targets);
             if let Some(hit) = pick_source_file(&pkg.dir, &src_targets, true) {
-                return Some(hit);
+                return WorkspaceResolve::Resolved(hit);
             }
         }
-        return None;
+        return WorkspaceResolve::Blocked;
     }
     let mut targets = Vec::new();
     for field in [
@@ -546,35 +555,46 @@ fn resolve_root_entry(pkg: &PackageManifest) -> Option<PathBuf> {
     }
     targets.push("index".to_string());
     targets.push("src/index".to_string());
-    pick_source_file(&pkg.dir, &targets, true)
+    match pick_source_file(&pkg.dir, &targets, true) {
+        Some(hit) => WorkspaceResolve::Resolved(hit),
+        None => WorkspaceResolve::NotFound,
+    }
 }
 
-fn resolve_subpath_entry(pkg: &PackageManifest, sub: &str) -> Option<PathBuf> {
+fn resolve_subpath_entry(pkg: &PackageManifest, sub: &str) -> WorkspaceResolve {
     let Some(exp) = &pkg.exports else {
         let targets = vec![sub.to_string(), format!("src/{sub}")];
-        return pick_source_file(&pkg.dir, &targets, false);
+        return match pick_source_file(&pkg.dir, &targets, false) {
+            Some(hit) => WorkspaceResolve::Resolved(hit),
+            None => WorkspaceResolve::NotFound,
+        };
     };
-    let map = exp.as_object()?;
+    let Some(map) = exp.as_object() else {
+        // Single-entry `exports` string/array does not expose arbitrary subpaths.
+        return WorkspaceResolve::Blocked;
+    };
     if !map.keys().any(|k| k.starts_with('.')) {
-        // Single-entry `exports` string/conditions object does not expose arbitrary subpaths.
-        return None;
+        // Single-entry `exports` conditions object does not expose arbitrary subpaths.
+        return WorkspaceResolve::Blocked;
     }
     let wanted = format!("./{sub}");
     let ExportMatch::Target(selected) = match_export_subpath(map, &wanted) else {
-        return None;
+        return WorkspaceResolve::Blocked;
     };
-    let hit = pick_source_file(&pkg.dir, std::slice::from_ref(&selected), false)?;
+    let Some(hit) = pick_source_file(&pkg.dir, std::slice::from_ref(&selected), false) else {
+        return WorkspaceResolve::Blocked;
+    };
     if is_pkg_built_output_file(pkg, &hit) {
-        return None;
+        return WorkspaceResolve::Blocked;
     }
-    Some(hit)
+    WorkspaceResolve::Resolved(hit)
 }
 
 fn match_export_subpath(map: &serde_json::Map<String, Value>, wanted: &str) -> ExportMatch {
     if let Some(exact) = map.get(wanted) {
         return select_export_target(exact);
     }
-    let mut wildcards: Vec<(usize, &str, &str, &Value)> = Vec::new();
+    let mut wildcards: Vec<(usize, usize, &str, &str, &Value)> = Vec::new();
     for (pattern, val) in map {
         let Some((prefix, suffix)) = pattern.split_once('*') else {
             continue;
@@ -583,21 +603,24 @@ fn match_export_subpath(map: &serde_json::Map<String, Value>, wanted: &str) -> E
             && wanted.ends_with(suffix)
             && wanted.len() >= prefix.len() + suffix.len()
         {
-            wildcards.push((prefix.len(), prefix, suffix, val));
+            wildcards.push((prefix.len(), suffix.len(), prefix, suffix, val));
         }
     }
-    wildcards.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, prefix, suffix, val) in wildcards {
-        match select_export_target(val) {
-            ExportMatch::Blocked => return ExportMatch::Blocked,
-            ExportMatch::Target(t) => {
-                let middle = &wanted[prefix.len()..wanted.len() - suffix.len()];
-                return ExportMatch::Target(t.replace('*', middle));
-            }
-            ExportMatch::NoMatch => continue,
+    // Node.js PATTERN_KEY_COMPARE: longer prefix wins; ties break by longer suffix.
+    // The single winning pattern is authoritative (a `null` or inactive match does not fall through).
+    wildcards.sort_by_key(|&(prefix_len, suffix_len, _, _, _)| {
+        (std::cmp::Reverse(prefix_len), std::cmp::Reverse(suffix_len))
+    });
+    let Some((_, _, prefix, suffix, val)) = wildcards.first().copied() else {
+        return ExportMatch::NoMatch;
+    };
+    match select_export_target(val) {
+        ExportMatch::Target(t) => {
+            let middle = &wanted[prefix.len()..wanted.len() - suffix.len()];
+            ExportMatch::Target(t.replace('*', middle))
         }
+        other => other,
     }
-    ExportMatch::NoMatch
 }
 
 fn collect_leaves(val: &Value, out: &mut Vec<String>) {
