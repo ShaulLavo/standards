@@ -42,7 +42,7 @@ interface UpsertCommentInput {
 }
 
 const VALID_STATUSES = new Set<string>(['success', 'failure', 'cancelled'])
-const MARKER_PATTERN = /^[a-z0-9._-]+$/
+const MARKER_PATTERN = /^[a-z0-9._-]{1,64}$/
 const PR_NUMBER = /^[1-9]\d*$/
 const PR_EVENTS = new Set(['pull_request', 'pull_request_target'])
 const NEXT_LINK_PATTERN = /<([^>]+)>;\s*rel="next"/
@@ -135,18 +135,18 @@ interface RecordOptions {
   readonly dir?: string
 }
 
-const RECORD_VALUE_FLAGS = new Set([
-  '--gate',
-  '--status',
-  '--summary',
-  '--duration-ms',
-  '--exit-code',
-  '--details',
-  '--details-file',
-  '--excerpt',
-  '--excerpt-file',
-  '--dir',
-])
+const RECORD_PARSE_OPTIONS = {
+  gate: { type: 'string' },
+  status: { type: 'string' },
+  summary: { type: 'string' },
+  'duration-ms': { type: 'string' },
+  'exit-code': { type: 'string' },
+  details: { type: 'string' },
+  'details-file': { type: 'string' },
+  excerpt: { type: 'string' },
+  'excerpt-file': { type: 'string' },
+  dir: { type: 'string' },
+} as const
 
 function recordCustomGate(cwd: string, args: readonly string[]): number {
   const options = parseRecordArgs(args)
@@ -180,15 +180,15 @@ function recordCustomGate(cwd: string, args: readonly string[]): number {
 }
 
 function parseRecordArgs(args: readonly string[]): RecordOptions {
-  checkRecordFlagsStrict(args)
   const values = runRecordParseArgs(args)
   const gate = requireNonBlank(values.gate, '--gate')
-  const status = parseGateStatusArg(requirePresent(values.status, '--status'))
-  const summary = requirePresent(values.summary, '--summary')
+  const status = parseGateStatusArg(requireNonBlank(values.status, '--status'))
+  const summary = requireNonBlank(values.summary, '--summary')
   const details = values.details
-  const detailsFile = values['details-file']
+  const detailsFile = optionalNonBlank(values['details-file'], '--details-file')
   const excerpt = values.excerpt
-  const excerptFile = values['excerpt-file']
+  const excerptFile = optionalNonBlank(values['excerpt-file'], '--excerpt-file')
+  const dir = optionalNonBlank(values.dir, '--dir')
   if (details !== undefined && detailsFile !== undefined) {
     throw new GateError('pass either --details or --details-file, not both.')
   }
@@ -211,59 +211,42 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
     detailsFile,
     excerpt,
     excerptFile,
-    dir: values.dir,
+    dir,
   }
-}
-
-function checkRecordFlagsStrict(args: readonly string[]): void {
-  const seen = new Set<string>()
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index] ?? ''
-    if (arg === '--') break
-    index += validateRecordFlagToken(arg, args[index + 1], seen)
-  }
-}
-
-function validateRecordFlagToken(arg: string, next: string | undefined, seen: Set<string>): number {
-  const eqIndex = arg.indexOf('=')
-  const flag = eqIndex === -1 ? arg : arg.slice(0, eqIndex)
-  if (!RECORD_VALUE_FLAGS.has(flag)) return 0
-  markFlagSeen(seen, flag)
-  if (eqIndex !== -1) {
-    if (arg.slice(eqIndex + 1) === '') throw new GateError(`${flag} needs a value.`)
-    return 0
-  }
-  if (next === undefined || next === '' || RECORD_VALUE_FLAGS.has(next)) {
-    throw new GateError(`${flag} needs a value.`)
-  }
-  return 1
 }
 
 function runRecordParseArgs(args: readonly string[]): Record<string, string | undefined> {
+  const parsed = parseRecordCli(args)
+  const seen = new Set<string>()
+  for (const token of parsed.tokens) {
+    if (token.kind !== 'option') continue
+    markFlagSeen(seen, `--${token.name}`)
+    if (token.value === undefined || token.value === '') {
+      throw new GateError(`--${token.name} needs a value.`)
+    }
+  }
+  return parsed.values
+}
+
+function parseRecordCli(args: readonly string[]) {
   try {
-    const { values } = parseCliArgs({
+    return parseCliArgs({
       args: Array.from(args),
-      options: {
-        gate: { type: 'string' },
-        status: { type: 'string' },
-        summary: { type: 'string' },
-        'duration-ms': { type: 'string' },
-        'exit-code': { type: 'string' },
-        details: { type: 'string' },
-        'details-file': { type: 'string' },
-        excerpt: { type: 'string' },
-        'excerpt-file': { type: 'string' },
-        dir: { type: 'string' },
-      },
+      options: RECORD_PARSE_OPTIONS,
       allowPositionals: false,
       strict: true,
+      tokens: true,
     })
-    return values
   } catch (error) {
     throw new GateError(
       `${error instanceof Error ? error.message : String(error)}: ${RECORD_USAGE}.`,
     )
   }
+}
+
+function optionalNonBlank(value: string | undefined, flag: string): string | undefined {
+  if (value === undefined) return undefined
+  return requireNonBlank(value, flag)
 }
 
 function requirePresent(value: string | undefined, flag: string): string {
@@ -399,7 +382,7 @@ function assignFlag(flag: string, value: string, target: MutableOptions): void {
     return
   }
   if (flag === '--dir') {
-    target.dir = value
+    target.dir = requireNonBlank(value, '--dir')
     return
   }
   if (flag === '--summary-file') {
@@ -424,7 +407,7 @@ function parseStatus(raw: string): ReportStatus {
 
 function parseMarker(raw: string): string {
   if (!MARKER_PATTERN.test(raw)) {
-    throw new GateError(`invalid --marker "${raw}": must match /^[a-z0-9._-]+$/.`)
+    throw new GateError('invalid --marker: must be 1-64 characters matching /^[a-z0-9._-]+$/.')
   }
   return raw
 }

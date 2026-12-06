@@ -8,6 +8,8 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { parseDocument } from 'htmlparser2'
+import { marked, type Token } from 'marked'
 
 export type GateStatus = 'pass' | 'findings' | 'failed'
 export type ReportStatus = 'success' | 'failure' | 'cancelled'
@@ -62,8 +64,7 @@ const TRUNCATION_SUFFIX = '\n... (truncated)'
 const REPORT_BOT_LOGIN = 'github-actions[bot]'
 const REPORT_APP_SLUG = 'github-actions'
 const REPORT_MARKER_LINE = /^<!-- standards:ci-report:[a-z0-9._-]+ -->$/
-const DISALLOWED_DETAIL_HTML = /<!--|<\/?(?:details|summary|script|style)\b[^>]*>/i
-const FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/
+const DETAIL_PROBE_SENTINEL = 'standards-detail-probe-cell'
 const GATE_STATUSES = new Set<string>(['pass', 'findings', 'failed'])
 
 function isGateStatus(value: unknown): value is GateStatus {
@@ -139,7 +140,7 @@ function capText(
   if (raw === undefined) return undefined
   const trimmed = raw.trim()
   if (trimmed === '') return undefined
-  const lines = trimmed.split(/\r?\n/)
+  const lines = trimmed.split(/\r\n|\n|\r/)
   let truncated = false
   let body = lines.join('\n')
   if (lines.length > maxLines) {
@@ -247,8 +248,7 @@ export function renderReport(input: RenderReportInput): string {
   if (input.invalid.length > 0) core.push(renderInvalidRecords(input.invalid))
 
   const detailBlocks = renderGateDetails(input.gates)
-  const finalBlocks = fitReportBlocks(header, core, detailBlocks, input.maxChars, input.runUrl)
-  return `${finalBlocks.join('\n\n')}\n`
+  return fitReportText(header, core, detailBlocks, input.maxChars, input.runUrl)
 }
 
 function renderHeading(status: ReportStatus, gates: readonly GateRecord[]): string {
@@ -384,8 +384,8 @@ function renderGateTable(gates: readonly GateRecord[]): string {
   const rows = gates.map((gate) => {
     const icon = GATE_STATUS_ICON[gate.status]
     const name = `**${escapeTableCell(gate.gate)}**`
-    const details =
-      gate.summary !== undefined && gate.summary.trim() !== '' ? escapeTableCell(gate.summary) : '—'
+    const summary = capSummary(gate.summary)
+    const details = summary !== undefined ? escapeTableCell(summary) : '—'
     const duration = formatDuration(gate.durationMs)
     return `| ${icon} | ${name} | ${details} | ${duration} |`
   })
@@ -454,65 +454,117 @@ function renderGateDetails(gates: readonly GateRecord[]): string[] {
   return blocks
 }
 
+type DomNode = ReturnType<typeof parseDocument>['children'][number]
+
 function isSafeMarkdownDetails(text: string, truncated: boolean): boolean {
   if (truncated || text.endsWith(TRUNCATION_SUFFIX)) return false
-  if (DISALLOWED_DETAIL_HTML.test(text)) return false
-  return hasBalancedFences(text)
+  if (hasRawHtmlToken(marked.lexer(text, { gfm: true }))) return false
+  const probe = [
+    '<details>',
+    '<summary>probe</summary>',
+    '',
+    text,
+    '',
+    '</details>',
+    '',
+    '<details>',
+    '<summary>next</summary>',
+    '',
+    '| col | val |',
+    '| --- | --- |',
+    `| ${DETAIL_PROBE_SENTINEL} | ok |`,
+    '',
+    '</details>',
+  ].join('\n')
+  const doc = parseDocument(marked.parse(probe, { gfm: true, async: false }))
+  const top = doc.children.filter(isSignificantDomNode)
+  if (top.length !== 2) return false
+  const [first, second] = top
+  if (first === undefined || second === undefined) return false
+  if (!isTagNode(first, 'details') || !isTagNode(second, 'details')) return false
+  return containsSentinelTable(second)
 }
 
-function hasBalancedFences(text: string): boolean {
-  let active: { readonly char: string; readonly len: number } | undefined
-  for (const line of text.split(/\r?\n/)) {
-    active = stepFenceState(line, active)
+function hasRawHtmlToken(tokens: readonly Token[]): boolean {
+  for (const token of tokens) {
+    if (tokenHasRawHtml(token)) return true
   }
-  return active === undefined
+  return false
 }
 
-function stepFenceState(
-  line: string,
-  active: { readonly char: string; readonly len: number } | undefined,
-): { readonly char: string; readonly len: number } | undefined {
-  if (active === undefined) return parseFenceOpen(line)
-  return isFenceClose(line, active.char, active.len) ? undefined : active
-}
-
-function parseFenceOpen(line: string): { readonly char: string; readonly len: number } | undefined {
-  const match = FENCE_OPEN.exec(line)
-  if (!match) return undefined
-  const fence = match[1] ?? ''
-  const info = match[2] ?? ''
-  if (fence.startsWith('`') && info.includes('`')) return undefined
-  return { char: fence[0] ?? '`', len: fence.length }
-}
-
-function isFenceClose(line: string, char: string, minLen: number): boolean {
-  const trimmed = line.replace(/^[ ]{0,3}/, '').trimEnd()
-  if (trimmed.length < minLen) return false
-  for (const ch of trimmed) {
-    if (ch !== char) return false
+function tokenHasRawHtml(token: Token): boolean {
+  if (token.type === 'html') return true
+  if ('tokens' in token && Array.isArray(token.tokens) && hasRawHtmlToken(token.tokens)) {
+    return true
   }
-  return true
+  if ('items' in token && Array.isArray(token.items) && hasRawHtmlToken(token.items)) {
+    return true
+  }
+  if (token.type === 'table') {
+    return tableHasRawHtml(token.header, token.rows)
+  }
+  return false
 }
 
-function fitReportBlocks(
+function tableHasRawHtml(
+  header: readonly { readonly tokens: readonly Token[] }[],
+  rows: readonly (readonly { readonly tokens: readonly Token[] }[])[],
+): boolean {
+  if (header.some((cell) => hasRawHtmlToken(cell.tokens))) return true
+  return rows.some((row) => row.some((cell) => hasRawHtmlToken(cell.tokens)))
+}
+
+function isSignificantDomNode(node: DomNode): boolean {
+  if (node.type === 'tag' || node.type === 'comment') return true
+  return node.type === 'text' && node.data.trim() !== ''
+}
+
+function isTagNode(node: DomNode | undefined, name: string): boolean {
+  return node !== undefined && node.type === 'tag' && node.name === name
+}
+
+function containsSentinelTable(node: DomNode): boolean {
+  if (node.type === 'tag' && node.name === 'table') {
+    return containsSentinelCell(node)
+  }
+  if (!('children' in node) || !Array.isArray(node.children)) return false
+  return node.children.some(containsSentinelTable)
+}
+
+function containsSentinelCell(node: DomNode): boolean {
+  if (node.type === 'tag' && node.name === 'td') {
+    return extractDomText(node).trim() === DETAIL_PROBE_SENTINEL
+  }
+  if (!('children' in node) || !Array.isArray(node.children)) return false
+  return node.children.some(containsSentinelCell)
+}
+
+function extractDomText(node: DomNode): string {
+  if (node.type === 'text') return node.data
+  if (!('children' in node) || !Array.isArray(node.children)) return ''
+  return node.children.map(extractDomText).join('')
+}
+
+function fitReportText(
   header: readonly string[],
   core: readonly string[],
   detailBlocks: readonly string[],
   maxChars: number | undefined,
   runUrl: string | undefined,
-): string[] {
-  if (maxChars === undefined) return core.concat(detailBlocks)
+): string {
+  const all = core.concat(detailBlocks)
+  if (maxChars === undefined) return formatBlocks(all)
+  if (maxChars <= 0) return ''
+  if (joinedLength(all) <= maxChars) return formatBlocks(all)
   const runSuffix =
     runUrl !== undefined && runUrl !== ''
       ? ` See the [workflow run](${runUrl}) for full output.`
       : ''
-  const coreLen = joinedLength(core)
-  if (coreLen > maxChars) {
-    return buildCompactFallback(header, maxChars, runSuffix)
+  if (joinedLength(core) > maxChars) {
+    return renderCompactFallback(header, maxChars, runSuffix)
   }
-  if (detailBlocks.length === 0) return Array.from(core)
   const omittedNote = `> **Note:** Additional gate details were omitted to stay within the comment size limit.${runSuffix}`
-  return appendFittingDetails(core, detailBlocks, maxChars, omittedNote)
+  return formatBlocks(appendFittingDetails(core, detailBlocks, maxChars, omittedNote))
 }
 
 function appendFittingDetails(
@@ -523,17 +575,15 @@ function appendFittingDetails(
 ): string[] {
   const out = Array.from(core)
   let length = joinedLength(out)
-  for (let index = 0; index < detailBlocks.length; index += 1) {
-    const block = detailBlocks[index] ?? ''
-    const remaining = detailBlocks.length - index - 1
-    const reserve = remaining > 0 ? omittedNote.length + 2 : 0
-    if (length + block.length + 2 + reserve > maxChars) {
+  const noteOverhead = omittedNote.length + 2
+  for (const block of detailBlocks) {
+    if (length + block.length + 2 + noteOverhead > maxChars) {
       return appendIfFits(out, omittedNote, length, maxChars)
     }
     out.push(block)
     length += block.length + 2
   }
-  return out
+  return appendIfFits(out, omittedNote, length, maxChars)
 }
 
 function appendIfFits(out: string[], note: string, length: number, maxChars: number): string[] {
@@ -541,16 +591,29 @@ function appendIfFits(out: string[], note: string, length: number, maxChars: num
   return out
 }
 
-function buildCompactFallback(
+function renderCompactFallback(
   header: readonly string[],
   maxChars: number,
   runSuffix: string,
-): string[] {
+): string {
   const note = `> **Note:** CI report exceeded the comment size limit.${runSuffix}`
-  const withNote = header.concat([note])
-  if (joinedLength(withNote) <= maxChars) return withNote
-  if (joinedLength(header) <= maxChars) return Array.from(header)
-  return header.slice(0, 2)
+  const heading = header[1] ?? ''
+  const candidates: readonly (readonly string[])[] = [
+    header.concat([note]),
+    header,
+    header.slice(0, 2),
+    header.slice(0, 1),
+    [heading],
+  ]
+  for (const candidate of candidates) {
+    if (joinedLength(candidate) <= maxChars) return formatBlocks(candidate)
+  }
+  if (maxChars === 1) return heading.slice(0, 1)
+  return `${heading.slice(0, maxChars - 1)}\n`
+}
+
+function formatBlocks(blocks: readonly string[]): string {
+  return `${blocks.join('\n\n')}\n`
 }
 
 function joinedLength(blocks: readonly string[]): number {

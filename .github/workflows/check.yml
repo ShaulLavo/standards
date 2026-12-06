@@ -132,7 +132,9 @@ jobs:
             const path = require("node:path");
             const dir = process.env.STANDARDS_REPORT_DIR;
             if (!dir || !fs.existsSync(dir)) { console.log("none"); process.exit(0); }
-            for (const f of fs.readdirSync(dir)) {
+            let entries;
+            try { entries = fs.readdirSync(dir); } catch { console.log("none"); process.exit(0); }
+            for (const f of entries) {
               if (!f.endsWith(".json")) continue;
               try {
                 const r = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));

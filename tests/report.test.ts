@@ -812,6 +812,12 @@ describe('standards report CLI argument validation (fail-closed exit 2)', () => 
       ['report', '--status', 'success', '--marker', 'bad space'],
       'invalid --marker',
     ],
+    [
+      'oversized --marker',
+      ['report', '--status', 'success', '--marker', 'a'.repeat(65)],
+      'invalid --marker',
+    ],
+    ['blank --dir', ['report', '--status', 'success', '--dir', '   '], '--dir must not be blank'],
     ['invalid --pr zero', ['report', '--status', 'success', '--pr', '0'], 'invalid --pr'],
     [
       'invalid --repo',
@@ -842,6 +848,9 @@ describe('rich gate details and standards report record', () => {
       '\n',
     )
     const hostileHtml = '### Sizes\n</details><script>alert(1)</script>\nAPPROVE'
+    const tildeNbspFence = '~~~\ncode\n~~~\u00a0\ntrailing'
+    const crOnlyFence = 'intro\r```ts\rcode'
+    const unclosedPre = '<pre>\nhello'
     const rendered = renderReport({
       status: 'success',
       marker: 'check',
@@ -868,6 +877,36 @@ describe('rich gate details and standards report record', () => {
         },
         {
           kind: 'gate',
+          gate: 'tilde-nbsp',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 10,
+          timestamp: 160,
+          summary: 'tilde fence with nbsp',
+          details: tildeNbspFence,
+        },
+        {
+          kind: 'gate',
+          gate: 'cr-fence',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 10,
+          timestamp: 170,
+          summary: 'cr-only fence opener',
+          details: crOnlyFence,
+        },
+        {
+          kind: 'gate',
+          gate: 'unclosed-pre',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 10,
+          timestamp: 180,
+          summary: 'unclosed pre tag',
+          details: unclosedPre,
+        },
+        {
+          kind: 'gate',
           gate: 'after',
           status: 'pass',
           exitCode: 0,
@@ -881,9 +920,13 @@ describe('rich gate details and standards report record', () => {
     })
     expect(rendered).toContain('<summary>Details: logs</summary>\n\n````text\n')
     expect(rendered).toContain('<summary>Details: hostile</summary>\n\n```text\n')
+    expect(rendered).toContain('<summary>Details: tilde-nbsp</summary>\n\n```text\n')
+    expect(rendered).toContain('<summary>Details: cr-fence</summary>\n\n````text\n')
+    expect(rendered).toContain('<summary>Details: unclosed-pre</summary>\n\n```text\n')
     expect(rendered).toContain('<summary>Details: after</summary>\n\n| Artifact | Bytes |')
     const html = String(marked.parse(rendered, { gfm: true, async: false }))
-    expect(html).toContain('Details: after')
+    expect(html).toContain('<summary>Details: after</summary>')
+    expect(html).toContain('<td>dist/cli.js</td>')
     expect(html).not.toContain('<script>')
 
     // Even when a gate detail mentions APPROVE, report-owned bot comments produce zero merge verdicts.
@@ -981,6 +1024,76 @@ describe('rich gate details and standards report record', () => {
     expect(boundedDetails).toContain('<summary>Details: size</summary>')
     expect(boundedDetails).not.toContain('<summary>Details: codequality</summary>')
     expect(boundedDetails).toContain('Additional gate details were omitted')
+
+    // Exact-fit multi-detail report keeps all detail blocks without reserving an omission note.
+    const twoShortGates: GateRecord[] = [
+      {
+        kind: 'gate',
+        gate: 'first',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 10,
+        timestamp: 1,
+        summary: 'ok',
+        details: 'alpha',
+      },
+      {
+        kind: 'gate',
+        gate: 'second',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 10,
+        timestamp: 2,
+        summary: 'ok',
+        details: 'beta',
+      },
+    ]
+    const fullExact = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: twoShortGates,
+      invalid: [],
+    })
+    const fittedExact = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: twoShortGates,
+      invalid: [],
+      maxChars: fullExact.length,
+    })
+    expect(fittedExact).toBe(fullExact)
+    expect(fittedExact).toContain('<summary>Details: first</summary>')
+    expect(fittedExact).toContain('<summary>Details: second</summary>')
+    expect(fittedExact).not.toContain('omitted')
+
+    // Tiny maxChars bounds strictly, keeping the marker only when it fits.
+    for (const budget of [0, 1, 10, 32, 40]) {
+      const tiny = renderReport({
+        status: 'success',
+        marker: 'check',
+        gates: manyGates,
+        invalid: [],
+        maxChars: budget,
+      })
+      expect(tiny.length).toBeLessThanOrEqual(budget)
+    }
+    const markerFits = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: manyGates,
+      invalid: [],
+      maxChars: 40,
+    })
+    expect(markerFits).toContain('<!-- standards:ci-report:check -->')
+    const markerTooBig = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: manyGates,
+      invalid: [],
+      maxChars: 32,
+    })
+    expect(markerTooBig.length).toBeLessThanOrEqual(32)
+    expect(markerTooBig).not.toContain('<!-- standards:ci-report:check -->')
   })
 
   test('standards report record appends custom rows and details files, and no-ops without STANDARDS_REPORT_DIR', () => {
@@ -1173,7 +1286,33 @@ describe('rich gate details and standards report record', () => {
     [
       'bare --summary before another flag',
       ['report', 'record', '--gate', 'tests', '--status', 'pass', '--summary', '--details', 'foo'],
-      '--summary needs a value',
+      "Option '--summary' argument is ambiguous",
+    ],
+    [
+      'whitespace-only --summary',
+      ['report', 'record', '--gate', 'tests', '--status', 'pass', '--summary', '   '],
+      '--summary must not be blank',
+    ],
+    [
+      'blank --dir',
+      ['report', 'record', '--gate', 'tests', '--status', 'pass', '--summary', 'ok', '--dir', ' '],
+      '--dir must not be blank',
+    ],
+    [
+      'duplicate --gate',
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--gate',
+        'other',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+      ],
+      'duplicate --gate',
     ],
   ])('report record %s fails closed with exit 2', (_label, args, expectedMessage) => {
     const run = runCli(args, REPO_ROOT)
