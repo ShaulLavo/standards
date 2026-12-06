@@ -18,7 +18,9 @@ import { NATIVE_TOOLS, type NativeTool } from './tools.ts'
 
 const NO_WORKFLOWS = 'no YAML file was found'
 const COLLECTED = /^verbose: Collected (\d+) YAML files?$/m
-const FINISHED = /^verbose: Found total \d+ errors? in \d+ ms for (.+)$/gm
+// actionlint prints `"verbose: "` and the line body in separate writes without a lock, so a
+// concurrent goroutine can shift `"verbose: "` onto a neighbouring line.
+const FINISHED = /^(?:verbose: )*Found total \d+ errors? in \d+ ms for (.+)$/gm
 
 interface Problem {
   readonly message: string
@@ -46,7 +48,8 @@ export async function actionlint(cwd: string, args: readonly string[]): Promise<
   try {
     const bin = extract(archive, tool, dir)
     const flags = ['-format', '{{json .}}', '-verbose', '-no-color', '-shellcheck=', '-pyflakes=']
-    const run = await runProcess('actionlint', bin, flags, cwd)
+    // Single-threaded Go scheduling prevents worker goroutines from interleaving verbose stderr lines.
+    const run = await runProcess('actionlint', bin, flags, cwd, { ...process.env, GOMAXPROCS: '1' })
     return verdict('actionlint', parseReport(run, `actionlint ${tool.version}`))
   } finally {
     rmSync(dir, { recursive: true, force: true })
