@@ -175,6 +175,7 @@ pub struct FlatUse {
 pub struct ExternalModDecl {
     pub name: String,
     pub path_attr: Option<String>,
+    pub is_pub: bool,
     pub line: u32,
 }
 
@@ -182,6 +183,7 @@ pub struct ExternalModDecl {
 pub struct InlineModData {
     pub name: String,
     pub path_attr: Option<String>,
+    pub is_pub: bool,
     pub line: u32,
     pub module: ExtractedModule,
 }
@@ -329,6 +331,7 @@ pub struct ExtractedModule {
     pub opaque_includes: u32,
     pub has_item_opaque_include: bool,
     pub local_defs: Vec<String>,
+    pub local_type_defs: Vec<(String, bool)>,
     pub local_macros: Vec<String>,
     pub external_aliases: Vec<String>,
     pub has_macro_item: bool,
@@ -512,16 +515,25 @@ fn extract_single_item(
         Item::Struct(s) => extract_struct_item(item, s, profile, collect_rules, out),
         Item::Enum(e) => extract_enum_item(item, e, profile, collect_rules, out),
         Item::Union(u) => {
-            out.local_defs.push(strip_raw_ident(&u.ident.to_string()));
+            let name = strip_raw_ident(&u.ident.to_string());
+            out.local_defs.push(name.clone());
+            out.local_type_defs
+                .push((name, is_cross_module_vis(&u.vis)));
             collect_paths_and_includes(item, profile, out);
         }
         Item::Trait(t) => extract_trait_item(item, t, profile, collect_rules, out),
         Item::TraitAlias(t) => {
-            out.local_defs.push(strip_raw_ident(&t.ident.to_string()));
+            let name = strip_raw_ident(&t.ident.to_string());
+            out.local_defs.push(name.clone());
+            out.local_type_defs
+                .push((name, is_cross_module_vis(&t.vis)));
             collect_paths_and_includes(item, profile, out);
         }
         Item::Type(t) => {
-            out.local_defs.push(strip_raw_ident(&t.ident.to_string()));
+            let name = strip_raw_ident(&t.ident.to_string());
+            out.local_defs.push(name.clone());
+            out.local_type_defs
+                .push((name, is_cross_module_vis(&t.vis)));
             collect_paths_and_includes(item, profile, out);
         }
         Item::Fn(f) => extract_fn_item(item, f, profile, collect_rules, out),
@@ -533,7 +545,7 @@ fn extract_single_item(
         Item::Impl(item_impl) => extract_impl_item(item, item_impl, profile, collect_rules, out),
         Item::Macro(mac) => extract_macro_item(mac, out),
         Item::ForeignMod(fm) => {
-            record_foreign_items(fm, profile, &mut out.local_defs);
+            record_foreign_items(fm, profile, out);
             collect_paths_and_includes(item, profile, out);
         }
         _ => {}
@@ -556,7 +568,10 @@ fn extract_struct_item(
     collect_rules: bool,
     out: &mut ExtractedModule,
 ) {
-    out.local_defs.push(strip_raw_ident(&s.ident.to_string()));
+    let name = strip_raw_ident(&s.ident.to_string());
+    out.local_defs.push(name.clone());
+    out.local_type_defs
+        .push((name, is_cross_module_vis(&s.vis)));
     collect_paths_and_includes(item, profile, out);
     if collect_rules {
         extract_struct_facts(s, profile, &mut out.rule_facts);
@@ -570,7 +585,10 @@ fn extract_enum_item(
     collect_rules: bool,
     out: &mut ExtractedModule,
 ) {
-    out.local_defs.push(strip_raw_ident(&e.ident.to_string()));
+    let name = strip_raw_ident(&e.ident.to_string());
+    out.local_defs.push(name.clone());
+    out.local_type_defs
+        .push((name, is_cross_module_vis(&e.vis)));
     collect_paths_and_includes(item, profile, out);
     if collect_rules {
         extract_enum_facts(e, profile, &mut out.rule_facts);
@@ -586,6 +604,8 @@ fn extract_trait_item(
 ) {
     let name = strip_raw_ident(&t.ident.to_string());
     out.local_defs.push(name.clone());
+    out.local_type_defs
+        .push((name.clone(), is_cross_module_vis(&t.vis)));
     if collect_rules {
         out.rule_facts.traits.push(name);
     }
@@ -659,6 +679,7 @@ fn extract_mod_item(
         return;
     }
     let name = strip_raw_ident(&item_mod.ident.to_string());
+    let is_pub = is_cross_module_vis(&item_mod.vis);
     let line = u32::try_from(item_mod.ident.span().start().line).unwrap_or(1);
 
     if let Some((_, inner_items)) = &item_mod.content {
@@ -666,6 +687,7 @@ fn extract_mod_item(
         out.inline_mods.push(InlineModData {
             name,
             path_attr: eff.path,
+            is_pub,
             line,
             module: sub,
         });
@@ -675,6 +697,7 @@ fn extract_mod_item(
     out.external_mods.push(ExternalModDecl {
         name,
         path_attr: eff.path,
+        is_pub,
         line,
     });
 }
@@ -1402,6 +1425,7 @@ impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
             return;
         }
         let saved = self.save_bindings();
+        self.visit_pat(&arm.pat);
         self.shadow_pattern_bindings(&arm.pat);
         if let Some((_, guard)) = &arm.guard {
             self.visit_expr(guard);
@@ -1413,6 +1437,7 @@ impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
         self.visit_expr(&node.expr);
         let saved = self.save_bindings();
+        self.visit_pat(&node.pat);
         self.shadow_pattern_bindings(&node.pat);
         self.visit_block(&node.body);
         self.restore_bindings(saved);
@@ -1438,8 +1463,10 @@ impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
         let saved = self.save_bindings();
         for pat in &node.inputs {
+            self.visit_pat(pat);
             self.shadow_pattern_bindings(pat);
         }
+        self.visit_return_type(&node.output);
         self.visit_expr(&node.body);
         self.restore_bindings(saved);
     }
@@ -1545,6 +1572,7 @@ impl BodyFactVisitor<'_> {
                 self.visit_expr(diverge);
             }
         }
+        self.visit_pat(&local.pat);
         self.record_local(local);
     }
 
@@ -1559,6 +1587,11 @@ impl BodyFactVisitor<'_> {
     }
 
     fn visit_cond_with_let_chains(&mut self, expr: &Expr) {
+        if let Some(attrs) = expr_attrs(expr)
+            && !self.profile.is_item_active(attrs)
+        {
+            return;
+        }
         match unwrap_expr(expr) {
             Expr::Binary(bin) if matches!(bin.op, BinOp::And(_)) => {
                 self.visit_cond_with_let_chains(&bin.left);
@@ -1566,6 +1599,7 @@ impl BodyFactVisitor<'_> {
             }
             Expr::Let(expr_let) => {
                 self.visit_expr(&expr_let.expr);
+                self.visit_pat(&expr_let.pat);
                 self.shadow_pattern_bindings(&expr_let.pat);
             }
             _ => self.visit_expr(expr),
@@ -2206,24 +2240,33 @@ fn flatten_use_group(
 fn record_foreign_items(
     fm: &syn::ItemForeignMod,
     profile: &TargetProfile,
-    local_defs: &mut Vec<String>,
+    out: &mut ExtractedModule,
 ) {
     for fi in &fm.items {
-        if let Some(name) = active_foreign_item_name(fi, profile) {
-            local_defs.push(name);
-        }
+        record_single_foreign_item(fi, profile, out);
     }
 }
 
-fn active_foreign_item_name(fi: &ForeignItem, profile: &TargetProfile) -> Option<String> {
+fn record_single_foreign_item(
+    fi: &ForeignItem,
+    profile: &TargetProfile,
+    out: &mut ExtractedModule,
+) {
     if !profile.is_item_active(foreign_item_attrs(fi)) {
-        return None;
+        return;
     }
     match fi {
-        ForeignItem::Fn(f) => Some(strip_raw_ident(&f.sig.ident.to_string())),
-        ForeignItem::Static(s) => Some(strip_raw_ident(&s.ident.to_string())),
-        ForeignItem::Type(t) => Some(strip_raw_ident(&t.ident.to_string())),
-        _ => None,
+        ForeignItem::Fn(f) => out
+            .local_defs
+            .push(strip_raw_ident(&f.sig.ident.to_string())),
+        ForeignItem::Static(s) => out.local_defs.push(strip_raw_ident(&s.ident.to_string())),
+        ForeignItem::Type(t) => {
+            let name = strip_raw_ident(&t.ident.to_string());
+            out.local_defs.push(name.clone());
+            out.local_type_defs
+                .push((name, is_cross_module_vis(&t.vis)));
+        }
+        _ => {}
     }
 }
 
@@ -2243,7 +2286,19 @@ fn compute_code_lines(source: &str, syntax: &syn::File, profile: &TargetProfile)
     };
     visitor.visit_file(syntax);
     excluded.sort_unstable();
-    count_active_source_lines(source, &excluded)
+    let parse_source = strip_bom_and_shebang(source, syntax.shebang.is_some());
+    count_active_source_lines(parse_source, &excluded)
+}
+
+fn strip_bom_and_shebang(source: &str, has_shebang: bool) -> &str {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    if !has_shebang {
+        return source;
+    }
+    match source.find('\n') {
+        Some(idx) => &source[idx..],
+        None => "",
+    }
 }
 
 struct ExcludedLineVisitor<'a> {

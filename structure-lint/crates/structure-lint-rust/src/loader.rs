@@ -22,6 +22,7 @@ pub struct LoadedModule {
     pub code_lines: u32,
     pub data: ExtractedModule,
     pub children: BTreeMap<String, usize>,
+    pub pub_children: FxHashSet<String>,
     pub external_children: FxHashSet<String>,
     pub mod_decl_edges: Vec<(usize, u32)>,
 }
@@ -72,6 +73,7 @@ struct ChildSpec {
     is_generated: bool,
     code_lines: u32,
     data: ExtractedModule,
+    is_pub: bool,
     is_external: bool,
     decl_line: u32,
 }
@@ -81,6 +83,7 @@ struct ChildModDiscovery {
     crate_idx: usize,
     parent_mod_idx: usize,
     child_name: String,
+    is_pub: bool,
     decl_line: u32,
     canon_path: PathBuf,
     child_dir_ctx: DirContext,
@@ -245,6 +248,7 @@ fn append_crate_initial_targets(
             code_lines: extracted.code_lines,
             data: extracted.root_module.clone(),
             children: BTreeMap::new(),
+            pub_children: FxHashSet::default(),
             external_children: FxHashSet::default(),
             mod_decl_edges: Vec::new(),
         };
@@ -345,6 +349,7 @@ fn attach_inline_mods(
             is_generated: parent_gen,
             code_lines: parent_lines,
             data: inline.module,
+            is_pub: inline.is_pub,
             is_external: false,
             decl_line: inline.line,
         };
@@ -452,6 +457,7 @@ fn enqueue_found_external_mod(
         crate_idx: pt.crate_idx,
         parent_mod_idx: found.mod_idx,
         child_name: found.ext.name,
+        is_pub: found.ext.is_pub,
         decl_line: found.ext.line,
         canon_path: found.canon_path,
         child_dir_ctx: found.child_dir_ctx,
@@ -506,6 +512,7 @@ fn attach_external_child(
         is_generated: extracted.is_generated,
         code_lines: extracted.code_lines,
         data: extracted.root_module.clone(),
+        is_pub: disc.is_pub,
         is_external: true,
         decl_line: disc.decl_line,
     };
@@ -552,9 +559,15 @@ fn register_child(
         code_lines: spec.code_lines,
         data: spec.data,
         children: BTreeMap::new(),
+        pub_children: FxHashSet::default(),
         external_children: FxHashSet::default(),
         mod_decl_edges: Vec::new(),
     });
+    if spec.is_pub {
+        pt.modules[spec.parent_mod_idx]
+            .pub_children
+            .insert(spec.child_name.clone());
+    }
     pt.modules[spec.parent_mod_idx]
         .children
         .insert(spec.child_name, child_idx);

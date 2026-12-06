@@ -15,6 +15,8 @@ pub struct ResolvedModEdge {
 #[derive(Debug, Default)]
 pub struct ModuleScope {
     pub local_defs: FxHashSet<String>,
+    pub local_type_defs: FxHashSet<String>,
+    pub pub_local_type_defs: FxHashSet<String>,
     pub has_macro_item: bool,
     pub mod_aliases: FxHashMap<String, usize>,
     pub pub_mod_aliases: FxHashMap<String, usize>,
@@ -165,6 +167,12 @@ fn init_module_scope(
     scope.has_macro_item = module.data.has_macro_item;
     for def in &module.data.local_defs {
         scope.local_defs.insert(def.clone());
+    }
+    for (name, is_pub) in &module.data.local_type_defs {
+        scope.local_type_defs.insert(name.clone());
+        if *is_pub {
+            scope.pub_local_type_defs.insert(name.clone());
+        }
     }
     for mac in &module.data.local_macros {
         crate_macros.entry(mac.clone()).or_insert(mod_idx);
@@ -554,6 +562,7 @@ fn lookup_terminal_symbol_mod(
     }
     if scopes[cur].pub_external_reexports.contains(seg)
         || (sees_private && scopes[cur].priv_external_bindings.contains(seg))
+        || lookup_glob_external_reexport(scopes, cur, seg, sees_private).is_some()
     {
         return Some(QualifiedPathResult::ExternalOrIgnored);
     }
@@ -586,7 +595,7 @@ fn resolve_root_mod_with_overlay(
         };
     }
     if let Some(scope_ref) = overlay
-        && let Some(hit) = lookup_block_scope_chain(target, scopes, scope_ref, first)
+        && let Some(hit) = lookup_block_scope_chain(target, scopes, mod_idx, scope_ref, first)
     {
         return hit;
     }
@@ -596,6 +605,7 @@ fn resolve_root_mod_with_overlay(
 fn lookup_block_scope_chain(
     target: &LoadedTarget,
     scopes: &[ModuleScope],
+    origin_mod: usize,
     scope_ref: BlockScopeRef<'_>,
     first: &str,
 ) -> Option<RootModLookup> {
@@ -605,13 +615,15 @@ fn lookup_block_scope_chain(
         if let Some(&aliased) = ov.mod_aliases.get(first) {
             return Some(RootModLookup::Found(aliased));
         }
-        if ov.external_bindings.contains(first) || ov.sym_imports.contains_key(first) {
+        if ov.external_bindings.contains(first) || overlay_has_type_sym(scopes, ov, first) {
             return Some(RootModLookup::NotInternalMod);
         }
-        if let Some(glob_mod) = lookup_overlay_glob_mod(target, scopes, &ov.glob_sources, first) {
+        if let Some(glob_mod) =
+            lookup_overlay_glob_mod(target, scopes, origin_mod, &ov.glob_sources, first)
+        {
             return Some(RootModLookup::Found(glob_mod));
         }
-        if lookup_overlay_glob_symbol(scopes, &ov.glob_sources, first) {
+        if lookup_overlay_glob_type_symbol(target, scopes, origin_mod, &ov.glob_sources, first) {
             return Some(RootModLookup::NotInternalMod);
         }
         cur = ov.parent;
@@ -619,22 +631,59 @@ fn lookup_block_scope_chain(
     None
 }
 
-fn lookup_overlay_glob_symbol(scopes: &[ModuleScope], sources: &[usize], name: &str) -> bool {
-    let mut visited = FxHashSet::default();
-    let mut queue: Vec<usize> = sources.to_vec();
-    while let Some(m) = queue.pop() {
-        if !visited.insert(m) {
+fn overlay_has_type_sym(scopes: &[ModuleScope], ov: &LocalOverlay, name: &str) -> bool {
+    let Some((def_mod, def_name)) = ov.sym_imports.get(name) else {
+        return false;
+    };
+    scopes[*def_mod].local_type_defs.contains(def_name)
+}
+
+fn lookup_overlay_glob_type_symbol(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    origin_mod: usize,
+    sources: &[usize],
+    name: &str,
+) -> bool {
+    let mut visited: FxHashSet<(usize, bool)> = FxHashSet::default();
+    let mut queue: Vec<(usize, bool)> = sources
+        .iter()
+        .map(|&m| (m, is_self_or_descendant(target, origin_mod, m)))
+        .collect();
+    while let Some((m, allow_private)) = queue.pop() {
+        if !visited.insert((m, allow_private)) {
             continue;
         }
-        if scopes[m].local_defs.contains(name)
-            || scopes[m].pub_sym_reexports.contains_key(name)
-            || scopes[m].pub_external_reexports.contains(name)
-        {
+        if module_exports_type_to(scopes, m, allow_private, name) {
             return true;
         }
-        queue.extend(&scopes[m].pub_glob_sources);
+        for &src in &scopes[m].pub_glob_sources {
+            queue.push((src, false));
+        }
     }
     false
+}
+
+fn module_exports_type_to(
+    scopes: &[ModuleScope],
+    m: usize,
+    allow_private: bool,
+    name: &str,
+) -> bool {
+    let local_visible = if allow_private {
+        scopes[m].local_type_defs.contains(name)
+    } else {
+        scopes[m].pub_local_type_defs.contains(name)
+    };
+    if local_visible {
+        return true;
+    }
+    if let Some((def_mod, def_name)) = scopes[m].pub_sym_reexports.get(name)
+        && scopes[*def_mod].local_type_defs.contains(def_name)
+    {
+        return true;
+    }
+    scopes[m].pub_external_reexports.contains(name)
 }
 
 fn overlay_chain_has_external(overlay: Option<BlockScopeRef<'_>>, first: &str) -> bool {
@@ -715,22 +764,30 @@ fn overlay_chain_external_target(
 fn lookup_overlay_glob_mod(
     target: &LoadedTarget,
     scopes: &[ModuleScope],
+    origin_mod: usize,
     sources: &[usize],
     name: &str,
 ) -> Option<usize> {
-    let mut visited = FxHashSet::default();
-    let mut queue: Vec<usize> = sources.to_vec();
-    while let Some(m) = queue.pop() {
-        if !visited.insert(m) {
+    let mut visited: FxHashSet<(usize, bool)> = FxHashSet::default();
+    let mut queue: Vec<(usize, bool)> = sources
+        .iter()
+        .map(|&m| (m, is_self_or_descendant(target, origin_mod, m)))
+        .collect();
+    while let Some((m, allow_private)) = queue.pop() {
+        if !visited.insert((m, allow_private)) {
             continue;
         }
-        if let Some(&child) = target.modules[m].children.get(name) {
+        if let Some(&child) = target.modules[m].children.get(name)
+            && (allow_private || target.modules[m].pub_children.contains(name))
+        {
             return Some(child);
         }
         if let Some(&aliased) = scopes[m].pub_mod_aliases.get(name) {
             return Some(aliased);
         }
-        queue.extend(&scopes[m].pub_glob_sources);
+        for &src in &scopes[m].pub_glob_sources {
+            queue.push((src, false));
+        }
     }
     None
 }
@@ -1138,6 +1195,49 @@ fn resolve_leaf_symbol(
             is_glob,
             unknown_crate: false,
         });
+    }
+    if let Some(mut target_segs) = lookup_glob_external_reexport(scopes, cur, seg, sees_private) {
+        if !target_segs.is_empty() {
+            target_segs.extend_from_slice(ctx.trailing);
+        }
+        return Some(UseOutcome::External {
+            bind_name,
+            target_segs,
+            is_glob,
+            unknown_crate: false,
+        });
+    }
+    None
+}
+
+fn lookup_glob_external_reexport(
+    scopes: &[ModuleScope],
+    start_mod: usize,
+    sym: &str,
+    sees_private: bool,
+) -> Option<Vec<String>> {
+    let mut visited: FxHashSet<usize> = FxHashSet::default();
+    let mut queue: Vec<usize> = if sees_private {
+        scopes[start_mod].glob_sources.clone()
+    } else {
+        scopes[start_mod].pub_glob_sources.clone()
+    };
+    visited.insert(start_mod);
+
+    while let Some(m) = queue.pop() {
+        if !visited.insert(m) {
+            continue;
+        }
+        if scopes[m].pub_external_reexports.contains(sym) {
+            return Some(
+                scopes[m]
+                    .external_sym_targets
+                    .get(sym)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
+        queue.extend(&scopes[m].pub_glob_sources);
     }
     None
 }

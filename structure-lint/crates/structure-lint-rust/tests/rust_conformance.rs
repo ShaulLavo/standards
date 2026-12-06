@@ -2495,3 +2495,259 @@ pub fn run() {
         "inactive #[cfg(windows)] struct pattern field must not shadow active guard: {shared_rl:?}"
     );
 }
+
+#[test]
+fn round5_glob_namespace_visibility_shebang_lines_let_chain_pat_and_glob_external_reexport() {
+    // 1. Value-namespace fn, private struct, re-exported fn, and private mod in an inner glob
+    //    must NOT shadow an outer block-imported module (`use crate::a::item;`).
+    let ns_dir = tempdir().unwrap();
+    write_files(
+        ns_dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"glob-ns\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b_fn;\npub mod b_priv_ty;\npub mod b_reexp_fn;\npub mod b_priv_mod;\npub mod caller;\n",
+            ),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod leaf;\n"),
+            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+            ("src/b_fn.rs", "pub fn item() {}\n"),
+            ("src/b_priv_ty.rs", "struct item;\n"),
+            ("src/b_reexp_fn.rs", "pub use crate::b_fn::item;\n"),
+            ("src/b_priv_mod.rs", "mod item { pub fn other() {} }\n"),
+            (
+                "src/caller.rs",
+                r#"pub fn call_fn() {
+    use crate::a::item;
+    {
+        use crate::b_fn::*;
+        item::leaf::g();
+    }
+}
+pub fn call_priv_ty() {
+    use crate::a::item;
+    {
+        use crate::b_priv_ty::*;
+        item::leaf::g();
+    }
+}
+pub fn call_reexp_fn() {
+    use crate::a::item;
+    {
+        use crate::b_reexp_fn::*;
+        item::leaf::g();
+    }
+}
+pub fn call_priv_mod() {
+    use crate::a::item;
+    {
+        use crate::b_priv_mod::*;
+        item::leaf::g();
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let (m_ns, out_ns) = run_rust(ns_dir.path(), &Config::default()).unwrap();
+    assert!(out_ns.report.complete);
+    let caller_id = m_ns
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/caller.rs")
+        .unwrap()
+        .id;
+    let leaf_id = m_ns
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/a/item/leaf.rs")
+        .unwrap()
+        .id;
+    assert!(
+        m_ns.edges.iter().any(|e| e.from_file == caller_id
+            && e.to_file == leaf_id
+            && e.kind == EdgeKind::Runtime),
+        "value/private glob items must not drop runtime edge from caller.rs to a/item/leaf.rs"
+    );
+
+    // Also test each individual variant in isolation so one cannot mask another.
+    for (name, b_src) in [
+        ("fn", "pub fn item() {}\n"),
+        ("priv-ty", "struct item;\n"),
+        ("reexp-fn", "pub use crate::v::item;\n"),
+        ("priv-mod", "mod item { pub fn h() {} }\n"),
+    ] {
+        let iso = tempdir().unwrap();
+        write_files(
+            iso.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"iso\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub mod a;\npub mod b;\npub mod v;\npub mod caller;\n",
+                ),
+                ("src/a.rs", "pub mod item;\n"),
+                ("src/a/item.rs", "pub mod leaf;\n"),
+                ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+                ("src/v.rs", "pub fn item() {}\n"),
+                ("src/b.rs", b_src),
+                (
+                    "src/caller.rs",
+                    "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::g(); } }\n",
+                ),
+            ],
+        );
+        let (m_iso, out_iso) = run_rust(iso.path(), &Config::default()).unwrap();
+        assert!(out_iso.report.complete, "variant {name} must be complete");
+        let cid = m_iso
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/caller.rs")
+            .unwrap()
+            .id;
+        let lid = m_iso
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/a/item/leaf.rs")
+            .unwrap()
+            .id;
+        assert!(
+            m_iso
+                .edges
+                .iter()
+                .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
+            "variant {name} must keep runtime edge to a/item/leaf.rs"
+        );
+    }
+
+    // 2. Shebang with unmatched `(` must not zero out code_lines, and excluded spans stay aligned.
+    let shebang_dir = tempdir().unwrap();
+    write_files(
+        shebang_dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"shebang\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "#!/usr/bin/env rustx # a (\n#[cfg(windows)]\npub fn dead() {}\npub fn live() {}\n",
+            ),
+        ],
+    );
+    let (m_sb, out_sb) = run_rust(shebang_dir.path(), &Config::default()).unwrap();
+    assert_eq!(out_sb.exit_code, EXIT_CLEAN);
+    let lib_sb = m_sb
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/lib.rs")
+        .unwrap();
+    assert_eq!(
+        lib_sb.code_lines, 1,
+        "shebang line must not zero out active code lines or shift excluded spans"
+    );
+
+    // 3. Let-chain pattern visits type paths for `tangle`.
+    let let_tangle = tempdir().unwrap();
+    write_files(
+        let_tangle.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"let-tangle\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            (
+                "src/a.rs",
+                r#"pub struct A;
+impl A {
+    pub fn check(&self) {
+        if let crate::b::B(true) = crate::b::make() && std::hint::black_box(true) {}
+    }
+}
+"#,
+            ),
+            (
+                "src/b.rs",
+                r#"pub struct B(pub bool);
+pub fn make() -> B { B(true) }
+impl B {
+    pub fn use_a(&self, _a: &crate::a::A) {}
+}
+"#,
+            ),
+        ],
+    );
+    let (_m_lt, out_lt) = run_rust(let_tangle.path(), &Config::default()).unwrap();
+    assert!(out_lt.report.complete);
+    let tangles: Vec<&str> = out_lt
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "tangle")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(
+        tangles
+            .iter()
+            .any(|k| k.contains("src/a.rs#A") && k.contains("src/b.rs#B")),
+        "let-chain pattern type reference must still produce A ~ B tangle: {tangles:?}"
+    );
+
+    // 4. Glob re-export of external alias (`bridge -> glob -> consumer::m::Copy as Real`).
+    let glob_ext = tempdir().unwrap();
+    write_files(
+        glob_ext.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"glob-ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod bridge;\npub mod glob;\npub mod consumer;\n",
+            ),
+            ("src/bridge.rs", "pub use core::marker as m;\n"),
+            ("src/glob.rs", "pub use crate::bridge::*;\n"),
+            (
+                "src/consumer.rs",
+                r#"use crate::glob::m::Copy as Real;
+#[derive(Clone)] pub struct R0; impl R0 { pub fn f(&self) {} } impl Real for R0 {}
+#[derive(Clone)] pub struct R1; impl R1 { pub fn f(&self) {} } impl Real for R1 {}
+#[derive(Clone)] pub struct R2; impl R2 { pub fn f(&self) {} } impl Real for R2 {}
+#[derive(Clone)] pub struct R3; impl R3 { pub fn f(&self) {} } impl Real for R3 {}
+#[derive(Clone)] pub struct R4; impl R4 { pub fn f(&self) {} } impl Real for R4 {}
+#[derive(Clone)] pub struct R5; impl R5 { pub fn f(&self) {} } impl Real for R5 {}
+#[derive(Clone)] pub struct R6; impl R6 { pub fn f(&self) {} } impl Real for R6 {}
+#[derive(Clone)] pub struct R7; impl R7 { pub fn f(&self) {} } impl Real for R7 {}
+#[derive(Clone)] pub struct R8; impl R8 { pub fn f(&self) {} } impl Real for R8 {}
+#[derive(Clone)] pub struct R9; impl R9 { pub fn f(&self) {} } impl Real for R9 {}
+pub struct Holder {
+    pub r0: R0, pub r1: R1, pub r2: R2, pub r3: R3, pub r4: R4,
+    pub r5: R5, pub r6: R6, pub r7: R7, pub r8: R8, pub r9: R9,
+}
+"#,
+            ),
+        ],
+    );
+    let (_m_ge, out_ge) = run_rust(glob_ext.path(), &Config::default()).unwrap();
+    assert!(out_ge.report.complete);
+    let wide_ge: Vec<&str> = out_ge
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "wide-injection")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(
+        wide_ge.is_empty(),
+        "glob-reexported external alias must resolve and preserve ::Copy suffix: {wide_ge:?}"
+    );
+}
