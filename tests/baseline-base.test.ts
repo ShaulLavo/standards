@@ -114,6 +114,39 @@ test('readAtBase handles live in-repo symlinks consistently, dangling links, and
   }
 })
 
+test('readAtBase preserves filesystem order when .. follows a symlink', () => {
+  const outer = mkdtempSync(join(tmpdir(), 'standards-read-at-base-dotdot-'))
+  try {
+    const dir = join(outer, 'repo')
+    mkdirSync(join(dir, 'actual', 'sub'), { recursive: true })
+    git(dir, ['init', '-q', '-b', 'main'])
+
+    const rootBlob = `${JSON.stringify({ entries: [{ key: 'root', allowance: 1, reason: 'root' }] }, null, 2)}\n`
+    const actualBlob = `${JSON.stringify({ entries: [{ key: 'actual', allowance: 1, reason: 'actual' }] }, null, 2)}\n`
+    writeFileSync(join(dir, 'gates.json'), rootBlob)
+    writeFileSync(join(dir, 'actual', 'gates.json'), actualBlob)
+    git(dir, ['add', '.'])
+    git(dir, ['commit', '-q', '-m', 'base'])
+    git(dir, ['update-ref', 'refs/remotes/origin/main', 'HEAD'])
+
+    const linkDir = join(dir, 'link')
+    symlinkSync(join(dir, 'actual', 'sub'), linkDir)
+    const rawAbs = `${linkDir}${path.sep}..${path.sep}gates.json`
+
+    // Live file: both relative from symlink and absolute symlink/../gates.json resolve to actual/gates.json.
+    expect(readAtBase(linkDir, '../gates.json', {})).toBe(actualBlob)
+    expect(readAtBase(join(dir, 'actual', 'sub'), '../gates.json', {})).toBe(actualBlob)
+    expect(readAtBase(dir, rawAbs, {})).toBe(actualBlob)
+
+    // Missing working-tree file: same filesystem path order holds.
+    rmSync(join(dir, 'actual', 'gates.json'))
+    expect(readAtBase(linkDir, '../gates.json', {})).toBe(actualBlob)
+    expect(readAtBase(dir, rawAbs, {})).toBe(actualBlob)
+  } finally {
+    rmSync(outer, { recursive: true, force: true })
+  }
+})
+
 test('requireWithinRepo rejects Windows cross-drive paths and accepts nested paths', () => {
   expect(
     requireWithinRepo(

@@ -410,6 +410,65 @@ func TestReadAtBaseSymlinksAndLoops(t *testing.T) {
 	}
 }
 
+func TestReadAtBaseDotDotAfterSymlink(t *testing.T) {
+	outer := t.TempDir()
+	dir := filepath.Join(outer, "repo")
+	if err := os.MkdirAll(filepath.Join(dir, "actual", "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init", "-q", "-b", "main")
+	rootBlob := "{\n  \"entries\": [\n    {\n      \"key\": \"root\",\n      \"allowance\": 1,\n      \"reason\": \"root baseline\"\n    }\n  ]\n}\n"
+	actualBlob := "{\n  \"entries\": [\n    {\n      \"key\": \"actual\",\n      \"allowance\": 1,\n      \"reason\": \"actual baseline\"\n    }\n  ]\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "gates.json"), []byte(rootBlob), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "actual", "gates.json"), []byte(actualBlob), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "base")
+	runGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+	linkDir := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "actual", "sub"), linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	rawAbs := linkDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "gates.json"
+	for _, tc := range []struct {
+		name string
+		cwd  string
+		file string
+	}{
+		{"live relative from symlink", linkDir, "../gates.json"},
+		{"live relative from target", filepath.Join(dir, "actual", "sub"), "../gates.json"},
+		{"live absolute with dotdot after symlink", dir, rawAbs},
+	} {
+		got, err := baseline.ReadAtBase(tc.cwd, tc.file, map[string]string{})
+		if err != nil || string(got) != actualBlob {
+			t.Fatalf("%s: got (%q, %v), want actual blob %q", tc.name, string(got), err, actualBlob)
+		}
+	}
+
+	// Same path order holds even when actual/gates.json is deleted in the working tree.
+	if err := os.Remove(filepath.Join(dir, "actual", "gates.json")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		cwd  string
+		file string
+	}{
+		{"missing relative from symlink", linkDir, "../gates.json"},
+		{"missing absolute with dotdot after symlink", dir, rawAbs},
+	} {
+		got, err := baseline.ReadAtBase(tc.cwd, tc.file, map[string]string{})
+		if err != nil || string(got) != actualBlob {
+			t.Fatalf("%s: got (%q, %v), want actual blob %q", tc.name, string(got), err, actualBlob)
+		}
+	}
+}
+
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", args...) // #nosec G204 -- Test helper invokes git with fixed arguments.

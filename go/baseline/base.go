@@ -68,11 +68,15 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 }
 
 func repoRelativePath(realTop, absCwd, file string) (string, error) {
-	absFile := file
-	if !filepath.IsAbs(absFile) {
-		absFile = filepath.Join(absCwd, absFile)
+	rawPath := file
+	if !filepath.IsAbs(rawPath) {
+		realCwd, err := filepath.EvalSymlinks(absCwd)
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve working directory %s: %w", absCwd, err)
+		}
+		rawPath = realCwd + string(filepath.Separator) + file
 	}
-	resolved, err := resolvePathAllowMissing(filepath.Clean(absFile))
+	resolved, err := resolvePathAllowMissing(rawPath)
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve baseline path %s: %w", file, err)
 	}
@@ -83,22 +87,22 @@ func repoRelativePath(realTop, absCwd, file string) (string, error) {
 	return rel, nil
 }
 
-func resolvePathAllowMissing(clean string) (string, error) {
-	real, err := filepath.EvalSymlinks(clean)
+func resolvePathAllowMissing(rawPath string) (string, error) {
+	real, err := filepath.EvalSymlinks(rawPath)
 	if err == nil {
 		return real, nil
 	}
 	if !isMissingOrNotDir(err) {
-		return "", fmt.Errorf("eval symlinks %s: %w", clean, err)
+		return "", fmt.Errorf("eval symlinks %s: %w", rawPath, err)
 	}
 	var tail []string
-	cur := clean
+	cur := rawPath
 	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("no existing ancestor for %s", clean)
+		parent, base, ok := splitRawLast(cur)
+		if !ok {
+			return "", fmt.Errorf("no existing ancestor for %s", rawPath)
 		}
-		tail = append(tail, filepath.Base(cur))
+		tail = append(tail, base)
 		cur = parent
 		real, err = filepath.EvalSymlinks(cur)
 		if err == nil {
@@ -108,6 +112,37 @@ func resolvePathAllowMissing(clean string) (string, error) {
 			return "", fmt.Errorf("eval symlinks %s: %w", cur, err)
 		}
 	}
+}
+
+// splitRawLast peels off the last path element without lexically collapsing earlier `..` segments.
+func splitRawLast(raw string) (string, string, bool) {
+	vol := filepath.VolumeName(raw)
+	rest := raw[len(vol):]
+	for len(rest) > 1 && os.IsPathSeparator(rest[len(rest)-1]) {
+		rest = rest[:len(rest)-1]
+	}
+	if rest == "" || (len(rest) == 1 && os.IsPathSeparator(rest[0])) {
+		return "", "", false
+	}
+	sepIdx := -1
+	for i := len(rest) - 1; i >= 0; i-- {
+		if os.IsPathSeparator(rest[i]) {
+			sepIdx = i
+			break
+		}
+	}
+	if sepIdx < 0 {
+		return "", "", false
+	}
+	base := rest[sepIdx+1:]
+	prefix := rest[:sepIdx]
+	for len(prefix) > 1 && os.IsPathSeparator(prefix[len(prefix)-1]) {
+		prefix = prefix[:len(prefix)-1]
+	}
+	if prefix == "" {
+		prefix = string(filepath.Separator)
+	}
+	return vol + prefix, base, true
 }
 
 func joinReversedTail(base string, tail []string) string {

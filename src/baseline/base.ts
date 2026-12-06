@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
-import path, { basename, dirname, join, resolve } from 'node:path'
+import path, { isAbsolute, join } from 'node:path'
 import { GateError } from '../gate.ts'
 import { isRecord, readRecord } from '../files.ts'
 
@@ -19,8 +19,9 @@ export function readAtBase(cwd: string, file: string, env: Env = process.env): s
   if (top === undefined)
     throw new GateError(`baseline mode needs a Git repository; ${cwd} is not in one.`)
   const base = resolveBase(cwd, env)
-  const realTop = realpathSync(top)
-  const resolved = resolvePathAllowMissing(resolve(cwd, file))
+  const realTop = realpathSync.native(top)
+  const rawPath = isAbsolute(file) ? file : `${realpathSync.native(cwd)}${path.sep}${file}`
+  const resolved = resolvePathAllowMissing(rawPath)
   const rel = requireWithinRepo(realTop, resolved, file)
   const gitPath = rel.split('\\').join('/')
   const listed = git(realTop, ['ls-tree', '--full-tree', '--name-only', base, '--', gitPath])
@@ -50,24 +51,51 @@ export function requireWithinRepo(
   return rel
 }
 
-function resolvePathAllowMissing(absPath: string): string {
-  const direct = tryRealpath(absPath)
+function resolvePathAllowMissing(rawPath: string): string {
+  const direct = tryRealpath(rawPath)
   if (direct !== undefined) return direct
   const tail: string[] = []
-  let current = absPath
+  let current = rawPath
   while (true) {
-    const parent = dirname(current)
-    if (parent === current) throw new GateError(`cannot resolve baseline path ${absPath}.`)
-    tail.push(basename(current))
-    current = parent
+    const split = splitRawLast(current)
+    if (split === undefined) throw new GateError(`cannot resolve baseline path ${rawPath}.`)
+    tail.push(split.base)
+    current = split.parent
     const real = tryRealpath(current)
     if (real !== undefined) return join(real, ...tail.toReversed())
   }
 }
 
+// Peels off the final path element without lexically collapsing earlier `..` segments.
+function splitRawLast(raw: string): { parent: string; base: string } | undefined {
+  const root = path.parse(raw).root
+  let rest = raw.slice(root.length)
+  while (rest.length > 0 && isSeparator(rest[rest.length - 1])) {
+    rest = rest.slice(0, -1)
+  }
+  if (rest.length === 0) return undefined
+  let sepIdx = -1
+  for (let i = rest.length - 1; i >= 0; i--) {
+    if (isSeparator(rest[i])) {
+      sepIdx = i
+      break
+    }
+  }
+  if (sepIdx < 0) return { parent: root, base: rest }
+  let prefix = rest.slice(0, sepIdx)
+  while (prefix.length > 0 && isSeparator(prefix[prefix.length - 1])) {
+    prefix = prefix.slice(0, -1)
+  }
+  return { parent: `${root}${prefix}`, base: rest.slice(sepIdx + 1) }
+}
+
+function isSeparator(ch: string | undefined): boolean {
+  return ch === '/' || ch === path.sep
+}
+
 function tryRealpath(target: string): string | undefined {
   try {
-    return realpathSync(target)
+    return realpathSync.native(target)
   } catch (error) {
     if (isMissingOrNotDirError(error)) return undefined
     throw error
