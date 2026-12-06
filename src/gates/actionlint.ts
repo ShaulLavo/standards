@@ -48,8 +48,7 @@ export async function actionlint(cwd: string, args: readonly string[]): Promise<
   try {
     const bin = extract(archive, tool, dir)
     const flags = ['-format', '{{json .}}', '-verbose', '-no-color', '-shellcheck=', '-pyflakes=']
-    // Single-threaded Go scheduling prevents worker goroutines from interleaving verbose stderr lines.
-    const run = await runProcess('actionlint', bin, flags, cwd, { ...process.env, GOMAXPROCS: '1' })
+    const run = await runProcess('actionlint', bin, flags, cwd)
     return verdict('actionlint', parseReport(run, `actionlint ${tool.version}`))
   } finally {
     rmSync(dir, { recursive: true, force: true })

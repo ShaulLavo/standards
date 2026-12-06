@@ -118,11 +118,9 @@ export async function runProcess(
   command: string,
   args: readonly string[],
   cwd: string,
-  env?: NodeJS.ProcessEnv,
 ): Promise<ToolRun> {
   const child = spawn(command, args, {
     cwd,
-    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   // Both pipes drain while the tool runs, so a large report can't block it. `once` rejects on a spawn error.
