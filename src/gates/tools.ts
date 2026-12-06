@@ -51,6 +51,15 @@ const CCCC_ARCHIVES: Readonly<Record<string, readonly [string, string]>> = {
   ],
 }
 
+const STRUCTURE_LINT_VERSION = '0.1.0'
+// From structure-lint-v0.1.0 SHA256SUMS in ShaulLavo/standards releases.
+const STRUCTURE_LINT_ARCHIVES: Readonly<Record<string, string>> = {
+  'linux-x64': 'bf30d9734b507cb6c0ca85726e7b894828dd7524f50e0d944c68e000e31beb4a',
+  'linux-arm64': 'bc720e15f443ba7419b2c10fbee3b840f8282f472e38d105920739149fb14ffb',
+  'darwin-x64': '7f76c402e7dca8621aa12b6d4daa942e3041ec1762c25ad7241cf4d8c0743e78',
+  'darwin-arm64': 'e328ef2cfda44739d23fed3d30071403356c4ec0080404e77775553eaac47eb7',
+}
+
 const ACTIONLINT_TOOLS: readonly NativeTool[] = Object.entries(ACTIONLINT_ARCHIVES).map(
   ([platform, [suffix, sha256]]) => ({
     name: 'actionlint',
@@ -73,7 +82,21 @@ const CCCC_TOOLS: readonly NativeTool[] = Object.entries(CCCC_ARCHIVES).map(
   }),
 )
 
-export const NATIVE_TOOLS: readonly NativeTool[] = ACTIONLINT_TOOLS.concat(CCCC_TOOLS)
+const STRUCTURE_LINT_TOOLS: readonly NativeTool[] = Object.entries(STRUCTURE_LINT_ARCHIVES).map(
+  ([platform, sha256]) => ({
+    name: 'structure-lint',
+    version: STRUCTURE_LINT_VERSION,
+    platform,
+    url: `https://github.com/ShaulLavo/standards/releases/download/structure-lint-v${STRUCTURE_LINT_VERSION}/structure-lint_${STRUCTURE_LINT_VERSION}_${platform}.tar.gz`,
+    bin: 'structure-lint',
+    sha256,
+  }),
+)
+
+export const NATIVE_TOOLS: readonly NativeTool[] = ACTIONLINT_TOOLS.concat(
+  CCCC_TOOLS,
+  STRUCTURE_LINT_TOOLS,
+)
 
 /** `standards tools --json`: the native tools, versions and checksums this package owns. */
 export function tools(_cwd: string, args: readonly string[]): number {

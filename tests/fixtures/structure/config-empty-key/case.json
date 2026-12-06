@@ -1,0 +1,12 @@
+{
+  "description": "an empty unknown TOML key in structure-lint.toml fails closed during preflight",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "structure"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "structure-lint.toml sets \"\""
+  ]
+}

@@ -24,7 +24,7 @@ const scratch = mkdtempSync(join(tmpdir(), 'standards-packaging-'))
 const packDir = process.env.STANDARDS_PACK_DIR || join(scratch, 'pack')
 let tarball = ''
 
-const COMPETING_TOOLS = ['oxlint', 'oxfmt', 'knip', 'jscpd']
+const COMPETING_TOOLS = ['oxlint', 'oxfmt', 'knip', 'jscpd', 'unknot']
 const COMPETITOR_MARKER = 'competing binary ran'
 
 interface Consumer {
@@ -113,6 +113,7 @@ function consumerFiles(): Record<string, string> {
         oxfmt: `file:${competitor('oxfmt')}`,
         oxlint: `file:${competitor('oxlint')}`,
         typescript: '7.0.2',
+        unknot: `file:${competitor('unknot')}`,
       },
     }),
     '.gitignore': 'node_modules/\n',
@@ -127,7 +128,7 @@ function consumerFiles(): Record<string, string> {
       entry: ['src/main.tsx', 'tools/run.ts'],
       project: ['src/**/*.{ts,tsx}', 'tools/**/*.ts'],
       // Knip counts itself as used, so only the other competitors need ignoring.
-      ignoreDependencies: ['oxlint', 'oxfmt', 'jscpd'],
+      ignoreDependencies: ['oxlint', 'oxfmt', 'jscpd', 'unknot'],
     }),
     'tsconfig.json': json({ extends: preset('bun'), include: ['src'] }),
     'tsconfig.dom.json': json({ extends: preset('dom'), include: ['src'] }),
@@ -202,13 +203,13 @@ function checkConsumer(consumer: Consumer): void {
   }
   expectRun([standards, 'knip'], dir, 0, 'knip 6.41.0 checked')
   expectRun([standards, 'dupes'], dir, 0, 'jscpd 5.4.2 checked')
-  expectRun([standards, 'structure'], dir, 0, 'unknot 0.1.2 checked')
+  expectRun([standards, 'structure'], dir, 0, 'structure-lint 0.1.0 checked')
   expectRun([standards, 'source'], dir, 0, 'no findings')
   expectRun([standards, 'suppressions'], dir, 0, 'no findings')
   // Competing tools in devDependencies are caught by doctor's owned-tools contract check.
   expectRun([standards, 'doctor'], dir, 1, 'docs/repo-contract.md#shared-config')
   stripCompetingDevDependencies(dir)
-  expectRun([standards, 'doctor'], dir, 0, '23 checks passed')
+  expectRun([standards, 'doctor'], dir, 0, '22 checks passed')
 }
 
 function stripCompetingDevDependencies(dir: string): void {

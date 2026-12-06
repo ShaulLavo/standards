@@ -1,5 +1,5 @@
 {
-  "description": "rule settings in .unknot.json fail; they are allowances",
+  "description": "rule settings in structure-lint.toml fail; they are allowances",
   "command": [
     "node",
     "$STANDARDS_REPO/dist/cli.js",
@@ -7,6 +7,6 @@
   ],
   "exitCode": 2,
   "stderr": [
-    ".unknot.json sets \"rules\""
+    "structure-lint.toml sets \"rules\""
   ]
 }
