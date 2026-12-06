@@ -303,6 +303,7 @@ describe('Template source tree integrity', () => {
         'example.com/.hidden',
         'example.com/con',
         'example.com/LPT1.foo',
+        'con.example/repo',
       ]) {
         const badMod = runCmd(
           [
@@ -326,6 +327,23 @@ describe('Template source tree integrity', () => {
         expect(badMod.exitCode).not.toBe(0)
         expect(badMod.output).toContain('valid Go module path')
       }
+
+      // Non-reserved names like com0 remain valid Go module paths.
+      renderCombination(
+        REPO_ROOT,
+        join(scratch, 'valid-go-mod-com0'),
+        {
+          name: 'goodpkg',
+          languages: '["go"]',
+          go_module: 'example.com/com0',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'false',
+          standards_go_replace: join(REPO_ROOT, 'go'),
+        },
+        'HEAD',
+        false,
+      )
 
       // Rendered Go lefthook pre-commit command fails on syntax-broken Go files and passes on valid ones.
       const hookDir = join(scratch, 'go-lefthook-check')
