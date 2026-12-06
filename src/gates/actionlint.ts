@@ -18,7 +18,9 @@ import { NATIVE_TOOLS, type NativeTool } from './tools.ts'
 
 const NO_WORKFLOWS = 'no YAML file was found'
 const COLLECTED = /^verbose: Collected (\d+) YAML files?$/m
-const FINISHED = /^verbose: Found total \d+ errors? in \d+ ms for (.+)$/gm
+// actionlint prints `"verbose: "` and the line body in separate writes without a lock, so a
+// concurrent goroutine can shift `"verbose: "` onto a neighbouring line.
+const FINISHED = /^(?:verbose: )*Found total \d+ errors? in \d+ ms for (.+)$/gm
 
 interface Problem {
   readonly message: string

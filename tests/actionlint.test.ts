@@ -94,6 +94,18 @@ const ONE_FILE =
   'verbose: Collected 1 YAML files\nverbose: Found total 0 errors in 0 ms for a.yml\n'
 const PROBLEM = '[{"message": "m", "filepath": "a.yml", "line": 1, "column": 1, "kind": "k"}]'
 
+test('interleaved verbose prefix lines still count every finished workflow file', () => {
+  const interleaved = [
+    'verbose: Collected 2 YAML files',
+    'verbose: verbose: Rule "shellcheck" was disabled since shellcheck command name was empty',
+    'Found total 0 errors in 0 ms for .github/workflows/ci.yml',
+    'verbose: Found total 0 errors in 0 ms for .github/workflows/check.yml',
+  ].join('\n')
+  expect(
+    parseReport({ exitCode: 0, stdout: '[]', stderr: interleaved }, 'actionlint 1.7.12'),
+  ).toMatchObject({ inputs: 2, findings: 0 })
+})
+
 test.each([
   ['a fatal error', 3, '', ONE_FILE, 'actionlint failed with exit code 3'],
   ['malformed JSON', 0, '[{', ONE_FILE, 'actionlint printed a truncated or malformed JSON report'],

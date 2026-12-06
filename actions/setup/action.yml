@@ -21,7 +21,7 @@ runs:
         # `read` splits on commas and whitespace without glob expansion, so each token is validated as typed.
         requested=()
         IFS=$', \t\n' read -r -d '' -a requested <<< "$TOOLCHAINS" || true
-        for toolchain in "${requested[@]}"; do
+        for toolchain in ${requested[@]+"${requested[@]}"}; do
           case "$toolchain" in
             '') ;;
             bun) bun=true ;;
