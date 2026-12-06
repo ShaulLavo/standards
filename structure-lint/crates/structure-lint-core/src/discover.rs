@@ -113,6 +113,8 @@ pub enum DiscoverError {
         #[source]
         source: ignore::Error,
     },
+    #[error("non-UTF-8 path cannot be represented in model: {path}")]
+    NonUtf8Path { path: String },
 }
 
 #[derive(Debug, Clone)]
@@ -155,16 +157,23 @@ impl IgnoreFilter {
     }
 }
 
-pub fn normalize_rel_path(root: &Path, path: &Path) -> Option<String> {
-    let rel = path.strip_prefix(root).ok()?;
-    let parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    if parts.is_empty() {
-        return None;
+pub fn normalize_rel_path(root: &Path, path: &Path) -> Result<Option<String>, DiscoverError> {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return Ok(None);
+    };
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        let Some(text) = comp.as_os_str().to_str() else {
+            return Err(DiscoverError::NonUtf8Path {
+                path: path.display().to_string(),
+            });
+        };
+        parts.push(text);
     }
-    Some(parts.join("/"))
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(parts.join("/")))
 }
 
 pub fn is_skip_dir_name(name: &str) -> bool {
@@ -335,8 +344,10 @@ pub fn walk_product_files(
         if entry.depth() == 0 {
             return true;
         }
-        let Some(rel) = normalize_rel_path(&root_owned, entry.path()) else {
-            return false;
+        let rel = match normalize_rel_path(&root_owned, entry.path()) {
+            Ok(Some(rel)) => rel,
+            Ok(None) => return false,
+            Err(_) => return true,
         };
         if filter_clone.is_ignored(&rel) {
             return false;
@@ -354,12 +365,12 @@ pub fn walk_product_files(
             root: root.display().to_string(),
             source,
         })?;
+        let Some(rel) = normalize_rel_path(root, entry.path())? else {
+            continue;
+        };
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        let Some(rel) = normalize_rel_path(root, entry.path()) else {
-            continue;
-        };
         if is_excluded_rel_path(&rel, filter) {
             continue;
         }
@@ -444,5 +455,30 @@ mod tests {
         let names: Vec<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
         // `.git/info/exclude` must NOT hide `src/b.ts`.
         assert_eq!(names, vec!["src/a.ts", "src/b.ts"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_rejects_non_utf8_source_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempdir().expect("tempdir");
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let bad_a = src.join(OsStr::from_bytes(b"a\xfe.zig"));
+        let bad_b = src.join(OsStr::from_bytes(b"a\xff.zig"));
+        fs::write(&bad_a, "pub const x = 1;\n").unwrap();
+        fs::write(&bad_b, "pub const y = 2;\n").unwrap();
+
+        assert!(matches!(
+            normalize_rel_path(dir.path(), &bad_a),
+            Err(DiscoverError::NonUtf8Path { .. })
+        ));
+        let filter = IgnoreFilter::build(&[]).unwrap();
+        assert!(matches!(
+            walk_product_files(dir.path(), &filter),
+            Err(DiscoverError::NonUtf8Path { .. })
+        ));
     }
 }
