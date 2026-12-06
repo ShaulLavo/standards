@@ -872,6 +872,74 @@ describe('Copier template rendering (no Git history)', () => {
       expect(ci).not.toContain('comment: true')
       expect(ci).not.toContain('pull-requests: write')
 
+      // Plain non-Git template dirs must reject public Go starters without a Go-capable workflow SHA.
+      const plainGoOut = join(scratch, 'direct-plain-go-rejected')
+      const plainGo = runCmd(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--data',
+          'name=plain-go-copy',
+          '--data',
+          'languages=["go"]',
+          '--data',
+          'visibility=public',
+          plainDir,
+          plainGoOut,
+        ],
+        scratch,
+        env,
+      )
+      expect(plainGo.exitCode).not.toBe(0)
+      expect(plainGo.output).toContain(
+        'public Go templates require a Git template checkout or explicit standards_workflow_sha',
+      )
+
+      const plainGoPrivate = join(scratch, 'direct-plain-go-private')
+      mustRun(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--data',
+          'name=plain-go-private',
+          '--data',
+          'languages=["go"]',
+          '--data',
+          'visibility=private',
+          plainDir,
+          plainGoPrivate,
+        ],
+        scratch,
+        env,
+      )
+      expect(existsSync(join(plainGoPrivate, '.github/workflows/ci.yml'))).toBe(false)
+
+      const plainGoPinned = join(scratch, 'direct-plain-go-pinned')
+      mustRun(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--data',
+          'name=plain-go-pinned',
+          '--data',
+          'languages=["go"]',
+          '--data',
+          'visibility=public',
+          '--data',
+          'standards_workflow_sha=3f94705bf28ff02c59f1b07382fa16b788ad8302',
+          plainDir,
+          plainGoPinned,
+        ],
+        scratch,
+        env,
+      )
+      expect(readFileSync(join(plainGoPinned, '.github/workflows/ci.yml'), 'utf8')).toContain(
+        'ShaulLavo/standards/.github/workflows/check.yml@3f94705bf28ff02c59f1b07382fa16b788ad8302 # v0.2.0',
+      )
+
       // An explicit standards_workflow_sha override may target an older release that predates `comment`.
       const overridden = join(scratch, 'direct-override-sha')
       mustRun(
