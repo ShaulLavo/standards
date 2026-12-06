@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { judgeBaseline } from '../src/baseline/gate.ts'
+import { CONTRACT_CHECKS } from '../src/gates/contract.ts'
 import { parseReport, structurePreflight } from '../src/gates/structure.ts'
 import { isolatedPath } from './harness/case.ts'
 
@@ -444,8 +445,39 @@ test('blank finding key fails closed before judgeBaseline --shrink and leaves ba
   expect(readFileSync(join(dir, '.baselines/structure.json'), 'utf8')).toBe(baseline)
 })
 
-test('structurePreflight rejects an empty unknown TOML key', () => {
-  const dir = join(scratch, 'empty-toml-key')
-  writeFiles(dir, { 'structure-lint.toml': '"" = 1\n' })
-  expect(() => structurePreflight(dir)).toThrow('structure-lint.toml sets ""')
+test('structurePreflight rejects an empty unknown TOML key and non-string-array scope values', () => {
+  const emptyKeyDir = join(scratch, 'empty-toml-key')
+  writeFiles(emptyKeyDir, { 'structure-lint.toml': '"" = 1\n' })
+  expect(() => structurePreflight(emptyKeyDir)).toThrow('structure-lint.toml sets ""')
+
+  const badProjectsDir = join(scratch, 'bad-projects-type')
+  writeFiles(badProjectsDir, { 'structure-lint.toml': 'projects = 1\n' })
+  expect(() => structurePreflight(badProjectsDir)).toThrow(
+    'structure-lint.toml "projects" must be an array of strings',
+  )
+
+  const badIgnoreDir = join(scratch, 'bad-ignore-type')
+  writeFiles(badIgnoreDir, { 'structure-lint.toml': 'ignore = ["src/legacy/**", 2]\n' })
+  expect(() => structurePreflight(badIgnoreDir)).toThrow(
+    'structure-lint.toml "ignore" must be an array of strings',
+  )
+})
+
+test('owned-tools reports direct unknot dependency as retired rather than supplied by standards', () => {
+  const dir = join(scratch, 'retired-unknot-only')
+  writeFiles(dir, {
+    'package.json': JSON.stringify({ name: 'consumer', devDependencies: { unknot: '0.1.2' } }),
+  })
+  const check = CONTRACT_CHECKS.find((entry) => entry.label === 'owned-tools')
+  expect(check).toBeDefined()
+  let message = ''
+  try {
+    check?.run(dir)
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error)
+  }
+  expect(message).toContain(
+    'retired tools replaced by @shaulavo/standards native binaries: package.json (unknot)',
+  )
+  expect(message).not.toContain('so versions come from @shaulavo/standards')
 })

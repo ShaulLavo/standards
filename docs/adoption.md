@@ -13,7 +13,7 @@ Record the hosted job count per pull request and per `main` push before and afte
 ## 2. Install the package and replace configs
 
 1. Add `"@shaulavo/standards": "<exact version>"` and `"typescript": "7.0.2"` (or newer TypeScript 7) to `devDependencies`.
-2. Remove direct dependencies on tools `@shaulavo/standards` owns (`oxlint`, `oxfmt`, `knip`, `jscpd`, `unknot`, `publint`, `oxc-plugin-react-compiler`).
+2. Remove direct dependencies on tools `@shaulavo/standards` owns (`oxlint`, `oxfmt`, `knip`, `jscpd`, `publint`, `oxc-plugin-react-compiler`) and retired npm analyzers replaced by its native binaries (`unknot`).
 3. Replace local lint and tsconfig files with `extends` pointing at the shared presets, and add `.oxfmtignore`, `knip.json`, and `.jscpd.json`.
 4. Add `AGENTS.md` with a `## Verification map` section and symlink `CLAUDE.md` to `AGENTS.md`.
 5. Add `renovate.json`:

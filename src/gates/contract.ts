@@ -20,10 +20,11 @@ const OWNED_TOOLS = [
   'oxfmt',
   'knip',
   'jscpd',
-  'unknot',
   'publint',
   'oxc-plugin-react-compiler',
 ] as const
+
+const RETIRED_TOOLS = ['unknot'] as const
 
 const SHARED_TSCONFIG_PRESET =
   /^@shaulavo\/standards\/config\/tsconfig\/(?:base|bun|dom|nodenext)(?:\.json)?$/
@@ -109,23 +110,37 @@ function ownedTools(cwd: string): string {
   if (isSelfCheckout(cwd)) {
     return `this is ${PACKAGE_NAME}, which owns the pinned tool dependencies`
   }
-  const duplicates = workspacePackages(cwd).flatMap((pkg) => {
-    const found = duplicatedTools(pkg.manifest)
+  const packages = workspacePackages(cwd)
+  const duplicates = matchingPackages(packages, OWNED_TOOLS)
+  const retired = matchingPackages(packages, RETIRED_TOOLS)
+  const problems: string[] = []
+  if (duplicates.length > 0) {
+    problems.push(
+      `direct dependencies duplicate tools owned by ${PACKAGE_NAME}: ${duplicates.join('; ')}. Remove them so versions come from ${PACKAGE_NAME}`,
+    )
+  }
+  if (retired.length > 0) {
+    problems.push(
+      `direct dependencies include retired tools replaced by ${PACKAGE_NAME} native binaries: ${retired.join('; ')}. Remove them`,
+    )
+  }
+  if (problems.length > 0) {
+    throw new GateError(`${problems.join('; ')} (docs/repo-contract.md#shared-config).`)
+  }
+  return `no direct dependencies duplicate or conflict with tools owned by ${PACKAGE_NAME}`
+}
+
+function matchingPackages(
+  packages: ReturnType<typeof workspacePackages>,
+  tools: readonly string[],
+): string[] {
+  return packages.flatMap((pkg) => {
+    const names = new Set(dependencyNames(pkg.manifest))
+    const found = tools.filter((tool) => names.has(tool))
     if (found.length === 0) return []
     const label = pkg.dir === '.' ? 'package.json' : `${pkg.dir}/package.json`
     return [`${label} (${found.join(', ')})`]
   })
-  if (duplicates.length > 0) {
-    throw new GateError(
-      `direct dependencies duplicate tools owned by ${PACKAGE_NAME}: ${duplicates.join('; ')}. Remove them so versions come from ${PACKAGE_NAME} (docs/repo-contract.md#shared-config).`,
-    )
-  }
-  return `no direct dependencies duplicate tools owned by ${PACKAGE_NAME}`
-}
-
-function duplicatedTools(manifest: Record<string, unknown>): string[] {
-  const names = new Set(dependencyNames(manifest))
-  return OWNED_TOOLS.filter((tool) => names.has(tool))
 }
 
 function tsconfigPreset(cwd: string): string {

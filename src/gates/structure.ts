@@ -72,11 +72,16 @@ export function structurePreflight(dir: string): string {
   if (!existsSync(config)) {
     return `structure-lint ${tool.version} (${tool.platform}), default rules, no exemption files`
   }
-  const key = Object.keys(readTomlRecord(config)).find((name) => !SCOPE_KEYS.has(name))
-  if (key !== undefined) {
-    throw new GateError(
-      `${CONFIG_FILE} sets "${key}". It may only select scope ("projects", "ignore").`,
-    )
+  const parsed = readTomlRecord(config)
+  for (const [name, value] of Object.entries(parsed)) {
+    if (!SCOPE_KEYS.has(name)) {
+      throw new GateError(
+        `${CONFIG_FILE} sets "${name}". It may only select scope ("projects", "ignore").`,
+      )
+    }
+    if (!isStringList(value)) {
+      throw new GateError(`${CONFIG_FILE} "${name}" must be an array of strings.`)
+    }
   }
   return `structure-lint ${tool.version} (${tool.platform}), default rules, ${CONFIG_FILE} selects scope only`
 }
