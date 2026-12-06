@@ -52,12 +52,18 @@ interface RenderReportInput {
   readonly maxChars?: number
 }
 
+const MAX_SUMMARY_CHARS = 500
 const MAX_EXCERPT_LINES = 30
 const MAX_EXCERPT_CHARS = 2000
 const MAX_DETAILS_LINES = 200
 const MAX_DETAILS_CHARS = 16_000
 export const MAX_COMMENT_CHARS = 60_000
 const TRUNCATION_SUFFIX = '\n... (truncated)'
+const REPORT_BOT_LOGIN = 'github-actions[bot]'
+const REPORT_APP_SLUG = 'github-actions'
+const REPORT_MARKER_LINE = /^<!-- standards:ci-report:[a-z0-9._-]+ -->$/
+const DISALLOWED_DETAIL_HTML = /<!--|<\/?(?:details|summary|script|style)\b[^>]*>/i
+const FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/
 const GATE_STATUSES = new Set<string>(['pass', 'findings', 'failed'])
 
 function isGateStatus(value: unknown): value is GateStatus {
@@ -108,35 +114,61 @@ export function gateStatusFromExit(exitCode: number): GateStatus {
   return 'failed'
 }
 
+function capSummary(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined
+  const flat = flattenLine(raw)
+  if (flat === '') return undefined
+  if (flat.length <= MAX_SUMMARY_CHARS) return flat
+  return `${flat.slice(0, MAX_SUMMARY_CHARS - 3).trimEnd()}...`
+}
+
 /** Caps an excerpt to at most 30 lines and 2000 characters, trimming surrounding blank lines. */
 export function capExcerpt(raw: string | undefined): string | undefined {
-  return capText(raw, MAX_EXCERPT_LINES, MAX_EXCERPT_CHARS)
+  return capText(raw, MAX_EXCERPT_LINES, MAX_EXCERPT_CHARS)?.text
 }
 
-/**
- * Caps and sanitizes a collapsible gate details Markdown block so embedded HTML tags or report
- * markers cannot break out of `<details>` or spoof sticky comment ownership.
- */
-export function capDetails(raw: string | undefined): string | undefined {
-  if (raw === undefined) return undefined
-  const sanitized = raw
-    .replace(/<!--\s*standards:ci-report:/gi, '&lt;!-- standards:ci-report:')
-    .replace(/<\/?(?:details|summary|script|style)\b[^>]*>/gi, (tag) => escapeHtml(tag))
-  return capText(sanitized, MAX_DETAILS_LINES, MAX_DETAILS_CHARS)
+function capDetails(raw: string | undefined): string | undefined {
+  return capText(raw, MAX_DETAILS_LINES, MAX_DETAILS_CHARS)?.text
 }
 
-function capText(raw: string | undefined, maxLines: number, maxChars: number): string | undefined {
+function capText(
+  raw: string | undefined,
+  maxLines: number,
+  maxChars: number,
+): { readonly text: string; readonly truncated: boolean } | undefined {
   if (raw === undefined) return undefined
   const trimmed = raw.trim()
   if (trimmed === '') return undefined
   const lines = trimmed.split(/\r?\n/)
-  const clippedLines =
-    lines.length > maxLines
-      ? `${lines.slice(0, maxLines).join('\n')}${TRUNCATION_SUFFIX}`
-      : lines.join('\n')
-  if (clippedLines.length <= maxChars) return clippedLines
-  const head = clippedLines.slice(0, maxChars - TRUNCATION_SUFFIX.length).trimEnd()
-  return `${head}${TRUNCATION_SUFFIX}`
+  let truncated = false
+  let body = lines.join('\n')
+  if (lines.length > maxLines) {
+    body = `${lines.slice(0, maxLines).join('\n')}${TRUNCATION_SUFFIX}`
+    truncated = true
+  }
+  if (body.length > maxChars) {
+    const head = body.slice(0, maxChars - TRUNCATION_SUFFIX.length).trimEnd()
+    body = `${head}${TRUNCATION_SUFFIX}`
+    truncated = true
+  }
+  return { text: body, truncated }
+}
+
+/** Returns true when a GitHub issue comment is owned by `standards report` (bot + first-line marker). */
+export function isReportOwnedComment(item: Record<string, unknown>, marker?: string): boolean {
+  if (!isPlainObject(item.user)) return false
+  if (item.user.login !== REPORT_BOT_LOGIN || item.user.type !== 'Bot') return false
+  if (!isActionsApp(item.performed_via_github_app)) return false
+  if (typeof item.body !== 'string') return false
+  const firstLine = item.body.split(/\r\n|\n|\r/, 1)[0] ?? ''
+  return marker !== undefined
+    ? firstLine === markerComment(marker)
+    : REPORT_MARKER_LINE.test(firstLine)
+}
+
+function isActionsApp(value: unknown): boolean {
+  if (value === undefined || value === null) return true
+  return isPlainObject(value) && value.slug === REPORT_APP_SLUG
 }
 
 /** Writes one GateRecord JSON file into `dir` when `dir` is set and non-empty. */
@@ -147,6 +179,7 @@ export function writeGateRecord(
   const targetDir = dir?.trim()
   if (!targetDir) return undefined
   mkdirSync(targetDir, { recursive: true })
+  const summary = capSummary(input.summary)
   const excerpt = capExcerpt(input.excerpt)
   const details = capDetails(input.details)
   const record: GateRecord = {
@@ -156,7 +189,7 @@ export function writeGateRecord(
     exitCode: input.exitCode,
     durationMs: Math.max(0, Math.round(input.durationMs)),
     timestamp: input.timestamp,
-    ...(input.summary !== undefined ? { summary: input.summary } : {}),
+    ...(summary !== undefined ? { summary } : {}),
     ...(excerpt !== undefined ? { excerpt } : {}),
     ...(details !== undefined ? { details } : {}),
   }
@@ -201,9 +234,11 @@ export function markerComment(marker: string): string {
 
 /** Renders a complete CI summary comment/step summary in Markdown. */
 export function renderReport(input: RenderReportInput): string {
-  const core: string[] = [markerComment(input.marker), renderHeading(input.status, input.gates)]
+  const header: string[] = [markerComment(input.marker), renderHeading(input.status, input.gates)]
   const meta = renderMetadata(input)
-  if (meta !== undefined) core.push(meta)
+  if (meta !== undefined) header.push(meta)
+
+  const core = Array.from(header)
   if (input.gates.length > 0) core.push(renderGateTable(input.gates))
   const statusNote = renderStatusNote(input.status, input.gates, input.runUrl)
   if (statusNote !== undefined) core.push(statusNote)
@@ -212,7 +247,7 @@ export function renderReport(input: RenderReportInput): string {
   if (input.invalid.length > 0) core.push(renderInvalidRecords(input.invalid))
 
   const detailBlocks = renderGateDetails(input.gates)
-  const finalBlocks = appendFittingDetails(core, detailBlocks, input.maxChars, input.runUrl)
+  const finalBlocks = fitReportBlocks(header, core, detailBlocks, input.maxChars, input.runUrl)
   return `${finalBlocks.join('\n\n')}\n`
 }
 
@@ -301,6 +336,7 @@ function validateGateRecord(
   if (raw.details !== undefined && typeof raw.details !== 'string') {
     return { ok: false, reason: 'details must be a string when present' }
   }
+  const summary = capSummary(raw.summary)
   const excerpt = capExcerpt(raw.excerpt)
   const details = capDetails(raw.details)
   return {
@@ -312,7 +348,7 @@ function validateGateRecord(
       exitCode: raw.exitCode,
       durationMs: raw.durationMs,
       timestamp: raw.timestamp,
-      ...(raw.summary !== undefined ? { summary: raw.summary } : {}),
+      ...(summary !== undefined ? { summary } : {}),
       ...(excerpt !== undefined ? { excerpt } : {}),
       ...(details !== undefined ? { details } : {}),
     },
@@ -405,43 +441,120 @@ function renderFailureExcerpts(gates: readonly GateRecord[]): string[] {
 function renderGateDetails(gates: readonly GateRecord[]): string[] {
   const blocks: string[] = []
   for (const gate of gates) {
-    const details = capDetails(gate.details)
-    if (details === undefined) continue
+    const capped = capText(gate.details, MAX_DETAILS_LINES, MAX_DETAILS_CHARS)
+    if (capped === undefined) continue
     const summaryText = escapeHtml(`Details: ${gate.gate}`)
+    const safeBody = isSafeMarkdownDetails(capped.text, capped.truncated)
+      ? capped.text
+      : fencedCodeBlock(capped.text)
     blocks.push(
-      ['<details>', `<summary>${summaryText}</summary>`, '', details, '', '</details>'].join('\n'),
+      ['<details>', `<summary>${summaryText}</summary>`, '', safeBody, '', '</details>'].join('\n'),
     )
   }
   return blocks
 }
 
-function appendFittingDetails(
+function isSafeMarkdownDetails(text: string, truncated: boolean): boolean {
+  if (truncated || text.endsWith(TRUNCATION_SUFFIX)) return false
+  if (DISALLOWED_DETAIL_HTML.test(text)) return false
+  return hasBalancedFences(text)
+}
+
+function hasBalancedFences(text: string): boolean {
+  let active: { readonly char: string; readonly len: number } | undefined
+  for (const line of text.split(/\r?\n/)) {
+    active = stepFenceState(line, active)
+  }
+  return active === undefined
+}
+
+function stepFenceState(
+  line: string,
+  active: { readonly char: string; readonly len: number } | undefined,
+): { readonly char: string; readonly len: number } | undefined {
+  if (active === undefined) return parseFenceOpen(line)
+  return isFenceClose(line, active.char, active.len) ? undefined : active
+}
+
+function parseFenceOpen(line: string): { readonly char: string; readonly len: number } | undefined {
+  const match = FENCE_OPEN.exec(line)
+  if (!match) return undefined
+  const fence = match[1] ?? ''
+  const info = match[2] ?? ''
+  if (fence.startsWith('`') && info.includes('`')) return undefined
+  return { char: fence[0] ?? '`', len: fence.length }
+}
+
+function isFenceClose(line: string, char: string, minLen: number): boolean {
+  const trimmed = line.replace(/^[ ]{0,3}/, '').trimEnd()
+  if (trimmed.length < minLen) return false
+  for (const ch of trimmed) {
+    if (ch !== char) return false
+  }
+  return true
+}
+
+function fitReportBlocks(
+  header: readonly string[],
   core: readonly string[],
   detailBlocks: readonly string[],
   maxChars: number | undefined,
   runUrl: string | undefined,
 ): string[] {
-  if (detailBlocks.length === 0) return Array.from(core)
   if (maxChars === undefined) return core.concat(detailBlocks)
-  const out = Array.from(core)
   const runSuffix =
     runUrl !== undefined && runUrl !== ''
       ? ` See the [workflow run](${runUrl}) for full output.`
       : ''
+  const coreLen = joinedLength(core)
+  if (coreLen > maxChars) {
+    return buildCompactFallback(header, maxChars, runSuffix)
+  }
+  if (detailBlocks.length === 0) return Array.from(core)
   const omittedNote = `> **Note:** Additional gate details were omitted to stay within the comment size limit.${runSuffix}`
-  let length = out.join('\n\n').length + 1
+  return appendFittingDetails(core, detailBlocks, maxChars, omittedNote)
+}
+
+function appendFittingDetails(
+  core: readonly string[],
+  detailBlocks: readonly string[],
+  maxChars: number,
+  omittedNote: string,
+): string[] {
+  const out = Array.from(core)
+  let length = joinedLength(out)
   for (let index = 0; index < detailBlocks.length; index += 1) {
     const block = detailBlocks[index] ?? ''
     const remaining = detailBlocks.length - index - 1
     const reserve = remaining > 0 ? omittedNote.length + 2 : 0
     if (length + block.length + 2 + reserve > maxChars) {
-      out.push(omittedNote)
-      return out
+      return appendIfFits(out, omittedNote, length, maxChars)
     }
     out.push(block)
     length += block.length + 2
   }
   return out
+}
+
+function appendIfFits(out: string[], note: string, length: number, maxChars: number): string[] {
+  if (length + note.length + 2 <= maxChars) out.push(note)
+  return out
+}
+
+function buildCompactFallback(
+  header: readonly string[],
+  maxChars: number,
+  runSuffix: string,
+): string[] {
+  const note = `> **Note:** CI report exceeded the comment size limit.${runSuffix}`
+  const withNote = header.concat([note])
+  if (joinedLength(withNote) <= maxChars) return withNote
+  if (joinedLength(header) <= maxChars) return Array.from(header)
+  return header.slice(0, 2)
+}
+
+function joinedLength(blocks: readonly string[]): number {
+  return blocks.join('\n\n').length + 1
 }
 
 function renderInvalidRecords(invalid: readonly InvalidRecord[]): string {

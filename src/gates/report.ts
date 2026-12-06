@@ -1,11 +1,12 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
+import { parseArgs as parseCliArgs } from 'node:util'
 import { isRecord } from '../files.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { validateRepo } from '../merge/github.ts'
 import {
   MAX_COMMENT_CHARS,
-  markerComment,
+  isReportOwnedComment,
   readReportDir,
   renderReport,
   writeGateRecord,
@@ -134,19 +135,6 @@ interface RecordOptions {
   readonly dir?: string
 }
 
-interface MutableRecordOptions {
-  gate?: string
-  status?: GateStatus
-  summary?: string
-  durationMs?: number
-  exitCode?: number
-  details?: string
-  detailsFile?: string
-  excerpt?: string
-  excerptFile?: string
-  dir?: string
-}
-
 const RECORD_VALUE_FLAGS = new Set([
   '--gate',
   '--status',
@@ -172,109 +160,121 @@ function recordCustomGate(cwd: string, args: readonly string[]): number {
     options.excerptFile !== undefined
       ? readTextArgFile(cwd, options.excerptFile, '--excerpt-file')
       : options.excerpt
-  writeGateRecord(dir, {
-    gate: options.gate,
-    status: options.status,
-    exitCode: options.exitCode,
-    durationMs: options.durationMs,
-    timestamp: Date.now(),
-    summary: options.summary,
-    excerpt,
-    details,
-  })
+  try {
+    writeGateRecord(dir, {
+      gate: options.gate,
+      status: options.status,
+      exitCode: options.exitCode,
+      durationMs: options.durationMs,
+      timestamp: Date.now(),
+      summary: options.summary,
+      excerpt,
+      details,
+    })
+  } catch (error) {
+    throw new GateError(
+      `cannot write gate record to ${dir}: ${error instanceof Error ? error.message : String(error)}.`,
+    )
+  }
   return EXIT.pass
 }
 
 function parseRecordArgs(args: readonly string[]): RecordOptions {
-  const parsed: MutableRecordOptions = {}
-  const seen = new Set<string>()
-  for (let index = 0; index < args.length; index += 1) {
-    index += parseRecordFlag(args[index] ?? '', args[index + 1], seen, parsed)
-  }
-  if (parsed.gate === undefined) throw new GateError(`missing --gate: ${RECORD_USAGE}.`)
-  if (parsed.status === undefined) throw new GateError(`missing --status: ${RECORD_USAGE}.`)
-  if (parsed.summary === undefined) throw new GateError(`missing --summary: ${RECORD_USAGE}.`)
-  if (parsed.details !== undefined && parsed.detailsFile !== undefined) {
+  checkRecordFlagsStrict(args)
+  const values = runRecordParseArgs(args)
+  const gate = requireNonBlank(values.gate, '--gate')
+  const status = parseGateStatusArg(requirePresent(values.status, '--status'))
+  const summary = requirePresent(values.summary, '--summary')
+  const details = values.details
+  const detailsFile = values['details-file']
+  const excerpt = values.excerpt
+  const excerptFile = values['excerpt-file']
+  if (details !== undefined && detailsFile !== undefined) {
     throw new GateError('pass either --details or --details-file, not both.')
   }
-  if (parsed.excerpt !== undefined && parsed.excerptFile !== undefined) {
+  if (excerpt !== undefined && excerptFile !== undefined) {
     throw new GateError('pass either --excerpt or --excerpt-file, not both.')
   }
   return {
-    gate: parsed.gate,
-    status: parsed.status,
-    summary: parsed.summary,
-    durationMs: parsed.durationMs ?? 0,
-    exitCode: parsed.exitCode ?? defaultExitForStatus(parsed.status),
-    details: parsed.details,
-    detailsFile: parsed.detailsFile,
-    excerpt: parsed.excerpt,
-    excerptFile: parsed.excerptFile,
-    dir: parsed.dir,
+    gate,
+    status,
+    summary,
+    durationMs:
+      values['duration-ms'] !== undefined
+        ? parseNonNegativeInt(values['duration-ms'], '--duration-ms')
+        : 0,
+    exitCode:
+      values['exit-code'] !== undefined
+        ? parseNonNegativeInt(values['exit-code'], '--exit-code')
+        : defaultExitForStatus(status),
+    details,
+    detailsFile,
+    excerpt,
+    excerptFile,
+    dir: values.dir,
   }
 }
 
-function parseRecordFlag(
-  arg: string,
-  next: string | undefined,
-  seen: Set<string>,
-  target: MutableRecordOptions,
-): number {
+function checkRecordFlagsStrict(args: readonly string[]): void {
+  const seen = new Set<string>()
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? ''
+    if (arg === '--') break
+    index += validateRecordFlagToken(arg, args[index + 1], seen)
+  }
+}
+
+function validateRecordFlagToken(arg: string, next: string | undefined, seen: Set<string>): number {
   const eqIndex = arg.indexOf('=')
   const flag = eqIndex === -1 ? arg : arg.slice(0, eqIndex)
-  if (!RECORD_VALUE_FLAGS.has(flag)) {
-    throw new GateError(`rejected argument ${arg}: ${RECORD_USAGE}.`)
-  }
+  if (!RECORD_VALUE_FLAGS.has(flag)) return 0
   markFlagSeen(seen, flag)
-  const value = eqIndex === -1 ? next : arg.slice(eqIndex + 1)
-  if (value === undefined || value === '') throw new GateError(`${flag} needs a value.`)
-  assignRecordFlag(flag, value, target)
-  return eqIndex === -1 ? 1 : 0
+  if (eqIndex !== -1) {
+    if (arg.slice(eqIndex + 1) === '') throw new GateError(`${flag} needs a value.`)
+    return 0
+  }
+  if (next === undefined || next === '' || RECORD_VALUE_FLAGS.has(next)) {
+    throw new GateError(`${flag} needs a value.`)
+  }
+  return 1
 }
 
-function assignRecordFlag(flag: string, value: string, target: MutableRecordOptions): void {
-  if (flag === '--gate') {
-    if (value.trim() === '') throw new GateError('--gate must not be blank.')
-    target.gate = value.trim()
-    return
+function runRecordParseArgs(args: readonly string[]): Record<string, string | undefined> {
+  try {
+    const { values } = parseCliArgs({
+      args: Array.from(args),
+      options: {
+        gate: { type: 'string' },
+        status: { type: 'string' },
+        summary: { type: 'string' },
+        'duration-ms': { type: 'string' },
+        'exit-code': { type: 'string' },
+        details: { type: 'string' },
+        'details-file': { type: 'string' },
+        excerpt: { type: 'string' },
+        'excerpt-file': { type: 'string' },
+        dir: { type: 'string' },
+      },
+      allowPositionals: false,
+      strict: true,
+    })
+    return values
+  } catch (error) {
+    throw new GateError(
+      `${error instanceof Error ? error.message : String(error)}: ${RECORD_USAGE}.`,
+    )
   }
-  if (flag === '--status') {
-    target.status = parseGateStatusArg(value)
-    return
-  }
-  if (flag === '--summary') {
-    target.summary = value
-    return
-  }
-  if (flag === '--duration-ms') {
-    target.durationMs = parseNonNegativeInt(value, '--duration-ms')
-    return
-  }
-  if (flag === '--exit-code') {
-    target.exitCode = parseNonNegativeInt(value, '--exit-code')
-    return
-  }
-  assignRecordTextFlag(flag, value, target)
 }
 
-function assignRecordTextFlag(flag: string, value: string, target: MutableRecordOptions): void {
-  if (flag === '--details') {
-    target.details = value
-    return
-  }
-  if (flag === '--details-file') {
-    target.detailsFile = value
-    return
-  }
-  if (flag === '--excerpt') {
-    target.excerpt = value
-    return
-  }
-  if (flag === '--excerpt-file') {
-    target.excerptFile = value
-    return
-  }
-  if (flag === '--dir') target.dir = value
+function requirePresent(value: string | undefined, flag: string): string {
+  if (value === undefined || value === '') throw new GateError(`missing ${flag}: ${RECORD_USAGE}.`)
+  return value
+}
+
+function requireNonBlank(value: string | undefined, flag: string): string {
+  const text = requirePresent(value, flag).trim()
+  if (text === '') throw new GateError(`${flag} must not be blank.`)
+  return text
 }
 
 function parseGateStatusArg(raw: string): GateStatus {
@@ -520,7 +520,6 @@ async function findStickyCommentId(
   | { readonly ok: true; readonly id: number | undefined }
   | { readonly ok: false; readonly detail: string }
 > {
-  const needle = markerComment(input.marker)
   const expectedOrigin = new URL(input.apiUrl).origin
   const visited = new Set<string>()
   let nextUrl: string | undefined =
@@ -538,44 +537,24 @@ async function findStickyCommentId(
     if (!Array.isArray(items)) {
       return { ok: false, detail: 'unexpected non-array response from comments endpoint' }
     }
-    latestId = matchCommentId(items, needle, latestId)
+    latestId = matchCommentId(items, input.marker, latestId)
     nextUrl = nextPageUrl(response.headers.get('link'), expectedOrigin)
   }
   return { ok: true, id: latestId }
 }
 
-const REPORT_BOT_LOGIN = 'github-actions[bot]'
-const REPORT_APP_SLUG = 'github-actions'
-
 function matchCommentId(
   items: readonly unknown[],
-  needle: string,
+  marker: string,
   current: number | undefined,
 ): number | undefined {
   let matched = current
   for (const item of items) {
     if (!isRecord(item)) continue
     if (typeof item.id !== 'number' || !Number.isSafeInteger(item.id)) continue
-    if (!isReportOwnedComment(item)) continue
-    if (typeof item.body === 'string' && hasFirstLineMarker(item.body, needle)) matched = item.id
+    if (isReportOwnedComment(item, marker)) matched = item.id
   }
   return matched
-}
-
-function isReportOwnedComment(item: Record<string, unknown>): boolean {
-  if (!isRecord(item.user)) return false
-  if (item.user.login !== REPORT_BOT_LOGIN || item.user.type !== 'Bot') return false
-  if (item.performed_via_github_app === undefined || item.performed_via_github_app === null) {
-    return true
-  }
-  return (
-    isRecord(item.performed_via_github_app) &&
-    item.performed_via_github_app.slug === REPORT_APP_SLUG
-  )
-}
-
-function hasFirstLineMarker(body: string, needle: string): boolean {
-  return body.split(/\r\n|\n|\r/, 1)[0] === needle
 }
 
 function nextPageUrl(linkHeader: string | null, expectedOrigin: string): string | undefined {

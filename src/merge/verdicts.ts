@@ -1,6 +1,7 @@
 import { parseDocument } from 'htmlparser2'
 import { marked } from 'marked'
 import { isRecord } from '../files.ts'
+import { isReportOwnedComment } from '../report.ts'
 
 type CandidateKind = 'approve' | 'changes-requested' | 'ambiguous'
 
@@ -524,6 +525,7 @@ function parseOneComment(
   ) {
     return
   }
+  if (isReportOwnedComment(item)) return
   const summarized = summarizeBodyVerdicts(extractBodyVerdicts(body))
   if (summarized === null) return
   out.push({

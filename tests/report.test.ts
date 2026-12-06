@@ -7,7 +7,6 @@ import { join, resolve } from 'node:path'
 import { marked } from 'marked'
 import { parseCandidateVerdicts } from '../src/merge/verdicts.ts'
 import {
-  capDetails,
   capExcerpt,
   escapeTableCell,
   fencedCodeBlock,
@@ -838,20 +837,118 @@ describe('standards report CLI argument validation (fail-closed exit 2)', () => 
 })
 
 describe('rich gate details and standards report record', () => {
-  test('sanitizes details against embedded tags and report markers and enforces maxChars cleanly', () => {
-    const hostile = [
-      '### Artifact sizes',
-      '<!-- standards:ci-report:check -->',
-      '</details><script>alert(1)</script>',
-      '| Artifact | Bytes |',
-    ].join('\n')
-    const sanitized = capDetails(hostile) ?? ''
-    expect(sanitized).not.toContain('<!-- standards:ci-report:')
-    expect(sanitized).not.toContain('</details>')
-    expect(sanitized).not.toContain('<script>')
-    expect(sanitized).toContain('| Artifact | Bytes |')
-
+  test('renders truncated or structurally unsafe details as fenced text so later gates stay visible, and ignores report bot comments in merge verdicts', () => {
+    const truncatedFence = ['```text', ...Array.from({ length: 210 }, (_, i) => `log ${i}`)].join(
+      '\n',
+    )
+    const hostileHtml = '### Sizes\n</details><script>alert(1)</script>\nAPPROVE'
     const rendered = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: [
+        {
+          kind: 'gate',
+          gate: 'logs',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 40,
+          timestamp: 100,
+          summary: 'truncated fence log',
+          details: truncatedFence,
+        },
+        {
+          kind: 'gate',
+          gate: 'hostile',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 20,
+          timestamp: 150,
+          summary: 'raw html + verdict word',
+          details: hostileHtml,
+        },
+        {
+          kind: 'gate',
+          gate: 'after',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 10,
+          timestamp: 200,
+          summary: 'clean markdown table',
+          details: '| Artifact | Bytes |\n| --- | ---: |\n| dist/cli.js | 1000 |',
+        },
+      ],
+      invalid: [],
+    })
+    expect(rendered).toContain('<summary>Details: logs</summary>\n\n````text\n')
+    expect(rendered).toContain('<summary>Details: hostile</summary>\n\n```text\n')
+    expect(rendered).toContain('<summary>Details: after</summary>\n\n| Artifact | Bytes |')
+    const html = String(marked.parse(rendered, { gfm: true, async: false }))
+    expect(html).toContain('Details: after')
+    expect(html).not.toContain('<script>')
+
+    // Even when a gate detail mentions APPROVE, report-owned bot comments produce zero merge verdicts.
+    const parsed = parseCandidateVerdicts(
+      [
+        {
+          data: {
+            repository: {
+              pullRequest: {
+                reviews: { pageInfo: { hasNextPage: false }, nodes: [] },
+              },
+            },
+          },
+        },
+      ],
+      [
+        {
+          id: 99,
+          author_association: 'OWNER',
+          body: rendered,
+          user: { login: 'github-actions[bot]', type: 'Bot' },
+          performed_via_github_app: { slug: 'github-actions' },
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z',
+        },
+      ],
+    )
+    expect(parsed).toEqual({ ok: true, candidates: [] })
+  })
+
+  test('bounds the entire comment strictly within maxChars including oversized summaries and cores', () => {
+    const hugeSummary = 'x'.repeat(70_000)
+    const dir = join(scratch, 'huge-summary-dir')
+    const rec = runCli(
+      ['report', 'record', '--gate', 'big', '--status', 'pass', '--summary', hugeSummary],
+      REPO_ROOT,
+      { STANDARDS_REPORT_DIR: dir },
+    )
+    expect(rec.exitCode).toBe(0)
+    const loaded = readReportDir(dir)
+    expect((loaded.gates[0]?.summary ?? '').length).toBeLessThanOrEqual(500)
+
+    const manyGates: GateRecord[] = Array.from({ length: 120 }, (_, index) => ({
+      kind: 'gate',
+      gate: `gate-${index}`,
+      status: 'pass',
+      exitCode: 0,
+      durationMs: 10,
+      timestamp: index,
+      summary: 's'.repeat(400),
+      details: 'd'.repeat(500),
+    }))
+    const boundedCore = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: manyGates,
+      invalid: [],
+      runUrl: 'https://github.com/example/widget/actions/runs/88',
+      maxChars: 1200,
+    })
+    expect(boundedCore.length).toBeLessThanOrEqual(1200)
+    expect(boundedCore).toContain('CI report exceeded the comment size limit')
+    expect(boundedCore).toContain('https://github.com/example/widget/actions/runs/88')
+
+    const boundedDetails = renderReport({
       status: 'success',
       marker: 'check',
       gates: [
@@ -880,12 +977,10 @@ describe('rich gate details and standards report record', () => {
       runUrl: 'https://github.com/example/widget/actions/runs/88',
       maxChars: 750,
     })
-    expect(rendered.length).toBeLessThanOrEqual(750)
-    expect(rendered).toContain('| ✅ | **size** | 2 artifacts measured | 40ms |')
-    expect(rendered).toContain('| ✅ | **codequality** | cccc 1.9.1: 4 files | 250ms |')
-    expect(rendered).toContain('<summary>Details: size</summary>')
-    expect(rendered).not.toContain('<summary>Details: codequality</summary>')
-    expect(rendered).toContain('Additional gate details were omitted')
+    expect(boundedDetails.length).toBeLessThanOrEqual(750)
+    expect(boundedDetails).toContain('<summary>Details: size</summary>')
+    expect(boundedDetails).not.toContain('<summary>Details: codequality</summary>')
+    expect(boundedDetails).toContain('Additional gate details were omitted')
   })
 
   test('standards report record appends custom rows and details files, and no-ops without STANDARDS_REPORT_DIR', () => {
@@ -1071,14 +1166,41 @@ describe('rich gate details and standards report record', () => {
         'pass',
         '--summary',
         'ok',
-        '--duration-ms',
-        '-5',
+        '--duration-ms=-5',
       ],
       'invalid --duration-ms',
+    ],
+    [
+      'bare --summary before another flag',
+      ['report', 'record', '--gate', 'tests', '--status', 'pass', '--summary', '--details', 'foo'],
+      '--summary needs a value',
     ],
   ])('report record %s fails closed with exit 2', (_label, args, expectedMessage) => {
     const run = runCli(args, REPO_ROOT)
     expect(run.exitCode).toBe(2)
     expect(run.stderr).toContain(expectedMessage)
+  })
+
+  test('report record fails closed with exit 2 when --dir is occupied by a file', () => {
+    const filePath = join(scratch, 'occupied-file')
+    writeFileSync(filePath, 'not a dir\n')
+    const run = runCli(
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--dir',
+        filePath,
+      ],
+      REPO_ROOT,
+    )
+    expect(run.exitCode).toBe(2)
+    expect(run.stderr).toContain('cannot write gate record')
+    expect(run.stderr).not.toContain('at writeGateRecord')
   })
 })

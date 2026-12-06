@@ -112,12 +112,50 @@ jobs:
           fi
           standards_bin="node_modules/.bin/standards"
           if [ -x "$standards_bin" ]; then
-            "$standards_bin" "${args[@]}" > /dev/null
+            "$standards_bin" "${args[@]}" > "$RUNNER_TEMP/codequality-summary.md"
           elif [ -f dist/cli.js ] && [ -f package.json ] && [ "$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name" 2>/dev/null || true)" = "@shaulavo/standards" ]; then
-            node dist/cli.js "${args[@]}" > /dev/null
+            node dist/cli.js "${args[@]}" > "$RUNNER_TEMP/codequality-summary.md"
           else
             echo "::error::standards CLI not installed; cannot run codequality."
             exit 1
+          fi
+
+      - name: Fallback code quality summary
+        if: always() && inputs.codequality && steps.codequality.outcome != 'skipped'
+        shell: bash
+        env:
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: |
+          set -euo pipefail
+          recorded=$(node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = process.env.STANDARDS_REPORT_DIR;
+            if (!dir || !fs.existsSync(dir)) { console.log("none"); process.exit(0); }
+            for (const f of fs.readdirSync(dir)) {
+              if (!f.endsWith(".json")) continue;
+              try {
+                const r = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+                if (r.kind === "gate" && r.gate === "codequality") {
+                  console.log(r.details || r.status !== "pass" ? "complete" : "summary-only");
+                  process.exit(0);
+                }
+              } catch {}
+            }
+            console.log("none");
+          ')
+          if [ "$recorded" = "complete" ]; then
+            exit 0
+          fi
+          report="$RUNNER_TEMP/codequality-summary.md"
+          if [ -s "$report" ]; then
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '%s\n' \
+              '## Code quality report unavailable' \
+              '' \
+              'The analyzer or its setup did not produce a complete report. Check the failed step above.' \
+              >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Upload code quality report
