@@ -230,20 +230,11 @@ fn extract_top_level(
             }
             Statement::ExportAllDeclaration(exp) => {
                 facts.is_module = true;
-                facts.imports.push(ImportSpec {
-                    specifier: exp.source.value.display().to_string(),
-                    line: lines.line_of(exp.span.start),
-                    is_type_only: exp.export_kind.is_type(),
-                    is_side_effect_only: false,
-                    is_reexport: true,
-                    is_export_all: true,
-                    is_dynamic_require: false,
-                    bindings: Vec::new(),
-                });
+                record_export_all(exp, lines, facts);
             }
             Statement::ExportDefaultDeclaration(exp) => {
                 facts.is_module = true;
-                record_export_default(exp, source, lines, semantic, facts);
+                record_export_default(exp, source, lines, semantic, literal_spans, facts);
             }
             Statement::TSImportEqualsDeclaration(imp_eq) => {
                 facts.is_module = true;
@@ -398,11 +389,39 @@ fn record_export_from(exp: &ExportFromDeclaration<'_>, lines: &LineIndex, facts:
     });
 }
 
+fn record_export_all(exp: &ExportAllDeclaration<'_>, lines: &LineIndex, facts: &mut FileFacts) {
+    let type_only = exp.export_kind.is_type();
+    let (is_export_all, bindings) = match &exp.exported {
+        Some(exported) => (
+            false,
+            vec![ImportedBinding {
+                local: exported.name().to_string(),
+                imported: "*".to_string(),
+                is_type_only: type_only,
+                used_as_value: !type_only,
+                used_in_decorator_metadata: false,
+            }],
+        ),
+        None => (true, Vec::new()),
+    };
+    facts.imports.push(ImportSpec {
+        specifier: exp.source.value.display().to_string(),
+        line: lines.line_of(exp.span.start),
+        is_type_only: type_only,
+        is_side_effect_only: false,
+        is_reexport: true,
+        is_export_all,
+        is_dynamic_require: false,
+        bindings,
+    });
+}
+
 fn record_export_default(
     exp: &ExportDefaultDeclaration<'_>,
     source: &str,
     lines: &LineIndex,
     semantic: &Semantic<'_>,
+    literal_spans: &[(usize, usize)],
     facts: &mut FileFacts,
 ) {
     match &exp.declaration {
@@ -418,7 +437,7 @@ fn record_export_default(
                     &id.name,
                     DeclKind::Function,
                     lines.line_of(func.span.start),
-                    true,
+                    false,
                     facts,
                 );
             }
@@ -428,22 +447,39 @@ fn record_export_default(
             if let Some(id) = &class.id {
                 facts.default_export_local = Some(id.name.to_string());
             }
-            record_class(class, source, lines, semantic, true, facts);
+            record_class(class, source, lines, semantic, false, facts);
         }
-        _ => {
-            if let Some(expr) = exp.declaration.as_expression() {
-                if let Some(ident) = wrapped_component_ident(expr) {
-                    facts.default_export_local = Some(ident.clone());
-                    facts
-                        .component_wrappers
-                        .insert("default".to_string(), ident);
-                }
-                if let Some(wrapped) = unwrap_component_expr(expr) {
-                    let display = default_component_name(&facts.rel_path);
-                    record_wrapped_component("default", &display, wrapped, lines, semantic, facts);
-                }
+        ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
+            let name = iface.id.name.to_string();
+            let line = lines.line_of(iface.span.start);
+            facts.default_export_local = Some(name.clone());
+            record_local_decl(&name, DeclKind::Interface, line, false, facts);
+            if !iface.declare {
+                record_interface(iface, source, literal_spans, line, facts);
             }
         }
+        _ => record_export_default_expr(&exp.declaration, lines, semantic, facts),
+    }
+}
+
+fn record_export_default_expr(
+    decl: &ExportDefaultDeclarationKind<'_>,
+    lines: &LineIndex,
+    semantic: &Semantic<'_>,
+    facts: &mut FileFacts,
+) {
+    let Some(expr) = decl.as_expression() else {
+        return;
+    };
+    if let Some(ident) = wrapped_component_ident(expr) {
+        facts.default_export_local = Some(ident.clone());
+        facts
+            .component_wrappers
+            .insert("default".to_string(), ident);
+    }
+    if let Some(wrapped) = unwrap_component_expr(expr) {
+        let display = default_component_name(&facts.rel_path);
+        record_wrapped_component("default", &display, wrapped, lines, semantic, facts);
     }
 }
 

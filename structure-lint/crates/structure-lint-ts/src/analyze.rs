@@ -630,7 +630,7 @@ impl<'a> SymbolIndex<'a> {
         }
         if let Some((target_file, imported_name)) = self.import_map[file_idx].get(local_name) {
             if imported_name == "*" {
-                return TypeBinding::ExternalOrUnavailable;
+                return TypeBinding::Unbound;
             }
             return self.resolve_export_type(*target_file, imported_name);
         }
@@ -728,6 +728,9 @@ impl<'a> SymbolIndex<'a> {
             return self.resolve_exported_local_type(file_idx, local, visited);
         }
         if let Some((tf, tn)) = self.reexport_map[file_idx].get(export_name) {
+            if tn == "*" {
+                return TypeBinding::Unbound;
+            }
             return self.resolve_export_type_inner(*tf, tn, visited);
         }
         if self.external_reexport_names[file_idx].contains(export_name) {
@@ -747,7 +750,7 @@ impl<'a> SymbolIndex<'a> {
         }
         if let Some((tf, tn)) = self.import_map[file_idx].get(local) {
             if tn == "*" {
-                return TypeBinding::ExternalOrUnavailable;
+                return TypeBinding::Unbound;
             }
             return self.resolve_export_type_inner(*tf, tn, visited);
         }
@@ -908,13 +911,17 @@ fn record_external_imports(
             *has_external_export_all = true;
             continue;
         }
-        for b in &imp.bindings {
-            if imp.is_reexport {
-                external_reexport_names.insert(b.local.clone());
-            } else {
-                external_import_locals.insert(b.local.clone());
-            }
-        }
+        let target = if imp.is_reexport {
+            &mut *external_reexport_names
+        } else {
+            &mut *external_import_locals
+        };
+        target.extend(
+            imp.bindings
+                .iter()
+                .filter(|b| b.imported != "*")
+                .map(|b| b.local.clone()),
+        );
     }
 }
 
