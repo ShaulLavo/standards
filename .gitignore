@@ -1,3 +1,4 @@
 node_modules/
 !tests/fixtures/**/node_modules/
 dist/
+structure-lint/target/

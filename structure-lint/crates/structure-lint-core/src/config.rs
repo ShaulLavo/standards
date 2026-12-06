@@ -1,0 +1,249 @@
+use crate::rules::{Language, find_rule};
+use rustc_hash::FxHashMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use thiserror::Error;
+use toml::Value;
+
+pub const CONFIG_FILE: &str = "structure-lint.toml";
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    Read {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid TOML in {path}: {source}")]
+    Parse {
+        path: String,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("{0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleSetting {
+    Disabled,
+    Options(FxHashMap<String, u32>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Config {
+    pub projects: Option<Vec<String>>,
+    pub ignore: Vec<String>,
+    pub languages: Option<Vec<Language>>,
+    pub rules: FxHashMap<String, RuleSetting>,
+}
+
+impl Config {
+    pub fn load(root: &Path) -> Result<Self, ConfigError> {
+        let path = root.join(CONFIG_FILE);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(source) => {
+                return Err(ConfigError::Read {
+                    path: path.display().to_string(),
+                    source,
+                });
+            }
+        }
+        let raw = fs::read_to_string(&path).map_err(|source| ConfigError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Self::parse_toml(&raw, &path.display().to_string())
+    }
+
+    /// Parses `structure-lint.toml` strictly; TOML rejects duplicate keys natively.
+    pub fn parse_toml(raw: &str, path_label: &str) -> Result<Self, ConfigError> {
+        let table: toml::Table = toml::from_str(raw).map_err(|source| ConfigError::Parse {
+            path: path_label.to_string(),
+            source,
+        })?;
+
+        let mut cfg = Self::default();
+        for (key, val) in table {
+            match key.as_str() {
+                "projects" => cfg.projects = Some(parse_string_list(&key, &val)?),
+                "ignore" => cfg.ignore = parse_string_list(&key, &val)?,
+                "languages" => cfg.languages = Some(parse_languages(&val)?),
+                "rules" => cfg.rules = parse_rules(&val)?,
+                other => {
+                    return Err(ConfigError::Invalid(format!(
+                        "{path_label}: unknown config key \"{other}\""
+                    )));
+                }
+            }
+        }
+        Ok(cfg)
+    }
+
+    pub fn is_rule_enabled(&self, rule_id: &str) -> bool {
+        !matches!(self.rules.get(rule_id), Some(RuleSetting::Disabled))
+    }
+
+    pub fn rule_limit(&self, rule_id: &str, option_name: &str) -> u32 {
+        if let Some(RuleSetting::Options(opts)) = self.rules.get(rule_id)
+            && let Some(&value) = opts.get(option_name)
+        {
+            return value;
+        }
+        find_rule(rule_id)
+            .and_then(|spec| spec.default_option(option_name))
+            .unwrap_or_else(|| panic!("missing default option {option_name} for rule {rule_id}"))
+    }
+}
+
+fn parse_string_list(key: &str, val: &Value) -> Result<Vec<String>, ConfigError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| ConfigError::Invalid(format!("\"{key}\" must be an array of strings")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let text = item
+            .as_str()
+            .ok_or_else(|| ConfigError::Invalid(format!("\"{key}\" entries must be strings")))?;
+        out.push(text.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_languages(val: &Value) -> Result<Vec<Language>, ConfigError> {
+    let raw = parse_string_list("languages", val)?;
+    if raw.is_empty() {
+        return Err(ConfigError::Invalid(
+            "\"languages\" must not be empty".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let lang = Language::parse(&item).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "unknown language \"{item}\" in \"languages\" (expected ts, rust, go, zig)"
+            ))
+        })?;
+        if !out.contains(&lang) {
+            out.push(lang);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_rules(val: &Value) -> Result<FxHashMap<String, RuleSetting>, ConfigError> {
+    let table = val
+        .as_table()
+        .ok_or_else(|| ConfigError::Invalid("\"rules\" must be a table".to_string()))?;
+    let mut out = FxHashMap::default();
+    for (rule_id, setting) in table {
+        let spec = find_rule(rule_id)
+            .ok_or_else(|| ConfigError::Invalid(format!("unknown rule \"{rule_id}\" in config")))?;
+        if let Some(flag) = setting.as_bool() {
+            if !flag {
+                out.insert(rule_id.clone(), RuleSetting::Disabled);
+            }
+            continue;
+        }
+        let opts_table = setting.as_table().ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "rule \"{rule_id}\" setting must be false, true, or an options table"
+            ))
+        })?;
+        let mut parsed_opts = FxHashMap::default();
+        for (opt_name, opt_val) in opts_table {
+            if spec.default_option(opt_name).is_none() {
+                return Err(ConfigError::Invalid(format!(
+                    "unknown option \"{opt_name}\" for rule \"{rule_id}\""
+                )));
+            }
+            let num = opt_val
+                .as_integer()
+                .filter(|&n| n > 0)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    ConfigError::Invalid(format!(
+                        "option \"{opt_name}\" for rule \"{rule_id}\" must be a positive integer"
+                    ))
+                })?;
+            parsed_opts.insert(opt_name.clone(), num);
+        }
+        out.insert(rule_id.clone(), RuleSetting::Options(parsed_opts));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn parses_valid_scope_and_rule_options() {
+        let cfg = Config::parse_toml(
+            r#"
+            projects = ["src/tsconfig.json"]
+            ignore = ["dist/**"]
+            languages = ["ts", "rust"]
+
+            [rules]
+            wide-directory = false
+
+            [rules.long-file]
+            max = 900
+            "#,
+            "structure-lint.toml",
+        )
+        .expect("valid config");
+        assert_eq!(
+            cfg.projects.as_deref(),
+            Some(&["src/tsconfig.json".into()][..])
+        );
+        assert_eq!(cfg.languages, Some(vec![Language::Ts, Language::Rust]));
+        assert_eq!(cfg.rule_limit("long-file", "max"), 900);
+        assert_eq!(cfg.rule_limit("wide-directory", "max"), 40);
+        assert!(!cfg.is_rule_enabled("wide-directory"));
+        assert!(cfg.is_rule_enabled("long-file"));
+    }
+
+    #[test]
+    fn rejects_unknown_keys_rules_options_and_duplicate_keys() {
+        assert!(Config::parse_toml("bogus = true\n", "structure-lint.toml").is_err());
+        assert!(Config::parse_toml("[rules]\nnope = false\n", "structure-lint.toml").is_err());
+        assert!(
+            Config::parse_toml("[rules.long-file]\nlimit = 100\n", "structure-lint.toml").is_err()
+        );
+        assert!(Config::parse_toml("[rules.long-file]\nmax = 0\n", "structure-lint.toml").is_err());
+        assert!(Config::parse_toml("languages = [\"python\"]\n", "structure-lint.toml").is_err());
+
+        let dup_top = Config::parse_toml(
+            "[rules]\nunknown = false\n[rules]\nlong-file = { max = 500 }\n",
+            "structure-lint.toml",
+        );
+        assert!(dup_top.is_err());
+
+        let dup_nested = Config::parse_toml(
+            "[rules.long-file]\nmax = 100\nmax = 200\n",
+            "structure-lint.toml",
+        );
+        assert!(dup_nested.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_dangling_config_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        symlink(
+            dir.path().join("does-not-exist.toml"),
+            dir.path().join(CONFIG_FILE),
+        )
+        .unwrap();
+        let err = Config::load(dir.path()).expect_err("dangling symlink must fail");
+        assert!(matches!(err, ConfigError::Read { .. }));
+    }
+}
