@@ -467,9 +467,40 @@ fn build_resolver(manual_tsconfig: Option<PathBuf>, allow_references: bool) -> R
     })
 }
 
+/// Returns true when an explicit `structure-lint.toml` `projects` entry belongs to the TS/JS frontend.
+pub fn owns_explicit_project(root: &Path, entry: &str) -> bool {
+    let candidate = root.join(entry);
+    if candidate.is_dir() {
+        return dir_has_ts_config(&candidate);
+    }
+    let file_name = Path::new(entry).file_name().and_then(|n| n.to_str());
+    if file_name == Some("Cargo.toml") {
+        return false;
+    }
+    if file_name.is_some_and(|n| n.ends_with(".json") || n.ends_with(".jsonc")) {
+        return true;
+    }
+    candidate.is_file() && is_jsonc_object_file(&candidate)
+}
+
+fn dir_has_ts_config(dir: &Path) -> bool {
+    dir.join("tsconfig.json").symlink_metadata().is_ok()
+        || dir.join("jsconfig.json").symlink_metadata().is_ok()
+}
+
+fn is_jsonc_object_file(path: &Path) -> bool {
+    let Ok(mut raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    if json_strip_comments::strip(&mut raw).is_err() {
+        return false;
+    }
+    serde_json::from_str::<Value>(&raw).is_ok_and(|val| val.is_object())
+}
+
 fn resolve_config_entry(path: &Path) -> Result<PathBuf, ScanError> {
     let target = if path.is_dir() {
-        path.join("tsconfig.json")
+        resolve_dir_config_target(path)
     } else {
         path.to_path_buf()
     };
@@ -479,6 +510,18 @@ fn resolve_config_entry(path: &Path) -> Result<PathBuf, ScanError> {
             path.display()
         ))
     })
+}
+
+fn resolve_dir_config_target(dir: &Path) -> PathBuf {
+    let ts = dir.join("tsconfig.json");
+    if ts.symlink_metadata().is_ok() {
+        return ts;
+    }
+    let js = dir.join("jsconfig.json");
+    if js.symlink_metadata().is_ok() {
+        return js;
+    }
+    ts
 }
 
 fn discover_tsconfigs(root: &Path, filter: &IgnoreFilter) -> Result<Vec<PathBuf>, ScanError> {

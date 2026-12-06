@@ -27,6 +27,10 @@ impl LanguageFrontend for RustFrontend {
         Language::Rust
     }
 
+    fn owns_project(&self, root: &Path, entry: &str) -> bool {
+        cargo::owns_explicit_project(root, entry)
+    }
+
     fn collect(
         &self,
         root: &Path,

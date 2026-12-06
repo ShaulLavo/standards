@@ -220,7 +220,50 @@ fn explicit_projects_route_by_language_and_reject_unowned_entries() {
     assert_eq!(mix_json["languages"]["ts"], 1);
     assert_eq!(mix_json["languages"]["rust"], 1);
 
-    // 4. Unowned explicit project entry fails closed with exit 2.
+    // 4. Non-.json valid TS config (`project.config`) and jsconfig-only directory both route cleanly.
+    let custom_ts = tempdir().unwrap();
+    std::fs::create_dir_all(custom_ts.path().join("src")).unwrap();
+    std::fs::create_dir_all(custom_ts.path().join("jsapp/src")).unwrap();
+    std::fs::write(
+        custom_ts.path().join("structure-lint.toml"),
+        "projects = [\"project.config\", \"jsapp\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        custom_ts.path().join("project.config"),
+        r#"{"include":["src/**/*"],"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        custom_ts.path().join("src/index.ts"),
+        "export const ok = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        custom_ts.path().join("jsapp/jsconfig.json"),
+        r#"{"include":["src/**/*"],"compilerOptions":{"allowJs":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        custom_ts.path().join("jsapp/src/app.js"),
+        "export const jsOk = 2;\n",
+    )
+    .unwrap();
+    let custom_out = bin()
+        .args([custom_ts.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        custom_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&custom_out.stderr)
+    );
+    let custom_json: serde_json::Value = serde_json::from_slice(&custom_out.stdout).unwrap();
+    assert_eq!(custom_json["complete"], true);
+    assert_eq!(custom_json["languages"]["ts"], 2);
+
+    // 5. Unowned explicit project entry fails closed with exit 2.
     std::fs::write(
         ts_dir.path().join("structure-lint.toml"),
         "projects = [\"tsconfig.json\", \"unknown.py\"]\n",

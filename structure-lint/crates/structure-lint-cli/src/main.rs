@@ -166,6 +166,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         Some(entries) => Some(route_explicit_projects(
             &root,
             entries,
+            &frontends,
             &selected,
             explicit_lang_selected,
         )?),
@@ -237,6 +238,7 @@ fn parse_cli_languages(raw: &[String]) -> Result<Option<Vec<Language>>, String> 
 fn route_explicit_projects(
     root: &Path,
     entries: &[String],
+    all_frontends: &[Box<dyn LanguageFrontend>],
     selected: &[&dyn LanguageFrontend],
     explicit_lang_selected: bool,
 ) -> Result<BTreeMap<Language, Vec<String>>, String> {
@@ -247,17 +249,13 @@ fn route_explicit_projects(
     let mut routed: BTreeMap<Language, Vec<String>> = BTreeMap::new();
 
     for entry in entries {
-        let owners =
-            classify_explicit_project(root, entry, &selected_langs, explicit_lang_selected);
-        let matched: Vec<Language> = owners
-            .into_iter()
-            .filter(|lang| selected_langs.contains(lang))
-            .collect();
-        if matched.is_empty() {
-            return Err(format!(
-                "explicit project \"{entry}\" is not owned by any selected language frontend"
-            ));
-        }
+        let matched = resolve_entry_owners(
+            root,
+            entry,
+            all_frontends,
+            &selected_langs,
+            explicit_lang_selected,
+        )?;
         for lang in matched {
             routed.entry(lang).or_default().push(entry.clone());
         }
@@ -265,78 +263,36 @@ fn route_explicit_projects(
     Ok(routed)
 }
 
-fn classify_explicit_project(
+fn resolve_entry_owners(
     root: &Path,
     entry: &str,
+    all_frontends: &[Box<dyn LanguageFrontend>],
     selected_langs: &[Language],
     explicit_lang_selected: bool,
-) -> Vec<Language> {
-    let candidate = root.join(entry);
-    let file_name = Path::new(entry).file_name().and_then(|n| n.to_str());
-    if file_name == Some("Cargo.toml") {
-        return vec![Language::Rust];
+) -> Result<Vec<Language>, String> {
+    let owners: Vec<Language> = all_frontends
+        .iter()
+        .filter(|fe| fe.owns_project(root, entry))
+        .map(|fe| fe.language())
+        .collect();
+    if owners.is_empty() {
+        if explicit_lang_selected && selected_langs.len() == 1 {
+            return Ok(selected_langs.to_vec());
+        }
+        return Err(format!(
+            "explicit project \"{entry}\" is not owned by any selected language frontend"
+        ));
     }
-    if file_name.is_some_and(|n| n.ends_with(".json") || n.ends_with(".jsonc")) {
-        return vec![Language::Ts];
+    let matched: Vec<Language> = owners
+        .into_iter()
+        .filter(|lang| selected_langs.contains(lang))
+        .collect();
+    if matched.is_empty() {
+        return Err(format!(
+            "explicit project \"{entry}\" is not owned by any selected language frontend"
+        ));
     }
-    if candidate.is_dir() {
-        return classify_project_dir(&candidate, selected_langs, explicit_lang_selected);
-    }
-    if explicit_lang_selected && selected_langs.len() == 1 {
-        return selected_langs.to_vec();
-    }
-    Vec::new()
-}
-
-fn classify_project_dir(
-    dir: &Path,
-    selected_langs: &[Language],
-    explicit_lang_selected: bool,
-) -> Vec<Language> {
-    let mut owners = Vec::new();
-    let has_cargo = dir.join("Cargo.toml").symlink_metadata().is_ok();
-    let has_ts_cfg = dir.join("tsconfig.json").symlink_metadata().is_ok()
-        || dir.join("jsconfig.json").symlink_metadata().is_ok();
-    if has_ts_cfg {
-        owners.push(Language::Ts);
-    }
-    if has_cargo {
-        owners.push(Language::Rust);
-    }
-    if !owners.is_empty() {
-        return owners;
-    }
-    if explicit_lang_selected && selected_langs.len() == 1 {
-        return selected_langs.to_vec();
-    }
-    if dir_has_ts_sources(dir) {
-        owners.push(Language::Ts);
-    }
-    owners
-}
-
-fn dir_has_ts_sources(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let p = entry.path();
-        p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-            matches!(
-                ext,
-                "ts" | "tsx"
-                    | "mts"
-                    | "cts"
-                    | "js"
-                    | "jsx"
-                    | "mjs"
-                    | "cjs"
-                    | "vue"
-                    | "svelte"
-                    | "astro"
-            )
-        })
-    })
+    Ok(matched)
 }
 
 fn registered_frontends() -> Vec<Box<dyn LanguageFrontend>> {

@@ -7,10 +7,11 @@ use structure_lint_core::engine::{CollectMode, ScanError};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, BinOp, Expr, ExprAssign, ExprBinary, ExprCall, ExprMacro, ExprMethodCall, Field,
-    Fields, FnArg, GenericArgument, ImplItem, ImplItemFn, Item, ItemEnum, ItemFn, ItemImpl,
-    ItemMacro, ItemMod, ItemStatic, ItemStruct, ItemUse, Pat, PathArguments, ReturnType,
-    StaticMutability, Stmt, Type, UseTree, Variant, Visibility,
+    Arm, Attribute, BinOp, Expr, ExprAssign, ExprBinary, ExprCall, ExprMacro, ExprMethodCall,
+    Field, FieldPat, FieldValue, Fields, FnArg, ForeignItem, GenericArgument, GenericParam,
+    ImplItem, ImplItemFn, Item, ItemEnum, ItemFn, ItemImpl, ItemMacro, ItemMod, ItemStatic,
+    ItemStruct, ItemUse, Pat, PathArguments, ReturnType, StaticMutability, Stmt, TraitItem, Type,
+    UseTree, Variant, Visibility,
 };
 
 const RUST_STDLIB_VALUES: &[&str] = &[
@@ -290,6 +291,7 @@ pub struct TypeRefSite {
 pub struct ExtractedImpl {
     pub self_ty_path: Vec<String>,
     pub is_trait_impl: bool,
+    pub trait_impl_path: Option<(bool, Vec<String>)>,
     pub active_method_count: u32,
     pub has_mutating_method: bool,
     pub ctor_line: Option<u32>,
@@ -303,7 +305,6 @@ pub struct ModRuleFacts {
     pub structs: Vec<ExtractedStruct>,
     pub enums: Vec<ExtractedEnum>,
     pub traits: Vec<String>,
-    pub manual_copy_types: Vec<Vec<String>>,
     pub mutable_statics: Vec<ExtractedStatic>,
     pub impls: Vec<ExtractedImpl>,
     pub pub_api_types: Vec<ApiTypeSite>,
@@ -312,6 +313,13 @@ pub struct ModRuleFacts {
     pub field_writes: Vec<FieldWriteSite>,
     pub static_writes: Vec<StaticWriteSite>,
     pub type_refs: Vec<TypeRefSite>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScopedBlock {
+    pub parent: Option<usize>,
+    pub uses: Vec<FlatUse>,
+    pub paths: Vec<(Vec<String>, u32)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -325,7 +333,7 @@ pub struct ExtractedModule {
     pub external_aliases: Vec<String>,
     pub has_macro_item: bool,
     pub uses: Vec<FlatUse>,
-    pub block_uses: Vec<FlatUse>,
+    pub block_scopes: Vec<ScopedBlock>,
     pub qualified_paths: Vec<(Vec<String>, u32)>,
     pub rule_facts: ModRuleFacts,
 }
@@ -398,6 +406,9 @@ fn extract_module_items(
 
 fn dedup_module_vectors(out: &mut ExtractedModule) {
     dedup_qualified_paths(&mut out.qualified_paths);
+    for scope in &mut out.block_scopes {
+        dedup_qualified_paths(&mut scope.paths);
+    }
     dedup_type_refs(&mut out.rule_facts.type_refs);
     dedup_field_writes(&mut out.rule_facts.field_writes);
     dedup_static_writes(&mut out.rule_facts.static_writes);
@@ -669,12 +680,17 @@ fn extract_mod_item(
 }
 
 fn collect_paths_and_includes(item: &Item, profile: &TargetProfile, out: &mut ExtractedModule) {
-    let mut visitor = ItemGraphVisitor { profile, out };
+    let mut visitor = ItemGraphVisitor {
+        profile,
+        cur_block: None,
+        out,
+    };
     visitor.visit_item(item);
 }
 
 struct ItemGraphVisitor<'a> {
     profile: &'a TargetProfile,
+    cur_block: Option<usize>,
     out: &'a mut ExtractedModule,
 }
 
@@ -687,10 +703,29 @@ impl<'ast> Visit<'ast> for ItemGraphVisitor<'_> {
             return;
         }
         if let Item::Use(item_use) = item {
-            flatten_item_use(item_use, false, &mut self.out.block_uses);
+            if let Some(scope_idx) = self.cur_block {
+                flatten_item_use(item_use, false, &mut self.out.block_scopes[scope_idx].uses);
+            }
             return;
         }
         visit::visit_item(self, item);
+    }
+
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        if !block_has_active_use(block, self.profile) {
+            visit::visit_block(self, block);
+            return;
+        }
+        let prev = self.cur_block;
+        let idx = self.out.block_scopes.len();
+        self.out.block_scopes.push(ScopedBlock {
+            parent: prev,
+            uses: Vec::new(),
+            paths: Vec::new(),
+        });
+        self.cur_block = Some(idx);
+        visit::visit_block(self, block);
+        self.cur_block = prev;
     }
 
     fn visit_impl_item(&mut self, item: &'ast ImplItem) {
@@ -700,6 +735,27 @@ impl<'ast> Visit<'ast> for ItemGraphVisitor<'_> {
         visit::visit_impl_item(self, item);
     }
 
+    fn visit_trait_item(&mut self, item: &'ast TraitItem) {
+        if !self.profile.is_item_active(trait_item_attrs(item)) {
+            return;
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_foreign_item(&mut self, item: &'ast ForeignItem) {
+        if !self.profile.is_item_active(foreign_item_attrs(item)) {
+            return;
+        }
+        visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_arm(&mut self, arm: &'ast Arm) {
+        if !self.profile.is_item_active(&arm.attrs) {
+            return;
+        }
+        visit::visit_arm(self, arm);
+    }
+
     fn visit_field(&mut self, field: &'ast Field) {
         if !self.profile.is_item_active(&field.attrs) {
             return;
@@ -707,11 +763,39 @@ impl<'ast> Visit<'ast> for ItemGraphVisitor<'_> {
         visit::visit_field(self, field);
     }
 
+    fn visit_field_value(&mut self, fv: &'ast FieldValue) {
+        if !self.profile.is_item_active(&fv.attrs) {
+            return;
+        }
+        visit::visit_field_value(self, fv);
+    }
+
+    fn visit_field_pat(&mut self, fp: &'ast FieldPat) {
+        if !self.profile.is_item_active(&fp.attrs) {
+            return;
+        }
+        visit::visit_field_pat(self, fp);
+    }
+
     fn visit_variant(&mut self, variant: &'ast Variant) {
         if !self.profile.is_item_active(&variant.attrs) {
             return;
         }
         visit::visit_variant(self, variant);
+    }
+
+    fn visit_fn_arg(&mut self, arg: &'ast FnArg) {
+        if !self.profile.is_item_active(fn_arg_attrs(arg)) {
+            return;
+        }
+        visit::visit_fn_arg(self, arg);
+    }
+
+    fn visit_generic_param(&mut self, param: &'ast GenericParam) {
+        if !self.profile.is_item_active(generic_param_attrs(param)) {
+            return;
+        }
+        visit::visit_generic_param(self, param);
     }
 
     fn visit_item_macro(&mut self, node: &'ast ItemMacro) {
@@ -755,10 +839,20 @@ impl<'ast> Visit<'ast> for ItemGraphVisitor<'_> {
     fn visit_path(&mut self, path: &'ast syn::Path) {
         if path.leading_colon.is_none() && path.segments.len() >= 2 && is_mod_prefix_path(path) {
             let line = u32::try_from(path.span().start().line).unwrap_or(1);
-            self.out.qualified_paths.push((path_to_segs(path), line));
+            let target = match self.cur_block {
+                Some(idx) => &mut self.out.block_scopes[idx].paths,
+                None => &mut self.out.qualified_paths,
+            };
+            target.push((path_to_segs(path), line));
         }
         visit::visit_path(self, path);
     }
+}
+
+fn block_has_active_use(block: &syn::Block, profile: &TargetProfile) -> bool {
+    block.stmts.iter().any(|stmt| {
+        matches!(stmt, Stmt::Item(Item::Use(item_use)) if profile.is_item_active(&item_use.attrs))
+    })
 }
 
 fn is_mod_prefix_path(path: &syn::Path) -> bool {
@@ -986,14 +1080,10 @@ fn extract_impl_facts(item_impl: &ItemImpl, profile: &TargetProfile, facts: &mut
         return;
     }
     let is_trait_impl = item_impl.trait_.is_some();
-    if let Some((_, trait_path, _)) = &item_impl.trait_
-        && trait_path
-            .segments
-            .last()
-            .is_some_and(|seg| strip_raw_ident(&seg.ident.to_string()) == "Copy")
-    {
-        facts.manual_copy_types.push(self_ty_path.clone());
-    }
+    let trait_impl_path = item_impl
+        .trait_
+        .as_ref()
+        .map(|(_, path, _)| (path.leading_colon.is_some(), path_to_segs(path)));
 
     let owner_label = self_ty_path.last().cloned().unwrap_or_default();
     let mut active_method_count = 0u32;
@@ -1033,6 +1123,7 @@ fn extract_impl_facts(item_impl: &ItemImpl, profile: &TargetProfile, facts: &mut
     facts.impls.push(ExtractedImpl {
         self_ty_path,
         is_trait_impl,
+        trait_impl_path,
         active_method_count,
         has_mutating_method,
         ctor_line,
@@ -1109,11 +1200,16 @@ fn is_pure_static_wiring_body(block: &syn::Block) -> bool {
 }
 
 fn is_pure_construction_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Struct(_) => true,
+    match unwrap_expr(expr) {
+        Expr::Struct(s) => is_pure_struct_expr(s),
         Expr::Call(call) => is_constructor_call(call),
         _ => false,
     }
+}
+
+fn is_pure_struct_expr(s: &syn::ExprStruct) -> bool {
+    s.fields.iter().all(|f| is_simple_wiring_arg(&f.expr))
+        && s.rest.as_deref().is_none_or(is_simple_wiring_arg)
 }
 
 fn is_constructor_call(call: &ExprCall) -> bool {
@@ -1132,7 +1228,8 @@ fn is_constructor_call(call: &ExprCall) -> bool {
 
 fn is_simple_wiring_arg(expr: &Expr) -> bool {
     match unwrap_expr(expr) {
-        Expr::Path(_) | Expr::Lit(_) | Expr::Struct(_) => true,
+        Expr::Path(_) | Expr::Lit(_) => true,
+        Expr::Struct(s) => is_pure_struct_expr(s),
         Expr::Call(c) => is_constructor_call(c),
         _ => false,
     }
@@ -1285,6 +1382,42 @@ struct BodyFactVisitor<'a> {
 impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
     fn visit_item(&mut self, _item: &'ast Item) {}
 
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let has_local = block.stmts.iter().any(|s| matches!(s, Stmt::Local(_)));
+        if !has_local {
+            visit::visit_block(self, block);
+            return;
+        }
+        let saved_names = self.local_names.clone();
+        let saved_locals = self.locals.clone();
+        let saved_guards = self.locked_static_locals.clone();
+        visit::visit_block(self, block);
+        self.local_names = saved_names;
+        self.locals = saved_locals;
+        self.locked_static_locals = saved_guards;
+    }
+
+    fn visit_arm(&mut self, arm: &'ast Arm) {
+        if !self.profile.is_item_active(&arm.attrs) {
+            return;
+        }
+        visit::visit_arm(self, arm);
+    }
+
+    fn visit_field_value(&mut self, fv: &'ast FieldValue) {
+        if !self.profile.is_item_active(&fv.attrs) {
+            return;
+        }
+        visit::visit_field_value(self, fv);
+    }
+
+    fn visit_field_pat(&mut self, fp: &'ast FieldPat) {
+        if !self.profile.is_item_active(&fp.attrs) {
+            return;
+        }
+        visit::visit_field_pat(self, fp);
+    }
+
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         if !is_stmt_active(stmt, self.profile) {
             return;
@@ -1353,10 +1486,17 @@ impl BodyFactVisitor<'_> {
             return;
         };
         self.local_names.insert(name.clone());
-        if let Some(init) = &local.init
-            && let Some(static_path) = find_locked_static_path(&init.expr)
-        {
-            self.locked_static_locals.insert(name.clone(), static_path);
+        let locked = local
+            .init
+            .as_ref()
+            .and_then(|init| find_locked_static_path(&init.expr));
+        match locked {
+            Some(static_path) => {
+                self.locked_static_locals.insert(name.clone(), static_path);
+            }
+            None => {
+                self.locked_static_locals.remove(&name);
+            }
         }
         if let Some(ty) = annotated_ty
             && let Some(tpath) = extract_primary_type_path(ty)
@@ -1368,7 +1508,9 @@ impl BodyFactVisitor<'_> {
             && let Some(recv) = self.infer_receiver(&init.expr)
         {
             self.locals.insert(name, recv);
+            return;
         }
+        self.locals.remove(&name);
     }
 
     fn infer_receiver(&self, expr: &Expr) -> Option<ReceiverRef> {
@@ -1419,6 +1561,12 @@ impl BodyFactVisitor<'_> {
     }
 
     fn record_field_lhs(&mut self, f: &syn::ExprField, line: u32) {
+        if let Some(path) = self.resolve_guard_root(&f.base) {
+            self.facts
+                .static_writes
+                .push(StaticWriteSite { path, line });
+            return;
+        }
         let Some(field) = member_name(&f.member) else {
             return;
         };
@@ -1453,6 +1601,23 @@ impl BodyFactVisitor<'_> {
         self.check_mutation_lhs(inner, line);
     }
 
+    fn resolve_guard_root(&self, expr: &Expr) -> Option<Vec<String>> {
+        let mut cur = expr;
+        loop {
+            if let Some(path) = self.resolve_guard_or_locked_static(cur) {
+                return Some(path);
+            }
+            match cur {
+                Expr::Field(f) => cur = &f.base,
+                Expr::Index(idx) => cur = &idx.expr,
+                Expr::Paren(p) => cur = &p.expr,
+                Expr::Reference(r) => cur = &r.expr,
+                Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => cur = &u.expr,
+                _ => return None,
+            }
+        }
+    }
+
     fn resolve_guard_or_locked_static(&self, expr: &Expr) -> Option<Vec<String>> {
         if let Some(path) = find_locked_static_path(expr) {
             return Some(path);
@@ -1481,7 +1646,7 @@ impl BodyFactVisitor<'_> {
         if !STATIC_WRITE_METHODS.contains(&method) {
             return;
         }
-        if let Some(path) = self.resolve_guard_or_locked_static(receiver) {
+        if let Some(path) = self.resolve_guard_root(receiver) {
             self.facts
                 .static_writes
                 .push(StaticWriteSite { path, line });
@@ -1952,53 +2117,100 @@ fn record_foreign_items(
 
 fn compute_code_lines(source: &str, syntax: &syn::File, profile: &TargetProfile) -> u32 {
     let mut excluded: Vec<(usize, usize)> = Vec::new();
-    collect_excluded_line_ranges(&syntax.items, profile, &mut excluded);
+    let mut visitor = ExcludedLineVisitor {
+        profile,
+        excluded: &mut excluded,
+    };
+    visitor.visit_file(syntax);
     excluded.sort_unstable();
     let merged = merge_ranges(excluded);
     count_active_source_lines(source, &merged)
 }
 
-fn collect_excluded_line_ranges(
-    items: &[Item],
-    profile: &TargetProfile,
-    out: &mut Vec<(usize, usize)>,
-) {
-    for item in items {
-        if !profile.is_item_active(item_attrs(item)) || is_data_table_item(item) {
-            let span = item.span();
-            out.push((span.start().line, span.end().line));
-            continue;
-        }
-        collect_nested_excluded_ranges(item, profile, out);
+struct ExcludedLineVisitor<'a> {
+    profile: &'a TargetProfile,
+    excluded: &'a mut Vec<(usize, usize)>,
+}
+
+impl ExcludedLineVisitor<'_> {
+    fn push_span(&mut self, span: proc_macro2::Span) {
+        self.excluded.push((span.start().line, span.end().line));
     }
 }
 
-fn collect_nested_excluded_ranges(
-    item: &Item,
-    profile: &TargetProfile,
-    out: &mut Vec<(usize, usize)>,
-) {
-    match item {
-        Item::Mod(item_mod) => {
-            if let Some((_, inner)) = &item_mod.content {
-                collect_excluded_line_ranges(inner, profile, out);
-            }
+impl<'ast> Visit<'ast> for ExcludedLineVisitor<'_> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        if !self.profile.is_item_active(item_attrs(item)) || is_data_table_item(item) {
+            self.push_span(item.span());
+            return;
         }
-        Item::Impl(item_impl) => collect_impl_excluded_ranges(&item_impl.items, profile, out),
-        _ => {}
+        visit::visit_item(self, item);
     }
-}
 
-fn collect_impl_excluded_ranges(
-    items: &[ImplItem],
-    profile: &TargetProfile,
-    out: &mut Vec<(usize, usize)>,
-) {
-    for impl_item in items {
-        if !profile.is_item_active(impl_item_attrs(impl_item)) {
-            let span = impl_item.span();
-            out.push((span.start().line, span.end().line));
+    fn visit_impl_item(&mut self, item: &'ast ImplItem) {
+        if !self.profile.is_item_active(impl_item_attrs(item)) {
+            self.push_span(item.span());
+            return;
         }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast TraitItem) {
+        if !self.profile.is_item_active(trait_item_attrs(item)) {
+            self.push_span(item.span());
+            return;
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_foreign_item(&mut self, item: &'ast ForeignItem) {
+        if !self.profile.is_item_active(foreign_item_attrs(item)) {
+            self.push_span(item.span());
+            return;
+        }
+        visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_field(&mut self, field: &'ast Field) {
+        if !self.profile.is_item_active(&field.attrs) {
+            self.push_span(field.span());
+            return;
+        }
+        visit::visit_field(self, field);
+    }
+
+    fn visit_variant(&mut self, variant: &'ast Variant) {
+        if !self.profile.is_item_active(&variant.attrs) {
+            self.push_span(variant.span());
+            return;
+        }
+        visit::visit_variant(self, variant);
+    }
+
+    fn visit_arm(&mut self, arm: &'ast Arm) {
+        if !self.profile.is_item_active(&arm.attrs) {
+            self.push_span(arm.span());
+            return;
+        }
+        visit::visit_arm(self, arm);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if !is_stmt_active(stmt, self.profile) {
+            self.push_span(stmt.span());
+            return;
+        }
+        visit::visit_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Some(attrs) = expr_attrs(expr)
+            && !self.profile.is_item_active(attrs)
+        {
+            self.push_span(expr.span());
+            return;
+        }
+        visit::visit_expr(self, expr);
     }
 }
 
@@ -2172,6 +2384,41 @@ fn is_stmt_active(stmt: &Stmt, profile: &TargetProfile) -> bool {
         Stmt::Item(item) => profile.is_item_active(item_attrs(item)),
         Stmt::Macro(mac) => profile.is_item_active(&mac.attrs),
         Stmt::Expr(expr, _) => expr_attrs(expr).is_none_or(|a| profile.is_item_active(a)),
+    }
+}
+
+fn trait_item_attrs(item: &TraitItem) -> &[Attribute] {
+    match item {
+        TraitItem::Const(i) => &i.attrs,
+        TraitItem::Fn(i) => &i.attrs,
+        TraitItem::Type(i) => &i.attrs,
+        TraitItem::Macro(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn foreign_item_attrs(item: &ForeignItem) -> &[Attribute] {
+    match item {
+        ForeignItem::Fn(i) => &i.attrs,
+        ForeignItem::Static(i) => &i.attrs,
+        ForeignItem::Type(i) => &i.attrs,
+        ForeignItem::Macro(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn fn_arg_attrs(arg: &FnArg) -> &[Attribute] {
+    match arg {
+        FnArg::Receiver(r) => &r.attrs,
+        FnArg::Typed(pt) => &pt.attrs,
+    }
+}
+
+fn generic_param_attrs(param: &GenericParam) -> &[Attribute] {
+    match param {
+        GenericParam::Lifetime(l) => &l.attrs,
+        GenericParam::Type(t) => &t.attrs,
+        GenericParam::Const(c) => &c.attrs,
     }
 }
 

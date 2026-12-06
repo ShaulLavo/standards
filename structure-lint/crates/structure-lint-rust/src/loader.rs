@@ -1,4 +1,4 @@
-use crate::cargo::{CrateSpec, lexically_normalize};
+use crate::cargo::{CrateSpec, CrateTarget};
 use crate::cfg::TargetProfile;
 use crate::extract::{
     ExternalModDecl, ExtractedFile, ExtractedModule, InlineModData, extract_rust_file,
@@ -102,10 +102,10 @@ pub fn load_workspace(
         .collect();
 
     let mut file_cache: BTreeMap<FileCacheKey, Arc<ExtractedFile>> = BTreeMap::new();
-    let initial_wave = collect_initial_wave(crates);
+    let initial_wave = collect_initial_wave(root, filter, crates);
     extract_wave(root, initial_wave, &crate_profiles, mode, &mut file_cache)?;
 
-    let mut pending_targets = build_initial_targets(crates, &file_cache);
+    let mut pending_targets = build_initial_targets(root, filter, crates, &file_cache);
     let mut unresolved: Vec<UnresolvedImport> = Vec::new();
     let mut external_unresolved = 0u32;
     let mut counted_include_keys: FxHashSet<(PathBuf, String)> = FxHashSet::default();
@@ -170,10 +170,22 @@ pub fn load_workspace(
     })
 }
 
-fn collect_initial_wave(crates: &[CrateSpec]) -> Vec<FileCacheKey> {
+fn is_crate_target_ignored(root: &Path, filter: &IgnoreFilter, target: &CrateTarget) -> bool {
+    is_path_ignored_by_filter(root, filter, &target.canon_root_file)
+        || is_path_ignored_by_filter(root, filter, &target.lexical_root_file)
+}
+
+fn collect_initial_wave(
+    root: &Path,
+    filter: &IgnoreFilter,
+    crates: &[CrateSpec],
+) -> Vec<FileCacheKey> {
     let mut wave = Vec::new();
     for (crate_idx, krate) in crates.iter().enumerate() {
         for target in &krate.targets {
+            if is_crate_target_ignored(root, filter, target) {
+                continue;
+            }
             wave.push((crate_idx, target.canon_root_file.clone()));
         }
     }
@@ -181,23 +193,30 @@ fn collect_initial_wave(crates: &[CrateSpec]) -> Vec<FileCacheKey> {
 }
 
 fn build_initial_targets(
+    root: &Path,
+    filter: &IgnoreFilter,
     crates: &[CrateSpec],
     file_cache: &BTreeMap<FileCacheKey, Arc<ExtractedFile>>,
 ) -> Vec<PendingTarget> {
     let mut pending = Vec::new();
     for (crate_idx, krate) in crates.iter().enumerate() {
-        append_crate_initial_targets(crate_idx, krate, file_cache, &mut pending);
+        append_crate_initial_targets(root, filter, crate_idx, krate, file_cache, &mut pending);
     }
     pending
 }
 
 fn append_crate_initial_targets(
+    root: &Path,
+    filter: &IgnoreFilter,
     crate_idx: usize,
     krate: &CrateSpec,
     file_cache: &BTreeMap<FileCacheKey, Arc<ExtractedFile>>,
     pending: &mut Vec<PendingTarget>,
 ) {
     for (target_idx, target) in krate.targets.iter().enumerate() {
+        if is_crate_target_ignored(root, filter, target) {
+            continue;
+        }
         let extracted = &file_cache[&(crate_idx, target.canon_root_file.clone())];
         if !extracted.is_active {
             continue;
@@ -306,7 +325,7 @@ fn attach_inline_mods(
 
     for inline in inline_mods {
         let child_dir = match inline.path_attr {
-            Some(explicit) => lexically_normalize(&dir_ctx.path_attr_dir.join(explicit)),
+            Some(explicit) => dir_ctx.path_attr_dir.join(explicit),
             None => dir_ctx.default_dir.join(&inline.name),
         };
         let spec = ChildSpec {
@@ -551,6 +570,50 @@ fn is_path_ignored_by_filter(root: &Path, filter: &IgnoreFilter, lexical_path: &
     filter.is_ignored(&rel)
 }
 
+fn path_has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Resolves real existing prefix components (including `..` through existing directories and
+/// symlinks) and checks whether the target falls under `filter`. Never collapses `absent/..`.
+fn is_missing_path_ignored(root: &Path, filter: &IgnoreFilter, raw: &Path) -> bool {
+    let Some(resolved) = resolve_existing_prefix(raw) else {
+        return false;
+    };
+    is_path_ignored_by_filter(root, filter, &resolved)
+}
+
+fn resolve_existing_prefix(raw: &Path) -> Option<PathBuf> {
+    let comps: Vec<std::path::Component<'_>> = raw.components().collect();
+    let mut cur = PathBuf::new();
+    for (idx, comp) in comps.iter().enumerate() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            cur.push("..");
+            cur = cur.canonicalize().ok()?;
+            continue;
+        }
+        cur.push(comp.as_os_str());
+        if cur.symlink_metadata().is_err() {
+            return append_remaining_without_parent(cur, &comps[idx + 1..]);
+        }
+    }
+    Some(cur)
+}
+
+fn append_remaining_without_parent(
+    mut base: PathBuf,
+    rest: &[std::path::Component<'_>],
+) -> Option<PathBuf> {
+    for comp in rest {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return None;
+        }
+        base.push(comp.as_os_str());
+    }
+    Some(base)
+}
+
 fn resolve_external_mod_file(
     root: &Path,
     filter: &IgnoreFilter,
@@ -562,8 +625,8 @@ fn resolve_external_mod_file(
         return resolve_explicit_path_attr(root, filter, dir_ctx, explicit);
     }
 
-    let named = lexically_normalize(&dir_ctx.default_dir.join(format!("{child_name}.rs")));
-    let nested = lexically_normalize(&dir_ctx.default_dir.join(child_name).join("mod.rs"));
+    let named = dir_ctx.default_dir.join(format!("{child_name}.rs"));
+    let nested = dir_ctx.default_dir.join(child_name).join("mod.rs");
     let has_named = named.is_file();
     let has_nested = nested.is_file();
     if has_named && has_nested {
@@ -574,19 +637,13 @@ fn resolve_external_mod_file(
         ));
     }
     if has_named {
-        if is_path_ignored_by_filter(root, filter, &named) {
-            return ExternalModResolution::IgnoredExternal;
-        }
-        return resolve_named_mod_file(&named, child_name);
+        return resolve_named_mod_file(root, filter, &named, child_name);
     }
     if has_nested {
-        if is_path_ignored_by_filter(root, filter, &nested) {
-            return ExternalModResolution::IgnoredExternal;
-        }
-        return resolve_nested_mod_rs(&nested);
+        return resolve_nested_mod_rs(root, filter, &nested);
     }
-    if is_path_ignored_by_filter(root, filter, &named)
-        || is_path_ignored_by_filter(root, filter, &nested)
+    if is_missing_path_ignored(root, filter, &named)
+        || is_missing_path_ignored(root, filter, &nested)
     {
         return ExternalModResolution::IgnoredExternal;
     }
@@ -603,71 +660,82 @@ fn resolve_explicit_path_attr(
     dir_ctx: &DirContext,
     explicit: &str,
 ) -> ExternalModResolution {
-    let lexical = lexically_normalize(&dir_ctx.path_attr_dir.join(explicit));
-    if is_path_ignored_by_filter(root, filter, &lexical) {
-        return ExternalModResolution::IgnoredExternal;
-    }
-    if !lexical.is_file() {
+    let raw = dir_ctx.path_attr_dir.join(explicit);
+    if !raw.is_file() {
+        if is_missing_path_ignored(root, filter, &raw) {
+            return ExternalModResolution::IgnoredExternal;
+        }
         return ExternalModResolution::Missing(format!(
             "#[path = \"{explicit}\"] target not found at {}",
-            lexical.display()
+            raw.display()
         ));
     }
-    let Ok(canon) = lexical.canonicalize() else {
-        return ExternalModResolution::Missing(format!(
-            "cannot canonicalize {}",
-            lexical.display()
-        ));
+    let Ok(canon) = raw.canonicalize() else {
+        return ExternalModResolution::Missing(format!("cannot canonicalize {}", raw.display()));
     };
-    let lexical_parent = lexical
+    if is_path_ignored_by_filter(root, filter, &canon)
+        || (!path_has_parent_dir(&raw) && is_path_ignored_by_filter(root, filter, &raw))
+    {
+        return ExternalModResolution::IgnoredExternal;
+    }
+    let parent_dir = raw
         .parent()
         .expect("module file has parent dir")
         .to_path_buf();
     ExternalModResolution::Found(
         canon,
         DirContext {
-            default_dir: lexical_parent.clone(),
-            path_attr_dir: lexical_parent,
+            default_dir: parent_dir.clone(),
+            path_attr_dir: parent_dir,
         },
     )
 }
 
-fn resolve_named_mod_file(lexical: &Path, child_name: &str) -> ExternalModResolution {
-    let Ok(canon) = lexical.canonicalize() else {
-        return ExternalModResolution::Missing(format!(
-            "cannot canonicalize {}",
-            lexical.display()
-        ));
+fn resolve_named_mod_file(
+    root: &Path,
+    filter: &IgnoreFilter,
+    raw: &Path,
+    child_name: &str,
+) -> ExternalModResolution {
+    let Ok(canon) = raw.canonicalize() else {
+        return ExternalModResolution::Missing(format!("cannot canonicalize {}", raw.display()));
     };
-    let lexical_dir = lexical
+    if is_path_ignored_by_filter(root, filter, &canon)
+        || (!path_has_parent_dir(raw) && is_path_ignored_by_filter(root, filter, raw))
+    {
+        return ExternalModResolution::IgnoredExternal;
+    }
+    let raw_dir = raw
         .parent()
         .expect("module file has parent dir")
         .to_path_buf();
     ExternalModResolution::Found(
         canon,
         DirContext {
-            default_dir: lexical_dir.join(child_name),
-            path_attr_dir: lexical_dir,
+            default_dir: raw_dir.join(child_name),
+            path_attr_dir: raw_dir,
         },
     )
 }
 
-fn resolve_nested_mod_rs(lexical: &Path) -> ExternalModResolution {
-    let Ok(canon) = lexical.canonicalize() else {
-        return ExternalModResolution::Missing(format!(
-            "cannot canonicalize {}",
-            lexical.display()
-        ));
+fn resolve_nested_mod_rs(root: &Path, filter: &IgnoreFilter, raw: &Path) -> ExternalModResolution {
+    let Ok(canon) = raw.canonicalize() else {
+        return ExternalModResolution::Missing(format!("cannot canonicalize {}", raw.display()));
     };
-    let lexical_dir = lexical
+    if is_path_ignored_by_filter(root, filter, &canon)
+        || (!path_has_parent_dir(raw) && is_path_ignored_by_filter(root, filter, raw))
+    {
+        return ExternalModResolution::IgnoredExternal;
+    }
+    let raw_dir = raw
         .parent()
         .expect("module file has parent dir")
         .to_path_buf();
     ExternalModResolution::Found(
         canon,
         DirContext {
-            default_dir: lexical_dir.clone(),
-            path_attr_dir: lexical_dir,
+            default_dir: raw_dir.clone(),
+            path_attr_dir: raw_dir,
         },
     )
 }

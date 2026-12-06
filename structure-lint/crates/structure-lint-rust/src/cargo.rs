@@ -1,6 +1,6 @@
 use crate::cfg::TargetProfile;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -248,6 +248,15 @@ fn should_skip_manifest_dir(
     Ok(is_excluded_rel_path(&format!("{rel}/lib.rs"), filter))
 }
 
+/// Returns true when an explicit `structure-lint.toml` `projects` entry belongs to the Rust frontend.
+pub fn owns_explicit_project(root: &Path, entry: &str) -> bool {
+    let candidate = root.join(entry);
+    if Path::new(entry).file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
+        return true;
+    }
+    candidate.is_dir() && candidate.join("Cargo.toml").symlink_metadata().is_ok()
+}
+
 fn expand_manifest_entry(
     manifest_path: &Path,
     filter_ctx: Option<(&Path, &IgnoreFilter)>,
@@ -265,6 +274,7 @@ fn expand_manifest_entry(
     };
     let ws_dir = manifest_path.parent().expect("manifest has parent dir");
     let excludes = build_glob_set(string_array(workspace.get("exclude")))?;
+    let ws_dep_paths = collect_workspace_dep_paths(workspace);
     let members = string_array(workspace.get("members"));
     for member_pat in members {
         expand_workspace_member(
@@ -276,50 +286,89 @@ fn expand_manifest_entry(
             &mut ws_members,
         )?;
     }
-    expand_implicit_path_members(ws_dir, &excludes, filter_ctx, explicit, &mut ws_members)?;
+    expand_implicit_path_members(
+        ws_dir,
+        &excludes,
+        &ws_dep_paths,
+        filter_ctx,
+        explicit,
+        &mut ws_members,
+    )?;
     for member in ws_members {
         out.insert(member);
     }
     Ok(())
 }
 
-/// Expands implicit Cargo workspace members referenced via local `path = "..."` dependencies inside
-/// `ws_dir` that are not excluded by `[workspace] exclude` (matching Cargo's workspace rules).
+fn collect_workspace_dep_paths(workspace: &toml::Table) -> FxHashMap<String, String> {
+    let mut out = FxHashMap::default();
+    let Some(deps) = workspace.get("dependencies").and_then(Value::as_table) else {
+        return out;
+    };
+    for (dep_key, val) in deps {
+        if let Some(path) = val
+            .as_table()
+            .and_then(|t| t.get("path"))
+            .and_then(Value::as_str)
+        {
+            out.insert(dep_key.clone(), path.to_string());
+        }
+    }
+    out
+}
+
+struct WorkspaceExpandCtx<'a> {
+    ws_dir: &'a Path,
+    excludes: &'a GlobSet,
+    ws_dep_paths: &'a FxHashMap<String, String>,
+    filter_ctx: Option<(&'a Path, &'a IgnoreFilter)>,
+    explicit: bool,
+}
+
+/// Expands implicit Cargo workspace members referenced via direct or inherited (`workspace = true`)
+/// local `path = "..."` dependencies inside `ws_dir` that are not excluded by `[workspace] exclude`.
 fn expand_implicit_path_members(
     ws_dir: &Path,
     excludes: &GlobSet,
+    ws_dep_paths: &FxHashMap<String, String>,
     filter_ctx: Option<(&Path, &IgnoreFilter)>,
     explicit: bool,
     members: &mut Vec<PathBuf>,
 ) -> Result<(), ScanError> {
+    let ctx = WorkspaceExpandCtx {
+        ws_dir,
+        excludes,
+        ws_dep_paths,
+        filter_ctx,
+        explicit,
+    };
     let mut seen: FxHashSet<PathBuf> = members.iter().cloned().collect();
     let mut cursor = 0usize;
 
     while cursor < members.len() {
         let current = members[cursor].clone();
         cursor += 1;
-        expand_single_manifest_path_deps(
-            &current, ws_dir, excludes, filter_ctx, explicit, &mut seen, members,
-        )?;
+        expand_single_manifest_path_deps(&current, &ctx, &mut seen, members)?;
     }
     Ok(())
 }
 
 fn expand_single_manifest_path_deps(
     current: &Path,
-    ws_dir: &Path,
-    excludes: &GlobSet,
-    filter_ctx: Option<(&Path, &IgnoreFilter)>,
-    explicit: bool,
+    ctx: &WorkspaceExpandCtx<'_>,
     seen: &mut FxHashSet<PathBuf>,
     members: &mut Vec<PathBuf>,
 ) -> Result<(), ScanError> {
     let table = parse_cargo_toml(current)?;
     let pkg_dir = current.parent().expect("manifest has parent dir");
-    for rel_dep in collect_local_path_deps(&table) {
-        let dep_dir = lexically_normalize(&pkg_dir.join(&rel_dep));
-        let Some(canon) =
-            resolve_implicit_member_manifest(ws_dir, &dep_dir, excludes, filter_ctx, explicit)?
+    for dep_dir in collect_local_path_deps(&table, pkg_dir, ctx.ws_dir, ctx.ws_dep_paths) {
+        let Some(canon) = resolve_implicit_member_manifest(
+            ctx.ws_dir,
+            &dep_dir,
+            ctx.excludes,
+            ctx.filter_ctx,
+            ctx.explicit,
+        )?
         else {
             continue;
         };
@@ -370,10 +419,21 @@ fn resolve_implicit_member_manifest(
     Ok(table.get("package").is_some().then_some(canon))
 }
 
-fn collect_local_path_deps(table: &toml::Table) -> Vec<String> {
+fn collect_local_path_deps(
+    table: &toml::Table,
+    pkg_dir: &Path,
+    ws_dir: &Path,
+    ws_dep_paths: &FxHashMap<String, String>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        collect_path_deps_in_table(table.get(section).and_then(Value::as_table), &mut out);
+        collect_path_deps_in_table(
+            table.get(section).and_then(Value::as_table),
+            pkg_dir,
+            ws_dir,
+            ws_dep_paths,
+            &mut out,
+        );
     }
     let Some(targets) = table.get("target").and_then(Value::as_table) else {
         return out;
@@ -383,23 +443,40 @@ fn collect_local_path_deps(table: &toml::Table) -> Vec<String> {
             continue;
         };
         for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            collect_path_deps_in_table(tbl.get(section).and_then(Value::as_table), &mut out);
+            collect_path_deps_in_table(
+                tbl.get(section).and_then(Value::as_table),
+                pkg_dir,
+                ws_dir,
+                ws_dep_paths,
+                &mut out,
+            );
         }
     }
     out
 }
 
-fn collect_path_deps_in_table(tbl: Option<&toml::Table>, out: &mut Vec<String>) {
+fn collect_path_deps_in_table(
+    tbl: Option<&toml::Table>,
+    pkg_dir: &Path,
+    ws_dir: &Path,
+    ws_dep_paths: &FxHashMap<String, String>,
+    out: &mut Vec<PathBuf>,
+) {
     let Some(deps) = tbl else {
         return;
     };
-    for val in deps.values() {
-        if let Some(path) = val
-            .as_table()
-            .and_then(|t| t.get("path"))
-            .and_then(Value::as_str)
+    for (dep_key, val) in deps {
+        let Some(dep_tbl) = val.as_table() else {
+            continue;
+        };
+        if let Some(path) = dep_tbl.get("path").and_then(Value::as_str) {
+            out.push(lexically_normalize(&pkg_dir.join(path)));
+            continue;
+        }
+        if dep_tbl.get("workspace").and_then(Value::as_bool) == Some(true)
+            && let Some(ws_path) = ws_dep_paths.get(dep_key)
         {
-            out.push(path.to_string());
+            out.push(lexically_normalize(&ws_dir.join(ws_path)));
         }
     }
 }
@@ -442,6 +519,9 @@ fn resolve_member_manifest(
     if excludes.is_match(&rel_str) {
         return Ok(None);
     }
+    if !explicit && is_dir_filtered(dir, filter_ctx)? {
+        return Ok(None);
+    }
     let member_manifest = dir.join("Cargo.toml");
     let has_entry = member_manifest.symlink_metadata().is_ok();
     if !explicit && has_entry && is_manifest_filtered(&member_manifest, filter_ctx)? {
@@ -454,13 +534,10 @@ fn resolve_member_manifest(
                 member_manifest.display()
             )));
         }
-        if !has_glob_meta(pattern) {
-            return Err(ScanError::Setup(format!(
-                "Cargo workspace member \"{pattern}\" missing Cargo.toml at {}",
-                member_manifest.display()
-            )));
-        }
-        return Ok(None);
+        return Err(ScanError::Setup(format!(
+            "Cargo workspace member \"{pattern}\" missing Cargo.toml at {}",
+            member_manifest.display()
+        )));
     }
     if !explicit && is_manifest_filtered(&member_manifest, filter_ctx)? {
         return Ok(None);
@@ -472,6 +549,27 @@ fn resolve_member_manifest(
         ))
     })?;
     Ok(Some(canon))
+}
+
+fn is_dir_filtered(
+    dir: &Path,
+    filter_ctx: Option<(&Path, &IgnoreFilter)>,
+) -> Result<bool, ScanError> {
+    let Some((root, filter)) = filter_ctx else {
+        return Ok(false);
+    };
+    let Ok(rel_path) = dir.strip_prefix(root) else {
+        return Ok(false);
+    };
+    if filter.is_ignored_path_with_kind(rel_path, true) {
+        return Ok(true);
+    }
+    let Some(rel) =
+        normalize_rel_path(root, dir).map_err(|err| ScanError::Setup(err.to_string()))?
+    else {
+        return Ok(false);
+    };
+    Ok(is_excluded_rel_path(&format!("{rel}/Cargo.toml"), filter))
 }
 
 fn is_manifest_filtered(

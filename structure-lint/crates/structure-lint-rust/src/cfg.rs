@@ -5,8 +5,6 @@ use syn::{Attribute, Expr, ExprLit, Lit, Meta, Token};
 
 pub const DEFAULT_RUST_TARGET: &str = "x86_64-unknown-linux-gnu";
 
-const MAX_CFG_ATTR_DEPTH: usize = 8;
-
 struct TargetSpec {
     triple: &'static str,
     arch: &'static str,
@@ -18,11 +16,59 @@ struct TargetSpec {
     endian: &'static str,
     panic: &'static str,
     families: &'static [&'static str],
+    features: &'static [&'static str],
     atomics: &'static [&'static str],
+    atomic_prim_align: &'static [&'static str],
 }
 
+const ATOMICS_32: &[&str] = &["8", "16", "32", "ptr"];
 const ATOMICS_64: &[&str] = &["8", "16", "32", "64", "ptr"];
 const ATOMICS_64_128: &[&str] = &["8", "16", "32", "64", "128", "ptr"];
+
+const FEAT_X86_BASE: &[&str] = &["fxsr", "sse", "sse2"];
+const FEAT_X86_MUSL: &[&str] = &["crt-static", "fxsr", "sse", "sse2"];
+const FEAT_X86_WIN: &[&str] = &["cmpxchg16b", "fxsr", "sse", "sse2", "sse3"];
+const FEAT_X86_DARWIN: &[&str] = &[
+    "cmpxchg16b",
+    "fxsr",
+    "sse",
+    "sse2",
+    "sse3",
+    "sse4.1",
+    "ssse3",
+];
+const FEAT_X86_ANDROID: &[&str] = &[
+    "fxsr", "popcnt", "sse", "sse2", "sse3", "sse4.1", "sse4.2", "ssse3",
+];
+const FEAT_AARCH64_BASE: &[&str] = &["neon"];
+const FEAT_AARCH64_MUSL: &[&str] = &["crt-static", "neon"];
+const FEAT_AARCH64_IOS: &[&str] = &["aes", "neon", "pmuv3", "sha2"];
+const FEAT_AARCH64_IOS_SIM: &[&str] = &[
+    "aes", "crc", "dpb", "fcma", "fp16", "jsconv", "lor", "lse", "neon", "paca", "pacg", "pan",
+    "pmuv3", "ras", "rcpc", "rdm", "sha2", "vh",
+];
+const FEAT_AARCH64_DARWIN: &[&str] = &[
+    "aes", "crc", "dit", "dotprod", "dpb", "dpb2", "fcma", "fhm", "flagm", "fp16", "frintts",
+    "jsconv", "lor", "lse", "neon", "paca", "pacg", "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm",
+    "sb", "sha2", "sha3", "ssbs", "vh",
+];
+const FEAT_WASM_UNKNOWN: &[&str] = &[
+    "bulk-memory",
+    "multivalue",
+    "mutable-globals",
+    "nontrapping-fptoint",
+    "reference-types",
+    "sign-ext",
+];
+const FEAT_WASM_WASI: &[&str] = &[
+    "bulk-memory",
+    "crt-static",
+    "multivalue",
+    "mutable-globals",
+    "nontrapping-fptoint",
+    "reference-types",
+    "sign-ext",
+];
 
 const KNOWN_TARGETS: &[TargetSpec] = &[
     TargetSpec {
@@ -36,7 +82,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_X86_BASE,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_64,
     },
     TargetSpec {
         triple: "x86_64-unknown-linux-musl",
@@ -49,7 +97,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_X86_MUSL,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_64,
     },
     TargetSpec {
         triple: "aarch64-unknown-linux-gnu",
@@ -62,7 +112,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_AARCH64_BASE,
         atomics: ATOMICS_64_128,
+        atomic_prim_align: ATOMICS_64_128,
     },
     TargetSpec {
         triple: "aarch64-unknown-linux-musl",
@@ -75,7 +127,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_AARCH64_MUSL,
         atomics: ATOMICS_64_128,
+        atomic_prim_align: ATOMICS_64_128,
     },
     TargetSpec {
         triple: "i686-unknown-linux-gnu",
@@ -88,7 +142,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_X86_BASE,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_32,
     },
     TargetSpec {
         triple: "i686-unknown-linux-musl",
@@ -101,7 +157,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_X86_MUSL,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_32,
     },
     TargetSpec {
         triple: "x86_64-apple-darwin",
@@ -114,7 +172,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
-        atomics: ATOMICS_64,
+        features: FEAT_X86_DARWIN,
+        atomics: ATOMICS_64_128,
+        atomic_prim_align: ATOMICS_64_128,
     },
     TargetSpec {
         triple: "aarch64-apple-darwin",
@@ -127,7 +187,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_AARCH64_DARWIN,
         atomics: ATOMICS_64_128,
+        atomic_prim_align: ATOMICS_64_128,
     },
     TargetSpec {
         triple: "aarch64-apple-ios",
@@ -140,20 +202,24 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_AARCH64_IOS,
         atomics: ATOMICS_64_128,
+        atomic_prim_align: ATOMICS_64_128,
     },
     TargetSpec {
         triple: "aarch64-apple-ios-sim",
         arch: "aarch64",
         vendor: "apple",
         os: "ios",
-        env: "",
+        env: "sim",
         abi: "sim",
         pointer_width: "64",
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_AARCH64_IOS_SIM,
         atomics: ATOMICS_64_128,
+        atomic_prim_align: ATOMICS_64_128,
     },
     TargetSpec {
         triple: "x86_64-pc-windows-msvc",
@@ -166,7 +232,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["windows"],
-        atomics: ATOMICS_64,
+        features: FEAT_X86_WIN,
+        atomics: ATOMICS_64_128,
+        atomic_prim_align: ATOMICS_64_128,
     },
     TargetSpec {
         triple: "x86_64-pc-windows-gnu",
@@ -179,7 +247,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["windows"],
-        atomics: ATOMICS_64,
+        features: FEAT_X86_WIN,
+        atomics: ATOMICS_64_128,
+        atomic_prim_align: ATOMICS_64_128,
     },
     TargetSpec {
         triple: "aarch64-pc-windows-msvc",
@@ -192,7 +262,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["windows"],
+        features: FEAT_AARCH64_BASE,
         atomics: ATOMICS_64_128,
+        atomic_prim_align: ATOMICS_64_128,
     },
     TargetSpec {
         triple: "i686-pc-windows-msvc",
@@ -205,7 +277,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["windows"],
+        features: FEAT_X86_BASE,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_64,
     },
     TargetSpec {
         triple: "i686-pc-windows-gnu",
@@ -218,7 +292,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["windows"],
+        features: FEAT_X86_BASE,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_64,
     },
     TargetSpec {
         triple: "wasm32-unknown-unknown",
@@ -231,7 +307,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "abort",
         families: &["wasm"],
+        features: FEAT_WASM_UNKNOWN,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_64,
     },
     TargetSpec {
         triple: "wasm32-wasip1",
@@ -244,7 +322,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "abort",
         families: &["wasm"],
+        features: FEAT_WASM_WASI,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_64,
     },
     TargetSpec {
         triple: "wasm32-wasip2",
@@ -257,7 +337,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "abort",
         families: &["wasm"],
+        features: FEAT_WASM_WASI,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_64,
     },
     TargetSpec {
         triple: "x86_64-unknown-freebsd",
@@ -270,7 +352,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_X86_BASE,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_64,
     },
     TargetSpec {
         triple: "x86_64-unknown-openbsd",
@@ -283,7 +367,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_X86_BASE,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_64,
     },
     TargetSpec {
         triple: "x86_64-unknown-netbsd",
@@ -296,7 +382,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_X86_BASE,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_64,
     },
     TargetSpec {
         triple: "aarch64-linux-android",
@@ -309,7 +397,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_AARCH64_BASE,
         atomics: ATOMICS_64_128,
+        atomic_prim_align: ATOMICS_64_128,
     },
     TargetSpec {
         triple: "x86_64-linux-android",
@@ -322,7 +412,9 @@ const KNOWN_TARGETS: &[TargetSpec] = &[
         endian: "little",
         panic: "unwind",
         families: &["unix"],
+        features: FEAT_X86_ANDROID,
         atomics: ATOMICS_64,
+        atomic_prim_align: ATOMICS_64,
     },
 ];
 
@@ -398,10 +490,15 @@ impl TargetProfile {
                 profile.flags.insert(family.to_string());
             }
         }
+        for &feat in spec.features {
+            profile.insert_value("target_feature", feat);
+        }
         for &width in spec.atomics {
             profile.insert_value("target_has_atomic", width);
             profile.insert_value("target_has_atomic_load_store", width);
             profile.insert_value("target_has_atomic_equal_alignment", width);
+        }
+        for &width in spec.atomic_prim_align {
             profile.insert_value("target_has_atomic_primitive_alignment", width);
         }
         Ok(profile)
@@ -423,6 +520,11 @@ impl TargetProfile {
                     "--rust-cfg \"{raw}\" contradicts the production scan profile"
                 ));
             }
+            if is_fixed_target_cfg_key(k) && !self.has_value(k, v) {
+                return Err(format!(
+                    "--rust-cfg \"{raw}\" contradicts the active --rust-target profile; select the target with --rust-target instead"
+                ));
+            }
             self.insert_value(k, v);
             return Ok(());
         }
@@ -431,8 +533,19 @@ impl TargetProfile {
                 "--rust-cfg \"{raw}\" cannot enable test or doctest in production scans"
             ));
         }
+        if is_fixed_target_cfg_flag(trimmed) && !self.flags.contains(trimmed) {
+            return Err(format!(
+                "--rust-cfg \"{raw}\" contradicts the active --rust-target profile; select the target with --rust-target instead"
+            ));
+        }
         self.flags.insert(trimmed.to_string());
         Ok(())
+    }
+
+    fn has_value(&self, key: &str, value: &str) -> bool {
+        self.values
+            .get(key)
+            .is_some_and(|vals| vals.contains(value))
     }
 
     fn insert_value(&mut self, key: &str, value: &str) {
@@ -450,7 +563,7 @@ impl TargetProfile {
             ..EffectiveAttrs::default()
         };
         for attr in attrs {
-            self.apply_effective_meta(&attr.meta, 0, &mut out);
+            self.apply_effective_meta(&attr.meta, &mut out);
         }
         out
     }
@@ -473,10 +586,7 @@ impl TargetProfile {
         self.eval_meta(&meta)
     }
 
-    fn apply_effective_meta(&self, meta: &Meta, depth: usize, out: &mut EffectiveAttrs) {
-        if depth > MAX_CFG_ATTR_DEPTH {
-            return;
-        }
+    fn apply_effective_meta(&self, meta: &Meta, out: &mut EffectiveAttrs) {
         if is_test_meta(meta) {
             out.is_active = false;
             return;
@@ -499,7 +609,7 @@ impl TargetProfile {
             return;
         }
         if list.path.is_ident("cfg_attr") {
-            self.expand_cfg_attr_list(&list.tokens, depth + 1, out);
+            self.expand_cfg_attr_list(&list.tokens, out);
             return;
         }
         if list.path.is_ident("derive") {
@@ -511,12 +621,7 @@ impl TargetProfile {
         }
     }
 
-    fn expand_cfg_attr_list(
-        &self,
-        tokens: &proc_macro2::TokenStream,
-        next_depth: usize,
-        out: &mut EffectiveAttrs,
-    ) {
+    fn expand_cfg_attr_list(&self, tokens: &proc_macro2::TokenStream, out: &mut EffectiveAttrs) {
         let Ok(parsed) = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(tokens.clone())
         else {
             return;
@@ -529,7 +634,7 @@ impl TargetProfile {
             return;
         }
         for nested in rest {
-            self.apply_effective_meta(nested, next_depth, out);
+            self.apply_effective_meta(nested, out);
         }
     }
 
@@ -587,6 +692,25 @@ impl TargetProfile {
 
 fn is_forbidden_production_cfg_key(key: &str) -> bool {
     matches!(key, "test" | "doctest")
+}
+
+fn is_fixed_target_cfg_key(key: &str) -> bool {
+    matches!(
+        key,
+        "target_arch"
+            | "target_vendor"
+            | "target_os"
+            | "target_env"
+            | "target_abi"
+            | "target_endian"
+            | "target_pointer_width"
+            | "target_family"
+            | "panic"
+    )
+}
+
+fn is_fixed_target_cfg_flag(flag: &str) -> bool {
+    matches!(flag, "unix" | "windows")
 }
 
 fn is_test_meta(meta: &Meta) -> bool {

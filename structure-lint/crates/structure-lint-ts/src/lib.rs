@@ -19,6 +19,10 @@ impl LanguageFrontend for TsFrontend {
         Language::Ts
     }
 
+    fn owns_project(&self, root: &Path, entry: &str) -> bool {
+        projects::owns_explicit_project(root, entry)
+    }
+
     fn collect(
         &self,
         root: &Path,

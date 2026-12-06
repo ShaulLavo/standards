@@ -17,6 +17,24 @@ fn write_file(root: &Path, rel: &str, content: &str) {
     fs::write(path, content).unwrap();
 }
 
+fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for (rel, content) in files {
+        write_file(root, rel, content);
+    }
+}
+
+fn run_rust(
+    root: &Path,
+    config: &Config,
+) -> Result<(Model, structure_lint_core::engine::ScanOutcome), String> {
+    let mut model = Model::new(root.to_path_buf());
+    RustFrontend
+        .collect(root, config, &mut model, CollectMode::Full)
+        .map_err(|err| err.to_string())?;
+    let outcome = evaluate(&model, config, &[]);
+    Ok((model, outcome))
+}
+
 fn scan_rust(root: &Path, config: &Config) -> (Model, structure_lint_core::engine::ScanOutcome) {
     let mut model = Model::new(root.to_path_buf());
     RustFrontend
@@ -1405,5 +1423,583 @@ pub struct Bag {
     assert!(
         find("wide-injection").is_empty(),
         "manual impl Copy must not trigger wide-injection"
+    );
+}
+
+#[test]
+fn round2_workspace_missing_glob_member_and_inherited_workspace_dep() {
+    // 1. Glob-matched workspace member dir without Cargo.toml fails closed unless excluded.
+    let missing_glob = tempdir().unwrap();
+    write_files(
+        missing_glob.path(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            (
+                "crates/good/Cargo.toml",
+                "[package]\nname = \"good\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("crates/good/src/lib.rs", "pub fn ok() -> u32 { 1 }\n"),
+            ("crates/orphan/README.md", "no manifest here\n"),
+        ],
+    );
+    let err = run_rust(missing_glob.path(), &Config::default()).unwrap_err();
+    assert!(
+        err.contains("missing Cargo.toml"),
+        "expected missing Cargo.toml error for glob member, got: {err}"
+    );
+
+    // Adding orphan to `[workspace] exclude` makes it scan cleanly.
+    write_files(
+        missing_glob.path(),
+        &[(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/orphan\"]\n",
+        )],
+    );
+    let (_m_ok, out_ok) = run_rust(missing_glob.path(), &Config::default()).unwrap();
+    assert_eq!(out_ok.exit_code, EXIT_CLEAN);
+    assert_eq!(out_ok.report.files, 1);
+
+    // 2. Root package + `[workspace.dependencies]` path dep opted in via `member.workspace = true`.
+    let inherited = tempdir().unwrap();
+    write_files(
+        inherited.path(),
+        &[
+            (
+                "Cargo.toml",
+                r#"[package]
+name = "root-pkg"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[workspace.dependencies]
+member = { path = "member" }
+
+[dependencies]
+member.workspace = true
+"#,
+            ),
+            ("src/lib.rs", "pub fn root_fn() -> u32 { 1 }\n"),
+            (
+                "member/Cargo.toml",
+                "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("member/src/lib.rs", "pub fn member_fn() -> u32 { 2 }\n"),
+        ],
+    );
+    let cfg = Config {
+        projects: Some(vec!["Cargo.toml".to_string()]),
+        ..Config::default()
+    };
+    let (_m_inh, out_inh) = run_rust(inherited.path(), &cfg).unwrap();
+    assert_eq!(out_inh.exit_code, EXIT_CLEAN);
+    assert_eq!(
+        out_inh.report.files, 2,
+        "inherited workspace.dependencies path dep must be admitted: {:?}",
+        out_inh.report
+    );
+}
+
+#[test]
+fn round2_cfg_profiles_contradictory_flags_deep_cfg_attr_and_active_boundaries() {
+    // 1. Default x86_64-unknown-linux-gnu exposes target_feature = "sse2";
+    //    x86_64-pc-windows-msvc exposes target_has_atomic = "128";
+    //    aarch64-apple-ios-sim exposes target_env = "sim".
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"cfg-check\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                r#"#[cfg(target_feature = "sse2")]
+mod sse_only;
+
+#[cfg(target_has_atomic = "128")]
+mod atomic128_only;
+
+#[cfg(target_env = "sim")]
+mod ios_sim_only;
+
+// Nine nested cfg_attr(unix, ...) around cfg(test) must omit `never_exists`.
+#[cfg_attr(unix, cfg_attr(unix, cfg_attr(unix, cfg_attr(unix, cfg_attr(unix, cfg_attr(unix, cfg_attr(unix, cfg_attr(unix, cfg_attr(unix, cfg(test))))))))))]
+mod never_exists;
+
+pub trait Api {
+    #[cfg(windows)]
+    fn win_only(_: crate::missing::Missing);
+    fn ok(&self) -> u32;
+}
+
+pub fn pick(x: u32) -> u32 {
+    match x {
+        #[cfg(windows)]
+        0 => crate::missing::g(),
+        _ => 1,
+    }
+}
+"#,
+            ),
+            ("src/sse_only.rs", "pub fn s() -> u32 { 1 }\n"),
+            ("src/atomic128_only.rs", "pub fn a() -> u32 { 2 }\n"),
+            ("src/ios_sim_only.rs", "pub fn i() -> u32 { 3 }\n"),
+        ],
+    );
+
+    // Default Linux profile admits lib.rs + sse_only.rs (2 files) and skips inactive trait/match/9-deep cfg_attr.
+    let (_m_lin, out_lin) = run_rust(dir.path(), &Config::default()).unwrap();
+    assert_eq!(out_lin.exit_code, EXIT_CLEAN);
+    assert_eq!(out_lin.report.files, 2);
+
+    // Windows x86_64 MSVC profile exposes both sse2 and target_has_atomic = "128" (3 files).
+    let win_cfg = Config {
+        rust_target: Some("x86_64-pc-windows-msvc".to_string()),
+        ..Config::default()
+    };
+    let win_dir = tempdir().unwrap();
+    write_files(
+        win_dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"win-check\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "#[cfg(all(target_feature = \"sse2\", target_has_atomic = \"128\"))]\nmod both;\n",
+            ),
+            ("src/both.rs", "pub fn ok() -> u32 { 1 }\n"),
+        ],
+    );
+    let (_m_win, out_win) = run_rust(win_dir.path(), &win_cfg).unwrap();
+    assert_eq!(out_win.exit_code, EXIT_CLEAN);
+    assert_eq!(out_win.report.files, 2);
+
+    // aarch64-apple-ios-sim exposes target_env = "sim".
+    let sim_cfg = Config {
+        rust_target: Some("aarch64-apple-ios-sim".to_string()),
+        ..Config::default()
+    };
+    let sim_dir = tempdir().unwrap();
+    write_files(
+        sim_dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"sim-check\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "#[cfg(all(target_env = \"sim\", target_abi = \"sim\"))]\nmod sim;\n",
+            ),
+            ("src/sim.rs", "pub fn ok() -> u32 { 1 }\n"),
+        ],
+    );
+    let (_m_sim, out_sim) = run_rust(sim_dir.path(), &sim_cfg).unwrap();
+    assert_eq!(out_sim.exit_code, EXIT_CLEAN);
+    assert_eq!(out_sim.report.files, 2);
+
+    // Contradictory `--rust-cfg windows` and `--rust-cfg target_os=windows` on Linux fail closed.
+    let bad_flag = Config {
+        rust_cfgs: vec!["windows".to_string()],
+        ..Config::default()
+    };
+    assert!(run_rust(dir.path(), &bad_flag).is_err());
+    let bad_os = Config {
+        rust_cfgs: vec!["target_os=windows".to_string()],
+        ..Config::default()
+    };
+    assert!(run_rust(dir.path(), &bad_os).is_err());
+
+    // Function-body `#[cfg(test)] { ... }` block is excluded from `long-file` line count.
+    let long_dir = tempdir().unwrap();
+    let mut body = String::from("pub fn main_logic() -> u32 {\n    #[cfg(test)]\n    {\n");
+    for i in 0..40 {
+        body.push_str(&format!("        let _v{i} = {i};\n"));
+    }
+    body.push_str("    }\n    1\n}\n");
+    write_files(
+        long_dir.path(),
+        &[
+            ("structure-lint.toml", "[rules.\"long-file\"]\nmax = 20\n"),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"long-block\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", &body),
+        ],
+    );
+    let long_cfg = Config::load(long_dir.path()).unwrap();
+    let (_m_long, out_long) = run_rust(long_dir.path(), &long_cfg).unwrap();
+    assert_eq!(
+        out_long.exit_code, EXIT_CLEAN,
+        "function-body #[cfg(test)] block must be excluded from long-file: {:?}",
+        out_long.report.findings
+    );
+}
+
+#[test]
+fn round2_uncollapsed_paths_ignored_root_strict_alias_long_chain_and_block_shadowing() {
+    // 1. `#[path = "absent/../actual.rs"]` fails closed; `link/../actual.rs` follows symlink target parent.
+    let absent_dir = tempdir().unwrap();
+    write_files(
+        absent_dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"absent-path\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "#[path = \"absent/../actual.rs\"]\nmod m;\n"),
+            ("src/actual.rs", "pub fn ok() -> u32 { 1 }\n"),
+        ],
+    );
+    let (_m_ab, out_ab) = run_rust(absent_dir.path(), &Config::default()).unwrap();
+    assert_eq!(out_ab.exit_code, EXIT_ERROR);
+    assert!(!out_ab.report.complete);
+
+    #[cfg(unix)]
+    {
+        let sym_dir = tempdir().unwrap();
+        write_files(
+            sym_dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"sym-parent\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                ),
+                ("src/lib.rs", "#[path = \"link/../actual.rs\"]\nmod m;\n"),
+                ("src/other/actual.rs", "pub fn ok() -> u32 { 1 }\n"),
+                ("src/other/nested/keep.txt", "keep\n"),
+            ],
+        );
+        std::os::unix::fs::symlink(
+            sym_dir.path().join("src/other/nested"),
+            sym_dir.path().join("src/link"),
+        )
+        .unwrap();
+        let (_m_sym, out_sym) = run_rust(sym_dir.path(), &Config::default()).unwrap();
+        assert_eq!(out_sym.exit_code, EXIT_CLEAN);
+        assert_eq!(out_sym.report.files, 2);
+    }
+
+    // 2. Ignoring sole crate root `src/lib.rs` yields zero admitted files (exit 2).
+    let ign_dir = tempdir().unwrap();
+    write_files(
+        ign_dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"ign-root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub fn ok() -> u32 { 1 }\n"),
+        ],
+    );
+    let ign_cfg = Config {
+        ignore: vec!["src/lib.rs".to_string()],
+        ..Config::default()
+    };
+    let (_m_ign, out_ign) = run_rust(ign_dir.path(), &ign_cfg).unwrap();
+    assert_eq!(out_ign.exit_code, EXIT_ERROR);
+    assert_eq!(out_ign.report.files, 0);
+
+    // 3. First-party module alias `use crate::a as x; x::missing();` fails closed.
+    let alias_missing = tempdir().unwrap();
+    write_files(
+        alias_missing.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"alias-miss\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod a;\nuse crate::a as x;\npub fn f() { x::missing(); }\n",
+            ),
+            ("src/a.rs", "pub fn real() {}\n"),
+        ],
+    );
+    let (_m_am, out_am) = run_rust(alias_missing.path(), &Config::default()).unwrap();
+    assert_eq!(out_am.exit_code, EXIT_ERROR);
+    assert!(!out_am.report.complete);
+
+    // 4. Reverse-ordered 20-step `pub use self::` chain in 2 modules converges cleanly.
+    let chain_dir = tempdir().unwrap();
+    let mut chain_lib = String::from("mod leaf;\n");
+    for i in (1..=20).rev() {
+        chain_lib.push_str(&format!("pub use self::s{i} as s{};\n", i + 1));
+    }
+    chain_lib.push_str("pub use self::leaf::target as s1;\n");
+    chain_lib.push_str("pub fn run() { self::s21(); }\n");
+    write_files(
+        chain_dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"long-chain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", &chain_lib),
+            ("src/leaf.rs", "pub fn target() {}\n"),
+        ],
+    );
+    let (_m_ch, out_ch) = run_rust(chain_dir.path(), &Config::default()).unwrap();
+    assert_eq!(out_ch.exit_code, EXIT_CLEAN);
+    assert!(out_ch.report.complete);
+
+    // 5. Block-local `use crate::c as x;` shadows module-level `use crate::b as x;` without false SCC.
+    let shadow_dir = tempdir().unwrap();
+    write_files(
+        shadow_dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"block-shadow\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n"),
+            (
+                "src/a.rs",
+                r#"#[allow(unused_imports)]
+use crate::b as x;
+
+pub fn entry() {
+    use crate::c as x;
+    x::child::g();
+}
+
+pub fn ping() {}
+"#,
+            ),
+            (
+                "src/b.rs",
+                "pub mod child { pub fn g() { crate::a::ping(); } }\n",
+            ),
+            ("src/c.rs", "pub mod child { pub fn g() {} }\n"),
+        ],
+    );
+    let (_m_sh, out_sh) = run_rust(shadow_dir.path(), &Config::default()).unwrap();
+    assert!(out_sh.report.complete);
+    let cycles: Vec<&str> = out_sh
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "module-cycle")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(
+        cycles.is_empty(),
+        "block-local alias shadowing must not create false SCC with b::child: {cycles:?}"
+    );
+}
+
+#[test]
+fn round2_behavior_negatives_copy_resolution_struct_literal_tangle_guards_and_cross_file_impls() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"neg-rules\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                r#"pub mod deps;
+pub mod local_copy;
+pub mod real_copy;
+pub mod tangle_a;
+pub mod tangle_b;
+pub mod state;
+pub mod writer1;
+pub mod writer2;
+pub mod split_wrapper;
+pub mod split_extra;
+"#,
+            ),
+            (
+                "src/deps.rs",
+                r#"pub trait D0 {} pub trait D1 {} pub trait D2 {} pub trait D3 {} pub trait D4 {}
+pub trait D5 {} pub trait D6 {} pub trait D7 {} pub trait D8 {} pub trait D9 {}
+pub struct Backend;
+impl Backend {
+    pub fn a(&self) -> u32 { 1 }
+    pub fn b(&self) -> u32 { 2 }
+    pub fn c(&self) -> u32 { 3 }
+}
+"#,
+            ),
+            // Local unrelated `trait Copy {}` on collaborator structs must NOT suppress wide-injection.
+            (
+                "src/local_copy.rs",
+                r#"pub trait Copy {}
+pub struct C0; impl C0 { pub fn f(&self) {} } impl Copy for C0 {}
+pub struct C1; impl C1 { pub fn f(&self) {} } impl Copy for C1 {}
+pub struct C2; impl C2 { pub fn f(&self) {} } impl Copy for C2 {}
+pub struct C3; impl C3 { pub fn f(&self) {} } impl Copy for C3 {}
+pub struct C4; impl C4 { pub fn f(&self) {} } impl Copy for C4 {}
+pub struct C5; impl C5 { pub fn f(&self) {} } impl Copy for C5 {}
+pub struct C6; impl C6 { pub fn f(&self) {} } impl Copy for C6 {}
+pub struct C7; impl C7 { pub fn f(&self) {} } impl Copy for C7 {}
+pub struct C8; impl C8 { pub fn f(&self) {} } impl Copy for C8 {}
+pub struct C9; impl C9 { pub fn f(&self) {} } impl Copy for C9 {}
+pub struct FakeCopyConsumer {
+    pub c0: C0, pub c1: C1, pub c2: C2, pub c3: C3, pub c4: C4,
+    pub c5: C5, pub c6: C6, pub c7: C7, pub c8: C8, pub c9: C9,
+}
+"#,
+            ),
+            // Aliased `use core::marker::Copy as RealCopy;` on collaborator structs MUST suppress wide-injection.
+            (
+                "src/real_copy.rs",
+                r#"use core::marker::Copy as RealCopy;
+#[derive(Clone)] pub struct R0; impl R0 { pub fn f(&self) {} } impl RealCopy for R0 {}
+#[derive(Clone)] pub struct R1; impl R1 { pub fn f(&self) {} } impl RealCopy for R1 {}
+#[derive(Clone)] pub struct R2; impl R2 { pub fn f(&self) {} } impl RealCopy for R2 {}
+#[derive(Clone)] pub struct R3; impl R3 { pub fn f(&self) {} } impl RealCopy for R3 {}
+#[derive(Clone)] pub struct R4; impl R4 { pub fn f(&self) {} } impl RealCopy for R4 {}
+#[derive(Clone)] pub struct R5; impl R5 { pub fn f(&self) {} } impl RealCopy for R5 {}
+#[derive(Clone)] pub struct R6; impl R6 { pub fn f(&self) {} } impl RealCopy for R6 {}
+#[derive(Clone)] pub struct R7; impl R7 { pub fn f(&self) {} } impl RealCopy for R7 {}
+#[derive(Clone)] pub struct R8; impl R8 { pub fn f(&self) {} } impl RealCopy for R8 {}
+#[derive(Clone)] pub struct R9; impl R9 { pub fn f(&self) {} } impl RealCopy for R9 {}
+pub struct TrueCopyConsumer {
+    pub r0: R0, pub r1: R1, pub r2: R2, pub r3: R3, pub r4: R4,
+    pub r5: R5, pub r6: R6, pub r7: R7, pub r8: R8, pub r9: R9,
+}
+"#,
+            ),
+            // Struct literal containing a behavior call `B { n: B::read() }` is NOT pure wiring -> must tangle!
+            (
+                "src/tangle_a.rs",
+                r#"use crate::tangle_b::B;
+pub struct A { pub n: u32 }
+impl A {
+    pub fn read() -> u32 { 1 }
+    pub fn make_b() -> B { B { n: B::read() } }
+}
+"#,
+            ),
+            (
+                "src/tangle_b.rs",
+                r#"use crate::tangle_a::A;
+pub struct B { pub n: u32 }
+impl B {
+    pub fn read() -> u32 { 2 }
+    pub fn make_a() -> A { A { n: A::read() } }
+}
+"#,
+            ),
+            // Two shared statics: SHADOWED is only mutated after `let guard = &mut local;`,
+            // FIELD_GUARD is mutated via `guard.count += 1`.
+            (
+                "src/state.rs",
+                r#"use std::sync::Mutex;
+pub struct Counter { pub count: u32 }
+pub static SHADOWED: Mutex<u32> = Mutex::new(0);
+pub static FIELD_GUARD: Mutex<Counter> = Mutex::new(Counter { count: 0 });
+"#,
+            ),
+            (
+                "src/writer1.rs",
+                r#"use crate::state::{FIELD_GUARD, SHADOWED};
+pub fn run() {
+    let _g = SHADOWED.lock().unwrap();
+    let mut local = 0u32;
+    let guard = &mut local;
+    *guard = 1;
+    let mut fg = FIELD_GUARD.lock().unwrap();
+    fg.count += 1;
+}
+"#,
+            ),
+            (
+                "src/writer2.rs",
+                r#"use crate::state::{FIELD_GUARD, SHADOWED};
+pub fn run() {
+    let guard = SHADOWED.lock().unwrap();
+    let _ = *guard;
+    let mut local = 0u32;
+    let guard = &mut local;
+    *guard = 2;
+    let mut fg = FIELD_GUARD.lock().unwrap();
+    fg.count += 2;
+}
+"#,
+            ),
+            // Split impl across TWO files: 3 forwards in split_wrapper.rs + 8 real methods in split_extra.rs => 3/11 (< 50%).
+            (
+                "src/split_wrapper.rs",
+                r#"use crate::deps::Backend;
+pub struct CrossFileWrapper { pub backend: Backend }
+impl CrossFileWrapper {
+    pub fn a(&self) -> u32 { self.backend.a() }
+    pub fn b(&self) -> u32 { self.backend.b() }
+    pub fn c(&self) -> u32 { self.backend.c() }
+}
+"#,
+            ),
+            (
+                "src/split_extra.rs",
+                r#"use crate::split_wrapper::CrossFileWrapper;
+impl CrossFileWrapper {
+    pub fn r1(&self, x: u32) -> u32 { x + 1 }
+    pub fn r2(&self, x: u32) -> u32 { x + 2 }
+    pub fn r3(&self, x: u32) -> u32 { x + 3 }
+    pub fn r4(&self, x: u32) -> u32 { x + 4 }
+    pub fn r5(&self, x: u32) -> u32 { x + 5 }
+    pub fn r6(&self, x: u32) -> u32 { x + 6 }
+    pub fn r7(&self, x: u32) -> u32 { x + 7 }
+    pub fn r8(&self, x: u32) -> u32 { x + 8 }
+}
+"#,
+            ),
+        ],
+    );
+
+    let (_model, outcome) = run_rust(dir.path(), &Config::default()).unwrap();
+    assert!(outcome.report.complete);
+    let find = |rule: &str| -> Vec<&str> {
+        outcome
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.rule == rule)
+            .map(|f| f.key.as_str())
+            .collect()
+    };
+
+    let wide = find("wide-injection");
+    assert!(
+        wide.contains(&"[rust] src/local_copy.rs#FakeCopyConsumer"),
+        "local trait Copy must NOT suppress wide-injection: {wide:?}"
+    );
+    assert!(
+        !wide.contains(&"[rust] src/real_copy.rs#TrueCopyConsumer"),
+        "aliased core::marker::Copy must suppress wide-injection: {wide:?}"
+    );
+
+    let tangles = find("tangle");
+    assert!(
+        !tangles.is_empty(),
+        "reciprocal struct literals calling B::read() / A::read() must tangle: {tangles:?}"
+    );
+
+    let shared = find("shared-state");
+    assert!(
+        shared.contains(&"[rust] src/state.rs#FIELD_GUARD"),
+        "guard.count += 1 across two files must trigger shared-state: {shared:?}"
+    );
+    assert!(
+        !shared.contains(&"[rust] src/state.rs#SHADOWED"),
+        "shadowed `let guard = &mut local; *guard = ...` must NOT trigger shared-state: {shared:?}"
+    );
+
+    let shallow = find("shallow-module");
+    assert!(
+        !shallow.contains(&"[rust] src/split_wrapper.rs"),
+        "cross-file split impl 3/11 must NOT trigger shallow-module: {shallow:?}"
     );
 }

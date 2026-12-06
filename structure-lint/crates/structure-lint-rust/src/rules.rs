@@ -87,7 +87,7 @@ struct ForwardSite {
 type TypeKey = (usize, String);
 type TypeRefMap = BTreeMap<TypeKey, BTreeMap<TypeKey, (u32, bool)>>;
 type DupTypeGroups = BTreeMap<(String, String, String), BTreeMap<String, (u32, u32)>>;
-type ImplForwardKey = (String, TypeKey);
+type ImplForwardGroup = (usize, Vec<(String, ForwardSite)>);
 
 #[derive(Default)]
 struct TargetFacts {
@@ -100,7 +100,7 @@ struct TargetFacts {
     field_writes: BTreeMap<(usize, String, String), BTreeMap<String, u32>>,
     static_writes: BTreeMap<TypeKey, BTreeMap<String, u32>>,
     file_forwards: BTreeMap<String, Vec<ForwardSite>>,
-    impl_forward_groups: BTreeMap<ImplForwardKey, (usize, Vec<ForwardSite>)>,
+    impl_forward_groups: BTreeMap<TypeKey, ImplForwardGroup>,
 }
 
 pub fn run_rust_rules(
@@ -474,15 +474,9 @@ fn register_impl_method_counts(
     rf: &crate::extract::ModRuleFacts,
     facts: &mut TargetFacts,
 ) {
-    for copy_path in &rf.manual_copy_types {
-        if let Some(owner) = resolve_symbol_segs(target, scopes, mod_idx, copy_path)
-            && let Some(ty) = facts.types.get_mut(&owner)
-        {
-            ty.is_copy = true;
-        }
-    }
     for imp in &rf.impls {
         if imp.is_trait_impl {
+            maybe_mark_manual_copy(target, scopes, mod_idx, imp, facts);
             continue;
         }
         let Some(owner) = resolve_symbol_segs(target, scopes, mod_idx, &imp.self_ty_path) else {
@@ -494,6 +488,68 @@ fn register_impl_method_counts(
         ty.inherent_methods = ty.inherent_methods.saturating_add(imp.active_method_count);
         ty.has_mutating_method |= imp.has_mutating_method;
     }
+}
+
+fn maybe_mark_manual_copy(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    imp: &crate::extract::ExtractedImpl,
+    facts: &mut TargetFacts,
+) {
+    let Some((leading_colon, trait_path)) = &imp.trait_impl_path else {
+        return;
+    };
+    if !is_std_copy_trait(target, scopes, mod_idx, *leading_colon, trait_path) {
+        return;
+    }
+    let Some(owner) = resolve_symbol_segs(target, scopes, mod_idx, &imp.self_ty_path) else {
+        return;
+    };
+    if let Some(ty) = facts.types.get_mut(&owner) {
+        ty.is_copy = true;
+    }
+}
+
+fn is_std_copy_trait(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    leading_colon: bool,
+    trait_path: &[String],
+) -> bool {
+    if trait_path.is_empty() {
+        return false;
+    }
+    if !leading_colon && resolve_symbol_segs(target, scopes, mod_idx, trait_path).is_some() {
+        return false;
+    }
+    let resolved = expand_external_trait_path(scopes, mod_idx, leading_colon, trait_path);
+    matches!(
+        resolved
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["Copy"] | ["core", "marker", "Copy"] | ["std", "marker", "Copy"]
+    )
+}
+
+fn expand_external_trait_path(
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    leading_colon: bool,
+    trait_path: &[String],
+) -> Vec<String> {
+    if leading_colon {
+        return trait_path.to_vec();
+    }
+    let Some(mapped) = scopes[mod_idx].external_sym_targets.get(&trait_path[0]) else {
+        return trait_path.to_vec();
+    };
+    let mut out = mapped.clone();
+    out.extend_from_slice(&trait_path[1..]);
+    out
 }
 
 fn register_module_behaviors(
@@ -659,21 +715,22 @@ fn accumulate_impl_forwards(
         .collect();
     let entry = facts
         .impl_forward_groups
-        .entry((file_rel.to_string(), owner_key.clone()))
+        .entry(owner_key.clone())
         .or_insert_with(|| (0, Vec::new()));
     entry.0 += imp.pub_method_count;
-    entry.1.extend(accepted);
+    for site in accepted {
+        entry.1.push((file_rel.to_string(), site));
+    }
 }
 
 fn finalize_impl_forward_groups(facts: &mut TargetFacts) {
     let groups = std::mem::take(&mut facts.impl_forward_groups);
-    for ((file_rel, _owner), (total_pub, forwards)) in groups {
-        if total_pub > 0 && forwards.len() * 2 >= total_pub {
-            facts
-                .file_forwards
-                .entry(file_rel)
-                .or_default()
-                .extend(forwards);
+    for (_owner, (total_pub, forwards)) in groups {
+        if total_pub == 0 || forwards.len() * 2 < total_pub {
+            continue;
+        }
+        for (file_rel, site) in forwards {
+            facts.file_forwards.entry(file_rel).or_default().push(site);
         }
     }
 }
