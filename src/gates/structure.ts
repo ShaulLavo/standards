@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
@@ -58,38 +58,56 @@ export async function structure(cwd: string, args: readonly string[]): Promise<n
 
 export function structurePreflight(dir: string): string {
   const tool = platformTool('structure-lint')
-  if (existsSync(join(dir, EXEMPTION_FILE))) {
+  if (entryExists(join(dir, EXEMPTION_FILE))) {
     throw new GateError(
       `${EXEMPTION_FILE} is an exemption file. standards structure requires zero findings; fix them instead.`,
     )
   }
-  if (existsSync(join(dir, LEGACY_CONFIG_FILE))) {
+  if (entryExists(join(dir, LEGACY_CONFIG_FILE))) {
     throw new GateError(
       `${LEGACY_CONFIG_FILE} is no longer read by structure-lint. Migrate scope settings ("projects", "ignore") to ${CONFIG_FILE} and remove ${LEGACY_CONFIG_FILE}.`,
     )
   }
   const config = join(dir, CONFIG_FILE)
-  if (!existsSync(config)) {
+  if (!entryExists(config)) {
     return `structure-lint ${tool.version} (${tool.platform}), default rules, no exemption files`
   }
   const parsed = readTomlRecord(config)
   for (const [name, value] of Object.entries(parsed)) {
-    if (!SCOPE_KEYS.has(name)) {
-      throw new GateError(
-        `${CONFIG_FILE} sets "${name}". It may only select scope ("projects", "ignore").`,
-      )
-    }
-    if (!isStringList(value)) {
-      throw new GateError(`${CONFIG_FILE} "${name}" must be an array of strings.`)
-    }
+    validateScopeSetting(name, value)
   }
   return `structure-lint ${tool.version} (${tool.platform}), default rules, ${CONFIG_FILE} selects scope only`
 }
 
+function entryExists(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false }) !== undefined
+}
+
+function validateScopeSetting(name: string, value: unknown): void {
+  if (!SCOPE_KEYS.has(name)) {
+    throw new GateError(
+      `${CONFIG_FILE} sets "${name}". It may only select scope ("projects", "ignore").`,
+    )
+  }
+  if (!isStringList(value)) {
+    throw new GateError(`${CONFIG_FILE} "${name}" must be an array of strings.`)
+  }
+  if (name === 'projects' && value.length === 0) {
+    throw new GateError(`${CONFIG_FILE} "projects" must not be empty.`)
+  }
+}
+
 function readTomlRecord(path: string): Record<string, unknown> {
+  let text: string
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new GateError(`cannot read ${CONFIG_FILE}: ${detail}`)
+  }
   let raw: unknown
   try {
-    raw = parseToml(readFileSync(path, 'utf8'))
+    raw = parseToml(text)
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
     throw new GateError(`${CONFIG_FILE} is not valid TOML: ${detail}`)

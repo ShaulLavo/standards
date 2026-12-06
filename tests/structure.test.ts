@@ -1,5 +1,13 @@
 import { afterAll, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { judgeBaseline } from '../src/baseline/gate.ts'
@@ -461,6 +469,21 @@ test('structurePreflight rejects an empty unknown TOML key and non-string-array 
   expect(() => structurePreflight(badIgnoreDir)).toThrow(
     'structure-lint.toml "ignore" must be an array of strings',
   )
+
+  const emptyProjectsDir = join(scratch, 'empty-projects-list')
+  writeFiles(emptyProjectsDir, { 'structure-lint.toml': 'projects = []\n' })
+  expect(() => structurePreflight(emptyProjectsDir)).toThrow(
+    'structure-lint.toml "projects" must not be empty',
+  )
+
+  const emptyIgnoreDir = join(scratch, 'empty-ignore-list')
+  writeFiles(emptyIgnoreDir, { 'structure-lint.toml': 'ignore = []\n' })
+  expect(structurePreflight(emptyIgnoreDir)).toContain('structure-lint.toml selects scope only')
+
+  const danglingDir = join(scratch, 'dangling-config-symlink')
+  mkdirSync(danglingDir, { recursive: true })
+  symlinkSync(join(danglingDir, 'missing.toml'), join(danglingDir, 'structure-lint.toml'))
+  expect(() => structurePreflight(danglingDir)).toThrow('cannot read structure-lint.toml')
 })
 
 test('owned-tools reports direct unknot dependency as retired rather than supplied by standards', () => {
