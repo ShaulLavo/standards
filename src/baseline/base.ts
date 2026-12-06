@@ -1,10 +1,11 @@
 import { existsSync, realpathSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
-import { relative } from 'node:path'
+import path, { join } from 'node:path'
 import { GateError } from '../gate.ts'
 import { isRecord, readRecord } from '../files.ts'
 
 type Env = Readonly<Record<string, string | undefined>>
+type PathOps = Pick<typeof path, 'isAbsolute' | 'relative' | 'resolve' | 'sep'>
 
 /**
  * Reads a baseline file as it was at the comparison base, or null when it didn't exist there.
@@ -18,14 +19,104 @@ export function readAtBase(cwd: string, file: string, env: Env = process.env): s
   if (top === undefined)
     throw new GateError(`baseline mode needs a Git repository; ${cwd} is not in one.`)
   const base = resolveBase(cwd, env)
-  const path = relative(realpathSync(top), realpathSync(file)).split('\\').join('/')
-  const listed = git(cwd, ['ls-tree', '--name-only', base, '--', path])
+  const realTop = realpathSync.native(top)
+  const rawPath = joinRawPath(realpathSync.native(cwd), file)
+  const resolved = resolvePathAllowMissing(rawPath)
+  const rel = requireWithinRepo(realTop, resolved, file)
+  const gitPath = rel.split('\\').join('/')
+  const listed = git(realTop, ['ls-tree', '--full-tree', '--name-only', base, '--', gitPath])
   if (listed === undefined)
-    throw new GateError(`cannot list ${path} at the comparison base ${base}.`)
+    throw new GateError(`cannot list ${gitPath} at the comparison base ${base}.`)
   if (listed === '') return null
-  const text = git(cwd, ['cat-file', 'blob', `${base}:${path}`], false)
-  if (text === undefined) throw new GateError(`cannot read ${path} at the comparison base ${base}.`)
+  const text = git(realTop, ['cat-file', 'blob', `${base}:${gitPath}`], false)
+  if (text === undefined)
+    throw new GateError(`cannot read ${gitPath} at the comparison base ${base}.`)
   return text
+}
+
+export function joinRawPath(baseDir: string, file: string, ops: PathOps = path): string {
+  if (ops.isAbsolute(file)) return file
+  if (ops.sep === '\\' && /^[A-Za-z]:/.test(file)) {
+    if (/^[A-Za-z]:/.test(baseDir) && file[0]!.toUpperCase() === baseDir[0]!.toUpperCase()) {
+      const rest = file.slice(2)
+      return rest === '' ? baseDir : `${baseDir}${ops.sep}${rest}`
+    }
+    return ops.resolve(baseDir, file)
+  }
+  return `${baseDir}${ops.sep}${file}`
+}
+
+export function requireWithinRepo(
+  root: string,
+  target: string,
+  original: string,
+  ops: PathOps = path,
+): string {
+  const rel = ops.relative(root, target)
+  const outside =
+    rel === '' ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.startsWith(`..${ops.sep}`) ||
+    ops.isAbsolute(rel)
+  if (outside) throw new GateError(`baseline path ${original} is outside repository root ${root}.`)
+  return rel
+}
+
+function resolvePathAllowMissing(rawPath: string): string {
+  const direct = tryRealpath(rawPath)
+  if (direct !== undefined) return direct
+  const tail: string[] = []
+  let current = rawPath
+  while (true) {
+    const split = splitRawLast(current)
+    if (split === undefined) throw new GateError(`cannot resolve baseline path ${rawPath}.`)
+    tail.push(split.base)
+    current = split.parent
+    const real = tryRealpath(current)
+    if (real !== undefined) return join(real, ...tail.toReversed())
+  }
+}
+
+// Peels off the final path element without lexically collapsing earlier `..` segments.
+function splitRawLast(raw: string): { parent: string; base: string } | undefined {
+  const root = path.parse(raw).root
+  let rest = raw.slice(root.length)
+  while (rest.length > 0 && isSeparator(rest[rest.length - 1])) {
+    rest = rest.slice(0, -1)
+  }
+  if (rest.length === 0) return undefined
+  let sepIdx = -1
+  for (let i = rest.length - 1; i >= 0; i--) {
+    if (isSeparator(rest[i])) {
+      sepIdx = i
+      break
+    }
+  }
+  if (sepIdx < 0) return { parent: root, base: rest }
+  let prefix = rest.slice(0, sepIdx)
+  while (prefix.length > 0 && isSeparator(prefix[prefix.length - 1])) {
+    prefix = prefix.slice(0, -1)
+  }
+  return { parent: `${root}${prefix}`, base: rest.slice(sepIdx + 1) }
+}
+
+function isSeparator(ch: string | undefined): boolean {
+  return ch === '/' || ch === path.sep
+}
+
+function tryRealpath(target: string): string | undefined {
+  try {
+    return realpathSync.native(target)
+  } catch (error) {
+    if (isMissingOrNotDirError(error)) return undefined
+    throw error
+  }
+}
+
+function isMissingOrNotDirError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return false
+  return error.code === 'ENOENT' || error.code === 'ENOTDIR'
 }
 
 function resolveBase(cwd: string, env: Env): string {

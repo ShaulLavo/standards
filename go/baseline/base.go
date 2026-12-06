@@ -23,22 +23,18 @@ const fetchPullRequestAdvice = "Check out the pull request's merge commit (actio
 //   - push: event.before, or HEAD^ for a newly created branch;
 //   - otherwise: merge-base of HEAD and origin/main.
 func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
-	absCwd, err := filepath.Abs(cwd)
+	realCwd, err := ResolveWorkingDir(cwd)
 	if err != nil {
-		return nil, fmt.Errorf("cannot resolve working directory %s: %w", cwd, err)
+		return nil, err
 	}
-	absFile := file
-	if !filepath.IsAbs(absFile) {
-		absFile = filepath.Join(absCwd, absFile)
-	}
-	top, ok, err := gitOutput(absCwd, []string{"rev-parse", "--show-toplevel"}, true)
+	top, ok, err := gitOutput(realCwd, []string{"rev-parse", "--show-toplevel"}, true)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("baseline mode needs a Git repository; %s is not in one", absCwd)
+		return nil, fmt.Errorf("baseline mode needs a Git repository; %s is not in one", realCwd)
 	}
-	base, err := resolveBase(absCwd, env)
+	base, err := resolveBase(realCwd, env)
 	if err != nil {
 		return nil, err
 	}
@@ -46,13 +42,9 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve repository root %s: %w", top, err)
 	}
-	realFile, err := filepath.EvalSymlinks(absFile)
+	rel, err := repoRelativePath(realTop, realCwd, file)
 	if err != nil {
-		return nil, fmt.Errorf("cannot resolve baseline path %s: %w", absFile, err)
-	}
-	rel, err := filepath.Rel(realTop, realFile)
-	if err != nil {
-		return nil, fmt.Errorf("cannot compute relative path for %s: %w", absFile, err)
+		return nil, err
 	}
 	relSlash := filepath.ToSlash(rel)
 	listed, ok, err := gitOutput(realTop, []string{"ls-tree", "--full-tree", "--name-only", base, "--", relSlash}, true)
@@ -73,6 +65,124 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 		return nil, fmt.Errorf("cannot read %s at the comparison base %s", relSlash, base)
 	}
 	return []byte(blob), nil
+}
+
+// ResolveWorkingDir resolves cwd to its real directory path without lexically collapsing `..` before symlinks.
+func ResolveWorkingDir(cwd string) (string, error) {
+	raw := cwd
+	if !filepath.IsAbs(raw) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("cannot determine working directory: %w", err)
+		}
+		raw = JoinRawPath(wd, cwd)
+	}
+	real, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve working directory %s: %w", cwd, err)
+	}
+	return real, nil
+}
+
+// JoinRawPath combines baseDir and file while preserving `..` order after symlinks and Windows drive-relative semantics.
+func JoinRawPath(baseDir, file string) string {
+	if filepath.IsAbs(file) {
+		return file
+	}
+	if vol := filepath.VolumeName(file); vol != "" {
+		if strings.EqualFold(vol, filepath.VolumeName(baseDir)) {
+			rest := file[len(vol):]
+			if rest == "" {
+				return baseDir
+			}
+			return baseDir + string(filepath.Separator) + rest
+		}
+		if abs, err := filepath.Abs(file); err == nil {
+			return abs
+		}
+		return file
+	}
+	return baseDir + string(filepath.Separator) + file
+}
+
+func repoRelativePath(realTop, realCwd, file string) (string, error) {
+	rawPath := JoinRawPath(realCwd, file)
+	resolved, err := resolvePathAllowMissing(rawPath)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve baseline path %s: %w", file, err)
+	}
+	rel, err := filepath.Rel(realTop, resolved)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("baseline path %s is outside repository root %s", file, realTop)
+	}
+	return rel, nil
+}
+
+func resolvePathAllowMissing(rawPath string) (string, error) {
+	real, err := filepath.EvalSymlinks(rawPath)
+	if err == nil {
+		return real, nil
+	}
+	if !isMissingOrNotDir(err) {
+		return "", fmt.Errorf("eval symlinks %s: %w", rawPath, err)
+	}
+	var tail []string
+	cur := rawPath
+	for {
+		parent, base, ok := splitRawLast(cur)
+		if !ok {
+			return "", fmt.Errorf("no existing ancestor for %s", rawPath)
+		}
+		tail = append(tail, base)
+		cur = parent
+		real, err = filepath.EvalSymlinks(cur)
+		if err == nil {
+			return joinReversedTail(real, tail), nil
+		}
+		if !isMissingOrNotDir(err) {
+			return "", fmt.Errorf("eval symlinks %s: %w", cur, err)
+		}
+	}
+}
+
+// splitRawLast peels off the last path element without lexically collapsing earlier `..` segments.
+func splitRawLast(raw string) (string, string, bool) {
+	vol := filepath.VolumeName(raw)
+	rest := raw[len(vol):]
+	for len(rest) > 1 && os.IsPathSeparator(rest[len(rest)-1]) {
+		rest = rest[:len(rest)-1]
+	}
+	if rest == "" || (len(rest) == 1 && os.IsPathSeparator(rest[0])) {
+		return "", "", false
+	}
+	sepIdx := -1
+	for i := len(rest) - 1; i >= 0; i-- {
+		if os.IsPathSeparator(rest[i]) {
+			sepIdx = i
+			break
+		}
+	}
+	if sepIdx < 0 {
+		return "", "", false
+	}
+	base := rest[sepIdx+1:]
+	prefix := rest[:sepIdx]
+	for len(prefix) > 1 && os.IsPathSeparator(prefix[len(prefix)-1]) {
+		prefix = prefix[:len(prefix)-1]
+	}
+	if prefix == "" {
+		prefix = string(filepath.Separator)
+	}
+	return vol + prefix, base, true
+}
+
+func joinReversedTail(base string, tail []string) string {
+	parts := make([]string, 0, 1+len(tail))
+	parts = append(parts, base)
+	for i := len(tail) - 1; i >= 0; i-- {
+		parts = append(parts, tail[i])
+	}
+	return filepath.Join(parts...)
 }
 
 // EnvironMap converts os.Environ() into a map for ReadAtBase.

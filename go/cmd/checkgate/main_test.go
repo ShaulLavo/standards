@@ -202,3 +202,73 @@ func TestCLICompareRelativeBaselineWithDefaultCwd(t *testing.T) {
 		t.Fatalf("expected relative compare pass from inside pkg, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
+
+func TestCLICompareDotDotAfterSymlink(t *testing.T) {
+	repo := t.TempDir()
+	actualSub := filepath.Join(repo, "actual", "sub")
+	if err := os.MkdirAll(actualSub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...) // #nosec G204 -- Test helper invokes git with fixed arguments.
+		cmd.Dir = repo
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.invalid",
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	gitRun("init", "-q", "-b", "main")
+	rootBlob := `{"entries":[{"key":"root-only","allowance":1,"reason":"root"}]}` + "\n"
+	actualBlob := `{"entries":[{"key":"actual-only","allowance":1,"reason":"actual"}]}` + "\n"
+	if err := os.WriteFile(filepath.Join(repo, "gates.json"), []byte(rootBlob), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "actual", "gates.json"), []byte(actualBlob), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "gates.json", "actual/gates.json")
+	gitRun("commit", "-m", "init")
+	gitRun("update-ref", "refs/remotes/origin/main", "HEAD")
+
+	linkDir := filepath.Join(repo, "link")
+	if err := os.Symlink(actualSub, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GITHUB_ACTIONS", "")
+	rootScan := `{"inputs":2,"coverage":"full","records":[{"key":"root-only","measure":1}]}` + "\n"
+	actualScan := `{"inputs":2,"coverage":"full","records":[{"key":"actual-only","measure":1}]}` + "\n"
+	if err := os.WriteFile(filepath.Join(repo, "scan.json"), []byte(rootScan), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "actual", "scan.json"), []byte(actualScan), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawAbs := linkDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "gates.json"
+	rawAbsScan := linkDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "scan.json"
+	linkParentCwd := linkDir + string(filepath.Separator) + ".."
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"absolute link/../gates.json", []string{"compare", "--cwd", repo, "--baseline", rawAbs, "--scan", rawAbsScan}},
+		{"relative link/../gates.json from repo", []string{"compare", "--cwd", repo, "--baseline", "link/../gates.json", "--scan", "link/../scan.json"}},
+		{"relative ../gates.json from repo/link", []string{"compare", "--cwd", linkDir, "--baseline", "../gates.json", "--scan", "../scan.json"}},
+		{"relative gates.json from repo/link/..", []string{"compare", "--cwd", linkParentCwd, "--baseline", "gates.json", "--scan", "scan.json"}},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(tc.args, strings.NewReader(""), &stdout, &stderr)
+		if code != baseline.ExitPass {
+			t.Fatalf("%s: expected pass against actual/gates.json and actual/scan.json, got code=%d stdout=%q stderr=%q", tc.name, code, stdout.String(), stderr.String())
+		}
+	}
+}

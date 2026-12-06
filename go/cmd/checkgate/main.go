@@ -89,14 +89,14 @@ func runCompare(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "checkgate compare: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return baseline.ExitError
 	}
-	absCwd, err := filepath.Abs(*cwd)
+	realCwd, err := baseline.ResolveWorkingDir(*cwd)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "checkgate compare: %v\n", err)
 		return baseline.ExitError
 	}
 	resolvedScan := *scanPath
-	if resolvedScan != "" && resolvedScan != "-" && !filepath.IsAbs(resolvedScan) {
-		resolvedScan = filepath.Join(absCwd, resolvedScan)
+	if resolvedScan != "" && resolvedScan != "-" {
+		resolvedScan = baseline.JoinRawPath(realCwd, resolvedScan)
 	}
 	rawScan, err := readScanInput(resolvedScan, stdin)
 	if err != nil {
@@ -114,11 +114,11 @@ func runCompare(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return baseline.ExitError
 	}
 	resolvedBaseline := *baselinePath
-	if resolvedBaseline != "" && !filepath.IsAbs(resolvedBaseline) {
-		resolvedBaseline = filepath.Join(absCwd, resolvedBaseline)
+	if resolvedBaseline != "" {
+		resolvedBaseline = baseline.JoinRawPath(realCwd, resolvedBaseline)
 	}
 	return baseline.Judge(scan, baseline.JudgeOptions{
-		Cwd:          absCwd,
+		Cwd:          realCwd,
 		BaselinePath: resolvedBaseline,
 		Shrink:       *shrink,
 		Stdout:       stdout,
