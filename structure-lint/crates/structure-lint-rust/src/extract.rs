@@ -1419,9 +1419,8 @@ impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        self.visit_expr(&node.cond);
         let saved = self.save_bindings();
-        self.shadow_cond_let_bindings(&node.cond);
+        self.visit_cond_with_let_chains(&node.cond);
         self.visit_block(&node.then_branch);
         self.restore_bindings(saved);
         if let Some((_, else_branch)) = &node.else_branch {
@@ -1430,9 +1429,8 @@ impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-        self.visit_expr(&node.cond);
         let saved = self.save_bindings();
-        self.shadow_cond_let_bindings(&node.cond);
+        self.visit_cond_with_let_chains(&node.cond);
         self.visit_block(&node.body);
         self.restore_bindings(saved);
     }
@@ -1465,15 +1463,7 @@ impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
             return;
         }
         if let Stmt::Local(local) = stmt {
-            // Visit initializer and diverge branch BEFORE installing new local bindings
-            // so `let g = { g.n += 1; 0 };` sees the outer binding `g`.
-            if let Some(init) = &local.init {
-                self.visit_expr(&init.expr);
-                if let Some((_, diverge)) = &init.diverge {
-                    self.visit_expr(diverge);
-                }
-            }
-            self.record_local(local);
+            self.visit_local_stmt(local);
             return;
         }
         visit::visit_stmt(self, stmt);
@@ -1548,9 +1538,19 @@ impl BodyFactVisitor<'_> {
         self.locked_static_locals = saved.2;
     }
 
+    fn visit_local_stmt(&mut self, local: &syn::Local) {
+        if let Some(init) = &local.init {
+            self.visit_expr(&init.expr);
+            if let Some((_, diverge)) = &init.diverge {
+                self.visit_expr(diverge);
+            }
+        }
+        self.record_local(local);
+    }
+
     fn shadow_pattern_bindings(&mut self, pat: &Pat) {
         let mut names = Vec::new();
-        collect_pat_bound_idents(pat, &mut names);
+        collect_pat_bound_idents(pat, self.profile, &mut names);
         for name in names {
             self.local_names.insert(name.clone());
             self.locals.remove(&name);
@@ -1558,14 +1558,17 @@ impl BodyFactVisitor<'_> {
         }
     }
 
-    fn shadow_cond_let_bindings(&mut self, expr: &Expr) {
+    fn visit_cond_with_let_chains(&mut self, expr: &Expr) {
         match unwrap_expr(expr) {
-            Expr::Let(expr_let) => self.shadow_pattern_bindings(&expr_let.pat),
             Expr::Binary(bin) if matches!(bin.op, BinOp::And(_)) => {
-                self.shadow_cond_let_bindings(&bin.left);
-                self.shadow_cond_let_bindings(&bin.right);
+                self.visit_cond_with_let_chains(&bin.left);
+                self.visit_cond_with_let_chains(&bin.right);
             }
-            _ => {}
+            Expr::Let(expr_let) => {
+                self.visit_expr(&expr_let.expr);
+                self.shadow_pattern_bindings(&expr_let.pat);
+            }
+            _ => self.visit_expr(expr),
         }
     }
 
@@ -2369,38 +2372,47 @@ impl<'ast> Visit<'ast> for ExcludedLineVisitor<'_> {
     }
 }
 
-fn collect_pat_bound_idents(pat: &Pat, out: &mut Vec<String>) {
+fn collect_pat_bound_idents(pat: &Pat, profile: &TargetProfile, out: &mut Vec<String>) {
     match pat {
-        Pat::Ident(pi) => {
-            out.push(strip_raw_ident(&pi.ident.to_string()));
-            if let Some((_, sub)) = &pi.subpat {
-                collect_pat_bound_idents(sub, out);
-            }
-        }
-        Pat::Type(pt) => collect_pat_bound_idents(&pt.pat, out),
-        Pat::Reference(pr) => collect_pat_bound_idents(&pr.pat, out),
-        Pat::Paren(pp) => collect_pat_bound_idents(&pp.pat, out),
-        Pat::Tuple(pt) => collect_pat_list_idents(&pt.elems, out),
-        Pat::TupleStruct(pts) => collect_pat_list_idents(&pts.elems, out),
-        Pat::Slice(ps) => collect_pat_list_idents(&ps.elems, out),
-        Pat::Or(po) => collect_pat_list_idents(&po.cases, out),
-        Pat::Struct(ps) => collect_struct_pat_idents(&ps.fields, out),
+        Pat::Ident(pi) => collect_ident_pat(pi, profile, out),
+        Pat::Type(pt) => collect_pat_bound_idents(&pt.pat, profile, out),
+        Pat::Reference(pr) => collect_pat_bound_idents(&pr.pat, profile, out),
+        Pat::Paren(pp) => collect_pat_bound_idents(&pp.pat, profile, out),
+        Pat::Tuple(pt) => collect_pat_list_idents(&pt.elems, profile, out),
+        Pat::TupleStruct(pts) => collect_pat_list_idents(&pts.elems, profile, out),
+        Pat::Slice(ps) => collect_pat_list_idents(&ps.elems, profile, out),
+        Pat::Or(po) => collect_pat_list_idents(&po.cases, profile, out),
+        Pat::Struct(ps) => collect_struct_pat_idents(&ps.fields, profile, out),
         _ => {}
     }
 }
 
-fn collect_pat_list_idents<P>(items: &syn::punctuated::Punctuated<Pat, P>, out: &mut Vec<String>) {
+fn collect_ident_pat(pi: &syn::PatIdent, profile: &TargetProfile, out: &mut Vec<String>) {
+    out.push(strip_raw_ident(&pi.ident.to_string()));
+    if let Some((_, sub)) = &pi.subpat {
+        collect_pat_bound_idents(sub, profile, out);
+    }
+}
+
+fn collect_pat_list_idents<P>(
+    items: &syn::punctuated::Punctuated<Pat, P>,
+    profile: &TargetProfile,
+    out: &mut Vec<String>,
+) {
     for pat in items {
-        collect_pat_bound_idents(pat, out);
+        collect_pat_bound_idents(pat, profile, out);
     }
 }
 
 fn collect_struct_pat_idents(
     fields: &syn::punctuated::Punctuated<FieldPat, syn::Token![,]>,
+    profile: &TargetProfile,
     out: &mut Vec<String>,
 ) {
     for fp in fields {
-        collect_pat_bound_idents(&fp.pat, out);
+        if profile.is_item_active(&fp.attrs) {
+            collect_pat_bound_idents(&fp.pat, profile, out);
+        }
     }
 }
 
@@ -2425,115 +2437,104 @@ fn is_static_data_expr(expr: &Expr) -> bool {
 }
 
 fn count_active_source_lines(source: &str, excluded: &[ExcludedSpan]) -> u32 {
-    let mut count = 0u32;
-    let mut block_depth = 0u32;
-    let mut active_start = 0usize;
-    let mut line_cols: Vec<(usize, usize)> = Vec::new();
-
-    for (zero_idx, line) in source.lines().enumerate() {
-        let line_no = zero_idx + 1;
-        while active_start < excluded.len() && excluded[active_start].end_line < line_no {
-            active_start += 1;
-        }
-        collect_line_excluded_cols(line, line_no, &excluded[active_start..], &mut line_cols);
-        if scan_line_for_active_code(line, &line_cols, &mut block_depth) {
-            count = count.saturating_add(1);
-        }
-    }
-    count
+    let Ok(tokens) = source.parse::<proc_macro2::TokenStream>() else {
+        return 0;
+    };
+    let source_lines: Vec<&str> = source.lines().collect();
+    let mut active_lines: FxHashSet<usize> = FxHashSet::default();
+    collect_active_token_lines(tokens, &source_lines, excluded, &mut active_lines);
+    u32::try_from(active_lines.len()).unwrap_or(u32::MAX)
 }
 
-fn collect_line_excluded_cols(
-    line: &str,
-    line_no: usize,
-    spans: &[ExcludedSpan],
-    out: &mut Vec<(usize, usize)>,
+fn collect_active_token_lines(
+    stream: proc_macro2::TokenStream,
+    source_lines: &[&str],
+    excluded: &[ExcludedSpan],
+    active_lines: &mut FxHashSet<usize>,
 ) {
-    out.clear();
-    let chars: Vec<char> = line.chars().collect();
-    for sp in spans {
-        if sp.start_line > line_no {
-            break;
-        }
-        if sp.end_line < line_no {
+    let mut iter = stream.into_iter().peekable();
+    let mut prev_excluded = false;
+    while let Some(tt) = iter.next() {
+        if skip_doc_comment_attr(&tt, &mut iter, source_lines) {
             continue;
         }
-        let c0 = if sp.start_line == line_no {
-            sp.start_col
-        } else {
-            0
-        };
-        let mut c1 = if sp.end_line == line_no {
-            sp.end_col
-        } else {
-            chars.len()
-        };
-        if sp.end_line == line_no {
-            c1 = extend_past_trailing_delimiter(&chars, c1);
+        let span = tt.span();
+        if is_span_excluded(span, excluded) {
+            prev_excluded = true;
+            continue;
         }
-        out.push((c0, c1));
+        if prev_excluded && is_trailing_delimiter_token(&tt) {
+            prev_excluded = false;
+            continue;
+        }
+        prev_excluded = false;
+        record_active_token(tt, source_lines, excluded, active_lines);
     }
 }
 
-fn extend_past_trailing_delimiter(chars: &[char], mut col: usize) -> usize {
-    let mut probe = col;
-    while probe < chars.len() && chars[probe].is_whitespace() {
-        probe += 1;
-    }
-    if probe < chars.len() && matches!(chars[probe], ',' | ';') {
-        col = probe + 1;
-    }
-    col
+fn record_active_token(
+    tt: proc_macro2::TokenTree,
+    source_lines: &[&str],
+    excluded: &[ExcludedSpan],
+    active_lines: &mut FxHashSet<usize>,
+) {
+    let proc_macro2::TokenTree::Group(group) = tt else {
+        record_span_lines(tt.span(), active_lines);
+        return;
+    };
+    record_span_lines(group.span_open(), active_lines);
+    collect_active_token_lines(group.stream(), source_lines, excluded, active_lines);
+    record_span_lines(group.span_close(), active_lines);
 }
 
-fn is_col_excluded(col: usize, excluded_cols: &[(usize, usize)]) -> bool {
-    excluded_cols.iter().any(|&(c0, c1)| col >= c0 && col < c1)
-}
-
-fn scan_line_for_active_code(
-    line: &str,
-    excluded_cols: &[(usize, usize)],
-    block_depth: &mut u32,
+fn skip_doc_comment_attr(
+    tt: &proc_macro2::TokenTree,
+    iter: &mut std::iter::Peekable<proc_macro2::token_stream::IntoIter>,
+    source_lines: &[&str],
 ) -> bool {
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0usize;
-    let mut has_code = false;
-
-    while i < chars.len() {
-        if *block_depth > 0 {
-            i = advance_block_comment_chars(&chars, i, block_depth);
-            continue;
-        }
-        if chars[i].is_whitespace() {
-            i += 1;
-            continue;
-        }
-        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
-            break;
-        }
-        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
-            *block_depth += 1;
-            i += 2;
-            continue;
-        }
-        if !is_col_excluded(i, excluded_cols) {
-            has_code = true;
-        }
-        i += 1;
+    let proc_macro2::TokenTree::Punct(p) = tt else {
+        return false;
+    };
+    if p.as_char() != '#' || !starts_at_slash(p.span(), source_lines) {
+        return false;
     }
-    has_code
+    if matches!(iter.peek(), Some(proc_macro2::TokenTree::Punct(bang)) if bang.as_char() == '!') {
+        iter.next();
+    }
+    if matches!(iter.peek(), Some(proc_macro2::TokenTree::Group(_))) {
+        iter.next();
+    }
+    true
 }
 
-fn advance_block_comment_chars(chars: &[char], i: usize, block_depth: &mut u32) -> usize {
-    if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
-        *block_depth += 1;
-        return i + 2;
+fn starts_at_slash(span: proc_macro2::Span, source_lines: &[&str]) -> bool {
+    let pos = span.start();
+    let Some(line) = pos.line.checked_sub(1).and_then(|i| source_lines.get(i)) else {
+        return false;
+    };
+    line.chars().nth(pos.column) == Some('/')
+}
+
+fn is_trailing_delimiter_token(tt: &proc_macro2::TokenTree) -> bool {
+    matches!(tt, proc_macro2::TokenTree::Punct(p) if matches!(p.as_char(), ',' | ';'))
+}
+
+fn is_span_excluded(span: proc_macro2::Span, excluded: &[ExcludedSpan]) -> bool {
+    let start = span.start();
+    let pos = (start.line, start.column);
+    let idx = excluded.partition_point(|sp| (sp.start_line, sp.start_col) <= pos);
+    let Some(prev) = idx.checked_sub(1).and_then(|i| excluded.get(i)) else {
+        return false;
+    };
+    pos < (prev.end_line, prev.end_col)
+}
+
+fn record_span_lines(span: proc_macro2::Span, active_lines: &mut FxHashSet<usize>) {
+    let start_line = span.start().line;
+    let end_line = span.end().line;
+    for line in start_line..=end_line {
+        active_lines.insert(line);
     }
-    if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '/' {
-        *block_depth -= 1;
-        return i + 2;
-    }
-    i + 1
 }
 
 fn is_include_macro_path(path: &syn::Path) -> bool {
@@ -2695,53 +2696,62 @@ fn expr_attrs(expr: &Expr) -> Option<&[Attribute]> {
 fn normalize_fields_str(fields: &Fields, profile: &TargetProfile) -> String {
     match fields {
         Fields::Unit => "unit".to_string(),
-        Fields::Unnamed(u) => {
-            let parts: Vec<String> = u
-                .unnamed
-                .iter()
-                .filter(|f| profile.is_item_active(&f.attrs))
-                .map(|f| normalize_type_str(&f.ty))
-                .collect();
-            format!("({})", parts.join(","))
-        }
-        Fields::Named(n) => {
-            let mut parts: Vec<String> = n
-                .named
-                .iter()
-                .filter(|f| profile.is_item_active(&f.attrs))
-                .filter_map(|f| {
-                    f.ident.as_ref().map(|id| {
-                        format!(
-                            "{}:{}",
-                            strip_raw_ident(&id.to_string()),
-                            normalize_type_str(&f.ty)
-                        )
-                    })
-                })
-                .collect();
-            parts.sort();
-            format!("{{{}}}", parts.join(","))
-        }
+        Fields::Unnamed(u) => normalize_unnamed_fields(u, profile),
+        Fields::Named(n) => normalize_named_fields(n, profile),
     }
+}
+
+fn normalize_unnamed_fields(u: &syn::FieldsUnnamed, profile: &TargetProfile) -> String {
+    let parts: Vec<String> = u
+        .unnamed
+        .iter()
+        .filter(|f| profile.is_item_active(&f.attrs))
+        .map(|f| normalize_type_str(&f.ty))
+        .collect();
+    format!("({})", parts.join(","))
+}
+
+fn normalize_named_fields(n: &syn::FieldsNamed, profile: &TargetProfile) -> String {
+    let mut parts: Vec<String> = n
+        .named
+        .iter()
+        .filter(|f| profile.is_item_active(&f.attrs))
+        .filter_map(format_named_field)
+        .collect();
+    parts.sort();
+    format!("{{{}}}", parts.join(","))
+}
+
+fn format_named_field(field: &Field) -> Option<String> {
+    let id = field.ident.as_ref()?;
+    Some(format!(
+        "{}:{}",
+        strip_raw_ident(&id.to_string()),
+        normalize_type_str(&field.ty)
+    ))
 }
 
 fn normalize_type_str(ty: &Type) -> String {
     match ty {
         Type::Path(tp) => normalize_type_path(tp),
-        Type::Reference(r) => {
-            let m = if r.mutability.is_some() { "mut " } else { "" };
-            format!("&{m}{}", normalize_type_str(&r.elem))
-        }
+        Type::Reference(r) => normalize_ref_type(r),
         Type::Slice(s) => format!("[{}]", normalize_type_str(&s.elem)),
         Type::Array(a) => format!("[{};_]", normalize_type_str(&a.elem)),
-        Type::Tuple(t) => {
-            let inner: Vec<String> = t.elems.iter().map(normalize_type_str).collect();
-            format!("({})", inner.join(","))
-        }
+        Type::Tuple(t) => normalize_tuple_type(t),
         Type::TraitObject(_) => "dyn".to_string(),
         Type::ImplTrait(_) => "impl".to_string(),
         _ => "_".to_string(),
     }
+}
+
+fn normalize_ref_type(r: &syn::TypeReference) -> String {
+    let m = if r.mutability.is_some() { "mut " } else { "" };
+    format!("&{m}{}", normalize_type_str(&r.elem))
+}
+
+fn normalize_tuple_type(t: &syn::TypeTuple) -> String {
+    let inner: Vec<String> = t.elems.iter().map(normalize_type_str).collect();
+    format!("({})", inner.join(","))
 }
 
 fn normalize_type_path(tp: &syn::TypePath) -> String {

@@ -1048,12 +1048,14 @@ pub fn lexically_normalize(path: &Path) -> PathBuf {
 
 fn push_normalized_component(out: &mut PathBuf, comp: Component<'_>) {
     match comp {
-        Component::CurDir => {}
-        Component::ParentDir => {
-            if !out.pop() {
-                out.push(comp.as_os_str());
-            }
-        }
+        Component::CurDir => (),
+        Component::ParentDir => push_parent_component(out, comp),
         other => out.push(other.as_os_str()),
+    }
+}
+
+fn push_parent_component(out: &mut PathBuf, comp: Component<'_>) {
+    if !out.pop() {
+        out.push(comp.as_os_str());
     }
 }

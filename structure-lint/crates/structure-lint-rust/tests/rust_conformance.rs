@@ -2285,3 +2285,213 @@ pub fn run() {
         "tuple and match pattern bindings must shadow outer guard: {shared_cg:?}"
     );
 }
+
+#[test]
+fn round4_glob_type_shadow_token_line_counts_lexical_parent_ignore_reexport_suffix_and_let_chains()
+{
+    // 1. Glob-imported struct `b::item` shadows outer module `a::item`.
+    let glob_ty = tempdir().unwrap();
+    write_files(
+        glob_ty.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"glob-ty\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item { pub fn other() {} }\n"),
+            (
+                "src/b.rs",
+                "#[allow(non_camel_case_types)]\npub struct item;\nimpl item { pub fn g() {} }\n",
+            ),
+            (
+                "src/caller.rs",
+                r#"pub fn f() {
+    #[allow(unused_imports)]
+    use crate::a::item;
+    {
+        use crate::b::*;
+        item::g();
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let (_m_gt, out_gt) = run_rust(glob_ty.path(), &Config::default()).unwrap();
+    assert_eq!(out_gt.exit_code, EXIT_CLEAN);
+    assert!(out_gt.report.complete);
+
+    // 2. Token-based line counts ignore `"/*"` inside inactive const and detached `,` after comment.
+    let tok_lines = tempdir().unwrap();
+    write_files(
+        tok_lines.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"tok-lines\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod fields;\n#[cfg(windows)]\nconst X: &str = \"/*\";\npub fn live() {}\n",
+            ),
+            (
+                "src/fields.rs",
+                "pub struct S {\n    #[cfg(windows)]\n    x: u32 /* comment */,\n    live: u32,\n}\n",
+            ),
+        ],
+    );
+    let (m_tl, out_tl) = run_rust(tok_lines.path(), &Config::default()).unwrap();
+    assert_eq!(out_tl.exit_code, EXIT_CLEAN);
+    let lib_tl = m_tl
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/lib.rs")
+        .unwrap();
+    assert_eq!(
+        lib_tl.code_lines, 2,
+        "string literal /* in inactive const must not swallow live()"
+    );
+    let fields_tl = m_tl
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/fields.rs")
+        .unwrap();
+    assert_eq!(
+        fields_tl.code_lines, 3,
+        "detached comma after comment on inactive field must not count as active line"
+    );
+
+    // 3. Lexical ignore `ignore = ["src/alias/**"]` applies even after `alias/nested/../missing.rs`.
+    #[cfg(unix)]
+    {
+        let lex_ign = tempdir().unwrap();
+        write_files(
+            lex_ign.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"lex-ign\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "#[path = \"alias/nested/../missing.rs\"]\nmod m;\n",
+                ),
+                ("src/ignored/nested/keep.txt", "keep\n"),
+            ],
+        );
+        std::os::unix::fs::symlink(
+            lex_ign.path().join("src/ignored"),
+            lex_ign.path().join("src/alias"),
+        )
+        .unwrap();
+        let lex_ign_cfg = Config {
+            ignore: vec!["src/alias/**".to_string()],
+            ..Config::default()
+        };
+        let (_m_li, out_li) = run_rust(lex_ign.path(), &lex_ign_cfg).unwrap();
+        assert_eq!(out_li.exit_code, EXIT_CLEAN);
+        assert!(out_li.report.complete);
+    }
+
+    // 4. Internal path crossing external re-export preserves suffix (`bridge::m::Copy as Real`).
+    // 5. Left-to-right `if let` chains install bindings before RHS; inactive `#[cfg]` pattern fields don't shadow.
+    let reexp_and_let = tempdir().unwrap();
+    write_files(
+        reexp_and_let.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"reexp-let\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod bridge;\npub mod consumer;\npub mod state;\npub mod w1;\npub mod w2;\n",
+            ),
+            ("src/bridge.rs", "pub use core::marker as m;\n"),
+            (
+                "src/consumer.rs",
+                r#"use crate::bridge::m::Copy as Real;
+#[derive(Clone)] pub struct R0; impl R0 { pub fn f(&self) {} } impl Real for R0 {}
+#[derive(Clone)] pub struct R1; impl R1 { pub fn f(&self) {} } impl Real for R1 {}
+#[derive(Clone)] pub struct R2; impl R2 { pub fn f(&self) {} } impl Real for R2 {}
+#[derive(Clone)] pub struct R3; impl R3 { pub fn f(&self) {} } impl Real for R3 {}
+#[derive(Clone)] pub struct R4; impl R4 { pub fn f(&self) {} } impl Real for R4 {}
+#[derive(Clone)] pub struct R5; impl R5 { pub fn f(&self) {} } impl Real for R5 {}
+#[derive(Clone)] pub struct R6; impl R6 { pub fn f(&self) {} } impl Real for R6 {}
+#[derive(Clone)] pub struct R7; impl R7 { pub fn f(&self) {} } impl Real for R7 {}
+#[derive(Clone)] pub struct R8; impl R8 { pub fn f(&self) {} } impl Real for R8 {}
+#[derive(Clone)] pub struct R9; impl R9 { pub fn f(&self) {} } impl Real for R9 {}
+pub struct Holder {
+    pub r0: R0, pub r1: R1, pub r2: R2, pub r3: R3, pub r4: R4,
+    pub r5: R5, pub r6: R6, pub r7: R7, pub r8: R8, pub r9: R9,
+}
+"#,
+            ),
+            (
+                "src/state.rs",
+                r#"use std::sync::Mutex;
+pub struct Boxed { pub n: u32 }
+pub static LET_CHAIN: Mutex<Boxed> = Mutex::new(Boxed { n: 0 });
+pub static INACTIVE_PAT: Mutex<Boxed> = Mutex::new(Boxed { n: 0 });
+"#,
+            ),
+            (
+                "src/w1.rs",
+                r#"use crate::state::{Boxed, INACTIVE_PAT, LET_CHAIN};
+pub fn run() {
+    let g = LET_CHAIN.lock().unwrap();
+    let _ = g.n;
+    if let Some(mut g) = Some(Boxed { n: 0 }) && { g.n += 1; g.n > 0 } {}
+
+    let mut active = INACTIVE_PAT.lock().unwrap();
+    let Boxed { #[cfg(windows)] n: active, .. } = Boxed { n: 0 };
+    active.n += 1;
+}
+"#,
+            ),
+            (
+                "src/w2.rs",
+                r#"use crate::state::{Boxed, INACTIVE_PAT, LET_CHAIN};
+pub fn run() {
+    let g = LET_CHAIN.lock().unwrap();
+    let _ = g.n;
+    if let Some(mut g) = Some(Boxed { n: 0 }) && { g.n += 2; g.n > 0 } {}
+
+    let mut active = INACTIVE_PAT.lock().unwrap();
+    let Boxed { #[cfg(windows)] n: active, .. } = Boxed { n: 0 };
+    active.n += 2;
+}
+"#,
+            ),
+        ],
+    );
+    let (_m_rl, out_rl) = run_rust(reexp_and_let.path(), &Config::default()).unwrap();
+    assert!(out_rl.report.complete);
+    let wide_rl: Vec<&str> = out_rl
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "wide-injection")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(
+        wide_rl.is_empty(),
+        "re-exported `bridge::m::Copy as Real` must preserve suffix and exempt wide-injection: {wide_rl:?}"
+    );
+    let shared_rl: Vec<&str> = out_rl
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "shared-state")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(
+        !shared_rl.contains(&"[rust] src/state.rs#LET_CHAIN"),
+        "if-let chain must install binding before RHS condition: {shared_rl:?}"
+    );
+    assert!(
+        shared_rl.contains(&"[rust] src/state.rs#INACTIVE_PAT"),
+        "inactive #[cfg(windows)] struct pattern field must not shadow active guard: {shared_rl:?}"
+    );
+}

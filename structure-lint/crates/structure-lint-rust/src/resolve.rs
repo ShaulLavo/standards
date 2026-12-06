@@ -611,9 +611,30 @@ fn lookup_block_scope_chain(
         if let Some(glob_mod) = lookup_overlay_glob_mod(target, scopes, &ov.glob_sources, first) {
             return Some(RootModLookup::Found(glob_mod));
         }
+        if lookup_overlay_glob_symbol(scopes, &ov.glob_sources, first) {
+            return Some(RootModLookup::NotInternalMod);
+        }
         cur = ov.parent;
     }
     None
+}
+
+fn lookup_overlay_glob_symbol(scopes: &[ModuleScope], sources: &[usize], name: &str) -> bool {
+    let mut visited = FxHashSet::default();
+    let mut queue: Vec<usize> = sources.to_vec();
+    while let Some(m) = queue.pop() {
+        if !visited.insert(m) {
+            continue;
+        }
+        if scopes[m].local_defs.contains(name)
+            || scopes[m].pub_sym_reexports.contains_key(name)
+            || scopes[m].pub_external_reexports.contains(name)
+        {
+            return true;
+        }
+        queue.extend(&scopes[m].pub_glob_sources);
+    }
+    false
 }
 
 fn overlay_chain_has_external(overlay: Option<BlockScopeRef<'_>>, first: &str) -> bool {
@@ -898,12 +919,14 @@ fn walk_internal_use(
 ) -> UseOutcome {
     let mut cur = start_mod;
     for (idx, seg_str) in rest.iter().enumerate() {
+        let trailing = &rest[idx + 1..];
         let ctx = UseStepCtx {
             env,
             origin_mod,
-            is_last: idx + 1 == rest.len(),
+            is_last: trailing.is_empty(),
             is_glob,
             is_final,
+            trailing,
         };
         match step_internal_use_segment(&ctx, cur, seg_str.as_str(), bind_name.clone()) {
             UseStep::Continue(next) => cur = next,
@@ -925,6 +948,7 @@ struct UseStepCtx<'a> {
     is_last: bool,
     is_glob: bool,
     is_final: bool,
+    trailing: &'a [String],
 }
 
 fn step_internal_use_segment(
@@ -964,15 +988,7 @@ fn step_internal_use_segment(
     {
         return UseStep::Continue(next_mod);
     }
-    if let Some(outcome) = resolve_leaf_symbol(
-        ctx.env,
-        ctx.origin_mod,
-        cur,
-        seg,
-        sees_private,
-        ctx.is_glob,
-        bind_name,
-    ) {
+    if let Some(outcome) = resolve_leaf_symbol(ctx, cur, seg, sees_private, bind_name) {
         return UseStep::Done(outcome);
     }
     if !ctx.is_final {
@@ -1049,14 +1065,15 @@ fn lookup_glob_mod(
 }
 
 fn resolve_leaf_symbol(
-    env: &ResolveEnv<'_>,
-    origin_mod: usize,
+    ctx: &UseStepCtx<'_>,
     cur: usize,
     seg: &str,
     sees_private: bool,
-    is_glob: bool,
     bind_name: Option<String>,
 ) -> Option<UseOutcome> {
+    let env = ctx.env;
+    let origin_mod = ctx.origin_mod;
+    let is_glob = ctx.is_glob;
     let scopes = env.scopes;
     if scopes[cur].local_defs.contains(seg) {
         return Some(if is_glob {
@@ -1107,11 +1124,14 @@ fn resolve_leaf_symbol(
     if scopes[cur].pub_external_reexports.contains(seg)
         || (sees_private && scopes[cur].priv_external_bindings.contains(seg))
     {
-        let target_segs = scopes[cur]
+        let mut target_segs = scopes[cur]
             .external_sym_targets
             .get(seg)
             .cloned()
             .unwrap_or_default();
+        if !target_segs.is_empty() {
+            target_segs.extend_from_slice(ctx.trailing);
+        }
         return Some(UseOutcome::External {
             bind_name,
             target_segs,

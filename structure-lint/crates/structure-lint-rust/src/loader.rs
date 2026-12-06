@@ -596,24 +596,33 @@ fn is_missing_path_ignored(root: &Path, filter: &IgnoreFilter, raw: &Path) -> bo
 
 fn resolve_existing_prefix_candidates(raw: &Path) -> Option<(PathBuf, PathBuf)> {
     let comps: Vec<std::path::Component<'_>> = raw.components().collect();
-    let mut cur = PathBuf::new();
+    let mut lex_cur = PathBuf::new();
+    let mut canon_cur = PathBuf::new();
     let mut last_existing: Option<PathBuf> = None;
     for (idx, comp) in comps.iter().enumerate() {
         if matches!(comp, std::path::Component::ParentDir) {
-            cur.push("..");
-            cur = cur.canonicalize().ok()?;
-            last_existing = Some(cur.clone());
+            canon_cur.push("..");
+            canon_cur = canon_cur.canonicalize().ok()?;
+            last_existing = Some(canon_cur.clone());
+            pop_or_push_parent(&mut lex_cur, *comp);
             continue;
         }
-        let next = cur.join(comp.as_os_str());
-        if next.symlink_metadata().is_err() {
-            return build_missing_candidates(&cur, last_existing.as_deref(), &comps[idx..]);
+        let next_canon = canon_cur.join(comp.as_os_str());
+        if next_canon.symlink_metadata().is_err() {
+            return build_missing_candidates(&lex_cur, last_existing.as_deref(), &comps[idx..]);
         }
-        cur = next;
-        last_existing = Some(cur.clone());
+        lex_cur.push(comp.as_os_str());
+        canon_cur = next_canon;
+        last_existing = Some(canon_cur.clone());
     }
-    let canon = cur.canonicalize().unwrap_or_else(|_| cur.clone());
-    Some((cur, canon))
+    let canon = canon_cur.canonicalize().unwrap_or(canon_cur);
+    Some((lex_cur, canon))
+}
+
+fn pop_or_push_parent(path: &mut PathBuf, comp: std::path::Component<'_>) {
+    if !path.pop() {
+        path.push(comp.as_os_str());
+    }
 }
 
 fn build_missing_candidates(
