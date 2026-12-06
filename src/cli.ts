@@ -4,11 +4,13 @@ import { knip } from './adapters/knip.ts'
 import { oxfmt } from './adapters/oxfmt.ts'
 import { oxlint } from './adapters/oxlint.ts'
 import { tsc } from './adapters/tsc.ts'
+import { checkMinVersion } from './compatibility.ts'
 import { EXIT, GateError } from './gate.ts'
 import { actionlint } from './gates/actionlint.ts'
 import { doctor } from './gates/doctor.ts'
 import { dupes } from './gates/dupes.ts'
 import { merge } from './gates/merge.ts'
+import { newProject } from './gates/new.ts'
 import { publint } from './gates/publint.ts'
 import { source } from './gates/source.ts'
 import { structure } from './gates/structure.ts'
@@ -30,8 +32,11 @@ const COMMANDS: Record<string, Command> = {
   actionlint,
   doctor,
   merge,
+  new: newProject,
   tools,
 }
+
+const SKIP_MIN_VERSION = new Set(['tools', 'new'])
 
 const USAGE = `Usage: standards <command> [arguments]
 
@@ -48,22 +53,25 @@ Gates:
   structure     Unknot findings within the baseline  [dir] [--shrink]
   publint       package metadata of a packed tarball <file.tgz>
   actionlint    lint .github/workflows
-  doctor        run every preflight together
+  doctor        run every preflight and repo-contract check together
   merge         verify approval and checks, then squash-merge  <pr> [--repo <owner/repo>] [--dry-run]
+  new           create a new project from the template  <dir> [--preset ts-library]
   tools         native tools this package owns       [--json]
 `
 
 async function main(argv: readonly string[]): Promise<number> {
   const [name, ...args] = argv
   const command = name === undefined ? undefined : COMMANDS[name]
-  if (!command) {
+  if (name === undefined || !command) {
     process.stderr.write(
       name === undefined ? USAGE : `standards: unknown command "${name}".\n\n${USAGE}`,
     )
     return EXIT.failed
   }
   try {
-    return await command(process.cwd(), args)
+    const cwd = process.cwd()
+    if (!SKIP_MIN_VERSION.has(name)) checkMinVersion(cwd)
+    return await command(cwd, args)
   } catch (error) {
     if (!(error instanceof GateError)) throw error
     process.stderr.write(`standards ${name}: ${error.message}\n`)

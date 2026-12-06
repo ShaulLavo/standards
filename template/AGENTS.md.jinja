@@ -1,0 +1,20 @@
+# Working in this repository
+
+- Hand-written code is TypeScript. Keep nesting at three levels or fewer and avoid nested ternaries.
+- Configs extend `@shaulavo/standards` presets; never duplicate tools owned by `@shaulavo/standards` in `devDependencies`.
+
+## Verification map
+
+- **Routine:** `bun run check` before every commit.
+{%- if surface == 'library' %}
+- **Library verification:** `test/pack.test.ts` packs the built `dist/` once without lifecycle scripts, runs `standards publint` on that tarball, installs it into a clean isolated consumer, and imports its public export.
+{%- else %}
+- **Product verification:** there is no `verify-{{ name }}` skill yet. Use `create-verification-skill` once a real product surface exists, and `maintain-verification-skill` to keep it current.
+{%- endif %}
+{%- if visibility == 'private' %}
+- **Private repository CI:** GitHub Actions is disabled for this repository. Run `bun run check` locally and post the exact commands and results in each pull request.
+{%- endif %}
+
+## Tests
+
+Keep the smallest set of tests that tells correct behavior apart from a plausible wrong implementation. Assert outcomes and public contracts rather than mirroring internal structure.

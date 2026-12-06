@@ -1,0 +1,55 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "schedule": ["before 6am on Monday"],
+  "automerge": false,
+  "copier": {
+    "enabled": true
+  },
+  "packageRules": [
+    {
+      "description": "Group @shaulavo/standards and TypeScript updates into one weekly PR",
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["@shaulavo/standards", "typescript"],
+      "groupName": "standards",
+      "groupSlug": "standards",
+      "rangeStrategy": "pin",
+      "schedule": ["before 6am on Monday"],
+      "automerge": false
+    },
+    {
+      "description": "Group ShaulLavo/standards GitHub Actions workflow and action SHA pins with standards",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["/^ShaulLavo\\/standards(?:\\/|$)/"],
+      "groupName": "standards",
+      "groupSlug": "standards",
+      "pinDigests": true,
+      "schedule": ["before 6am on Monday"],
+      "automerge": false
+    },
+    {
+      "description": "Group github.com/ShaulLavo/standards/go updates with standards",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/ShaulLavo/standards/go"],
+      "groupName": "standards",
+      "groupSlug": "standards",
+      "schedule": ["before 6am on Monday"],
+      "automerge": false
+    },
+    {
+      "description": "Pin all GitHub Actions references to full commit SHAs",
+      "matchManagers": ["github-actions"],
+      "pinDigests": true
+    },
+    {
+      "description": "Update internal first-party package pins weekly",
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["/^@waffle-os\\//", "/^@singapore-editor\\//", "/^@shaulavo\\//"],
+      "excludePackageNames": ["@shaulavo/standards"],
+      "groupName": "internal packages",
+      "groupSlug": "internal-packages",
+      "rangeStrategy": "pin",
+      "schedule": ["before 6am on Monday"],
+      "automerge": false
+    }
+  ]
+}

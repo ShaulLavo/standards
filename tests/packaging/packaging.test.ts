@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -106,6 +107,8 @@ function consumerFiles(): Record<string, string> {
     '.oxlintrc.json': json({
       extends: ['./node_modules/@shaulavo/standards/config/oxlint/react.json'],
     }),
+    'AGENTS.md': '# Consumer\n\n## Verification map\n\n- **Routine:** `bun run check`\n',
+    'renovate.json': json({ extends: ['github>ShaulLavo/standards//renovate/default'] }),
     'knip.json': json({
       entry: ['src/main.tsx', 'tools/run.ts'],
       project: ['src/**/*.{ts,tsx}', 'tools/**/*.ts'],
@@ -170,6 +173,7 @@ for (const consumer of CONSUMERS) {
 function checkConsumer(consumer: Consumer): void {
   const dir = join(scratch, consumer.dir)
   write(dir, consumerFiles())
+  symlinkSync('AGENTS.md', join(dir, 'CLAUDE.md'))
   expectRun(['git', 'init', '-q'], dir, 0, '')
   expectRun(consumer.install, dir, 0, '')
   const standards = join(dir, 'node_modules/.bin/standards')
@@ -187,7 +191,21 @@ function checkConsumer(consumer: Consumer): void {
   expectRun([standards, 'structure'], dir, 0, 'unknot 0.1.2 checked')
   expectRun([standards, 'source'], dir, 0, 'no findings')
   expectRun([standards, 'suppressions'], dir, 0, 'no findings')
-  expectRun([standards, 'doctor'], dir, 0, '17 checks passed')
+  // Competing tools in devDependencies are caught by doctor's owned-tools contract check.
+  expectRun([standards, 'doctor'], dir, 1, 'docs/repo-contract.md#shared-config')
+  stripCompetingDevDependencies(dir)
+  expectRun([standards, 'doctor'], dir, 0, '23 checks passed')
+}
+
+function stripCompetingDevDependencies(dir: string): void {
+  const path = join(dir, 'package.json')
+  const manifest = JSON.parse(readFileSync(path, 'utf8')) as {
+    devDependencies: Record<string, string>
+  }
+  for (const tool of COMPETING_TOOLS) {
+    delete manifest.devDependencies[tool]
+  }
+  writeFileSync(path, json(manifest))
 }
 
 function checkOxlint(dir: string, standards: string): void {

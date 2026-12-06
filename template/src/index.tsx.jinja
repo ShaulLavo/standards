@@ -1,0 +1,10 @@
+import type { ReactElement } from 'react'
+
+export interface GreetingProps {
+  readonly name: string
+}
+
+export function Greeting({ name }: GreetingProps): ReactElement {
+  const label = name.trim() === '' ? 'world' : name.trim()
+  return <span>Hello, {label}!</span>
+}

@@ -1,0 +1,16 @@
+no_auto_install: true
+
+pre-commit:
+  parallel: true
+  commands:
+    format:
+      glob: '*.{ts,tsx,json,jsonc,md,yml,yaml}'
+      run: bun src/cli.ts oxfmt --check {staged_files}
+    lint:
+      glob: '*.{ts,tsx}'
+      run: bun src/cli.ts oxlint {staged_files}
+
+pre-push:
+  commands:
+    fast-gates:
+      run: bun src/cli.ts oxfmt --check && bun src/cli.ts oxlint && bun src/cli.ts suppressions && bun src/cli.ts source --allow tests/fixtures/ && bun src/cli.ts tsc && bun src/cli.ts doctor

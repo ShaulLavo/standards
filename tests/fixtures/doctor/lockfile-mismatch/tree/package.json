@@ -1,6 +1,9 @@
 {
   "name": "app",
   "private": true,
+  "scripts": {
+    "check": "standards oxlint"
+  },
   "devDependencies": {
     "@shaulavo/standards": "9.9.9"
   }

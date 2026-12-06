@@ -1,0 +1,58 @@
+{
+  "name": "{{ name }}",
+  "version": "0.1.0",
+{%- if surface != 'library' %}
+  "private": true,
+{%- endif %}
+  "description": "{{ description }}",
+  "license": "MIT",
+{%- if surface == 'library' %}
+  "files": [
+    "dist"
+  ],
+{%- endif %}
+  "type": "module",
+{%- if surface == 'library' %}
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+{%- endif %}
+  "scripts": {
+{%- if surface == 'library' %}
+{%- if ts_runtime == 'nodenext' %}
+    "build": "tsc -p tsconfig.build.json",
+{%- elif react %}
+    "build": "bun build src/index.tsx --outdir dist --format esm --external react --external react/jsx-runtime && tsc -p tsconfig.build.json",
+{%- else %}
+    "build": "bun build src/index.ts --outdir dist --format esm && tsc -p tsconfig.build.json",
+{%- endif %}
+{%- endif %}
+    "test": "bun test ./test",
+    "check": "{% if surface == 'library' %}bun run build && {% endif %}standards oxfmt --check && standards oxlint && standards suppressions && standards source && standards dupes && standards structure{% if visibility == 'public' %} && standards actionlint{% endif %} && standards knip && standards tsc && standards doctor && bun test ./test"
+  },
+{%- if react and surface != 'library' %}
+  "dependencies": {
+    "react": "19.2.0"
+  },
+{%- endif %}
+  "devDependencies": {
+    "@shaulavo/standards": "{{ standards_package }}",
+    "@types/bun": "1.4.4",
+{%- if ts_runtime == 'nodenext' %}
+    "@types/node": "24.10.1",
+{%- endif %}
+{%- if react %}
+    "@types/react": "19.2.2",
+{%- if surface == 'library' %}
+    "react": "19.2.0",
+{%- endif %}
+{%- endif %}
+    "typescript": "7.0.2"
+  }{% if react and surface == 'library' %},
+  "peerDependencies": {
+    "react": ">=19"
+  }{% endif %}
+}

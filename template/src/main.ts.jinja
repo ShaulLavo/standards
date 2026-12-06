@@ -1,0 +1,19 @@
+export interface ServiceStatus {
+  readonly service: string
+  readonly healthy: boolean
+  readonly message: string
+}
+
+export function createServiceStatus(service: string, healthy = true): ServiceStatus {
+  const name = service.trim() === '' ? 'app' : service.trim()
+  const state = healthy ? 'ok' : 'degraded'
+  return {
+    service: name,
+    healthy,
+    message: `${name}: ${state}`,
+  }
+}
+
+export function statusMessage(service: string): string {
+  return createServiceStatus(service).message
+}

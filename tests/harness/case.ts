@@ -103,7 +103,8 @@ export async function runCase(fixture: FixtureCase, timeoutMs = HANG_CAP_MS): Pr
 function prepare(fixture: FixtureCase, work: string, env: Record<string, string>): void {
   for (const [path, target] of Object.entries(fixture.links)) {
     mkdirSync(dirname(join(work, path)), { recursive: true })
-    symlinkSync(expand(target), join(work, path))
+    const resolvedTarget = target.includes('$STANDARDS_REPO') ? expand(target) : target
+    symlinkSync(resolvedTarget, join(work, path))
   }
   if (!fixture.git) return
   const init = spawnSync('git', ['init', '-q'], { cwd: work, env, encoding: 'utf8' })
@@ -112,7 +113,7 @@ function prepare(fixture: FixtureCase, work: string, env: Record<string, string>
 
 /**
  * A link stands in for an installed package, such as `node_modules/@shaulavo/standards` pointing at this
- * checkout. Links are made in the scratch copy only, and their targets must stay inside this checkout.
+ * checkout, or a relative symlink inside the scratch tree such as `CLAUDE.md -> AGENTS.md`.
  */
 function linkSpecs(value: unknown, name: string): Record<string, string> {
   if (value === undefined) return {}
@@ -121,11 +122,20 @@ function linkSpecs(value: unknown, name: string): Record<string, string> {
     if (isAbsolute(path) || normalize(path).split(sep).includes('..')) {
       throw new Error(`${name}: link ${path} must be a relative path inside the tree`)
     }
-    if (typeof target !== 'string' || !(expand(target) + sep).startsWith(REPO_ROOT + sep)) {
+    if (typeof target !== 'string' || !isAllowedLinkTarget(path, target)) {
       throw new Error(`${name}: link ${path} must target $STANDARDS_REPO or a path inside it`)
     }
   }
   return value as Record<string, string>
+}
+
+function isAllowedLinkTarget(linkPath: string, target: string): boolean {
+  if (target.includes('$STANDARDS_REPO')) {
+    return (expand(target) + sep).startsWith(REPO_ROOT + sep)
+  }
+  if (isAbsolute(target)) return false
+  const relativeTarget = normalize(join(dirname(linkPath), target))
+  return relativeTarget !== '' && !relativeTarget.startsWith('..')
 }
 
 async function execute(

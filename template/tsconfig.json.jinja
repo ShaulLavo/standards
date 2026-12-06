@@ -1,0 +1,18 @@
+{
+  "extends": "@shaulavo/standards/config/tsconfig/{{ ts_runtime }}.json",
+{%- if ts_runtime == 'nodenext' and react %}
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "types": ["node", "bun"]
+  },
+{%- elif ts_runtime == 'nodenext' %}
+  "compilerOptions": {
+    "types": ["node", "bun"]
+  },
+{%- elif ts_runtime == 'dom' %}
+  "compilerOptions": {
+    "types": ["bun"]
+  },
+{%- endif %}
+  "include": ["src", "test"]
+}

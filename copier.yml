@@ -1,0 +1,113 @@
+_subdirectory: template
+_answers_file: .copier-answers.yml
+_preserve_symlinks: true
+_min_copier_version: '9.6.0'
+
+# No `_tasks`: hosted Renovate runs `copier update` without trust flags.
+_exclude:
+  # Starter files are rendered only on first copy when `adopt_configs_only` is false.
+  # Excluding them during `update` ensures deleted or renamed starter files never resurrect.
+  - "{% if _copier_operation == 'update' or adopt_configs_only %}/.gitignore{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or visibility != 'public' %}/.github{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only %}/renovate.json{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only %}/package.json{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only %}/src{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only %}/test{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or not hooks %}/lefthook.yml{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only %}/AGENTS.md{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only %}/CLAUDE.md{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only %}/README.md{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only %}/LICENSE{% endif %}"
+  # Conditional template-managed config files.
+  - "{% if surface != 'library' %}/tsconfig.build.json{% endif %}"
+  # Conditional starter source and test files.
+  - "{% if surface != 'library' or react %}/src/index.ts{% endif %}"
+  - "{% if surface != 'library' or not react %}/src/index.tsx{% endif %}"
+  - "{% if surface != 'library' or react %}/test/index.test.ts{% endif %}"
+  - "{% if surface != 'library' or not react %}/test/index.test.tsx{% endif %}"
+  - "{% if surface != 'library' %}/test/pack.test.ts{% endif %}"
+  - "{% if surface != 'cli' or react %}/src/cli.ts{% endif %}"
+  - "{% if surface != 'cli' or not react %}/src/cli.tsx{% endif %}"
+  - "{% if surface != 'cli' or react %}/test/cli.test.ts{% endif %}"
+  - "{% if surface != 'cli' or not react %}/test/cli.test.tsx{% endif %}"
+  - "{% if surface in ['library', 'cli'] or react %}/src/main.ts{% endif %}"
+  - "{% if surface in ['library', 'cli'] or not react %}/src/main.tsx{% endif %}"
+  - "{% if surface in ['library', 'cli'] or react %}/test/main.test.ts{% endif %}"
+  - "{% if surface in ['library', 'cli'] or not react %}/test/main.test.tsx{% endif %}"
+
+name:
+  type: str
+  help: Repository or npm package name
+  default: '{{ _copier_conf.dst_path.name }}'
+
+description:
+  type: str
+  help: One-sentence description
+  default: A TypeScript project
+
+languages:
+  type: str
+  multiselect: true
+  help: Languages used in this repository
+  choices:
+    - ts
+  default:
+    - ts
+
+ts_runtime:
+  type: str
+  help: TypeScript runtime preset
+  when: "{{ 'ts' in languages }}"
+  choices:
+    - bun
+    - dom
+    - nodenext
+  default: bun
+
+react:
+  type: bool
+  help: Enable React and React Compiler lint rules
+  when: "{{ 'ts' in languages }}"
+  default: false
+
+surface:
+  type: str
+  help: Project surface
+  choices:
+    - library
+    - web
+    - cli
+    - service
+  default: library
+
+visibility:
+  type: str
+  help: Repository visibility (private skips GitHub Actions workflows)
+  choices:
+    - public
+    - private
+  default: public
+
+hooks:
+  type: bool
+  help: Include lefthook.yml for fast local pre-commit and pre-push checks
+  default: true
+
+adopt_configs_only:
+  type: bool
+  help: Render only template-managed config files and skip starter files
+  default: false
+
+standards_package:
+  type: str
+  help: Package version or tarball spec for @shaulavo/standards in starter package.json
+  default: '0.1.0'
+  secret: true
+  ask: false
+
+standards_workflow_sha:
+  type: str
+  help: Full 40-hex commit SHA for ShaulLavo/standards workflow pin in starter ci.yml
+  default: '086329a28064b8109a666a22d7678aa54fd9cd99'
+  secret: true
+  ask: false

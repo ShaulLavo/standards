@@ -1,0 +1,7 @@
+import { expect, test } from 'bun:test'
+import { Banner } from '../src/cli.js'
+
+test('renders banner element', () => {
+  const element = Banner({ title: 'cli' })
+  expect(element.type).toBe('span')
+})

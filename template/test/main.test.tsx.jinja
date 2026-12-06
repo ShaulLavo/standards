@@ -1,0 +1,6 @@
+import { expect, test } from 'bun:test'
+import { App } from '../src/main.js'
+
+test('exports the App component', () => {
+  expect(typeof App).toBe('function')
+})

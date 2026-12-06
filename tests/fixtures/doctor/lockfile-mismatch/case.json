@@ -15,6 +15,7 @@
     "1 of"
   ],
   "links": {
+    "CLAUDE.md": "AGENTS.md",
     "node_modules/@shaulavo/standards": "$STANDARDS_REPO",
     "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
   },

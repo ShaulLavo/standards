@@ -1,0 +1,11 @@
+import { expect, test } from 'bun:test'
+import { greet } from '../src/index.js'
+
+test('greets a named caller', () => {
+  expect(greet('world')).toBe('Hello, world!')
+  expect(greet('  standards  ')).toBe('Hello, standards!')
+})
+
+test('falls back to world for blank input', () => {
+  expect(greet('   ')).toBe('Hello, world!')
+})

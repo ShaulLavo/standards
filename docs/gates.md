@@ -59,9 +59,12 @@ The base preset allows three levels of nesting counting the function body (`max-
 - `standards structure [dir] [--shrink]` runs Unknot with its default rules and compares the findings with `<dir>/.baselines/structure.json`, or requires none when that file doesn't exist. `.unknot.allow` fails, and `.unknot.json` may only set `projects` and `ignore`. It accepts no Unknot flags.
 - `standards publint <file.tgz>` checks the metadata of a packed package with the pinned publint. Errors and warnings fail; suggestions print. Pass the tarball your build already packed; it never packs or builds one itself.
 - `standards actionlint` lints `.github/workflows` with the pinned actionlint. The release archive is downloaded once into `$XDG_CACHE_HOME/standards` (default `~/.cache/standards`), and its SHA-256 is checked against the pin before every run; a cached archive that doesn't match fails. The ShellCheck and pyflakes integrations are off, because they would run whatever version is on `PATH`. Settings and narrow ignores, each with a reason comment, go in `.github/actionlint.yaml`. It takes no arguments.
-- `standards doctor` runs every preflight together, checks each pinned tool resolves at its pinned version, and checks the lockfile records the installed standards version and its pins. It summarizes; each gate still checks itself.
+- `standards doctor` runs every preflight together, checks each pinned tool resolves at its pinned version, checks the lockfile records the installed standards version and its pins, and checks every observable rule from [the repository contract](repo-contract.md). It summarizes; each gate still checks itself.
+- `standards new <dir> [--preset ts-library]` scaffolds a new project from the task-free Copier template, initializes Git, and installs dependencies ([creating a new project](new-project.md)).
 - `standards merge <pr> [--repo <owner/repo>] [--dry-run]` verifies PR state, effective writer approval at `head` (or Markdown-only commits on top of it), merge-queue absence, and required status checks from branch protection, rulesets and GraphQL `statusCheckRollup` before running `gh pr merge <pr> --squash --match-head-commit <head>` ([merge guard](merge.md)).
 - `standards tools --json` lists the native tools this package owns, one archive per platform with its pinned SHA-256.
+
+Every gate command except `tools` and `new` checks `.standards.json` first when present and fails closed with exit 2 if the file is malformed or requires a newer `@shaulavo/standards` version.
 
 ## CI
 
