@@ -256,13 +256,32 @@ jobs:
             [ "$type" = commit ] || return 1
             echo "$sha"
           }
+          check_go_module() {
+            local out status
+            out=$(gh api -i "$repo/contents/go/go.mod?ref=$COMMIT" 2>&1) || true
+            status=$(awk 'toupper($1) ~ /^HTTP\// { code = $2 } END { print code }' <<< "$out")
+            case "$status" in
+              200) echo "true" ;;
+              404) echo "false" ;;
+              *) fail "Could not check go/go.mod at $COMMIT (HTTP ${status:-unknown}): $out" ;;
+            esac
+          }
+          has_go_module=$(check_go_module)
           ensure_tag "$TAG"
-          ensure_tag "go/$TAG"
+          if [ "$has_go_module" = true ]; then
+            ensure_tag "go/$TAG"
+          else
+            echo "$COMMIT has no go/go.mod; skipping go/$TAG."
+          fi
           releases=$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')
           if ! grep -Fxq "$TAG" <<< "$releases"; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --target "$COMMIT" \
               --title "$TAG" --generate-notes
           fi
           ensure_tag "$TAG"
-          ensure_tag "go/$TAG"
-          echo "$TAG and go/$TAG point to $COMMIT and have a release."
+          if [ "$has_go_module" = true ]; then
+            ensure_tag "go/$TAG"
+            echo "$TAG and go/$TAG point to $COMMIT and have a release."
+          else
+            echo "$TAG points to $COMMIT and has a release (no go/go.mod at $COMMIT)."
+          fi

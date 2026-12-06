@@ -100,8 +100,77 @@ func TestCountGoInputsFailsOnEmptyPackage(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/empty\n\ngo 1.26.0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tools.CountGoInputs(dir, []string{"./..."}); err == nil {
+	if _, err := tools.CountGoInputs(dir, []string{"./..."}, nil); err == nil {
 		t.Fatal("expected error for empty module")
+	}
+}
+
+func TestParseGolangciSelectionAndBuildTags(t *testing.T) {
+	sel := tools.ParseGolangciSelection([]string{
+		"--build-tags=integration",
+		"--build-tags",
+		"extra,smoke",
+		"--new-from-rev",
+		"HEAD",
+		"--output.json.path",
+		"out.json",
+		"./pkg/...",
+	})
+	if strings.Join(sel.BuildTags, ",") != "integration,extra,smoke" {
+		t.Fatalf("unexpected build tags: %v", sel.BuildTags)
+	}
+	if sel.JSONOutput != "out.json" {
+		t.Fatalf("unexpected json output: %q", sel.JSONOutput)
+	}
+	if len(sel.Packages) != 1 || sel.Packages[0] != "./pkg/..." {
+		t.Fatalf("unexpected packages: %v", sel.Packages)
+	}
+}
+
+func TestCountGoInputsIncludesBuildTagsAndCgoFiles(t *testing.T) {
+	taggedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(taggedDir, "go.mod"), []byte("module example.com/tagged\n\ngo 1.26.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taggedDir, "integration.go"), []byte("//go:build integration\n\npackage tagged\n\nfunc Ok() int { return 1 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tools.CountGoInputs(taggedDir, []string{"./..."}, nil); err == nil {
+		t.Fatal("expected zero inputs without build tag")
+	}
+	n, err := tools.CountGoInputs(taggedDir, []string{"./..."}, []string{"integration"})
+	if err != nil || n != 1 {
+		t.Fatalf("expected 1 input with integration tag, got n=%d err=%v", n, err)
+	}
+
+	cgoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cgoDir, "go.mod"), []byte("module example.com/cgopkg\n\ngo 1.26.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cgoDir, "bridge.go"), []byte("package cgopkg\n\nimport \"C\"\n\nfunc Ready() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n, err = tools.CountGoInputs(cgoDir, []string{"./..."}, nil)
+	if err != nil || n != 1 {
+		t.Fatalf("expected 1 cgo input, got n=%d err=%v", n, err)
+	}
+}
+
+func TestVerifyGolangciReport(t *testing.T) {
+	valid := []byte(`{"Issues":[],"Report":{"Linters":[{"Name":"govet","Enabled":true}]}}`)
+	if err := tools.VerifyGolangciReport(valid); err != nil {
+		t.Fatalf("expected valid report to pass: %v", err)
+	}
+	for _, bad := range []string{
+		``,
+		`{}`,
+		`{"Issues":null,"Report":{"Linters":[{"Name":"govet","Enabled":true}]}}`,
+		`{"Issues":[{"FromLinter":"govet"}],"Report":{"Linters":[{"Name":"govet","Enabled":true}]}}`,
+		`{"Issues":[],"Report":{"Linters":[{"Name":"govet","Enabled":false}]}}`,
+	} {
+		if err := tools.VerifyGolangciReport([]byte(bad)); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
 	}
 }
 
@@ -131,7 +200,7 @@ func TestVerifyConfigWithRealGolangciLint(t *testing.T) {
 	if err := tools.VerifyConfig(bin, dir, badCfg); err == nil {
 		t.Fatal("expected invalid config to fail verify")
 	}
-	n, err := tools.CountGoInputs(dir, []string{"./..."})
+	n, err := tools.CountGoInputs(dir, []string{"./..."}, nil)
 	if err != nil || n != 1 {
 		t.Fatalf("expected 1 Go input, got n=%d err=%v", n, err)
 	}

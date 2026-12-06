@@ -89,7 +89,16 @@ func runCompare(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "checkgate compare: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return baseline.ExitError
 	}
-	rawScan, err := readScanInput(*scanPath, stdin)
+	absCwd, err := filepath.Abs(*cwd)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate compare: %v\n", err)
+		return baseline.ExitError
+	}
+	resolvedScan := *scanPath
+	if resolvedScan != "" && resolvedScan != "-" && !filepath.IsAbs(resolvedScan) {
+		resolvedScan = filepath.Join(absCwd, resolvedScan)
+	}
+	rawScan, err := readScanInput(resolvedScan, stdin)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "checkgate compare: %v\n", err)
 		return baseline.ExitError
@@ -106,10 +115,10 @@ func runCompare(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	resolvedBaseline := *baselinePath
 	if resolvedBaseline != "" && !filepath.IsAbs(resolvedBaseline) {
-		resolvedBaseline = filepath.Join(*cwd, resolvedBaseline)
+		resolvedBaseline = filepath.Join(absCwd, resolvedBaseline)
 	}
 	return baseline.Judge(scan, baseline.JudgeOptions{
-		Cwd:          *cwd,
+		Cwd:          absCwd,
 		BaselinePath: resolvedBaseline,
 		Shrink:       *shrink,
 		Stdout:       stdout,
@@ -149,14 +158,24 @@ func runGolangci(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "checkgate golangci: %v\n", err)
 		return baseline.ExitError
 	}
-	packages := extractPackagePatterns(extraArgs)
-	count, err := tools.CountGoInputs(absCwd, packages)
+	sel := tools.ParseGolangciSelection(extraArgs)
+	count, err := tools.CountGoInputs(absCwd, sel.Packages, sel.BuildTags)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "checkgate golangci: %v\n", err)
 		return baseline.ExitError
 	}
-	runArgs := append([]string{"run", "-c", configPath}, extraArgs...)
-	if len(packages) == 0 {
+	reportFile, cleanupReport, err := prepareJSONReportPath(absCwd, sel.JSONOutput)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate golangci: %v\n", err)
+		return baseline.ExitError
+	}
+	defer cleanupReport()
+	runArgs := []string{"run", "-c", configPath}
+	if sel.JSONOutput == "" {
+		runArgs = append(runArgs, "--output.text.path=stdout", "--output.json.path="+reportFile)
+	}
+	runArgs = append(runArgs, extraArgs...)
+	if len(sel.Packages) == 0 {
 		runArgs = append(runArgs, "./...")
 	}
 	cmd := exec.CommandContext(context.Background(), bin, runArgs...) // #nosec G204 G702 -- Verified pinned golangci-lint binary.
@@ -169,6 +188,10 @@ func runGolangci(args []string, stdout, stderr io.Writer) int {
 		_, _ = stdout.Write(outBuf.Bytes())
 	}
 	if runErr == nil {
+		if err := verifyCompletionReport(reportFile, outBuf.Bytes()); err != nil {
+			_, _ = fmt.Fprintf(stderr, "checkgate golangci: %v\n", err)
+			return baseline.ExitError
+		}
 		_, _ = fmt.Fprintf(stdout, "checkgate golangci: golangci-lint %s checked %d files, no findings.\n", tools.GolangciLintVersion, count)
 		return baseline.ExitPass
 	}
@@ -178,6 +201,35 @@ func runGolangci(args []string, stdout, stderr io.Writer) int {
 	}
 	_, _ = fmt.Fprintf(stderr, "checkgate golangci: analyzer failed: %v\n", runErr)
 	return baseline.ExitError
+}
+
+func prepareJSONReportPath(absCwd, callerJSON string) (string, func(), error) {
+	if callerJSON == "stdout" || callerJSON == "stderr" {
+		return callerJSON, func() {}, nil
+	}
+	if callerJSON != "" {
+		resolved := callerJSON
+		if !filepath.IsAbs(resolved) {
+			resolved = filepath.Join(absCwd, resolved)
+		}
+		return resolved, func() {}, nil
+	}
+	tmpDir, err := os.MkdirTemp("", "checkgate-golangci-*")
+	if err != nil {
+		return "", func() {}, fmt.Errorf("cannot create temporary report directory: %w", err)
+	}
+	return filepath.Join(tmpDir, "report.json"), func() { _ = os.RemoveAll(tmpDir) }, nil
+}
+
+func verifyCompletionReport(reportFile string, combinedOutput []byte) error {
+	if reportFile == "stdout" || reportFile == "stderr" {
+		return tools.VerifyGolangciReport(combinedOutput)
+	}
+	raw, err := os.ReadFile(reportFile) // #nosec G304 -- Report written by verified golangci-lint run.
+	if err != nil {
+		return fmt.Errorf("golangci-lint exited 0 without writing its completion report: %w", err)
+	}
+	return tools.VerifyGolangciReport(raw)
 }
 
 func parseGolangciArgs(args []string) (string, []string, error) {
@@ -204,14 +256,4 @@ func parseGolangciArgs(args []string) (string, []string, error) {
 		passThrough = append(passThrough, arg)
 	}
 	return cwd, passThrough, nil
-}
-
-func extractPackagePatterns(args []string) []string {
-	var patterns []string
-	for _, arg := range args {
-		if !strings.HasPrefix(arg, "-") {
-			patterns = append(patterns, arg)
-		}
-	}
-	return patterns
 }

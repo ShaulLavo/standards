@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -96,5 +98,64 @@ func TestCLIGolangciPassAndFail(t *testing.T) {
 	code = run([]string{"golangci", "--cwd", dir, "--no-config"}, strings.NewReader(""), &stdout, &stderr)
 	if code != baseline.ExitError || !strings.Contains(stderr.String(), "rejected argument") {
 		t.Fatalf("expected rejected flag exit 2, got code=%d stderr=%q", code, stderr.String())
+	}
+
+	// Build-tag-selected package passes with --build-tags=integration
+	taggedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(taggedDir, "go.mod"), []byte("module example.com/tagged\n\ngo 1.26.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taggedDir, ".golangci.yml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taggedDir, "int.go"), []byte("//go:build integration\n\npackage tagged\n\nfunc Value() int { return 42 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"golangci", "--cwd", taggedDir, "--build-tags=integration"}, strings.NewReader(""), &stdout, &stderr)
+	if code != baseline.ExitPass || !strings.Contains(stdout.String(), "checked 1 files, no findings") {
+		t.Fatalf("expected tagged golangci pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestCLICompareRelativeBaselineWithDefaultCwd(t *testing.T) {
+	repo := t.TempDir()
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...) // #nosec G204 -- Test helper invokes git with fixed arguments.
+		cmd.Dir = repo
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + repo,
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	gitRun("init", "-b", "main")
+	baseJSON := `{"version":1,"entries":[{"key":"k1","allowance":1,"reason":"tracked legacy finding"}]}` + "\n"
+	if err := os.WriteFile(filepath.Join(repo, "base.json"), []byte(baseJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "base.json")
+	gitRun("commit", "-m", "init")
+	gitRun("update-ref", "refs/remotes/origin/main", "HEAD")
+
+	scanJSON := `{"inputs":2,"coverage":"full","records":[{"key":"k1","measure":1}]}` + "\n"
+	if err := os.WriteFile(filepath.Join(repo, "scan.json"), []byte(scanJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(repo)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"compare", "--baseline", "base.json", "--scan", "scan.json"}, strings.NewReader(""), &stdout, &stderr)
+	if code != baseline.ExitPass {
+		t.Fatalf("expected relative compare pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }

@@ -23,14 +23,22 @@ const fetchPullRequestAdvice = "Check out the pull request's merge commit (actio
 //   - push: event.before, or HEAD^ for a newly created branch;
 //   - otherwise: merge-base of HEAD and origin/main.
 func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
-	top, ok, err := gitOutput(cwd, []string{"rev-parse", "--show-toplevel"}, true)
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		return nil, fmt.Errorf("cannot resolve working directory %s: %w", cwd, err)
+	}
+	absFile := file
+	if !filepath.IsAbs(absFile) {
+		absFile = filepath.Join(absCwd, absFile)
+	}
+	top, ok, err := gitOutput(absCwd, []string{"rev-parse", "--show-toplevel"}, true)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("baseline mode needs a Git repository; %s is not in one", cwd)
+		return nil, fmt.Errorf("baseline mode needs a Git repository; %s is not in one", absCwd)
 	}
-	base, err := resolveBase(cwd, env)
+	base, err := resolveBase(absCwd, env)
 	if err != nil {
 		return nil, err
 	}
@@ -38,16 +46,16 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve repository root %s: %w", top, err)
 	}
-	realFile, err := filepath.EvalSymlinks(file)
+	realFile, err := filepath.EvalSymlinks(absFile)
 	if err != nil {
-		return nil, fmt.Errorf("cannot resolve baseline path %s: %w", file, err)
+		return nil, fmt.Errorf("cannot resolve baseline path %s: %w", absFile, err)
 	}
 	rel, err := filepath.Rel(realTop, realFile)
 	if err != nil {
-		return nil, fmt.Errorf("cannot compute relative path for %s: %w", file, err)
+		return nil, fmt.Errorf("cannot compute relative path for %s: %w", absFile, err)
 	}
 	relSlash := filepath.ToSlash(rel)
-	listed, ok, err := gitOutput(cwd, []string{"ls-tree", "--name-only", base, "--", relSlash}, true)
+	listed, ok, err := gitOutput(absCwd, []string{"ls-tree", "--name-only", base, "--", relSlash}, true)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +65,7 @@ func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 	if listed == "" {
 		return nil, nil
 	}
-	blob, ok, err := gitOutput(cwd, []string{"cat-file", "blob", base + ":" + relSlash}, false)
+	blob, ok, err := gitOutput(absCwd, []string{"cat-file", "blob", base + ":" + relSlash}, false)
 	if err != nil {
 		return nil, err
 	}

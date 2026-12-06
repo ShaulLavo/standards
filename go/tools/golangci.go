@@ -196,17 +196,11 @@ func EnsureCachedTool(tool NativeTool, cacheRoot string) (string, error) {
 			return "", fmt.Errorf("cached archive %s failed digest check: %w", archivePath, err)
 		}
 		if _, binErr := os.Stat(binPath); binErr == nil {
-			if err := VerifyBinaryVersion(binPath); err == nil {
+			if VerifyBinaryVersion(binPath) == nil {
 				return binPath, nil
 			}
 		}
-		if err := extractBinary(archivePath, tool.Bin, binPath); err != nil {
-			return "", err
-		}
-		if err := VerifyBinaryVersion(binPath); err != nil {
-			return "", err
-		}
-		return binPath, nil
+		return extractAndVerifyBinary(archivePath, tool.Bin, binPath)
 	}
 
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -215,7 +209,11 @@ func EnsureCachedTool(tool NativeTool, cacheRoot string) (string, error) {
 	if err := downloadVerified(tool.URL, archivePath, tool.SHA256); err != nil {
 		return "", err
 	}
-	if err := extractBinary(archivePath, tool.Bin, binPath); err != nil {
+	return extractAndVerifyBinary(archivePath, tool.Bin, binPath)
+}
+
+func extractAndVerifyBinary(archivePath, targetEntry, binPath string) (string, error) {
+	if err := extractBinary(archivePath, targetEntry, binPath); err != nil {
 		return "", err
 	}
 	if err := VerifyBinaryVersion(binPath); err != nil {
@@ -369,7 +367,8 @@ var rejectedFlags = []string{
 
 // RejectOverridingArgs rejects golangci-lint arguments that would bypass or relax enforced config.
 func RejectOverridingArgs(args []string) error {
-	for _, arg := range args {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if arg == "--" {
 			return nil
 		}
@@ -378,11 +377,95 @@ func RejectOverridingArgs(args []string) error {
 				return fmt.Errorf("rejected argument %q: linter settings belong in .golangci.yml", arg)
 			}
 		}
-		if arg == "--tests=false" {
+		if arg == "--tests=false" || (arg == "--tests" && i+1 < len(args) && args[i+1] == "false") {
 			return fmt.Errorf("rejected argument %q: test files stay linted", arg)
 		}
 	}
 	return nil
+}
+
+// GolangciSelection holds package patterns, build tags, and any caller JSON output path parsed from args.
+type GolangciSelection struct {
+	Packages   []string
+	BuildTags  []string
+	JSONOutput string
+}
+
+var valueFlags = map[string]bool{
+	"--build-tags":               true,
+	"--color":                    true,
+	"--concurrency":              true,
+	"--cpu-profile-path":         true,
+	"--mem-profile-path":         true,
+	"--new-from-merge-base":      true,
+	"--new-from-patch":           true,
+	"--new-from-rev":             true,
+	"--output.checkstyle.path":   true,
+	"--output.code-climate.path": true,
+	"--output.html.path":         true,
+	"--output.json.path":         true,
+	"--output.junit-xml.path":    true,
+	"--output.sarif.path":        true,
+	"--output.tab.path":          true,
+	"--output.teamcity.path":     true,
+	"--output.text.path":         true,
+	"--path-mode":                true,
+	"--path-prefix":              true,
+	"--timeout":                  true,
+	"--trace-path":               true,
+	"-j":                         true,
+}
+
+// ParseGolangciSelection extracts package patterns, --build-tags, and --output.json.path from passthrough args.
+func ParseGolangciSelection(args []string) GolangciSelection {
+	var sel GolangciSelection
+	afterDash := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if afterDash {
+			sel.Packages = append(sel.Packages, arg)
+			continue
+		}
+		if arg == "--" {
+			afterDash = true
+			continue
+		}
+		if strings.HasPrefix(arg, "--build-tags=") {
+			sel.BuildTags = appendBuildTags(sel.BuildTags, strings.TrimPrefix(arg, "--build-tags="))
+			continue
+		}
+		if arg == "--build-tags" && i+1 < len(args) {
+			sel.BuildTags = appendBuildTags(sel.BuildTags, args[i+1])
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--output.json.path=") {
+			sel.JSONOutput = strings.TrimPrefix(arg, "--output.json.path=")
+			continue
+		}
+		if arg == "--output.json.path" && i+1 < len(args) {
+			sel.JSONOutput = args[i+1]
+			i++
+			continue
+		}
+		if valueFlags[arg] && i+1 < len(args) {
+			i++
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") {
+			sel.Packages = append(sel.Packages, arg)
+		}
+	}
+	return sel
+}
+
+func appendBuildTags(existing []string, raw string) []string {
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			existing = append(existing, trimmed)
+		}
+	}
+	return existing
 }
 
 // VerifyConfig checks that .golangci.yml exists and passes `golangci-lint config verify`.
@@ -403,12 +486,17 @@ func VerifyConfig(bin, cwd, configPath string) error {
 	return nil
 }
 
-// CountGoInputs counts Go source/test files matched by the target package patterns via `go list`.
-func CountGoInputs(cwd string, patterns []string) (int, error) {
+// CountGoInputs counts Go source/cgo/test files matched by patterns and build tags via `go list`.
+func CountGoInputs(cwd string, patterns, buildTags []string) (int, error) {
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
 	}
-	args := append([]string{"list", "-f", "{{len .GoFiles}} {{len .TestGoFiles}} {{len .XTestGoFiles}}"}, patterns...)
+	args := []string{"list"}
+	if len(buildTags) > 0 {
+		args = append(args, "-tags="+strings.Join(buildTags, ","))
+	}
+	args = append(args, "-f", "{{len .GoFiles}} {{len .CgoFiles}} {{len .TestGoFiles}} {{len .XTestGoFiles}}")
+	args = append(args, patterns...)
 	cmd := exec.CommandContext(context.Background(), "go", args...) // #nosec G204 G702 -- Fixed go binary checking package inputs.
 	cmd.Dir = cwd
 	var stdout, stderr bytes.Buffer
@@ -422,14 +510,42 @@ func CountGoInputs(cwd string, patterns []string) (int, error) {
 		if line == "" {
 			continue
 		}
-		var a, b, c int
-		if _, err := fmt.Sscanf(line, "%d %d %d", &a, &b, &c); err != nil {
+		var a, b, c, d int
+		if _, err := fmt.Sscanf(line, "%d %d %d %d", &a, &b, &c, &d); err != nil {
 			return 0, fmt.Errorf("unexpected go list output %q: %w", line, err)
 		}
-		total += a + b + c
+		total += a + b + c + d
 	}
 	if total == 0 {
 		return 0, fmt.Errorf("go list matched zero Go source files for %s", strings.Join(patterns, " "))
 	}
 	return total, nil
+}
+
+// VerifyGolangciReport validates the JSON report written by golangci-lint v2 on an exit-0 run.
+func VerifyGolangciReport(raw []byte) error {
+	var envelope struct {
+		Issues *[]json.RawMessage `json:"Issues"`
+		Report *struct {
+			Linters []struct {
+				Name    string `json:"Name"`
+				Enabled bool   `json:"Enabled"`
+			} `json:"Linters"`
+		} `json:"Report"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return fmt.Errorf("malformed golangci-lint JSON report: %w", err)
+	}
+	if envelope.Issues == nil || envelope.Report == nil {
+		return errors.New("golangci-lint JSON report is missing Issues or Report")
+	}
+	if len(*envelope.Issues) > 0 {
+		return fmt.Errorf("golangci-lint exited 0 with %d reported issues", len(*envelope.Issues))
+	}
+	for _, linter := range envelope.Report.Linters {
+		if linter.Enabled {
+			return nil
+		}
+	}
+	return errors.New("golangci-lint JSON report lists zero enabled linters")
 }

@@ -40,6 +40,7 @@ beforeAll(() => {
 }, CAP_MS)
 
 afterAll(() => {
+  runCmd(['chmod', '-R', 'u+w', scratch], REPO_ROOT, cleanGitEnv())
   rmSync(scratch, { recursive: true, force: true })
 })
 
@@ -254,7 +255,63 @@ describe('Template source tree integrity', () => {
     expect(readlinkSync(templateClaude)).toBe('AGENTS.md')
     expect(statSync(templateClaude).isFile()).toBe(true)
     expect(findDanglingSymlinks(REPO_ROOT)).toEqual([])
+    expect(readFileSync(join(REPO_ROOT, 'go/.golangci.yml'), 'utf8')).toBe(
+      readFileSync(join(REPO_ROOT, 'template/.golangci.yml'), 'utf8'),
+    )
   })
+
+  test(
+    'copier.yml validates Go package identifiers and derives valid packages for scoped names',
+    () => {
+      for (const badName of ['123tool', 'map']) {
+        const dir = join(scratch, `bad-go-pkg-${badName}`)
+        const failed = runCmd(
+          [
+            'copier',
+            'copy',
+            '--defaults',
+            '--vcs-ref',
+            'HEAD',
+            '--data',
+            'languages=["go"]',
+            '--data',
+            'surface=library',
+            '--data',
+            `name=${badName}`,
+            REPO_ROOT,
+            dir,
+          ],
+          scratch,
+          copierEnv(),
+        )
+        expect(failed.exitCode).not.toBe(0)
+        expect(failed.output).toContain('Go package identifier')
+      }
+
+      const scopedDir = join(scratch, 'scoped-go-lib')
+      renderCombination(
+        REPO_ROOT,
+        scopedDir,
+        {
+          name: '@scope/sample-go',
+          languages: '["go"]',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'false',
+          standards_go_replace: join(REPO_ROOT, 'go'),
+        },
+        'HEAD',
+        false,
+      )
+      expect(readFileSync(join(scopedDir, 'lib.go'), 'utf8')).toContain('package samplego')
+      expect(readFileSync(join(scopedDir, 'go.mod'), 'utf8')).toContain(
+        'module github.com/ShaulLavo/sample-go',
+      )
+      const check = runCmd(['./scripts/check.sh'], scopedDir, copierEnv())
+      expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+    },
+    CAP_MS,
+  )
 
   test(
     'copier.yml validator rejects invalid npm package names',
@@ -359,6 +416,97 @@ describe('Copier template rendering (no Git history)', () => {
         const check = runCmd(['./scripts/check.sh'], dir, copierEnv())
         expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
       }
+    },
+    CAP_MS,
+  )
+
+  test(
+    'go-only starter without replace passes local go mod tidy and CI go mod download all against a module proxy',
+    () => {
+      const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+        readonly version: string
+      }
+      const goVersion = `v${manifest.version}`
+      const proxyRoot = join(scratch, 'go-proxy')
+      const modDir = join(proxyRoot, 'github.com/!shaul!lavo/standards/go/@v')
+      mkdirSync(modDir, { recursive: true })
+      cpSync(join(REPO_ROOT, 'go/go.mod'), join(modDir, `${goVersion}.mod`))
+      writeFileSync(
+        join(modDir, `${goVersion}.info`),
+        JSON.stringify({ Version: goVersion, Time: '2026-12-06T00:00:00Z' }) + '\n',
+      )
+      writeFileSync(join(modDir, 'list'), `${goVersion}\n`)
+      mustRun(
+        [
+          'python3',
+          '-c',
+          [
+            'import os, sys, zipfile',
+            'root, out, prefix = sys.argv[1], sys.argv[2], sys.argv[3]',
+            'with zipfile.ZipFile(out, "w") as zf:',
+            '  for dp, _, files in os.walk(root):',
+            '    for f in sorted(files):',
+            '      full = os.path.join(dp, f)',
+            '      zf.write(full, f"{prefix}/{os.path.relpath(full, root)}")',
+          ].join('\n'),
+          join(REPO_ROOT, 'go'),
+          join(modDir, `${goVersion}.zip`),
+          `github.com/ShaulLavo/standards/go@${goVersion}`,
+        ],
+        scratch,
+        copierEnv(),
+      )
+
+      const proxyEnv = (cacheName: string): Record<string, string> => ({
+        ...copierEnv(),
+        GOPROXY: `file://${proxyRoot}`,
+        GOSUMDB: 'off',
+        GOMODCACHE: join(scratch, cacheName),
+      })
+
+      const localDir = join(scratch, 'proxy-go-local')
+      renderCombination(
+        REPO_ROOT,
+        localDir,
+        {
+          name: 'proxy-local',
+          languages: '["go"]',
+          go_module: 'example.com/proxy-local',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'false',
+        },
+        'HEAD',
+        false,
+      )
+      const localEnv = proxyEnv('gomodcache-local')
+      mustRun(['go', 'mod', 'tidy'], localDir, localEnv)
+      const localCheck = runCmd(['./scripts/check.sh'], localDir, localEnv)
+      expect({ exitCode: localCheck.exitCode, output: localCheck.output }).toMatchObject({
+        exitCode: 0,
+      })
+
+      const ciDir = join(scratch, 'proxy-go-ci')
+      renderCombination(
+        REPO_ROOT,
+        ciDir,
+        {
+          name: 'proxy-ci',
+          languages: '["go"]',
+          go_module: 'example.com/proxy-ci',
+          surface: 'cli',
+          visibility: 'public',
+          hooks: 'false',
+        },
+        'HEAD',
+        false,
+      )
+      const ciEnv = proxyEnv('gomodcache-ci')
+      mustRun(['go', 'mod', 'download', 'all'], ciDir, ciEnv)
+      const ciCheck = runCmd(['./scripts/check.sh'], ciDir, ciEnv)
+      expect({ exitCode: ciCheck.exitCode, output: ciCheck.output }).toMatchObject({
+        exitCode: 0,
+      })
     },
     CAP_MS,
   )
