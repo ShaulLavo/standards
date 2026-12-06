@@ -10,30 +10,43 @@ _exclude:
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/.gitignore{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only or visibility != 'public' %}/.github{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/renovate.json{% endif %}"
-  - "{% if _copier_operation == 'update' or adopt_configs_only %}/package.json{% endif %}"
-  - "{% if _copier_operation == 'update' or adopt_configs_only %}/src{% endif %}"
-  - "{% if _copier_operation == 'update' or adopt_configs_only %}/test{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'ts' not in languages %}/package.json{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'ts' not in languages %}/src{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'ts' not in languages %}/test{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages %}/go.mod{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages %}/scripts{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages or surface not in ['cli', 'service'] %}/main.go{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages or surface not in ['cli', 'service'] %}/main_test.go{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages or surface in ['cli', 'service'] %}/lib.go{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages or surface in ['cli', 'service'] %}/lib_test.go{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only or not hooks %}/lefthook.yml{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/AGENTS.md{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/CLAUDE.md{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/README.md{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/LICENSE{% endif %}"
   # Conditional template-managed config files.
-  - "{% if surface != 'library' %}/tsconfig.build.json{% endif %}"
+  - "{% if 'ts' not in languages %}/.oxlintrc.json{% endif %}"
+  - "{% if 'ts' not in languages %}/.oxfmtignore{% endif %}"
+  - "{% if 'ts' not in languages %}/.jscpd.json{% endif %}"
+  - "{% if 'ts' not in languages %}/knip.json{% endif %}"
+  - "{% if 'ts' not in languages %}/tsconfig.json{% endif %}"
+  - "{% if 'ts' not in languages %}/.standards.json{% endif %}"
+  - "{% if 'ts' not in languages or surface != 'library' %}/tsconfig.build.json{% endif %}"
+  - "{% if 'go' not in languages %}/.golangci.yml{% endif %}"
   # Conditional starter source and test files.
-  - "{% if surface != 'library' or react %}/src/index.ts{% endif %}"
-  - "{% if surface != 'library' or not react %}/src/index.tsx{% endif %}"
-  - "{% if surface != 'library' or react %}/test/index.test.ts{% endif %}"
-  - "{% if surface != 'library' or not react %}/test/index.test.tsx{% endif %}"
-  - "{% if surface != 'library' %}/test/pack.test.ts{% endif %}"
-  - "{% if surface != 'cli' or react %}/src/cli.ts{% endif %}"
-  - "{% if surface != 'cli' or not react %}/src/cli.tsx{% endif %}"
-  - "{% if surface != 'cli' or react %}/test/cli.test.ts{% endif %}"
-  - "{% if surface != 'cli' or not react %}/test/cli.test.tsx{% endif %}"
-  - "{% if surface in ['library', 'cli'] or react %}/src/main.ts{% endif %}"
-  - "{% if surface in ['library', 'cli'] or not react %}/src/main.tsx{% endif %}"
-  - "{% if surface in ['library', 'cli'] or react %}/test/main.test.ts{% endif %}"
-  - "{% if surface in ['library', 'cli'] or not react %}/test/main.test.tsx{% endif %}"
+  - "{% if 'ts' not in languages or surface != 'library' or react %}/src/index.ts{% endif %}"
+  - "{% if 'ts' not in languages or surface != 'library' or not react %}/src/index.tsx{% endif %}"
+  - "{% if 'ts' not in languages or surface != 'library' or react %}/test/index.test.ts{% endif %}"
+  - "{% if 'ts' not in languages or surface != 'library' or not react %}/test/index.test.tsx{% endif %}"
+  - "{% if 'ts' not in languages or surface != 'library' %}/test/pack.test.ts{% endif %}"
+  - "{% if 'ts' not in languages or surface != 'cli' or react %}/src/cli.ts{% endif %}"
+  - "{% if 'ts' not in languages or surface != 'cli' or not react %}/src/cli.tsx{% endif %}"
+  - "{% if 'ts' not in languages or surface != 'cli' or react %}/test/cli.test.ts{% endif %}"
+  - "{% if 'ts' not in languages or surface != 'cli' or not react %}/test/cli.test.tsx{% endif %}"
+  - "{% if 'ts' not in languages or surface in ['library', 'cli'] or react %}/src/main.ts{% endif %}"
+  - "{% if 'ts' not in languages or surface in ['library', 'cli'] or not react %}/src/main.tsx{% endif %}"
+  - "{% if 'ts' not in languages or surface in ['library', 'cli'] or react %}/test/main.test.ts{% endif %}"
+  - "{% if 'ts' not in languages or surface in ['library', 'cli'] or not react %}/test/main.test.tsx{% endif %}"
 
 name:
   type: str
@@ -56,8 +69,41 @@ languages:
   help: Languages used in this repository
   choices:
     - ts
+    - go
   default:
     - ts
+  validator: >-
+    {%- if languages | length == 0 -%}
+    select at least one language
+    {%- endif -%}
+
+go_module:
+  type: str
+  help: Go module import path
+  when: "{{ 'go' in languages }}"
+  default: "github.com/ShaulLavo/{{ name.split('/')[-1] }}"
+  validator: >-
+    {%- set reserved = ['con', 'prn', 'aux', 'nul', 'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9', 'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9'] -%}
+    {%- set elems = go_module.split('/') -%}
+    {%- set ns = namespace(bad=false) -%}
+    {%- for elem in elems -%}
+      {%- set base = elem.split('.')[0] | lower -%}
+      {%- if base in reserved -%}{%- set ns.bad = true -%}{%- endif -%}
+    {%- endfor -%}
+    {%- if ns.bad or not (go_module | regex_search('\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:/[A-Za-z0-9_-](?:[A-Za-z0-9._~-]*[A-Za-z0-9_~-])?)+\Z')) or '..' in go_module -%}
+    must be a valid Go module path (for example github.com/owner/repo)
+    {%- endif -%}
+
+go_package:
+  type: str
+  help: Go package identifier for the starter library
+  when: "{{ 'go' in languages and surface not in ['cli', 'service'] }}"
+  default: "{{ name.split('/')[-1] | replace('-', '') | replace('_', '') | replace('.', '') }}"
+  validator: >-
+    {%- set keywords = ['break', 'case', 'chan', 'const', 'continue', 'default', 'defer', 'else', 'fallthrough', 'for', 'func', 'go', 'goto', 'if', 'import', 'interface', 'main', 'map', 'package', 'range', 'return', 'select', 'struct', 'switch', 'type', 'var'] -%}
+    {%- if not (go_package | regex_search('\A[a-z][a-z0-9_]*\Z')) or go_package in keywords -%}
+    must be a lowercase Go library package identifier (starts with a-z, only a-z0-9_, and not main or a Go keyword)
+    {%- endif -%}
 
 ts_runtime:
   type: str
@@ -110,6 +156,17 @@ standards_package:
   secret: true
   ask: false
 
+standards_go_version:
+  type: str
+  help: Semver version for github.com/ShaulLavo/standards/go in starter go.mod
+  default: '0.1.4'
+  validator: >-
+    {%- if not (standards_go_version | regex_search('\A\d+\.\d+\.\d+\Z')) -%}
+    must be a plain x.y.z semver version
+    {%- endif -%}
+  secret: true
+  ask: false
+
 standards_workflow_sha:
   type: str
   help: Optional full 40-hex commit SHA override for ShaulLavo/standards workflow pin in starter ci.yml
@@ -118,5 +175,12 @@ standards_workflow_sha:
     {%- if standards_workflow_sha and not (standards_workflow_sha | regex_search('\A[0-9a-f]{40}\Z')) -%}
     must be empty or a full 40-hex lowercase commit SHA
     {%- endif -%}
+  secret: true
+  ask: false
+
+standards_go_replace:
+  type: str
+  help: Optional local path replace target for github.com/ShaulLavo/standards/go in starter go.mod
+  default: ''
   secret: true
   ask: false

@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       toolchains:
-        description: Toolchains to install, separated by spaces or commas. Supported values are bun and node.
+        description: Toolchains to install, separated by spaces or commas. Supported values are bun, node, and go.
         required: true
         type: string
       command:
@@ -75,14 +75,25 @@ jobs:
           INSTALL: ${{ inputs.install }}
         run: |
           set -euo pipefail
+          installed=false
           if [ -n "$INSTALL" ]; then
             bash -euo pipefail -c "$INSTALL"
-          elif [ -f bun.lock ]; then
-            bun install --frozen-lockfile
-          elif [ -f package-lock.json ]; then
-            npm ci
+            installed=true
           else
-            echo "::error::No bun.lock or package-lock.json. Commit a lockfile or pass the install input."
+            if [ -f bun.lock ]; then
+              bun install --frozen-lockfile
+              installed=true
+            elif [ -f package-lock.json ]; then
+              npm ci
+              installed=true
+            fi
+            if [ -f go.mod ]; then
+              go mod download all
+              installed=true
+            fi
+          fi
+          if [ "$installed" = false ]; then
+            echo "::error::No bun.lock, package-lock.json, or go.mod. Commit a lockfile or pass the install input."
             exit 1
           fi
 

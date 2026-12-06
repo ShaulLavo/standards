@@ -5,6 +5,15 @@
 ## Develop
 
 ```sh
+{%- if 'ts' in languages and 'go' in languages %}
+bun install
+go mod tidy
+bun run check
+{%- elif 'ts' in languages %}
 bun install
 bun run check
+{%- else %}
+go mod tidy
+./scripts/check.sh
+{%- endif %}
 ```

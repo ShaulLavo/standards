@@ -638,4 +638,45 @@ describe('standards new', () => {
     expect(refused.exitCode).toBe(2)
     expect(refused.stderr).toContain('docs/repo-contract.md#adoption')
   })
+
+  test(
+    'scaffolds --preset go-library without requiring .standards.json or bun on PATH',
+    () => {
+      const target = join(scratch, 'my-go-lib')
+      const baseEnv = envWithCopier()
+      const pathWithoutBun = (baseEnv.PATH ?? '')
+        .split(':')
+        .filter((dir) => dir.length > 0 && !existsSync(join(dir, 'bun')))
+        .join(':')
+      const envNoBun = { ...baseEnv, PATH: pathWithoutBun }
+      const created = runCmd(
+        [
+          'node',
+          CLI,
+          'new',
+          target,
+          '--preset',
+          'go-library',
+          '--template',
+          templateRepo,
+          '--vcs-ref',
+          'v0.1.1',
+          '--no-install',
+        ],
+        scratch,
+        envNoBun,
+      )
+      expect({ exitCode: created.exitCode, output: created.output }).toMatchObject({ exitCode: 0 })
+      expect(existsSync(join(target, 'go.mod'))).toBe(true)
+      expect(existsSync(join(target, 'lib.go'))).toBe(true)
+      expect(existsSync(join(target, '.golangci.yml'))).toBe(true)
+      expect(existsSync(join(target, 'package.json'))).toBe(false)
+      expect(existsSync(join(target, '.standards.json'))).toBe(false)
+      expect(created.stdout).toContain('go mod tidy')
+      expect(created.stdout).toContain('./scripts/check.sh')
+      expect(created.stdout).not.toContain('bun install')
+      expect(created.stdout).not.toContain('bun run check')
+    },
+    CAP_MS,
+  )
 })

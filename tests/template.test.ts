@@ -40,6 +40,7 @@ beforeAll(() => {
 }, CAP_MS)
 
 afterAll(() => {
+  runCmd(['chmod', '-R', 'u+w', scratch], REPO_ROOT, cleanGitEnv())
   rmSync(scratch, { recursive: true, force: true })
 })
 
@@ -254,7 +255,175 @@ describe('Template source tree integrity', () => {
     expect(readlinkSync(templateClaude)).toBe('AGENTS.md')
     expect(statSync(templateClaude).isFile()).toBe(true)
     expect(findDanglingSymlinks(REPO_ROOT)).toEqual([])
+    expect(readFileSync(join(REPO_ROOT, 'go/.golangci.yml'), 'utf8')).toBe(
+      readFileSync(join(REPO_ROOT, 'template/.golangci.yml'), 'utf8'),
+    )
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      readonly version: string
+    }
+    const copierYaml = readFileSync(join(REPO_ROOT, 'copier.yml'), 'utf8')
+    expect(copierYaml).toMatch(
+      new RegExp(
+        `standards_go_version:[\\s\\S]*?default:\\s*'${pkg.version.replaceAll('.', '\\.')}'`,
+      ),
+    )
   })
+
+  test(
+    'copier.yml validates Go package identifiers and module paths and derives valid packages for scoped names',
+    () => {
+      for (const badName of ['123tool', 'map', 'main']) {
+        const dir = join(scratch, `bad-go-pkg-${badName}`)
+        const failed = runCmd(
+          [
+            'copier',
+            'copy',
+            '--defaults',
+            '--vcs-ref',
+            'HEAD',
+            '--data',
+            'languages=["go"]',
+            '--data',
+            'surface=library',
+            '--data',
+            `name=${badName}`,
+            REPO_ROOT,
+            dir,
+          ],
+          scratch,
+          copierEnv(),
+        )
+        expect(failed.exitCode).not.toBe(0)
+        expect(failed.output).toContain('Go library package identifier')
+      }
+
+      for (const badModule of [
+        'example.com/repo@invalid',
+        'example.com/repo.',
+        'example.com/.hidden',
+        'example.com/con',
+        'example.com/LPT1.foo',
+        'con.example/repo',
+      ]) {
+        const badMod = runCmd(
+          [
+            'copier',
+            'copy',
+            '--defaults',
+            '--vcs-ref',
+            'HEAD',
+            '--data',
+            'languages=["go"]',
+            '--data',
+            'name=goodpkg',
+            '--data',
+            `go_module=${badModule}`,
+            REPO_ROOT,
+            join(scratch, `bad-go-mod-${badModule.replace(/[^a-z0-9]/gi, '_')}`),
+          ],
+          scratch,
+          copierEnv(),
+        )
+        expect(badMod.exitCode).not.toBe(0)
+        expect(badMod.output).toContain('valid Go module path')
+      }
+
+      // Non-reserved names like com0 remain valid Go module paths.
+      renderCombination(
+        REPO_ROOT,
+        join(scratch, 'valid-go-mod-com0'),
+        {
+          name: 'goodpkg',
+          languages: '["go"]',
+          go_module: 'example.com/com0',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'false',
+          standards_go_replace: join(REPO_ROOT, 'go'),
+        },
+        'HEAD',
+        false,
+      )
+
+      // Rendered Go lefthook pre-commit command fails on syntax-broken Go files and passes on valid ones.
+      const hookDir = join(scratch, 'go-lefthook-check')
+      renderCombination(
+        REPO_ROOT,
+        hookDir,
+        {
+          name: 'hook-demo',
+          languages: '["go"]',
+          go_module: 'example.com/hook-demo',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'true',
+          standards_go_replace: join(REPO_ROOT, 'go'),
+        },
+        'HEAD',
+        false,
+      )
+      const lefthook = readFileSync(join(hookDir, 'lefthook.yml'), 'utf8')
+      const gofmtLine = lefthook
+        .split('\n')
+        .find((line) => line.trimStart().startsWith('run:') && line.includes('gofmt'))
+      expect(gofmtLine).toBeDefined()
+      const hookCmd = (gofmtLine ?? '').replace(/^\s*run:\s*/, '')
+      const validHook = runCmd(
+        ['bash', '-euo', 'pipefail', '-c', hookCmd.replace('{staged_files}', 'lib.go')],
+        hookDir,
+        copierEnv(),
+      )
+      expect(validHook.exitCode).toBe(0)
+      writeFileSync(join(hookDir, 'broken.go'), 'package hookdemo\nfunc {\n')
+      const brokenHook = runCmd(
+        ['bash', '-euo', 'pipefail', '-c', hookCmd.replace('{staged_files}', 'broken.go')],
+        hookDir,
+        copierEnv(),
+      )
+      expect(brokenHook.exitCode).not.toBe(0)
+
+      const mixedTarballDir = join(scratch, 'mixed-tarball-gomod')
+      renderCombination(
+        REPO_ROOT,
+        mixedTarballDir,
+        {
+          name: 'mixed-tarball',
+          languages: '["ts", "go"]',
+          go_module: 'example.com/mixed-tarball',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'false',
+        },
+        'HEAD',
+      )
+      const goMod = readFileSync(join(mixedTarballDir, 'go.mod'), 'utf8')
+      expect(goMod).toMatch(/require github\.com\/ShaulLavo\/standards\/go v\d+\.\d+\.\d+/)
+      expect(goMod).not.toContain('vfile:')
+
+      const scopedDir = join(scratch, 'scoped-go-lib')
+      renderCombination(
+        REPO_ROOT,
+        scopedDir,
+        {
+          name: '@scope/sample-go',
+          languages: '["go"]',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'false',
+          standards_go_replace: join(REPO_ROOT, 'go'),
+        },
+        'HEAD',
+        false,
+      )
+      expect(readFileSync(join(scopedDir, 'lib.go'), 'utf8')).toContain('package samplego')
+      expect(readFileSync(join(scopedDir, 'go.mod'), 'utf8')).toContain(
+        'module github.com/ShaulLavo/sample-go',
+      )
+      const check = runCmd(['./scripts/check.sh'], scopedDir, copierEnv())
+      expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+    },
+    CAP_MS,
+  )
 
   test(
     'copier.yml validator rejects invalid npm package names',
@@ -283,6 +452,13 @@ describe('Template source tree integrity', () => {
     CAP_MS,
   )
 })
+
+function initAndCheckTs(dir: string): void {
+  mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
+  mustRun(['bun', 'install'], dir, copierEnv())
+  const check = runCmd(['bun', 'run', 'check'], dir, copierEnv())
+  expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+}
 
 describe('Copier template rendering (no Git history)', () => {
   for (const combo of COMBINATIONS) {
@@ -313,14 +489,195 @@ describe('Copier template rendering (no Git history)', () => {
           )
         }
         // Fresh Git work tree with ZERO commits (no history, no origin/main, no HEAD).
-        mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
-        mustRun(['bun', 'install'], dir, copierEnv())
-        const check = runCmd(['bun', 'run', 'check'], dir, copierEnv())
-        expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+        initAndCheckTs(dir)
       },
       CAP_MS,
     )
   }
+
+  test(
+    'go-only library and cli render without TS files and pass ./scripts/check.sh with zero commits',
+    () => {
+      for (const surface of ['library', 'cli'] as const) {
+        const dir = join(scratch, `combo-go-${surface}`)
+        renderCombination(
+          REPO_ROOT,
+          dir,
+          {
+            name: `sample-go-${surface}`,
+            languages: '["go"]',
+            go_module: `example.com/sample-go-${surface}`,
+            surface,
+            visibility: 'public',
+            hooks: 'false',
+            standards_go_replace: join(REPO_ROOT, 'go'),
+          },
+          'HEAD',
+          false,
+        )
+        expect(existsSync(join(dir, '.golangci.yml'))).toBe(true)
+        expect(existsSync(join(dir, 'go.mod'))).toBe(true)
+        expect(existsSync(join(dir, 'scripts/check.sh'))).toBe(true)
+        expect(existsSync(join(dir, 'package.json'))).toBe(false)
+        expect(existsSync(join(dir, '.oxlintrc.json'))).toBe(false)
+        expect(existsSync(join(dir, surface === 'cli' ? 'main.go' : 'lib.go'))).toBe(true)
+        const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+        expect(ci).toContain('toolchains: go')
+        expect(ci).toContain('command: ./scripts/check.sh')
+        mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
+        const check = runCmd(['./scripts/check.sh'], dir, copierEnv())
+        expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+      }
+    },
+    CAP_MS,
+  )
+
+  test(
+    'go-only starter without replace passes local go mod tidy and CI go mod download all against a module proxy',
+    () => {
+      const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+        readonly version: string
+      }
+      const goVersion = `v${manifest.version}`
+      const proxyRoot = join(scratch, 'go-proxy')
+      const modDir = join(proxyRoot, 'github.com/!shaul!lavo/standards/go/@v')
+      mkdirSync(modDir, { recursive: true })
+      cpSync(join(REPO_ROOT, 'go/go.mod'), join(modDir, `${goVersion}.mod`))
+      writeFileSync(
+        join(modDir, `${goVersion}.info`),
+        JSON.stringify({ Version: goVersion, Time: '2026-12-06T00:00:00Z' }) + '\n',
+      )
+      writeFileSync(join(modDir, 'list'), `${goVersion}\n`)
+      mustRun(
+        [
+          'python3',
+          '-c',
+          [
+            'import os, sys, zipfile',
+            'root, out, prefix = sys.argv[1], sys.argv[2], sys.argv[3]',
+            'with zipfile.ZipFile(out, "w") as zf:',
+            '  for dp, _, files in os.walk(root):',
+            '    for f in sorted(files):',
+            '      full = os.path.join(dp, f)',
+            '      zf.write(full, f"{prefix}/{os.path.relpath(full, root)}")',
+          ].join('\n'),
+          join(REPO_ROOT, 'go'),
+          join(modDir, `${goVersion}.zip`),
+          `github.com/ShaulLavo/standards/go@${goVersion}`,
+        ],
+        scratch,
+        copierEnv(),
+      )
+
+      const proxyEnv = (cacheName: string): Record<string, string> => ({
+        ...copierEnv(),
+        GOPROXY: `file://${proxyRoot}`,
+        GOSUMDB: 'off',
+        GOMODCACHE: join(scratch, cacheName),
+      })
+
+      const localDir = join(scratch, 'proxy-go-local')
+      renderCombination(
+        REPO_ROOT,
+        localDir,
+        {
+          name: 'proxy-local',
+          languages: '["go"]',
+          go_module: 'example.com/proxy-local',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'false',
+        },
+        'HEAD',
+        false,
+      )
+      const localEnv = proxyEnv('gomodcache-local')
+      mustRun(['go', 'mod', 'tidy'], localDir, localEnv)
+      const localCheck = runCmd(['./scripts/check.sh'], localDir, localEnv)
+      expect({ exitCode: localCheck.exitCode, output: localCheck.output }).toMatchObject({
+        exitCode: 0,
+      })
+
+      const ciDir = join(scratch, 'proxy-go-ci')
+      renderCombination(
+        REPO_ROOT,
+        ciDir,
+        {
+          name: 'proxy-ci',
+          languages: '["go"]',
+          go_module: 'example.com/proxy-ci',
+          surface: 'cli',
+          visibility: 'public',
+          hooks: 'false',
+        },
+        'HEAD',
+        false,
+      )
+      const ciEnv = proxyEnv('gomodcache-ci')
+      mustRun(['go', 'mod', 'download', 'all'], ciDir, ciEnv)
+      const ciCheck = runCmd(['./scripts/check.sh'], ciDir, ciEnv)
+      expect({ exitCode: ciCheck.exitCode, output: ciCheck.output }).toMatchObject({
+        exitCode: 0,
+      })
+
+      // Mixed TS+Go starter with npm file: tarball override still resolves its Go pin cleanly against the proxy.
+      const mixedDir = join(scratch, 'proxy-mixed-tarball')
+      renderCombination(
+        REPO_ROOT,
+        mixedDir,
+        {
+          name: 'proxy-mixed',
+          languages: '["ts", "go"]',
+          go_module: 'example.com/proxy-mixed',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'false',
+        },
+        'HEAD',
+      )
+      expect(readFileSync(join(mixedDir, 'go.mod'), 'utf8')).toContain(
+        `require github.com/ShaulLavo/standards/go ${goVersion}`,
+      )
+      const mixedEnv = proxyEnv('gomodcache-mixed')
+      mustRun(['go', 'mod', 'tidy'], mixedDir, mixedEnv)
+      const mixedCheck = runCmd(['./scripts/check.sh'], mixedDir, mixedEnv)
+      expect({ exitCode: mixedCheck.exitCode, output: mixedCheck.output }).toMatchObject({
+        exitCode: 0,
+      })
+    },
+    CAP_MS,
+  )
+
+  test(
+    'mixed ts and go project renders both toolchains and passes bun run check with zero commits',
+    () => {
+      const dir = join(scratch, 'combo-ts-go')
+      renderCombination(
+        REPO_ROOT,
+        dir,
+        {
+          name: 'sample-ts-go',
+          languages: '["ts", "go"]',
+          go_module: 'example.com/sample-ts-go',
+          ts_runtime: 'bun',
+          react: 'false',
+          surface: 'cli',
+          visibility: 'public',
+          hooks: 'false',
+          standards_go_replace: join(REPO_ROOT, 'go'),
+        },
+        'HEAD',
+      )
+      expect(existsSync(join(dir, '.golangci.yml'))).toBe(true)
+      expect(existsSync(join(dir, 'go.mod'))).toBe(true)
+      expect(existsSync(join(dir, 'package.json'))).toBe(true)
+      expect(existsSync(join(dir, '.oxlintrc.json'))).toBe(true)
+      const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+      expect(ci).toContain('toolchains: bun node go')
+      initAndCheckTs(dir)
+    },
+    CAP_MS,
+  )
 
   test(
     'registry-style copy with no standards_package override installs the current package version and passes bun run check',

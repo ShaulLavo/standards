@@ -41,6 +41,13 @@ const PRESETS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     hooks: 'true',
     adopt_configs_only: 'false',
   },
+  'go-library': {
+    languages: '["go"]',
+    surface: 'library',
+    visibility: 'public',
+    hooks: 'true',
+    adopt_configs_only: 'false',
+  },
 }
 
 interface CommandRecord {
@@ -55,7 +62,7 @@ interface CommandRecord {
  */
 export async function newProject(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseArgs(args)
-  checkPrerequisites(cwd)
+  checkPrerequisites(cwd, options.preset)
   const targetDir = validateTargetDir(cwd, options.dir)
   const projectName = options.name ?? basename(targetDir)
   validatePackageName(projectName)
@@ -78,6 +85,20 @@ export async function newProject(cwd: string, args: readonly string[]): Promise<
   }
 
   if (!options.noInstall) {
+    await installDependencies(targetDir, ran)
+  }
+
+  printSummary(targetDir, ran, options.noInstall)
+  return EXIT.pass
+}
+
+async function installDependencies(targetDir: string, ran: CommandRecord[]): Promise<void> {
+  if (existsSync(join(targetDir, 'package.json'))) {
+    if (!probeTool('bun', targetDir).ok) {
+      throw new GateError(
+        'bun is missing from PATH. Install Bun: curl -fsSL https://bun.sh/install | bash (or pass --no-install).',
+      )
+    }
     const install = await runProcess('bun', 'bun', ['install'], targetDir)
     if (install.exitCode !== 0) {
       throw new GateError(
@@ -86,9 +107,19 @@ export async function newProject(cwd: string, args: readonly string[]): Promise<
     }
     ran.push({ command: 'bun install', result: 'installed dependencies and wrote bun.lock' })
   }
-
-  printSummary(targetDir, ran, options.noInstall)
-  return EXIT.pass
+  if (!existsSync(join(targetDir, 'go.mod'))) return
+  if (!probeTool('go', targetDir, ['version']).ok) {
+    throw new GateError(
+      'go is missing from PATH. Install Go from https://go.dev/dl/ or pass --no-install.',
+    )
+  }
+  const tidy = await runProcess('go', 'go', ['mod', 'tidy'], targetDir)
+  if (tidy.exitCode !== 0) {
+    throw new GateError(
+      `go mod tidy failed with exit code ${tidy.exitCode}:\n${(tidy.stderr + tidy.stdout).trim()}`,
+    )
+  }
+  ran.push({ command: 'go mod tidy', result: 'downloaded Go dependencies and wrote go.sum' })
 }
 
 /** Validates an npm package name for a new package before rendering a template. */
@@ -126,6 +157,7 @@ async function renderIntoTarget(input: {
 }
 
 function requireRenderedMinVersion(dir: string): void {
+  if (!existsSync(join(dir, 'package.json'))) return
   const manifestPath = join(dir, STANDARDS_CONFIG)
   if (!existsSync(manifestPath)) {
     throw new GateError(`rendered template is missing ${STANDARDS_CONFIG}.`)
@@ -258,11 +290,11 @@ function validatePreset(value: string): string {
   throw new GateError(`unknown preset "${value}". Supported presets: ${valid}.`)
 }
 
-function checkPrerequisites(cwd: string): void {
+function checkPrerequisites(cwd: string, preset: string | undefined): void {
   const problems: string[] = []
   const copierError = checkCopierPrerequisite(cwd)
   if (copierError) problems.push(copierError)
-  if (!probeTool('bun', cwd).ok) {
+  if (preset === 'ts-library' && !probeTool('bun', cwd).ok) {
     problems.push('bun is missing from PATH. Install Bun: curl -fsSL https://bun.sh/install | bash')
   }
   if (!probeTool('git', cwd).ok) {
@@ -286,8 +318,9 @@ function checkCopierPrerequisite(cwd: string): string | undefined {
 function probeTool(
   command: string,
   cwd: string,
+  versionArgs: readonly string[] = ['--version'],
 ): { readonly ok: boolean; readonly output: string } {
-  const result = spawnSync(command, ['--version'], {
+  const result = spawnSync(command, versionArgs, {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -387,11 +420,17 @@ function formatCommand(command: string, args: readonly string[]): string {
 }
 
 function printSummary(targetDir: string, ran: readonly CommandRecord[], noInstall: boolean): void {
+  const hasTs = existsSync(join(targetDir, 'package.json'))
+  const hasGo = existsSync(join(targetDir, 'go.mod'))
+  const installSteps: string[] = []
+  if (noInstall && hasTs) installSteps.push('  bun install')
+  if (noInstall && hasGo) installSteps.push('  go mod tidy')
+  const checkCommand = hasTs ? '  bun run check' : '  ./scripts/check.sh'
   const lines = [`Created project in ${targetDir}`, '', 'Commands run:']
     .concat(ran.map((entry) => `  - ${entry.command} (${entry.result})`))
     .concat(['', 'Next steps:', `  cd ${targetDir}`])
-    .concat(noInstall ? ['  bun install'] : [])
-    .concat(['  bun run check', '  git add . && git commit -m "Initial commit"'])
+    .concat(installSteps)
+    .concat([checkCommand, '  git add . && git commit -m "Initial commit"'])
     .concat(
       existsSync(join(targetDir, 'lefthook.yml'))
         ? ['  lefthook install   # optional: enable local pre-commit and pre-push hooks']

@@ -36,7 +36,7 @@ Omit `--preset` to answer Copier's prompts interactively (`ts_runtime`: `bun`, `
 
 Supported flags:
 
-- `--preset ts-library` selects the library preset and renders non-interactively.
+- `--preset ts-library` or `--preset go-library` selects a library preset and renders non-interactively.
 - `--name <name>` overrides the package name (defaults to the target directory name).
 - `--description <text>` sets the one-sentence description.
 - `--template <source>` overrides the template source (defaults to `https://github.com/ShaulLavo/standards.git`).

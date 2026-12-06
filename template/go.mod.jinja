@@ -1,0 +1,13 @@
+module {{ go_module }}
+
+go 1.26.0
+
+tool github.com/ShaulLavo/standards/go/cmd/checkgate
+
+{% if standards_go_replace -%}
+require github.com/ShaulLavo/standards/go v0.0.0
+
+replace github.com/ShaulLavo/standards/go => {{ standards_go_replace }}
+{%- else -%}
+require github.com/ShaulLavo/standards/go v{{ standards_go_version }}
+{%- endif %}
