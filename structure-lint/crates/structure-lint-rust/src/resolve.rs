@@ -1,0 +1,961 @@
+use crate::extract::FlatUse;
+use crate::loader::LoadedTarget;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
+use structure_lint_core::model::{EdgeKind, UnresolvedImport};
+
+#[derive(Debug, Clone)]
+pub struct ResolvedModEdge {
+    pub from_mod: usize,
+    pub to_mod: usize,
+    pub kind: EdgeKind,
+    pub line: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct ModuleScope {
+    pub local_defs: FxHashSet<String>,
+    pub has_macro_item: bool,
+    pub mod_aliases: FxHashMap<String, usize>,
+    pub pub_mod_aliases: FxHashMap<String, usize>,
+    pub sym_imports: FxHashMap<String, (usize, String)>,
+    pub pub_sym_reexports: FxHashMap<String, (usize, String)>,
+    pub glob_sources: Vec<usize>,
+    pub pub_glob_sources: Vec<usize>,
+    pub pub_external_reexports: FxHashSet<String>,
+    pub priv_external_bindings: FxHashSet<String>,
+    pub has_external_pub_glob: bool,
+    pub has_external_priv_glob: bool,
+    pub external_aliases: FxHashSet<String>,
+}
+
+pub struct ResolvedTarget {
+    pub scopes: Vec<ModuleScope>,
+    pub edges: Vec<ResolvedModEdge>,
+    pub unresolved: Vec<UnresolvedImport>,
+    pub external_unresolved: u32,
+}
+
+enum UseOutcome {
+    InternalMod {
+        target_mod: usize,
+        bind_name: Option<String>,
+    },
+    InternalSym {
+        edge_mod: usize,
+        def_mod: usize,
+        def_name: String,
+        bind_name: Option<String>,
+    },
+    InternalGlob {
+        source_mod: usize,
+    },
+    External {
+        bind_name: Option<String>,
+        is_glob: bool,
+        unknown_crate: bool,
+    },
+    OpaqueMacro,
+    LocalOrSelf,
+    Pending,
+    Broken(String),
+}
+
+enum RootKind {
+    Internal(usize, usize),
+    External(bool),
+    LocalOrPrelude,
+    SuperPastRoot,
+}
+
+struct UseOutput {
+    edge_map: BTreeMap<(usize, usize, bool), u32>,
+    unresolved: Vec<UnresolvedImport>,
+    external_unresolved: u32,
+}
+
+struct ResolveEnv<'a> {
+    target: &'a LoadedTarget,
+    scopes: &'a [ModuleScope],
+    crate_macros: &'a FxHashMap<String, usize>,
+}
+
+pub fn resolve_target(target: &LoadedTarget) -> ResolvedTarget {
+    let mod_count = target.modules.len();
+    let mut scopes: Vec<ModuleScope> = (0..mod_count).map(|_| ModuleScope::default()).collect();
+    let mut crate_macros: FxHashMap<String, usize> = FxHashMap::default();
+
+    for (mod_idx, module) in target.modules.iter().enumerate() {
+        let scope = &mut scopes[mod_idx];
+        scope.has_macro_item = module.data.has_macro_item;
+        for def in &module.data.local_defs {
+            scope.local_defs.insert(def.clone());
+        }
+        for mac in &module.data.local_macros {
+            crate_macros.entry(mac.clone()).or_insert(mod_idx);
+        }
+        for alias in &module.data.external_aliases {
+            scope.external_aliases.insert(alias.clone());
+        }
+    }
+
+    let mut out = UseOutput {
+        edge_map: BTreeMap::new(),
+        unresolved: Vec::new(),
+        external_unresolved: 0,
+    };
+
+    for round in 0..6 {
+        let is_final = round == 5;
+        let changed = run_use_round(target, &crate_macros, is_final, &mut scopes, &mut out);
+        if !changed && !is_final {
+            let env = ResolveEnv {
+                target,
+                scopes: &scopes,
+                crate_macros: &crate_macros,
+            };
+            run_final_use_diagnostics(&env, &mut out);
+            break;
+        }
+    }
+
+    for (mod_idx, module) in target.modules.iter().enumerate() {
+        record_qualified_path_edges(
+            target,
+            &scopes,
+            mod_idx,
+            &module.data.qualified_paths,
+            &mut out.edge_map,
+        );
+    }
+
+    let edges = out
+        .edge_map
+        .into_iter()
+        .map(|((from_mod, to_mod, is_reexport), line)| ResolvedModEdge {
+            from_mod,
+            to_mod,
+            kind: if is_reexport {
+                EdgeKind::ReExport
+            } else {
+                EdgeKind::Runtime
+            },
+            line,
+        })
+        .collect();
+
+    ResolvedTarget {
+        scopes,
+        edges,
+        unresolved: out.unresolved,
+        external_unresolved: out.external_unresolved,
+    }
+}
+
+fn record_qualified_path_edges(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    paths: &[(Vec<String>, u32)],
+    edge_map: &mut BTreeMap<(usize, usize, bool), u32>,
+) {
+    for (segs, line) in paths {
+        if let Some(dest) = resolve_qualified_segs_mod(target, scopes, mod_idx, segs)
+            && dest != mod_idx
+        {
+            record_edge(edge_map, mod_idx, dest, false, *line);
+        }
+    }
+}
+
+fn run_use_round(
+    target: &LoadedTarget,
+    crate_macros: &FxHashMap<String, usize>,
+    is_final: bool,
+    scopes: &mut [ModuleScope],
+    out: &mut UseOutput,
+) -> bool {
+    let mut changed = false;
+    for (mod_idx, module) in target.modules.iter().enumerate() {
+        for flat in &module.data.uses {
+            let env = ResolveEnv {
+                target,
+                scopes,
+                crate_macros,
+            };
+            let outcome = resolve_flat_use(&env, mod_idx, flat, is_final);
+            changed |= apply_use_outcome(
+                mod_idx,
+                flat,
+                outcome,
+                &module.file_rel,
+                is_final,
+                scopes,
+                out,
+            );
+        }
+    }
+    changed
+}
+
+fn run_final_use_diagnostics(env: &ResolveEnv<'_>, out: &mut UseOutput) {
+    for (mod_idx, module) in env.target.modules.iter().enumerate() {
+        check_module_final_uses(env, mod_idx, &module.file_rel, &module.data.uses, out);
+    }
+}
+
+fn check_module_final_uses(
+    env: &ResolveEnv<'_>,
+    mod_idx: usize,
+    rel_path: &str,
+    uses: &[FlatUse],
+    out: &mut UseOutput,
+) {
+    for flat in uses {
+        match resolve_flat_use(env, mod_idx, flat, true) {
+            UseOutcome::InternalMod { target_mod, .. } if target_mod != mod_idx => {
+                record_edge(
+                    &mut out.edge_map,
+                    mod_idx,
+                    target_mod,
+                    flat.is_pub,
+                    flat.line,
+                );
+            }
+            UseOutcome::InternalSym { edge_mod, .. } if edge_mod != mod_idx => {
+                record_edge(&mut out.edge_map, mod_idx, edge_mod, flat.is_pub, flat.line);
+            }
+            UseOutcome::InternalGlob { source_mod } if source_mod != mod_idx => {
+                record_edge(
+                    &mut out.edge_map,
+                    mod_idx,
+                    source_mod,
+                    flat.is_pub,
+                    flat.line,
+                );
+            }
+            UseOutcome::External {
+                unknown_crate: true,
+                ..
+            } => {
+                out.external_unresolved = out.external_unresolved.saturating_add(1);
+            }
+            UseOutcome::Broken(reason) => {
+                out.unresolved.push(UnresolvedImport {
+                    file: rel_path.to_string(),
+                    line: flat.line,
+                    specifier: format_flat_use(flat),
+                    reason,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_flat_use(
+    env: &ResolveEnv<'_>,
+    mod_idx: usize,
+    flat: &FlatUse,
+    is_final: bool,
+) -> UseOutcome {
+    if flat.segments.is_empty() {
+        return UseOutcome::LocalOrSelf;
+    }
+    let first = flat.segments[0].as_str();
+    let bind_name = compute_bind_name(flat);
+
+    if flat.leading_colon {
+        let known = env.target.external_crates.contains(first)
+            || env.scopes[mod_idx].external_aliases.contains(first);
+        return UseOutcome::External {
+            bind_name,
+            is_glob: flat.is_glob,
+            unknown_crate: !known,
+        };
+    }
+
+    let (start_mod, rest_start) = match classify_use_root(env.target, env.scopes, mod_idx, first) {
+        RootKind::Internal(m, idx) => (m, idx),
+        RootKind::External(unknown_crate) => {
+            return UseOutcome::External {
+                bind_name,
+                is_glob: flat.is_glob,
+                unknown_crate,
+            };
+        }
+        RootKind::LocalOrPrelude => return UseOutcome::LocalOrSelf,
+        RootKind::SuperPastRoot => {
+            return UseOutcome::Broken("super:: walks past crate root".to_string());
+        }
+    };
+
+    walk_internal_use(
+        env,
+        mod_idx,
+        start_mod,
+        &flat.segments[rest_start..],
+        flat.is_glob,
+        bind_name,
+        is_final,
+    )
+}
+
+fn classify_use_root(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    first: &str,
+) -> RootKind {
+    if first == "crate" {
+        return RootKind::Internal(0, 1);
+    }
+    if first == "self" {
+        return RootKind::Internal(mod_idx, 1);
+    }
+    if first == "super" {
+        return match target.modules[mod_idx].parent {
+            Some(p) => RootKind::Internal(p, 1),
+            None => RootKind::SuperPastRoot,
+        };
+    }
+    if let Some(&child) = target.modules[mod_idx].children.get(first) {
+        return RootKind::Internal(child, 1);
+    }
+    if target.modules[mod_idx].external_children.contains(first) {
+        return RootKind::External(false);
+    }
+    if let Some(&aliased) = scopes[mod_idx].mod_aliases.get(first) {
+        return RootKind::Internal(aliased, 1);
+    }
+    if target.external_crates.contains(first) || scopes[mod_idx].external_aliases.contains(first) {
+        return RootKind::External(false);
+    }
+    if scopes[mod_idx].local_defs.contains(first)
+        || scopes[mod_idx].sym_imports.contains_key(first)
+        || is_rust_prelude_type(first)
+    {
+        return RootKind::LocalOrPrelude;
+    }
+    RootKind::External(true)
+}
+
+fn walk_internal_use(
+    env: &ResolveEnv<'_>,
+    origin_mod: usize,
+    start_mod: usize,
+    rest: &[String],
+    is_glob: bool,
+    bind_name: Option<String>,
+    is_final: bool,
+) -> UseOutcome {
+    let mut cur = start_mod;
+
+    for (idx, seg_str) in rest.iter().enumerate() {
+        let seg = seg_str.as_str();
+        let is_last = idx + 1 == rest.len();
+
+        if seg == "self" && is_last && !is_glob {
+            return UseOutcome::InternalMod {
+                target_mod: cur,
+                bind_name,
+            };
+        }
+        if seg == "self" {
+            continue;
+        }
+        if seg == "super" {
+            let Some(parent) = env.target.modules[cur].parent else {
+                return UseOutcome::Broken("super:: walks past crate root".to_string());
+            };
+            cur = parent;
+            continue;
+        }
+        if env.target.modules[cur].external_children.contains(seg) {
+            return UseOutcome::External {
+                bind_name,
+                is_glob,
+                unknown_crate: false,
+            };
+        }
+        let sees_private = is_self_or_descendant(env.target, origin_mod, cur);
+        if let Some(next_mod) =
+            lookup_child_or_reexported_mod(env.target, env.scopes, cur, seg, sees_private)
+        {
+            cur = next_mod;
+            continue;
+        }
+        if let Some(outcome) = resolve_leaf_symbol(
+            env,
+            origin_mod,
+            cur,
+            seg,
+            sees_private,
+            is_glob,
+            bind_name.clone(),
+        ) {
+            return outcome;
+        }
+        if !is_final {
+            return UseOutcome::Pending;
+        }
+        if is_macro_or_external_opaque(env.target, env.scopes, cur, sees_private) {
+            return UseOutcome::OpaqueMacro;
+        }
+        return UseOutcome::Broken(format!(
+            "cannot resolve `{seg}` in `{}`",
+            env.target.modules[cur].logical_path
+        ));
+    }
+
+    if is_glob {
+        return UseOutcome::InternalGlob { source_mod: cur };
+    }
+    UseOutcome::InternalMod {
+        target_mod: cur,
+        bind_name,
+    }
+}
+
+fn is_self_or_descendant(target: &LoadedTarget, mut node: usize, ancestor: usize) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        let Some(parent) = target.modules[node].parent else {
+            return false;
+        };
+        node = parent;
+    }
+}
+
+fn lookup_child_or_reexported_mod(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    cur: usize,
+    seg: &str,
+    sees_private: bool,
+) -> Option<usize> {
+    if let Some(&child) = target.modules[cur].children.get(seg) {
+        return Some(child);
+    }
+    if let Some(&aliased) = scopes[cur].pub_mod_aliases.get(seg) {
+        return Some(aliased);
+    }
+    if sees_private && let Some(&aliased) = scopes[cur].mod_aliases.get(seg) {
+        return Some(aliased);
+    }
+    lookup_glob_mod(target, scopes, cur, seg, sees_private)
+}
+
+fn lookup_glob_mod(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    start_mod: usize,
+    name: &str,
+    sees_private: bool,
+) -> Option<usize> {
+    let mut visited: FxHashSet<usize> = FxHashSet::default();
+    let mut queue: Vec<usize> = if sees_private {
+        scopes[start_mod].glob_sources.clone()
+    } else {
+        scopes[start_mod].pub_glob_sources.clone()
+    };
+    visited.insert(start_mod);
+
+    while let Some(m) = queue.pop() {
+        if !visited.insert(m) {
+            continue;
+        }
+        if let Some(&child) = target.modules[m].children.get(name) {
+            return Some(child);
+        }
+        if let Some(&aliased) = scopes[m].pub_mod_aliases.get(name) {
+            return Some(aliased);
+        }
+        queue.extend(&scopes[m].pub_glob_sources);
+    }
+    None
+}
+
+fn resolve_leaf_symbol(
+    env: &ResolveEnv<'_>,
+    origin_mod: usize,
+    cur: usize,
+    seg: &str,
+    sees_private: bool,
+    is_glob: bool,
+    bind_name: Option<String>,
+) -> Option<UseOutcome> {
+    let scopes = env.scopes;
+    if scopes[cur].local_defs.contains(seg) {
+        return Some(if is_glob {
+            UseOutcome::InternalGlob { source_mod: cur }
+        } else {
+            UseOutcome::InternalSym {
+                edge_mod: cur,
+                def_mod: cur,
+                def_name: seg.to_string(),
+                bind_name,
+            }
+        });
+    }
+    if let Some((def_mod, def_name)) = scopes[cur].pub_sym_reexports.get(seg) {
+        return Some(UseOutcome::InternalSym {
+            edge_mod: choose_edge_mod(origin_mod, cur, *def_mod),
+            def_mod: *def_mod,
+            def_name: def_name.clone(),
+            bind_name,
+        });
+    }
+    if sees_private && let Some((def_mod, def_name)) = scopes[cur].sym_imports.get(seg) {
+        return Some(UseOutcome::InternalSym {
+            edge_mod: choose_edge_mod(origin_mod, cur, *def_mod),
+            def_mod: *def_mod,
+            def_name: def_name.clone(),
+            bind_name,
+        });
+    }
+    if let Some((def_mod, def_name)) = lookup_glob_symbol(scopes, cur, seg, sees_private) {
+        return Some(UseOutcome::InternalSym {
+            edge_mod: choose_edge_mod(origin_mod, cur, def_mod),
+            def_mod,
+            def_name,
+            bind_name,
+        });
+    }
+    if cur == 0
+        && let Some(&mac_mod) = env.crate_macros.get(seg)
+    {
+        return Some(UseOutcome::InternalSym {
+            edge_mod: mac_mod,
+            def_mod: mac_mod,
+            def_name: seg.to_string(),
+            bind_name,
+        });
+    }
+    if scopes[cur].pub_external_reexports.contains(seg)
+        || (sees_private && scopes[cur].priv_external_bindings.contains(seg))
+    {
+        return Some(UseOutcome::External {
+            bind_name,
+            is_glob,
+            unknown_crate: false,
+        });
+    }
+    None
+}
+
+fn choose_edge_mod(origin_mod: usize, via_mod: usize, def_mod: usize) -> usize {
+    if via_mod == 0 && def_mod != 0 && def_mod != origin_mod {
+        return def_mod;
+    }
+    via_mod
+}
+
+fn lookup_glob_symbol(
+    scopes: &[ModuleScope],
+    start_mod: usize,
+    sym: &str,
+    sees_private: bool,
+) -> Option<(usize, String)> {
+    let mut visited: FxHashSet<usize> = FxHashSet::default();
+    let mut queue: Vec<usize> = if sees_private {
+        scopes[start_mod].glob_sources.clone()
+    } else {
+        scopes[start_mod].pub_glob_sources.clone()
+    };
+    visited.insert(start_mod);
+
+    while let Some(m) = queue.pop() {
+        if !visited.insert(m) {
+            continue;
+        }
+        if scopes[m].local_defs.contains(sym) {
+            return Some((m, sym.to_string()));
+        }
+        if let Some(reexp) = scopes[m].pub_sym_reexports.get(sym) {
+            return Some(reexp.clone());
+        }
+        queue.extend(&scopes[m].pub_glob_sources);
+    }
+    None
+}
+
+fn is_macro_or_external_opaque(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    start_mod: usize,
+    sees_private: bool,
+) -> bool {
+    let mut visited: FxHashSet<usize> = FxHashSet::default();
+    let mut queue: Vec<usize> = vec![start_mod];
+    while let Some(m) = queue.pop() {
+        if !visited.insert(m) {
+            continue;
+        }
+        let check_priv = m == start_mod && sees_private;
+        if target.modules[m].data.opaque_includes > 0
+            || scopes[m].has_macro_item
+            || scopes[m].has_external_pub_glob
+            || (check_priv && scopes[m].has_external_priv_glob)
+        {
+            return true;
+        }
+        if check_priv {
+            queue.extend(&scopes[m].glob_sources);
+        } else {
+            queue.extend(&scopes[m].pub_glob_sources);
+        }
+    }
+    false
+}
+
+fn apply_use_outcome(
+    mod_idx: usize,
+    flat: &FlatUse,
+    outcome: UseOutcome,
+    rel_path: &str,
+    is_final: bool,
+    scopes: &mut [ModuleScope],
+    out: &mut UseOutput,
+) -> bool {
+    match outcome {
+        UseOutcome::InternalMod {
+            target_mod,
+            bind_name,
+        } => {
+            if target_mod != mod_idx {
+                record_edge(
+                    &mut out.edge_map,
+                    mod_idx,
+                    target_mod,
+                    flat.is_pub,
+                    flat.line,
+                );
+            }
+            let Some(name) = bind_name else {
+                return false;
+            };
+            let mut changed =
+                scopes[mod_idx].mod_aliases.insert(name.clone(), target_mod) != Some(target_mod);
+            if flat.is_pub {
+                changed |=
+                    scopes[mod_idx].pub_mod_aliases.insert(name, target_mod) != Some(target_mod);
+            }
+            changed
+        }
+        UseOutcome::InternalSym {
+            edge_mod,
+            def_mod,
+            def_name,
+            bind_name,
+        } => {
+            if edge_mod != mod_idx {
+                record_edge(&mut out.edge_map, mod_idx, edge_mod, flat.is_pub, flat.line);
+            }
+            let Some(name) = bind_name else {
+                return false;
+            };
+            let val = (def_mod, def_name);
+            let mut changed = scopes[mod_idx]
+                .sym_imports
+                .insert(name.clone(), val.clone())
+                != Some(val.clone());
+            if flat.is_pub {
+                changed |= scopes[mod_idx].pub_sym_reexports.insert(name, val.clone()) != Some(val);
+            }
+            changed
+        }
+        UseOutcome::InternalGlob { source_mod } => {
+            if source_mod != mod_idx {
+                record_edge(
+                    &mut out.edge_map,
+                    mod_idx,
+                    source_mod,
+                    flat.is_pub,
+                    flat.line,
+                );
+            }
+            let mut changed = false;
+            if !scopes[mod_idx].glob_sources.contains(&source_mod) {
+                scopes[mod_idx].glob_sources.push(source_mod);
+                changed = true;
+            }
+            if flat.is_pub && !scopes[mod_idx].pub_glob_sources.contains(&source_mod) {
+                scopes[mod_idx].pub_glob_sources.push(source_mod);
+                changed = true;
+            }
+            changed
+        }
+        UseOutcome::External {
+            bind_name,
+            is_glob,
+            unknown_crate,
+        } => apply_external_use_outcome(
+            &mut scopes[mod_idx],
+            flat.is_pub,
+            bind_name,
+            is_glob,
+            unknown_crate && is_final,
+            out,
+        ),
+        UseOutcome::Broken(reason) if is_final => {
+            out.unresolved.push(UnresolvedImport {
+                file: rel_path.to_string(),
+                line: flat.line,
+                specifier: format_flat_use(flat),
+                reason,
+            });
+            false
+        }
+        UseOutcome::OpaqueMacro
+        | UseOutcome::LocalOrSelf
+        | UseOutcome::Pending
+        | UseOutcome::Broken(_) => false,
+    }
+}
+
+fn apply_external_use_outcome(
+    scope: &mut ModuleScope,
+    is_pub: bool,
+    bind_name: Option<String>,
+    is_glob: bool,
+    count_unknown: bool,
+    out: &mut UseOutput,
+) -> bool {
+    if count_unknown {
+        out.external_unresolved = out.external_unresolved.saturating_add(1);
+    }
+    let mut changed = false;
+    if is_glob {
+        if !scope.has_external_priv_glob {
+            scope.has_external_priv_glob = true;
+            changed = true;
+        }
+        if is_pub && !scope.has_external_pub_glob {
+            scope.has_external_pub_glob = true;
+            changed = true;
+        }
+    }
+    if let Some(name) = bind_name {
+        changed |= scope.priv_external_bindings.insert(name.clone());
+        if is_pub {
+            changed |= scope.pub_external_reexports.insert(name);
+        }
+    }
+    changed
+}
+
+fn record_edge(
+    edge_map: &mut BTreeMap<(usize, usize, bool), u32>,
+    from_mod: usize,
+    to_mod: usize,
+    is_reexport: bool,
+    line: u32,
+) {
+    let entry = edge_map
+        .entry((from_mod, to_mod, is_reexport))
+        .or_insert(line);
+    if line < *entry {
+        *entry = line;
+    }
+}
+
+fn compute_bind_name(flat: &FlatUse) -> Option<String> {
+    if flat.is_glob {
+        return None;
+    }
+    if let Some(alias) = &flat.alias {
+        return Some(alias.clone());
+    }
+    let last = flat.segments.last()?;
+    if last == "self" {
+        return flat
+            .segments
+            .len()
+            .checked_sub(2)
+            .map(|i| &flat.segments[i])
+            .filter(|prev| !matches!(prev.as_str(), "crate" | "super" | "self"))
+            .cloned();
+    }
+    if matches!(last.as_str(), "crate" | "super") {
+        return None;
+    }
+    Some(last.clone())
+}
+
+fn format_flat_use(flat: &FlatUse) -> String {
+    let prefix = if flat.leading_colon { "::" } else { "" };
+    let joined = flat.segments.join("::");
+    if flat.is_glob {
+        return format!("use {prefix}{joined}::*;");
+    }
+    if let Some(alias) = &flat.alias {
+        return format!("use {prefix}{joined} as {alias};");
+    }
+    format!("use {prefix}{joined};")
+}
+
+/// Resolves a qualified path slice (len >= 2) to its target internal module, if any.
+pub fn resolve_qualified_segs_mod(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    segs: &[String],
+) -> Option<usize> {
+    if segs.len() < 2 {
+        return None;
+    }
+    let mut cur = match segs[0].as_str() {
+        "crate" => 0,
+        "self" => mod_idx,
+        "super" => target.modules[mod_idx].parent?,
+        first => {
+            if let Some(&child) = target.modules[mod_idx].children.get(first) {
+                child
+            } else {
+                *scopes[mod_idx].mod_aliases.get(first)?
+            }
+        }
+    };
+
+    for seg in &segs[1..] {
+        match step_qualified_mod(target, scopes, mod_idx, cur, seg) {
+            StepOutcome::Advance(next) => cur = next,
+            StepOutcome::Terminal(dest) => return Some(dest),
+            StepOutcome::Stop => break,
+            StepOutcome::Invalid => return None,
+        }
+    }
+    Some(cur)
+}
+
+enum StepOutcome {
+    Advance(usize),
+    Terminal(usize),
+    Stop,
+    Invalid,
+}
+
+fn step_qualified_mod(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    origin_mod: usize,
+    cur: usize,
+    seg: &str,
+) -> StepOutcome {
+    if seg == "self" {
+        return StepOutcome::Advance(cur);
+    }
+    if seg == "super" {
+        return match target.modules[cur].parent {
+            Some(p) => StepOutcome::Advance(p),
+            None => StepOutcome::Invalid,
+        };
+    }
+    let sees_private = is_self_or_descendant(target, origin_mod, cur);
+    if let Some(next) = lookup_child_or_reexported_mod(target, scopes, cur, seg, sees_private) {
+        return StepOutcome::Advance(next);
+    }
+    if let Some((def_mod, _)) = scopes[cur].pub_sym_reexports.get(seg) {
+        return StepOutcome::Terminal(choose_edge_mod(origin_mod, cur, *def_mod));
+    }
+    if sees_private && let Some((def_mod, _)) = scopes[cur].sym_imports.get(seg) {
+        return StepOutcome::Terminal(choose_edge_mod(origin_mod, cur, *def_mod));
+    }
+    if let Some((def_mod, _)) = lookup_glob_symbol(scopes, cur, seg, sees_private) {
+        return StepOutcome::Terminal(choose_edge_mod(origin_mod, cur, def_mod));
+    }
+    StepOutcome::Stop
+}
+
+/// Resolves a symbol or type path slice in `mod_idx` to `(defining_mod_idx, canonical_name)`.
+pub fn resolve_symbol_segs(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    segs: &[String],
+) -> Option<(usize, String)> {
+    if segs.is_empty() {
+        return None;
+    }
+    if segs.len() == 1 {
+        let name = &segs[0];
+        if scopes[mod_idx].local_defs.contains(name) {
+            return Some((mod_idx, name.clone()));
+        }
+        if let Some(imported) = scopes[mod_idx].sym_imports.get(name) {
+            return Some(imported.clone());
+        }
+        return lookup_glob_symbol_for_mod(scopes, mod_idx, name);
+    }
+
+    let dest_mod = resolve_qualified_segs_mod(target, scopes, mod_idx, segs)?;
+    let last = segs.last()?;
+    let sees_private = is_self_or_descendant(target, mod_idx, dest_mod);
+    if scopes[dest_mod].local_defs.contains(last) {
+        return Some((dest_mod, last.clone()));
+    }
+    if let Some(reexp) = scopes[dest_mod].pub_sym_reexports.get(last) {
+        return Some(reexp.clone());
+    }
+    if sees_private && let Some(imp) = scopes[dest_mod].sym_imports.get(last) {
+        return Some(imp.clone());
+    }
+    lookup_glob_symbol(scopes, dest_mod, last, sees_private)
+}
+
+fn lookup_glob_symbol_for_mod(
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    sym: &str,
+) -> Option<(usize, String)> {
+    for &src in &scopes[mod_idx].glob_sources {
+        if scopes[src].local_defs.contains(sym) {
+            return Some((src, sym.to_string()));
+        }
+        if let Some(reexp) = scopes[src].pub_sym_reexports.get(sym) {
+            return Some(reexp.clone());
+        }
+        if let Some(found) = lookup_glob_symbol(scopes, src, sym, false) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn is_rust_prelude_type(ident: &str) -> bool {
+    matches!(
+        ident,
+        "Option"
+            | "Result"
+            | "Vec"
+            | "String"
+            | "Box"
+            | "Send"
+            | "Sync"
+            | "Sized"
+            | "Copy"
+            | "Clone"
+            | "Drop"
+            | "Default"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "From"
+            | "Into"
+            | "TryFrom"
+            | "TryInto"
+            | "AsRef"
+            | "AsMut"
+            | "Iterator"
+            | "IntoIterator"
+            | "Fn"
+            | "FnMut"
+            | "FnOnce"
+            | "ToOwned"
+            | "ToString"
+    )
+}

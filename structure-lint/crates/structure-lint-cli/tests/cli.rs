@@ -33,11 +33,7 @@ fn invalid_args_and_config_fail_closed_with_exit_2() {
     assert!(String::from_utf8_lossy(&bad_cfg.stderr).contains("unknown config key"));
 
     let unimplemented_rule = bin()
-        .args([
-            dir.path().to_str().unwrap(),
-            "--rule",
-            "rust/arc-mutex-leak",
-        ])
+        .args([dir.path().to_str().unwrap(), "--rule", "go/wide-package"])
         .output()
         .unwrap();
     assert_eq!(unimplemented_rule.status.code(), Some(2));
@@ -48,7 +44,7 @@ fn invalid_args_and_config_fail_closed_with_exit_2() {
 fn requesting_unshipped_language_fails_closed_with_exit_2() {
     let dir = tempdir().unwrap();
     let out = bin()
-        .args([dir.path().to_str().unwrap(), "--lang", "rust"])
+        .args([dir.path().to_str().unwrap(), "--lang", "go"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));

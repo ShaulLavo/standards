@@ -51,6 +51,14 @@ struct Cli {
     #[arg(long, value_delimiter = ',')]
     lang: Vec<String>,
 
+    /// Rust cfg target triple (default: x86_64-unknown-linux-gnu).
+    #[arg(long, value_name = "TRIPLE")]
+    rust_target: Option<String>,
+
+    /// Extra Rust cfg atom (`key` or `key=value`, repeatable).
+    #[arg(long, value_name = "KEY[=VAL]")]
+    rust_cfg: Vec<String>,
+
     /// Comma-separated rule IDs to run.
     #[arg(long, value_delimiter = ',')]
     rule: Vec<String>,
@@ -114,7 +122,14 @@ fn run(cli: Cli) -> Result<i32, String> {
         return Err(format!("{}: not a directory", root.display()));
     }
 
-    let config = Config::load(&root).map_err(|err| err.to_string())?;
+    let mut config = Config::load(&root).map_err(|err| err.to_string())?;
+    if let Some(target) = cli.rust_target {
+        if target.trim().is_empty() {
+            return Err("--rust-target must not be empty".to_string());
+        }
+        config.rust_target = Some(target);
+    }
+    config.rust_cfgs.extend(cli.rust_cfg);
     let effective_langs = requested_langs
         .or_else(|| config.languages.clone())
         .unwrap_or_else(|| Language::ALL.to_vec());
@@ -197,5 +212,8 @@ fn parse_cli_languages(raw: &[String]) -> Result<Option<Vec<Language>>, String> 
 }
 
 fn registered_frontends() -> Vec<Box<dyn LanguageFrontend>> {
-    vec![Box::new(structure_lint_ts::TsFrontend)]
+    vec![
+        Box::new(structure_lint_ts::TsFrontend),
+        Box::new(structure_lint_rust::RustFrontend),
+    ]
 }

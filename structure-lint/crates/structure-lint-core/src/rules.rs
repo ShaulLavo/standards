@@ -69,6 +69,8 @@ impl RuleSpec {
 }
 
 const TS_ONLY: &[Language] = &[Language::Ts];
+const RUST_ONLY: &[Language] = &[Language::Rust];
+const TS_RUST: &[Language] = &[Language::Ts, Language::Rust];
 const TS_RUST_ZIG: &[Language] = &[Language::Ts, Language::Rust, Language::Zig];
 const RUST_ZIG: &[Language] = &[Language::Rust, Language::Zig];
 const ALL_LANGS: &[Language] = &[Language::Ts, Language::Rust, Language::Go, Language::Zig];
@@ -95,26 +97,26 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "tangle",
         unit: "pair",
-        languages: TS_ONLY,
+        languages: TS_RUST,
         options: &[],
-        summary: "Two classes in separate files reference each other at runtime or call methods on each other.",
-        fix: "Move the shared protocol to an interface or third coordinator, or invert one direction into a callback.",
+        summary: "Two classes or types in separate files reference each other at runtime or call methods on each other.",
+        fix: "Move the shared protocol to an interface, trait, or third coordinator, or invert one direction into a callback.",
     },
     RuleSpec {
         id: "field-leak",
         unit: "files",
-        languages: TS_ONLY,
+        languages: TS_RUST,
         options: &[RuleOptionSpec {
             name: "minUsers",
             default_value: 1,
         }],
-        summary: "Other files mutate a class's public fields or collection fields directly instead of calling a method.",
-        fix: "Make the field private or readonly and expose domain methods on the owning class.",
+        summary: "Other files mutate a class or behavior struct's public fields directly instead of calling a method.",
+        fix: "Make the field private or readonly and expose domain methods on the owning type.",
     },
     RuleSpec {
         id: "shared-state",
         unit: "files",
-        languages: TS_ONLY,
+        languages: TS_RUST,
         options: &[RuleOptionSpec {
             name: "minWriters",
             default_value: 2,
@@ -125,24 +127,24 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "shallow-module",
         unit: "forwards",
-        languages: TS_ONLY,
+        languages: TS_RUST,
         options: &[RuleOptionSpec {
             name: "minForwards",
             default_value: 3,
         }],
-        summary: "A file or class mostly forwards its arguments directly to another module without adding behavior.",
+        summary: "A file, module, or type mostly forwards its arguments directly to another module without adding behavior.",
         fix: "Remove the pass-through layer and call the target directly, or give the wrapper a real abstraction.",
     },
     RuleSpec {
         id: "wide-injection",
         unit: "collaborators",
-        languages: TS_ONLY,
+        languages: TS_RUST,
         options: &[RuleOptionSpec {
             name: "max",
             default_value: 9,
         }],
-        summary: "A class injects too many collaborators through its constructor or inject() calls.",
-        fix: "Split the class along the distinct jobs its collaborators serve.",
+        summary: "A class or struct injects too many collaborators through its constructor, inject() calls, or fields.",
+        fix: "Split the type along the distinct jobs its collaborators serve.",
     },
     RuleSpec {
         id: "forward-ref",
@@ -177,13 +179,21 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "duplicate-type",
         unit: "copies",
-        languages: TS_ONLY,
+        languages: TS_RUST,
         options: &[RuleOptionSpec {
             name: "minMembers",
             default_value: 4,
         }],
-        summary: "An identical interface, object type, union, or enum shape is declared in multiple files of the same package.",
+        summary: "An identical interface, struct, object type, union, or enum shape is declared in multiple files of the same package or crate.",
         fix: "Keep one canonical type definition and import it from the other files.",
+    },
+    RuleSpec {
+        id: "rust/arc-mutex-leak",
+        unit: "sites",
+        languages: RUST_ONLY,
+        options: &[],
+        summary: "Public struct fields or public function signatures expose Arc<Mutex<T>>, Arc<RwLock<T>>, or Rc<RefCell<T>> across module boundaries.",
+        fix: "Keep synchronization primitives private to the owning type and expose domain methods instead.",
     },
     RuleSpec {
         id: "wide-directory",
