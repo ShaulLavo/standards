@@ -5,8 +5,12 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { marked } from 'marked'
+import { renderCodequalityDetails, renderCodequalityReport } from '../src/codequality/render.ts'
+import type { Report as CodequalityReport } from '../src/codequality/report.ts'
 import { parseCandidateVerdicts } from '../src/merge/verdicts.ts'
 import {
+  MAX_DETAILS_CHARS,
+  MAX_DETAILS_LINES,
   capExcerpt,
   escapeTableCell,
   fencedCodeBlock,
@@ -1209,6 +1213,168 @@ describe('rich gate details and standards report record', () => {
     expect(body).toContain('<summary>Details: codequality</summary>')
     expect(body).toContain('# Code quality')
     expect(body).toContain('Highest cognitive complexity')
+    const html = String(marked.parse(body, { gfm: true, async: false }))
+    expect(html).toContain('<table>')
+    expect(html).not.toContain('<code class="language-text"># Code quality')
+  })
+
+  test('flattens multiline gate names in detail and failure headings so later tables render as HTML', () => {
+    const dir = join(scratch, 'multiline-gate-name')
+    const multilineGate = 'check\n\n~~~\nstill-open'
+    const first = runCli(
+      [
+        'report',
+        'record',
+        '--gate',
+        multilineGate,
+        '--status',
+        'findings',
+        '--summary',
+        'failed step',
+        '--details',
+        'first details',
+        '--excerpt',
+        'boom',
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(first.exitCode).toBe(0)
+    const second = runCli(
+      [
+        'report',
+        'record',
+        '--gate',
+        'size',
+        '--status',
+        'pass',
+        '--summary',
+        '1 artifact',
+        '--details',
+        '| Artifact | Bytes |\n| --- | ---: |\n| dist/cli.js | 1000 |',
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(second.exitCode).toBe(0)
+
+    const summaryFile = join(scratch, 'multiline-gate-summary.md')
+    const rendered = runCli(
+      ['report', '--status', 'failure', '--dir', dir, '--summary-file', summaryFile],
+      REPO_ROOT,
+    )
+    expect(rendered.exitCode).toBe(0)
+    const body = readFileSync(summaryFile, 'utf8')
+    expect(body).toContain('<summary>Failure output: check ~~~ still-open (Findings)</summary>')
+    expect(body).toContain('<summary>Details: check ~~~ still-open</summary>')
+    const html = String(marked.parse(body, { gfm: true, async: false }))
+    expect(html).toContain('<summary>Details: size</summary>')
+    expect(html).toContain('<td>dist/cli.js</td>')
+  })
+
+  test('fits oversized codequality Markdown within detail limits so tables stay rendered', () => {
+    const functions = Array.from({ length: 40 }, (_, index) => ({
+      name: `veryLongComplexFunctionName_${index}_${'segment'.repeat(8)}`,
+      kind: 'function',
+      line: index * 10 + 1,
+      cognitive: 40 - (index % 15),
+      cyclomatic: 12,
+      halstead_volume: 100,
+      sloc: 30,
+      ancestors: [],
+    }))
+    const metric = (max: number, p95: number) => ({ sum: max * 10, max, median: 10, p90: p95, p95 })
+    const files = Array.from({ length: 20 }, (_, index) => ({
+      path: `packages/module-${index}/src/deep/nested/feature-${index}.ts`,
+      language: 'ts',
+      cognitive: 40,
+      cyclomatic: 12,
+      functions,
+    }))
+    const largeReport: CodequalityReport = {
+      files,
+      summary: {
+        file_count: files.length,
+        function_count: files.length * functions.length,
+        parse_error_count: 0,
+        parse_error_file_count: 0,
+        cognitive: metric(40, 38),
+        cyclomatic: metric(12, 12),
+      },
+    }
+    const comparison = {
+      base: largeReport,
+      changes: {
+        files: files.map((file) => ({
+          path: file.path,
+          status: 'modified' as const,
+          baseMeasured: true,
+          currentMeasured: true,
+          baseFunctions: functions.length,
+          currentFunctions: functions.length,
+        })),
+        matched: functions.map((fn, index) => {
+          const path = files[index % files.length]?.path ?? ''
+          return {
+            before: { ...fn, path },
+            after: { ...fn, path, cognitive: fn.cognitive + 1 },
+            evidence: 'unchanged-declaration-line' as const,
+          }
+        }),
+        currentOnly: functions.slice(0, 15).map((fn, index) => ({
+          entry: { ...fn, path: files[index % files.length]?.path ?? '' },
+          reason: 'added-file' as const,
+        })),
+        baseOnly: functions.slice(15, 30).map((fn, index) => ({
+          entry: { ...fn, path: files[index % files.length]?.path ?? '' },
+          reason: 'deleted-file' as const,
+        })),
+      },
+      sources: {
+        repositoryUrl: 'https://github.com/example/very-long-repository-name',
+        baseRevision: HEAD_SHA,
+        currentRevision: HEAD_SHA,
+      },
+    }
+
+    // Confirm the default limit=10 report would exceed MAX_DETAILS_CHARS and trigger truncation.
+    const rawLimit10 = renderCodequalityReport(largeReport, comparison, 10)
+    expect(rawLimit10.length).toBeGreaterThan(MAX_DETAILS_CHARS)
+
+    // Fitted details must stay within limits and render as real HTML tables, never fenced text.
+    const fitted = renderCodequalityDetails(
+      largeReport,
+      comparison,
+      MAX_DETAILS_LINES,
+      MAX_DETAILS_CHARS,
+    )
+    expect(fitted.length).toBeLessThanOrEqual(MAX_DETAILS_CHARS)
+    expect(fitted.trim().split('\n').length).toBeLessThanOrEqual(MAX_DETAILS_LINES)
+
+    const comment = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: [
+        {
+          kind: 'gate',
+          gate: 'codequality',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 200,
+          timestamp: 100,
+          summary: 'cccc 1.9.1: 20 files',
+          details: fitted,
+        },
+      ],
+      invalid: [],
+    })
+    expect(comment).not.toContain('... (truncated)')
+    expect(comment).not.toContain('```text\n# Code quality')
+    const html = String(marked.parse(comment, { gfm: true, async: false }))
+    expect(html).toContain('<table>')
+    expect(html).toContain('Project summary (background)')
   })
 
   test.each([

@@ -57,8 +57,8 @@ interface RenderReportInput {
 const MAX_SUMMARY_CHARS = 500
 const MAX_EXCERPT_LINES = 30
 const MAX_EXCERPT_CHARS = 2000
-const MAX_DETAILS_LINES = 200
-const MAX_DETAILS_CHARS = 16_000
+export const MAX_DETAILS_LINES = 200
+export const MAX_DETAILS_CHARS = 16_000
 export const MAX_COMMENT_CHARS = 60_000
 const TRUNCATION_SUFFIX = '\n... (truncated)'
 const REPORT_BOT_LOGIN = 'github-actions[bot]'
@@ -422,7 +422,7 @@ function renderFailureExcerpts(gates: readonly GateRecord[]): string[] {
     const excerpt = capExcerpt(gate.excerpt)
     if (excerpt === undefined) continue
     const summaryText = escapeHtml(
-      `Failure output: ${gate.gate} (${GATE_STATUS_LABEL[gate.status]})`,
+      flattenLine(`Failure output: ${gate.gate} (${GATE_STATUS_LABEL[gate.status]})`),
     )
     blocks.push(
       [
@@ -443,7 +443,7 @@ function renderGateDetails(gates: readonly GateRecord[]): string[] {
   for (const gate of gates) {
     const capped = capText(gate.details, MAX_DETAILS_LINES, MAX_DETAILS_CHARS)
     if (capped === undefined) continue
-    const summaryText = escapeHtml(`Details: ${gate.gate}`)
+    const summaryText = escapeHtml(flattenLine(`Details: ${gate.gate}`))
     const safeBody = isSafeMarkdownDetails(capped.text, capped.truncated)
       ? capped.text
       : fencedCodeBlock(capped.text)
