@@ -48,8 +48,8 @@ struct PackageManifest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceResolve {
     Resolved(PathBuf),
-    /// Package manifest explicitly blocks or does not export this entrypoint.
-    Blocked,
+    /// Package manifest at this canonical directory explicitly blocks or does not export this entrypoint.
+    Blocked(PathBuf),
     /// Not a workspace package or no source file found.
     NotFound,
 }
@@ -524,7 +524,7 @@ fn resolve_entry(pkg: &PackageManifest, sub: &str) -> WorkspaceResolve {
 fn resolve_root_entry(pkg: &PackageManifest) -> WorkspaceResolve {
     if let Some(exp) = &pkg.exports {
         let ExportMatch::Target(selected) = select_root_export_target(exp) else {
-            return WorkspaceResolve::Blocked;
+            return WorkspaceResolve::Blocked(pkg.dir.clone());
         };
         if let Some(hit) = pick_source_file(&pkg.dir, std::slice::from_ref(&selected), true)
             && !is_pkg_built_output_file(pkg, &hit)
@@ -538,7 +538,7 @@ fn resolve_root_entry(pkg: &PackageManifest) -> WorkspaceResolve {
                 return WorkspaceResolve::Resolved(hit);
             }
         }
-        return WorkspaceResolve::Blocked;
+        return WorkspaceResolve::Blocked(pkg.dir.clone());
     }
     let mut targets = Vec::new();
     for field in [
@@ -571,21 +571,21 @@ fn resolve_subpath_entry(pkg: &PackageManifest, sub: &str) -> WorkspaceResolve {
     };
     let Some(map) = exp.as_object() else {
         // Single-entry `exports` string/array does not expose arbitrary subpaths.
-        return WorkspaceResolve::Blocked;
+        return WorkspaceResolve::Blocked(pkg.dir.clone());
     };
     if !map.keys().any(|k| k.starts_with('.')) {
         // Single-entry `exports` conditions object does not expose arbitrary subpaths.
-        return WorkspaceResolve::Blocked;
+        return WorkspaceResolve::Blocked(pkg.dir.clone());
     }
     let wanted = format!("./{sub}");
     let ExportMatch::Target(selected) = match_export_subpath(map, &wanted) else {
-        return WorkspaceResolve::Blocked;
+        return WorkspaceResolve::Blocked(pkg.dir.clone());
     };
     let Some(hit) = pick_source_file(&pkg.dir, std::slice::from_ref(&selected), false) else {
-        return WorkspaceResolve::Blocked;
+        return WorkspaceResolve::Blocked(pkg.dir.clone());
     };
     if is_pkg_built_output_file(pkg, &hit) {
-        return WorkspaceResolve::Blocked;
+        return WorkspaceResolve::Blocked(pkg.dir.clone());
     }
     WorkspaceResolve::Resolved(hit)
 }

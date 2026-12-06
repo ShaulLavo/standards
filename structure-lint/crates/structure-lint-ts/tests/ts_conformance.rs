@@ -1661,6 +1661,26 @@ fn active_null_export_blocks_conditional_redirect_stays_stable_and_native_js_lib
             out_null_linked.exit_code, EXIT_ERROR,
             "linked workspace symlink must not bypass active `import: null` block"
         );
+
+        // Explicit tsconfig `paths` alias targeting a local file outside the blocked package
+        // must still resolve cleanly.
+        write_files(
+            null_dir.path(),
+            &[
+                ("packages/app/src/override.ts", "export const b = 99;\n"),
+                (
+                    "packages/app/tsconfig.json",
+                    r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","allowJs":true,"paths":{"p":["./src/override.ts"]}}}"#,
+                ),
+            ],
+        );
+        let (m_override, out_override) = run_ts(null_dir.path()).unwrap();
+        assert_eq!(out_override.exit_code, EXIT_CLEAN);
+        let g_override = render_graph_json(&build_graph_report(&m_override));
+        assert!(
+            g_override.contains("\"to\": \"packages/app/src/override.ts\""),
+            "explicit tsconfig `paths` alias must not be blocked by workspace package `exports`: {g_override}"
+        );
     }
 
     // 6. Export array `[null, "./src/index.js"]` falls through to `./src/index.js` without symlink.

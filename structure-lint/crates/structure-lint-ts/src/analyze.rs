@@ -298,18 +298,26 @@ fn resolve_specifier(
     }
 
     // Prefer workspace source redirect over compiled JS / node_modules output, and honor
-    // explicit `exports` blocks even when a `node_modules` symlink exists.
+    // explicit `exports` blocks when resolution falls through into that blocked package
+    // (while preserving explicit tsconfig `paths` aliases targeting files outside that package).
     let primary_is_ts = primary_hit
         .as_ref()
         .is_some_and(|p| !is_in_node_modules(p) && is_ts_file_path(p));
+    let mut blocked_pkg_dir: Option<PathBuf> = None;
     match workspace.resolve(spec, from_file) {
-        WorkspaceResolve::Blocked => return Ok(None),
+        WorkspaceResolve::Blocked(pkg_dir) => {
+            blocked_pkg_dir = Some(pkg_dir);
+        }
         WorkspaceResolve::Resolved(ws_hit) if !primary_is_ts => return Ok(Some(ws_hit)),
         WorkspaceResolve::Resolved(_) | WorkspaceResolve::NotFound => {}
     }
 
     if let Some(hit) = primary_hit {
-        if workspace.is_built_output_path(&hit) {
+        if blocked_pkg_dir
+            .as_ref()
+            .is_some_and(|pkg_dir| hit.starts_with(pkg_dir))
+            || workspace.is_built_output_path(&hit)
+        {
             return Ok(None);
         }
         return Ok(Some(hit));
@@ -319,6 +327,9 @@ fn resolve_specifier(
     for borrowed in plan.borrowed_resolvers_for(from_file) {
         if let Some(canon) = map_resolver_result(borrowed.resolve_file(from_file, spec))?
             && !is_in_node_modules(&canon)
+            && blocked_pkg_dir
+                .as_ref()
+                .is_none_or(|pkg_dir| !canon.starts_with(pkg_dir))
             && is_admittable_ts_file(&canon.to_string_lossy())
         {
             return Ok(Some(canon));
