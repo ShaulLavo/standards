@@ -1,0 +1,48 @@
+name: Structure Lint
+
+on:
+  pull_request:
+    paths:
+      - structure-lint/**
+      - .github/workflows/structure-lint.yml
+  push:
+    branches: [main]
+    paths:
+      - structure-lint/**
+      - .github/workflows/structure-lint.yml
+
+concurrency:
+  group: structure-lint-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: structure-lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: structure-lint
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: structure-lint -> target
+
+      - name: Check formatting, lints, and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings -D clippy::allow_attributes_without_reason
+          cargo test --workspace --locked

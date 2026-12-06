@@ -1,0 +1,23 @@
+[package]
+name = "structure-lint-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "structure-lint"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+structure-lint-core = { path = "../structure-lint-core" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

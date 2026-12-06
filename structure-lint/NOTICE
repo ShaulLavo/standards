@@ -1,0 +1,8 @@
+structure-lint is part of ShaulLavo/standards (MIT License).
+
+Its rule philosophy, TypeScript architectural diagnostics, greedy layering
+heuristic, and ported TypeScript test fixtures are derived from and inspired by:
+
+  PatternVoid/unknot (MIT License)
+  https://github.com/PatternVoid/unknot
+  Copyright (c) Pattern Void

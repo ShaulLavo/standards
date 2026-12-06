@@ -1,0 +1,107 @@
+name: Structure Lint Release
+
+on:
+  push:
+    tags:
+      - 'structure-lint-v*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: structure-lint-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (${{ matrix.platform }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - platform: darwin-x64
+            os: macos-15
+            target: x86_64-apple-darwin
+          - platform: darwin-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: structure-lint -> target
+          key: release-${{ matrix.platform }}
+
+      - name: Build and archive binary
+        shell: bash
+        working-directory: structure-lint
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          if [[ "$REF_NAME" == structure-lint-v* ]] && [ "$REF_NAME" != "structure-lint-v$version" ]; then
+            echo "::error::Tag $REF_NAME does not match Cargo.toml version $version."
+            exit 1
+          fi
+          cargo build --release --locked --bin structure-lint --target "$TARGET"
+          out="$RUNNER_TEMP/dist"
+          mkdir -p "$out"
+          archive="structure-lint_${version}_${PLATFORM}.tar.gz"
+          tar -czf "$out/$archive" -C "target/$TARGET/release" structure-lint
+          (cd "$out" && shasum -a 256 "$archive" > "$archive.sha256")
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: structure-lint-${{ matrix.platform }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/structure-lint-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: structure-lint-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
+
+      - name: Assemble SHA256SUMS and publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          RELEASE_DIR: ${{ runner.temp }}/release
+        run: |
+          set -euo pipefail
+          cd "$RELEASE_DIR"
+          cat ./*.sha256 | LC_ALL=C sort -k2 > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          rm -f ./*.sha256
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$TAG" --generate-notes ./*.tar.gz SHA256SUMS
