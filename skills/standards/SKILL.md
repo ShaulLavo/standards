@@ -70,4 +70,4 @@ If `standards merge` refuses, fix the named condition rather than working around
 Keep builds, unit and integration tests, release workflows, and product verification inside the consumer repository. Do not move product-specific rules or names into `@shaulavo/standards`.
 
 - **Libraries:** build once, pack with `npm pack --ignore-scripts`, run `standards publint <tarball>` on that tarball, and install the same tarball into an isolated consumer to import and exercise its public exports.
-- **Apps, CLIs, and services:** keep a `## Verification map` in `AGENTS.md`, maintain a project-local verification skill (for example `.agents/skills/verify-<app>/` or `.cursor/skills/verify-<app>/` via **create-verification-skill**), and keep its feature map current with the **maintain-verification-skill** skill.
+- **Apps, CLIs, and services:** keep a `## Verification map` in `AGENTS.md`, maintain a project-local verification skill (for example `.agents/skills/verify-<app>/`, or `.cursor/skills/verify-<app>/` via **create-verification-skill** on Cursor), and keep its feature map current with the **maintain-verification-skill** skill.

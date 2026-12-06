@@ -6,7 +6,7 @@ license: MIT
 
 # Design doc
 
-Write a short architectural design document before implementing a major feature, refactor, backend swap, or cross-cutting architecture change. Use the **architect** skill for code-level types, signatures, and module boundaries, and use this skill for the surrounding architectural contract that `architect` does not cover.
+Write a short architectural design document before implementing a major feature, refactor, backend swap, or cross-cutting architecture change. Sketch two alternative code-level shapes directly (or optionally pair with the **architect** skill on Cursor) for types, signatures, and module boundaries, and use this skill for the surrounding architectural contract.
 
 ## Required sections
 
@@ -21,6 +21,6 @@ Keep each section concrete and grounded in real files, commands, and measurement
 
 ## Guardrails
 
-- Skip a full design document for local bug fixes or changes contained within one or two files; use **architect** or implement directly.
+- Skip a full design document for local bug fixes or changes contained within one or two files; sketch the shape directly (or use **architect** on Cursor) and implement.
 - Separate reproduced facts (commands and outputs already run) from open questions (hypotheses still needing a probe, each assigned to the slice that proves it).
 - Keep public design docs focused on code, architecture, and verification. Leave out internal workflow chatter or private repository names when the document is public.

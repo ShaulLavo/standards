@@ -489,6 +489,28 @@ describe('Format gate (skills-ref and standards skills validate)', () => {
     )
     const quoted = runSkills(['validate', workspace])
     expect({ exitCode: quoted.exitCode, output: quoted.output }).toMatchObject({ exitCode: 0 })
+
+    // Unresolved YAML aliases fail toJS() conversion and must exit 2 without a stack trace.
+    writeFileSync(
+      join(workspace, 'skills/alpha/SKILL.md'),
+      [
+        '---',
+        'name: alpha',
+        'description: Unresolved YAML alias in metadata.',
+        'metadata:',
+        '  author: *missing',
+        '---',
+        '',
+        '# Alpha',
+        '',
+        'Use the **gamma** skill.',
+        '',
+      ].join('\n'),
+    )
+    const aliasErr = runSkills(['validate', workspace])
+    expect(aliasErr.exitCode).toBe(2)
+    expect(aliasErr.stderr).toContain('malformed YAML frontmatter')
+    expect(aliasErr.stderr).not.toContain('    at ')
   })
 })
 
@@ -929,14 +951,18 @@ describe('Cold-install, preservation, and rollback gate', () => {
     expect(snapshotTree(dest)).toEqual(beforeFailure)
   })
 
-  test('restores remaining backups and preserves recovery directory when rollback hits a permission error', async () => {
+  test('restores remaining backups and preserves recovery directory even when rollback and staging cleanup both hit permission errors', async () => {
     const { upstream, workspace, dest, manifest } = await setupInstalledFixture('partial-rb')
 
     writeFileSync(join(dest, 'alpha/MARKER.txt'), 'prior-alpha-v1\n')
     writeFileSync(join(dest, 'beta/MARKER.txt'), 'prior-beta-v1\n')
+    writeTree(workspace, { 'skills/beta/references/note.md': 'ref\n' })
 
     let renameCount = 0
-    let lockedDir = ''
+    let lockedPlacedDir = ''
+    let lockedStagingRefDir = ''
+    let stagingRoot = ''
+    let recoveryDir = ''
     try {
       const caughtMessage = await captureErrorMessage(() =>
         installSkills({
@@ -951,10 +977,13 @@ describe('Cold-install, preservation, and rollback gate', () => {
             renameCount += 1
             if (renameCount === 1) {
               renameSync(from, to)
-              lockedDir = to
+              lockedPlacedDir = to
               chmodSync(to, 0o555)
               return
             }
+            stagingRoot = dirname(from)
+            lockedStagingRefDir = join(from, 'references')
+            chmodSync(lockedStagingRefDir, 0o555)
             throw new Error('simulated second-skill publish failure')
           },
         }),
@@ -962,18 +991,22 @@ describe('Cold-install, preservation, and rollback gate', () => {
 
       expect(caughtMessage).toContain('rollback incomplete')
       expect(caughtMessage).toContain('unrecovered backups preserved at ')
-      const match = /unrecovered backups preserved at (.+)$/.exec(caughtMessage)
-      const recoveryDir = match?.[1]?.trim() ?? ''
+      expect(caughtMessage).toContain('temporary cleanup incomplete')
+      const match = /unrecovered backups preserved at ([^;]+)/.exec(caughtMessage)
+      recoveryDir = match?.[1]?.trim() ?? ''
       expect(recoveryDir).not.toBe('')
       expect(existsSync(recoveryDir)).toBe(true)
 
       // The unaffected prior skill (beta) was restored into dest, and alpha's prior copy survived in recoveryDir.
       expect(readFileSync(join(dest, 'beta/MARKER.txt'), 'utf8')).toBe('prior-beta-v1\n')
       expect(readFileSync(join(recoveryDir, 'alpha/MARKER.txt'), 'utf8')).toBe('prior-alpha-v1\n')
-
-      rmSync(recoveryDir, { recursive: true, force: true })
     } finally {
-      if (lockedDir !== '' && existsSync(lockedDir)) chmodSync(lockedDir, 0o755)
+      if (lockedPlacedDir !== '' && existsSync(lockedPlacedDir)) chmodSync(lockedPlacedDir, 0o755)
+      if (lockedStagingRefDir !== '' && existsSync(lockedStagingRefDir)) {
+        chmodSync(lockedStagingRefDir, 0o755)
+      }
+      if (recoveryDir !== '') rmSync(recoveryDir, { recursive: true, force: true })
+      if (stagingRoot !== '') rmSync(stagingRoot, { recursive: true, force: true })
     }
   })
 

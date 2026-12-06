@@ -53,11 +53,22 @@
       "path": "pstack/skills/architect",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": [],
       "siblingSkills": ["arena"],
-      "helperScripts": []
+      "helperScripts": [],
+      "unsupported": {
+        "claude-code": [
+          "for large or contested designs, delegates to the arena skill, which requires Cursor rules and Task parameters without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "for large or contested designs, delegates to the arena skill, which requires Cursor rules and Task parameters without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "for large or contested designs, delegates to the arena skill, which requires Cursor rules and Task parameters without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "arena",
@@ -108,11 +119,22 @@
       "path": "pstack/skills/blast-radius",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": ["cursor"]
       },
       "capabilities": [],
       "siblingSkills": ["arena", "how", "unslop", "why"],
-      "helperScripts": []
+      "helperScripts": [],
+      "unsupported": {
+        "claude-code": [
+          "for wide changes, delegates to the arena skill, which requires Cursor rules and Task parameters without shipping pstack's harness translation guide"
+        ],
+        "codex": [
+          "for wide changes, delegates to the arena skill, which requires Cursor rules and Task parameters without shipping pstack's harness translation guide"
+        ],
+        "antigravity": [
+          "for wide changes, delegates to the arena skill, which requires Cursor rules and Task parameters without shipping pstack's harness translation guide"
+        ]
+      }
     },
     {
       "name": "bro",

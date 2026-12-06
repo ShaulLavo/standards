@@ -55,6 +55,8 @@ export async function installSkills(input: InstallSkillsInput): Promise<InstallS
   const stagingParent = resolveStagingParent(destDir)
   mkdirSync(stagingParent, { recursive: true })
   const stagingDir = mkdtempSync(join(stagingParent, '.standards-skills-install-'))
+  let localCount = 0
+  let upstreamCount = 0
   try {
     const localSkills = input.manifest.skills.filter(
       (skill): skill is LocalSkillEntry => skill.origin === 'local',
@@ -79,10 +81,40 @@ export async function installSkills(input: InstallSkillsInput): Promise<InstallS
       force: input.force,
       renameFn: input.publishRename ?? renameSync,
     })
-    return { localCount: localSkills.length, upstreamCount: upstreamSkills.length, destDir }
-  } finally {
-    rmSync(tempWork, { recursive: true, force: true })
-    rmSync(stagingDir, { recursive: true, force: true })
+    localCount = localSkills.length
+    upstreamCount = upstreamSkills.length
+  } catch (error) {
+    const cleanupErrors = cleanupWorkDirs(tempWork, stagingDir)
+    if (cleanupErrors.length === 0) throw error
+    throw new GateError(
+      `${formatError(error)}; temporary cleanup incomplete (${cleanupErrors.join('; ')})`,
+    )
+  }
+
+  const cleanupErrors = cleanupWorkDirs(tempWork, stagingDir)
+  if (cleanupErrors.length > 0) {
+    throw new GateError(
+      `failed to clean temporary install directories: ${cleanupErrors.join('; ')}`,
+    )
+  }
+  return { localCount, upstreamCount, destDir }
+}
+
+function cleanupWorkDirs(tempWork: string, stagingDir: string): string[] {
+  const errors: string[] = []
+  for (const dir of [tempWork, stagingDir]) {
+    const err = removeDirBestEffort(dir)
+    if (err !== undefined) errors.push(err)
+  }
+  return errors
+}
+
+function removeDirBestEffort(dir: string): string | undefined {
+  try {
+    rmSync(dir, { recursive: true, force: true })
+    return undefined
+  } catch (error) {
+    return `remove "${dir}": ${formatError(error)}`
   }
 }
 
@@ -229,9 +261,12 @@ function publishOwnedSkills(input: PublishInput): void {
         `failed to publish skills into ${destDir}: ${formatError(error)}; rollback incomplete (${rollbackErrors.join('; ')}); unrecovered backups preserved at ${backupDir}`,
       )
     }
-    if (error instanceof GateError) throw error
+    const backupCleanupErr = removeDirBestEffort(backupDir)
+    preserveBackupDir = true
+    const extra = backupCleanupErr === undefined ? '' : `; ${backupCleanupErr}`
+    if (error instanceof GateError && extra === '') throw error
     throw new GateError(
-      `failed to publish skills into ${destDir} (rolled back): ${formatError(error)}`,
+      `failed to publish skills into ${destDir} (rolled back): ${formatError(error)}${extra}`,
     )
   } finally {
     if (!preserveBackupDir) rmSync(backupDir, { recursive: true, force: true })

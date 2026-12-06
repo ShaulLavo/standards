@@ -110,7 +110,13 @@ function parseFrontmatterYaml(yamlSource: string, skillFile: string): Record<str
   }
   assertStringMappingKeys(doc.contents, 'frontmatter', skillFile)
   assertMetadataAst(doc.contents, skillFile)
-  const parsed: unknown = doc.toJS()
+  let parsed: unknown
+  try {
+    parsed = doc.toJS()
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new GateError(`${skillFile}: malformed YAML frontmatter (${detail}).`)
+  }
   if (!isRecord(parsed)) {
     throw new GateError(`${skillFile}: YAML frontmatter must be a mapping.`)
   }
