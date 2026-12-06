@@ -30,7 +30,28 @@ const ACTIONLINT_ARCHIVES: Readonly<Record<string, readonly [string, string]>> =
   ],
 }
 
-export const NATIVE_TOOLS: readonly NativeTool[] = Object.entries(ACTIONLINT_ARCHIVES).map(
+const CCCC_VERSION = '1.9.1'
+// From moznion/cccc v1.9.1 release assets.
+const CCCC_ARCHIVES: Readonly<Record<string, readonly [string, string]>> = {
+  'linux-x64': [
+    'x86_64-unknown-linux-musl',
+    '2de53ed83e828319e84a0e2501e28656c4dfe91b6e2e9a012e8d0a5f370151e2',
+  ],
+  'linux-arm64': [
+    'aarch64-unknown-linux-musl',
+    'fd3773d8b143077f8065e8138a433eb4aad03c7266e84ec9845d0ef56f2a2179',
+  ],
+  'darwin-x64': [
+    'x86_64-apple-darwin',
+    '6e6205104c7af861f6f9082371dfd2f2e465a4ea7b1ec9fb00e7c1ad81ab115d',
+  ],
+  'darwin-arm64': [
+    'aarch64-apple-darwin',
+    'fa3dd60b03c6906ee037980ab3f33ea9e03c064ce33d0d6558b789ca12c8c84f',
+  ],
+}
+
+const ACTIONLINT_TOOLS: readonly NativeTool[] = Object.entries(ACTIONLINT_ARCHIVES).map(
   ([platform, [suffix, sha256]]) => ({
     name: 'actionlint',
     version: ACTIONLINT_VERSION,
@@ -40,6 +61,19 @@ export const NATIVE_TOOLS: readonly NativeTool[] = Object.entries(ACTIONLINT_ARC
     sha256,
   }),
 )
+
+const CCCC_TOOLS: readonly NativeTool[] = Object.entries(CCCC_ARCHIVES).map(
+  ([platform, [target, sha256]]) => ({
+    name: 'cccc',
+    version: CCCC_VERSION,
+    platform,
+    url: `https://github.com/moznion/cccc/releases/download/v${CCCC_VERSION}/cccc-v${CCCC_VERSION}-${target}.tar.gz`,
+    bin: 'cccc',
+    sha256,
+  }),
+)
+
+export const NATIVE_TOOLS: readonly NativeTool[] = ACTIONLINT_TOOLS.concat(CCCC_TOOLS)
 
 /** `standards tools --json`: the native tools, versions and checksums this package owns. */
 export function tools(_cwd: string, args: readonly string[]): number {

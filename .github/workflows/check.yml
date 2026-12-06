@@ -24,6 +24,11 @@ on:
         required: false
         type: boolean
         default: false
+      codequality:
+        description: Run the advisory codequality complexity report in this job and upload the full artifact.
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   check:
@@ -32,14 +37,14 @@ jobs:
     timeout-minutes: 30
     steps:
       # Depth 2 includes the comparison base of a pull request's merge commit (its first parent)
-      # and of a push to a new branch.
+      # and of a push to a new branch. Code quality comparisons fetch full history (depth 0).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: ${{ !inputs.codequality && 2 || 0 }}
 
       - name: Fetch the comparison base of a push
-        if: github.event_name == 'push' && github.event.before != '' && github.event.before != '0000000000000000000000000000000000000000'
+        if: "!inputs.codequality && github.event_name == 'push' && github.event.before != '' && github.event.before != '0000000000000000000000000000000000000000'"
         shell: bash
         env:
           BEFORE: ${{ github.event.before }}
@@ -89,22 +94,68 @@ jobs:
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
         run: bash -euo pipefail -c "$COMMAND"
 
+      - name: Code quality
+        id: codequality
+        if: inputs.codequality
+        shell: bash
+        env:
+          PR_BASE_REF: ${{ github.base_ref }}
+          PUSH_BASE_SHA: ${{ github.event.before }}
+          STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+        run: |
+          set -euo pipefail
+          args=(codequality --report-dir "$RUNNER_TEMP/codequality-report")
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_REF" ]; then
+            args+=(--base "refs/remotes/origin/$PR_BASE_REF")
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ -n "$PUSH_BASE_SHA" ] && [[ ! "$PUSH_BASE_SHA" =~ ^0+$ ]]; then
+            args+=(--base "$PUSH_BASE_SHA")
+          fi
+          standards_bin="node_modules/.bin/standards"
+          if [ -x "$standards_bin" ]; then
+            "$standards_bin" "${args[@]}" > "$RUNNER_TEMP/codequality-summary.md"
+          elif [ -f dist/cli.js ] && [ -f package.json ] && [ "$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name" 2>/dev/null || true)" = "@shaulavo/standards" ]; then
+            node dist/cli.js "${args[@]}" > "$RUNNER_TEMP/codequality-summary.md"
+          else
+            echo "::error::standards CLI not installed; cannot run codequality."
+            exit 1
+          fi
+
+      - name: Append code quality summary
+        if: always() && inputs.codequality && steps.codequality.outcome != 'skipped'
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/codequality-summary.md"
+          if [ -s "$report" ]; then
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '%s\n' \
+              '## Code quality report unavailable' \
+              '' \
+              'The analyzer or its setup did not produce a complete report. Check the failed step above.' \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload code quality report
+        if: always() && inputs.codequality && steps.codequality.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codequality-report
+          path: ${{ runner.temp }}/codequality-report/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Report
         if: always()
         shell: bash
         env:
-          CHECK_OUTCOME: ${{ steps.check.outcome }}
           JOB_STATUS: ${{ job.status }}
           COMMENT: ${{ inputs.comment }}
           GITHUB_TOKEN: ${{ github.token }}
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
         run: |
           set -euo pipefail
-          status="$CHECK_OUTCOME"
-          if [ "$status" = "skipped" ] || [ -z "$status" ]; then
-            status="$JOB_STATUS"
-          fi
-          args=(report --status "$status")
+          args=(report --status "$JOB_STATUS")
           if [ "$COMMENT" = "true" ]; then
             args+=(--comment)
           fi

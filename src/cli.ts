@@ -7,12 +7,14 @@ import { tsc } from './adapters/tsc.ts'
 import { checkMinVersion } from './compatibility.ts'
 import { EXIT, GateError } from './gate.ts'
 import { actionlint } from './gates/actionlint.ts'
+import { codequality } from './gates/codequality.ts'
 import { doctor } from './gates/doctor.ts'
 import { dupes } from './gates/dupes.ts'
 import { merge } from './gates/merge.ts'
 import { newProject } from './gates/new.ts'
 import { publint } from './gates/publint.ts'
 import { report } from './gates/report.ts'
+import { size } from './gates/size.ts'
 import { skills } from './gates/skills.ts'
 import { source } from './gates/source.ts'
 import { structure } from './gates/structure.ts'
@@ -33,6 +35,8 @@ const COMMANDS: Record<string, Command> = {
   structure,
   publint,
   actionlint,
+  codequality,
+  size,
   doctor,
   merge,
   new: newProject,
@@ -59,6 +63,8 @@ Gates:
   structure     Unknot findings within the baseline  [dir] [--shrink]
   publint       package metadata of a packed tarball <file.tgz>
   actionlint    lint .github/workflows
+  codequality   complexity scorecard via pinned cccc [--base <ref>] [--report-dir <dir>]
+  size          measure or compare artifact sizes    <measure|report> [options]
   doctor        run every preflight and repo-contract check together
   merge         verify approval and checks, then squash-merge  <pr> [--repo <owner/repo>] [--dry-run]
   new           create a new project from the template  <dir> [--preset ts-library]

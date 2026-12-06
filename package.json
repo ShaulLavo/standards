@@ -21,7 +21,8 @@
     "build": "bun build src/cli.ts src/knip-reporter.ts src/react-compiler-plugin.ts --target node --format esm --external oxc-parser --external oxc-plugin-react-compiler --outdir dist",
     "prepack": "bun run build",
     "test": "bun test ./tests",
-    "check": "bun run build && node dist/cli.js oxfmt --check && node dist/cli.js oxlint && node dist/cli.js suppressions && node dist/cli.js source --allow tests/fixtures/ && node dist/cli.js dupes && node dist/cli.js structure && node dist/cli.js actionlint && node dist/cli.js knip && node dist/cli.js tsc && node dist/cli.js skills validate && node dist/cli.js doctor && bun test ./tests"
+    "size": "bun run scripts/size.ts",
+    "check": "bun run build && node dist/cli.js oxfmt --check && node dist/cli.js oxlint && node dist/cli.js suppressions && node dist/cli.js source --allow tests/fixtures/ && node dist/cli.js dupes && node dist/cli.js structure && node dist/cli.js actionlint && node dist/cli.js knip && node dist/cli.js tsc && node dist/cli.js skills validate && node dist/cli.js doctor && bun run size && bun test ./tests"
   },
   "dependencies": {
     "@tsconfig/bun": "1.0.12",

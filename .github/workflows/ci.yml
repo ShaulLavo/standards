@@ -19,3 +19,4 @@ jobs:
     with:
       toolchains: bun node
       comment: true
+      codequality: true
