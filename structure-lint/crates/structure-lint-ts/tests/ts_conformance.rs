@@ -1512,3 +1512,138 @@ fn real_lib_source_root_export_custom_source_condition_order_vue_dotted_tag_and_
         "gitignored package.json must not resolve `ignored-p` to first-party source"
     );
 }
+
+#[test]
+fn active_null_export_blocks_conditional_redirect_stays_stable_and_native_js_lib_works_uninstalled()
+{
+    // 1. Active `import: null` blocks resolution even when `default` and `source` exist.
+    let null_dir = tempdir().unwrap();
+    write_files(
+        null_dir.path(),
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/p/package.json",
+                r#"{"name":"p","exports":{"import":null,"default":"./src/fallback.js"},"source":"./src/main.ts"}"#,
+            ),
+            ("packages/p/src/fallback.js", "export const b = 1;\n"),
+            ("packages/p/src/main.ts", "export const b = 2;\n"),
+            (
+                "packages/app/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","allowJs":true}}"#,
+            ),
+            (
+                "packages/app/src/index.ts",
+                "import { b } from 'p';\nexport const x = b + 1;\n",
+            ),
+        ],
+    );
+    let (_m_null, out_null) = run_ts(null_dir.path()).unwrap();
+    assert_eq!(out_null.exit_code, EXIT_ERROR);
+    assert_eq!(out_null.report.unresolved_internal, 1);
+
+    // 2. Conditional export selects `import: ./dist/index.js` -> `source: ./src/main.ts`
+    //    identically before and after `dist/index.js` is built (never falling through to `default`).
+    let cond_dir = tempdir().unwrap();
+    write_files(
+        cond_dir.path(),
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/p/package.json",
+                r#"{"name":"p","exports":{"import":"./dist/index.js","default":"./src/fallback.js"},"source":"./src/main.ts"}"#,
+            ),
+            ("packages/p/src/fallback.js", "export const b = 1;\n"),
+            ("packages/p/src/main.ts", "export const b = 2;\n"),
+            (
+                "packages/app/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","allowJs":true}}"#,
+            ),
+            (
+                "packages/app/src/index.ts",
+                "import { b } from 'p';\nexport const x = b + 1;\n",
+            ),
+        ],
+    );
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(cond_dir.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(
+            cond_dir.path().join("packages/p"),
+            cond_dir.path().join("node_modules/p"),
+        )
+        .unwrap();
+    }
+    let (m_before, out_before) = run_ts(cond_dir.path()).unwrap();
+    assert_eq!(out_before.exit_code, EXIT_CLEAN);
+    let g_before = render_graph_json(&build_graph_report(&m_before));
+    assert!(
+        g_before.contains("\"to\": \"packages/p/src/main.ts\""),
+        "must redirect selected `import` condition to `source`, not fall back to `default`: {g_before}"
+    );
+    write_files(
+        cond_dir.path(),
+        &[("packages/p/dist/index.js", "export const b = 2;\n")],
+    );
+    let (m_after, out_after) = run_ts(cond_dir.path()).unwrap();
+    assert_eq!(out_after.exit_code, EXIT_CLEAN);
+    assert_eq!(g_before, render_graph_json(&build_graph_report(&m_after)));
+
+    // 3. Native JS package with `exports: "./lib/index.js"` resolves without workspace symlink.
+    let js_lib = tempdir().unwrap();
+    write_files(
+        js_lib.path(),
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/p/package.json",
+                r#"{"name":"p","exports":"./lib/index.js"}"#,
+            ),
+            ("packages/p/lib/index.js", "export const b = 1;\n"),
+            (
+                "packages/app/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","allowJs":true}}"#,
+            ),
+            (
+                "packages/app/src/index.ts",
+                "import { b } from 'p';\nexport const x = b + 1;\n",
+            ),
+        ],
+    );
+    let (m_js, out_js) = run_ts(js_lib.path()).unwrap();
+    assert_eq!(out_js.exit_code, EXIT_CLEAN);
+    let g_js = render_graph_json(&build_graph_report(&m_js));
+    assert!(
+        g_js.contains("\"to\": \"packages/p/lib/index.js\""),
+        "native JS `exports: ./lib/index.js` must resolve without node_modules symlink: {g_js}"
+    );
+
+    // 4. `types` condition pointing at a separate legacy d.ts dir does not shadow runtime `import`.
+    let types_first = tempdir().unwrap();
+    write_files(
+        types_first.path(),
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/p/package.json",
+                r#"{"name":"p","exports":{".":{"types":"./types/legacy/index.d.ts","import":"./dist/index.js"}}}"#,
+            ),
+            ("packages/p/src/index.ts", "export const b = 1;\n"),
+            (
+                "packages/app/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "packages/app/src/index.ts",
+                "import { b } from 'p';\nexport const x = b + 1;\n",
+            ),
+        ],
+    );
+    let (m_tf, out_tf) = run_ts(types_first.path()).unwrap();
+    assert_eq!(out_tf.exit_code, EXIT_CLEAN);
+    let g_tf = render_graph_json(&build_graph_report(&m_tf));
+    assert!(
+        g_tf.contains("\"to\": \"packages/p/src/index.ts\""),
+        "runtime `import` must take precedence over separate legacy `types` condition: {g_tf}"
+    );
+}

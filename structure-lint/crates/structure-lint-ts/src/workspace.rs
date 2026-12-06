@@ -27,14 +27,8 @@ const JS_ENDS: &[&str] = &[
 ];
 const BUILT_DIRS: &[&str] = &["dist", "build", "lib", "out", "esm", "cjs", "es", "types"];
 const ALWAYS_BUILT_DIRS: &[&str] = &["dist", "out", ".build"];
-const CONDITIONS: &[&str] = &[
-    "source",
-    "development",
-    "types",
-    "import",
-    "default",
-    "require",
-];
+const RUNTIME_CONDITIONS: &[&str] = &["source", "development", "import", "default", "require"];
+const TYPE_CONDITIONS: &[&str] = &["types"];
 
 #[derive(Debug, Clone)]
 struct PackageManifest {
@@ -49,7 +43,6 @@ struct PackageManifest {
     local_links: FxHashMap<String, PathBuf>,
     local_dep_names: FxHashSet<String>,
     committed_build_dirs: FxHashSet<String>,
-    declared_output_dirs: FxHashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -342,7 +335,6 @@ fn parse_manifest(dir: &Path, path: &Path) -> Option<PackageManifest> {
     }
 
     let committed_build_dirs = detect_committed_build_dirs(dir, obj);
-    let declared_output_dirs = collect_declared_output_dirs(obj);
     Some(PackageManifest {
         dir: dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()),
         name,
@@ -355,43 +347,7 @@ fn parse_manifest(dir: &Path, path: &Path) -> Option<PackageManifest> {
         local_links,
         local_dep_names,
         committed_build_dirs,
-        declared_output_dirs,
     })
-}
-
-fn collect_declared_output_dirs(obj: &serde_json::Map<String, Value>) -> FxHashSet<String> {
-    let mut targets = Vec::new();
-    for field in ["exports", "main", "module", "types", "typings"] {
-        if let Some(v) = obj.get(field) {
-            collect_all_string_leaves(v, &mut targets);
-        }
-    }
-    let mut out = FxHashSet::default();
-    for target in targets {
-        let clean = target.trim_start_matches("./");
-        let first = clean.split('/').next().unwrap_or("");
-        if BUILT_DIRS.contains(&first) {
-            out.insert(first.to_string());
-        }
-    }
-    out
-}
-
-fn collect_all_string_leaves(val: &Value, out: &mut Vec<String>) {
-    match val {
-        Value::String(s) => out.push(s.clone()),
-        Value::Array(arr) => {
-            for item in arr {
-                collect_all_string_leaves(item, out);
-            }
-        }
-        Value::Object(map) => {
-            for inner in map.values() {
-                collect_all_string_leaves(inner, out);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn is_compiled_output_ext(path: &Path) -> bool {
@@ -417,10 +373,7 @@ fn is_pkg_built_output_file(pkg: &PackageManifest, abs_file: &Path) -> bool {
         .next()
         .and_then(|c| c.as_os_str().to_str())
         .unwrap_or("");
-    if ALWAYS_BUILT_DIRS.contains(&first) || pkg.committed_build_dirs.contains(first) {
-        return true;
-    }
-    BUILT_DIRS.contains(&first) && pkg.declared_output_dirs.contains(first)
+    ALWAYS_BUILT_DIRS.contains(&first) || pkg.committed_build_dirs.contains(first)
 }
 
 fn detect_committed_build_dirs(
@@ -434,8 +387,10 @@ fn detect_committed_build_dirs(
     if !source.starts_with("src/") && !source.starts_with("./src/") {
         return out;
     }
+    let source_clean = source.trim_start_matches("./");
+    let source_exists = dir.join(source_clean).is_file();
     let mut targets = Vec::new();
-    for field in ["main", "module", "types", "typings"] {
+    for field in ["exports", "main", "module", "types", "typings"] {
         if let Some(v) = obj.get(field) {
             collect_leaves(v, &mut targets);
         }
@@ -448,14 +403,74 @@ fn detect_committed_build_dirs(
         }
         let file_name = parts.last().copied().unwrap_or("");
         let stem = strip_js_ts_ext(file_name);
-        let has_src = [".ts", ".tsx", ".js", ".jsx", ".mts"]
-            .iter()
-            .any(|ext| dir.join("src").join(format!("{stem}{ext}")).is_file());
+        let has_src = source_exists
+            || [".ts", ".tsx", ".js", ".jsx", ".mts"]
+                .iter()
+                .any(|ext| dir.join("src").join(format!("{stem}{ext}")).is_file());
         if has_src {
             out.insert(parts[0].to_string());
         }
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExportMatch {
+    Target(String),
+    Blocked,
+    NoMatch,
+}
+
+fn select_export_target(val: &Value) -> ExportMatch {
+    match select_export_target_with(val, RUNTIME_CONDITIONS) {
+        ExportMatch::NoMatch => select_export_target_with(val, TYPE_CONDITIONS),
+        other => other,
+    }
+}
+
+fn select_export_target_with(val: &Value, conditions: &[&str]) -> ExportMatch {
+    match val {
+        Value::Null => ExportMatch::Blocked,
+        Value::String(s) => ExportMatch::Target(s.clone()),
+        Value::Array(arr) => {
+            for item in arr {
+                match select_export_target_with(item, conditions) {
+                    ExportMatch::NoMatch => continue,
+                    other => return other,
+                }
+            }
+            ExportMatch::NoMatch
+        }
+        Value::Object(map) => {
+            // Evaluate keys in manifest order (`serde_json` `preserve_order`), stopping at the
+            // first active condition that yields either a target or an explicit `null` block.
+            for (k, inner) in map {
+                if !conditions.contains(&k.as_str()) {
+                    continue;
+                }
+                match select_export_target_with(inner, conditions) {
+                    ExportMatch::NoMatch => continue,
+                    other => return other,
+                }
+            }
+            ExportMatch::NoMatch
+        }
+        _ => ExportMatch::NoMatch,
+    }
+}
+
+fn select_root_export_target(exp: &Value) -> ExportMatch {
+    let Some(map) = exp.as_object() else {
+        return select_export_target(exp);
+    };
+    let keyed = map.keys().any(|k| k.starts_with('.'));
+    if !keyed {
+        return select_export_target(exp);
+    }
+    let Some(root_exp) = map.get(".") else {
+        return ExportMatch::NoMatch;
+    };
+    select_export_target(root_exp)
 }
 
 fn resolve_declared_source_for_built_entry(
@@ -474,8 +489,10 @@ fn resolve_declared_source_for_built_entry(
 fn is_declared_root_built_entry(pkg: &PackageManifest, rel_built: &str) -> bool {
     let wanted = rel_built.trim_start_matches("./");
     let mut declared = Vec::new();
-    if let Some(exp) = &pkg.exports {
-        collect_root_export_targets(exp, &mut declared);
+    if let Some(exp) = &pkg.exports
+        && let ExportMatch::Target(t) = select_root_export_target(exp)
+    {
+        declared.push(t);
     }
     for field in [&pkg.types, &pkg.typings, &pkg.module, &pkg.main]
         .into_iter()
@@ -488,23 +505,6 @@ fn is_declared_root_built_entry(pkg: &PackageManifest, rel_built: &str) -> bool 
         .any(|t| t.trim_start_matches("./") == wanted)
 }
 
-fn collect_root_export_targets(exp: &Value, out: &mut Vec<String>) {
-    let Some(map) = exp.as_object() else {
-        collect_leaves(exp, out);
-        return;
-    };
-    let keyed = map.keys().any(|k| k.starts_with('.'));
-    if !keyed {
-        collect_leaves(exp, out);
-        return;
-    }
-    if let Some(root_exp) = map.get(".")
-        && !root_exp.is_null()
-    {
-        collect_leaves(root_exp, out);
-    }
-}
-
 fn resolve_entry(pkg: &PackageManifest, sub: &str) -> Option<PathBuf> {
     if sub.is_empty() {
         return resolve_root_entry(pkg);
@@ -514,12 +514,10 @@ fn resolve_entry(pkg: &PackageManifest, sub: &str) -> Option<PathBuf> {
 
 fn resolve_root_entry(pkg: &PackageManifest) -> Option<PathBuf> {
     if let Some(exp) = &pkg.exports {
-        let mut targets = Vec::new();
-        collect_root_export_targets(exp, &mut targets);
-        if targets.is_empty() {
+        let ExportMatch::Target(selected) = select_root_export_target(exp) else {
             return None;
-        }
-        if let Some(hit) = pick_source_file(&pkg.dir, &targets, true)
+        };
+        if let Some(hit) = pick_source_file(&pkg.dir, std::slice::from_ref(&selected), true)
             && !is_pkg_built_output_file(pkg, &hit)
         {
             return Some(hit);
@@ -562,44 +560,44 @@ fn resolve_subpath_entry(pkg: &PackageManifest, sub: &str) -> Option<PathBuf> {
         return None;
     }
     let wanted = format!("./{sub}");
-    let targets = match_export_subpath(map, &wanted)?;
-    if targets.is_empty() {
+    let ExportMatch::Target(selected) = match_export_subpath(map, &wanted) else {
+        return None;
+    };
+    let hit = pick_source_file(&pkg.dir, std::slice::from_ref(&selected), false)?;
+    if is_pkg_built_output_file(pkg, &hit) {
         return None;
     }
-    pick_source_file(&pkg.dir, &targets, false)
+    Some(hit)
 }
 
-fn match_export_subpath(map: &serde_json::Map<String, Value>, wanted: &str) -> Option<Vec<String>> {
+fn match_export_subpath(map: &serde_json::Map<String, Value>, wanted: &str) -> ExportMatch {
     if let Some(exact) = map.get(wanted) {
-        if exact.is_null() {
-            return None;
-        }
-        let mut targets = Vec::new();
-        collect_leaves(exact, &mut targets);
-        return Some(targets);
+        return select_export_target(exact);
     }
-    let mut targets = Vec::new();
+    let mut wildcards: Vec<(usize, &str, &str, &Value)> = Vec::new();
     for (pattern, val) in map {
         let Some((prefix, suffix)) = pattern.split_once('*') else {
             continue;
         };
-        if !wanted.starts_with(prefix)
-            || !wanted.ends_with(suffix)
-            || wanted.len() < prefix.len() + suffix.len()
+        if wanted.starts_with(prefix)
+            && wanted.ends_with(suffix)
+            && wanted.len() >= prefix.len() + suffix.len()
         {
-            continue;
-        }
-        if val.is_null() {
-            return None;
-        }
-        let middle = &wanted[prefix.len()..wanted.len() - suffix.len()];
-        let mut sub_targets = Vec::new();
-        collect_leaves(val, &mut sub_targets);
-        for t in sub_targets {
-            targets.push(t.replace('*', middle));
+            wildcards.push((prefix.len(), prefix, suffix, val));
         }
     }
-    Some(targets)
+    wildcards.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, prefix, suffix, val) in wildcards {
+        match select_export_target(val) {
+            ExportMatch::Blocked => return ExportMatch::Blocked,
+            ExportMatch::Target(t) => {
+                let middle = &wanted[prefix.len()..wanted.len() - suffix.len()];
+                return ExportMatch::Target(t.replace('*', middle));
+            }
+            ExportMatch::NoMatch => continue,
+        }
+    }
+    ExportMatch::NoMatch
 }
 
 fn collect_leaves(val: &Value, out: &mut Vec<String>) {
@@ -613,7 +611,8 @@ fn collect_leaves(val: &Value, out: &mut Vec<String>) {
         Value::Object(map) => {
             // Preserve manifest key order for active export conditions (matching Node.js / Oxc).
             for (k, inner) in map {
-                if CONDITIONS.contains(&k.as_str()) {
+                if RUNTIME_CONDITIONS.contains(&k.as_str()) || TYPE_CONDITIONS.contains(&k.as_str())
+                {
                     collect_leaves(inner, out);
                 }
             }

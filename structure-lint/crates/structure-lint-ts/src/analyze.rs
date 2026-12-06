@@ -306,6 +306,9 @@ fn resolve_specifier(
     }
 
     if let Some(hit) = primary_hit {
+        if workspace.is_built_output_path(&hit) {
+            return Ok(None);
+        }
         return Ok(Some(hit));
     }
 
