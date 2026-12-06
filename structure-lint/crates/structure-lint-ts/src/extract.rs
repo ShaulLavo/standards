@@ -1229,6 +1229,12 @@ fn record_type_alias(
             );
             return;
         }
+        TSType::TSIntersectionType(_)
+        | TSType::TSTypeReference(_)
+        | TSType::TSParenthesizedType(_) => {
+            record_type_alias_contract(&alias.id.name, &alias.type_annotation, facts);
+            return;
+        }
         _ => return,
     };
 
@@ -1253,6 +1259,86 @@ fn record_type_alias(
         shape: format!("{head}<{params}>{}", parts.join(";")),
         member_count: u32::try_from(parts.len()).unwrap_or(0),
     });
+}
+
+fn record_type_alias_contract(name: &str, ty: &TSType<'_>, facts: &mut FileFacts) {
+    let mut members = FxHashSet::default();
+    let mut extends = Vec::new();
+    collect_contract_type_info(ty, &mut members, &mut extends);
+    if members.is_empty() && extends.is_empty() {
+        return;
+    }
+    facts.interfaces.insert(
+        name.to_string(),
+        InterfaceDeclInfo {
+            name: name.to_string(),
+            members,
+            extends,
+            is_callback_only: false,
+        },
+    );
+}
+
+fn collect_contract_type_info(
+    ty: &TSType<'_>,
+    members: &mut FxHashSet<String>,
+    extends: &mut Vec<String>,
+) {
+    match ty {
+        TSType::TSParenthesizedType(paren) => {
+            collect_contract_type_info(&paren.type_annotation, members, extends);
+        }
+        TSType::TSIntersectionType(inter) => {
+            for branch in &inter.types {
+                collect_contract_type_info(branch, members, extends);
+            }
+        }
+        TSType::TSTypeLiteral(lit) => {
+            collect_type_literal_member_names(lit, members);
+        }
+        TSType::TSTypeReference(tr) => {
+            collect_type_ref_contract(tr, members, extends);
+        }
+        _ => {}
+    }
+}
+
+fn collect_type_literal_member_names(
+    lit: &oxc_ast::ast::TSTypeLiteral<'_>,
+    members: &mut FxHashSet<String>,
+) {
+    for sig in &lit.members {
+        if let Some(name) = signature_member_name(sig) {
+            members.insert(name);
+        }
+    }
+}
+
+fn signature_member_name(sig: &TSSignature<'_>) -> Option<String> {
+    match sig {
+        TSSignature::TSMethodSignature(ms) => property_key_name(&ms.key),
+        TSSignature::TSPropertySignature(ps) => property_key_name(&ps.key),
+        _ => None,
+    }
+}
+
+fn collect_type_ref_contract(
+    tr: &oxc_ast::ast::TSTypeReference<'_>,
+    members: &mut FxHashSet<String>,
+    extends: &mut Vec<String>,
+) {
+    let Some(root) = ts_type_name_root(&tr.type_name) else {
+        return;
+    };
+    if matches!(root.as_str(), "Readonly" | "Partial" | "Required") {
+        if let Some(args) = &tr.type_arguments
+            && let Some(first) = args.params.first()
+        {
+            collect_contract_type_info(first, members, extends);
+        }
+        return;
+    }
+    extends.push(root);
 }
 
 fn record_enum_shape(

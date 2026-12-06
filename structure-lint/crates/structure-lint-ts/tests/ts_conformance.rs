@@ -1753,3 +1753,113 @@ fn active_null_export_blocks_conditional_redirect_stays_stable_and_native_js_lib
         );
     }
 }
+
+#[test]
+fn type_alias_intersection_and_chained_contracts_exempt_shallow_methods_and_fields() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/backend.ts",
+                r#"export class Backend {
+  open(id: string) { return id; }
+  close(id: string) { return id; }
+  flush(id: string) { return id; }
+  extra(id: string) { return id; }
+  extra2(id: string) { return id; }
+  extra3(id: string) { return id; }
+}
+"#,
+            ),
+            (
+                "src/contracts.ts",
+                r#"export interface BaseSession {
+  open(id: string): string;
+  close(id: string): string;
+}
+export type ExtendedSession = Readonly<BaseSession> & {
+  flush(id: string): string;
+  tag: string;
+};
+export type ChainedSession = ExtendedSession;
+export type CyclicA = CyclicB & { open(id: string): string };
+export type CyclicB = CyclicA;
+"#,
+            ),
+            (
+                "src/adapter.ts",
+                r#"import { Backend } from './backend';
+import type { ChainedSession } from './contracts';
+
+export class SessionAdapter implements ChainedSession {
+  public tag = 'v1';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  flush(id: string) { return this.backend.flush(id); }
+}
+
+export function touchTag(adapter: SessionAdapter) {
+  adapter.tag = 'v2';
+}
+"#,
+            ),
+            (
+                "src/external_writer.ts",
+                r#"import { SessionAdapter } from './adapter';
+export function rewrite(adapter: SessionAdapter) {
+  adapter.tag = 'external';
+}
+"#,
+            ),
+            (
+                "src/uncontracted.ts",
+                r#"import { Backend } from './backend';
+import type { CyclicA } from './contracts';
+
+export class NonContractWrapper implements CyclicA {
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  extra(id: string) { return this.backend.extra(id); }
+  extra2(id: string) { return this.backend.extra2(id); }
+  extra3(id: string) { return this.backend.extra3(id); }
+}
+"#,
+            ),
+        ],
+    );
+
+    let (_model, outcome) = run_ts(dir.path()).unwrap();
+    assert!(outcome.report.complete);
+    let shallow_keys: Vec<&str> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "shallow-module")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(
+        !shallow_keys.contains(&"src/adapter.ts"),
+        "methods satisfying chained/intersection type-alias contract must be exempt: {shallow_keys:?}"
+    );
+    assert!(
+        shallow_keys.contains(&"src/uncontracted.ts"),
+        "non-contract forwarding methods must still be flagged even with cyclic type alias: {shallow_keys:?}"
+    );
+    let field_leaks: Vec<&str> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "field-leak")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(
+        !field_leaks.contains(&"src/adapter.ts#SessionAdapter.tag"),
+        "field declared on intersection type-alias contract must be exempt from field-leak: {field_leaks:?}"
+    );
+}
