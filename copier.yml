@@ -39,6 +39,10 @@ name:
   type: str
   help: Repository or npm package name
   default: '{{ _copier_conf.dst_path.name }}'
+  validator: >-
+    {%- if name | length == 0 or name | length > 214 or not (name | regex_search('\A(?:@[a-z0-9-][a-z0-9._-]*/)?[a-z0-9-][a-z0-9._-]*\Z')) -%}
+    must be a valid lowercase npm package name (1-214 chars, no spaces, uppercase, or leading . or _)
+    {%- endif -%}
 
 description:
   type: str
@@ -101,13 +105,13 @@ adopt_configs_only:
 standards_package:
   type: str
   help: Package version or tarball spec for @shaulavo/standards in starter package.json
-  default: '0.1.0'
+  default: '0.1.1'
   secret: true
   ask: false
 
 standards_workflow_sha:
   type: str
-  help: Full 40-hex commit SHA for ShaulLavo/standards workflow pin in starter ci.yml
-  default: '086329a28064b8109a666a22d7678aa54fd9cd99'
+  help: Optional full 40-hex commit SHA override for ShaulLavo/standards workflow pin in starter ci.yml
+  default: ''
   secret: true
   ask: false

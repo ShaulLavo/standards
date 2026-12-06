@@ -1,4 +1,9 @@
-export function greet(name: string): string {
+export function normalizeTarget(name: string): string {
   const trimmed = name.trim()
-  return trimmed === '' ? 'Hello, world!' : `Hello, ${trimmed}!`
+  return trimmed === '' ? 'world' : trimmed
+}
+
+export function greet(name: string, greeting = 'Hello'): string {
+  const prefix = greeting.trim() === '' ? 'Hello' : greeting.trim()
+  return `${prefix}, ${normalizeTarget(name)}!`
 }

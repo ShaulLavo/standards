@@ -2,9 +2,16 @@ import type { ReactElement } from 'react'
 
 export interface GreetingProps {
   readonly name: string
+  readonly greeting?: string
 }
 
-export function Greeting({ name }: GreetingProps): ReactElement {
-  const label = name.trim() === '' ? 'world' : name.trim()
-  return <span>Hello, {label}!</span>
+export function formatGreetingLabel(name: string, greeting = 'Hello'): string {
+  const trimmedName = name.trim()
+  const target = trimmedName === '' ? 'world' : trimmedName
+  const prefix = greeting.trim() === '' ? 'Hello' : greeting.trim()
+  return `${prefix}, ${target}!`
+}
+
+export function Greeting({ name, greeting }: GreetingProps): ReactElement {
+  return <span>{formatGreetingLabel(name, greeting)}</span>
 }

@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test'
 import { compareSemver, parseSemver, validateMinVersionConfig } from '../src/compatibility.ts'
-import { extractWorkflowUses } from '../src/gates/contract.ts'
+import { extractWorkflowUses, workflowPinProblem } from '../src/gates/contract.ts'
 
-test('parses and compares semver strings including prereleases', () => {
+test('parses and compares semver strings including prereleases and build metadata', () => {
   const ordered = [
     '0.0.9',
     '0.1.0-alpha.1',
@@ -21,9 +21,18 @@ test('parses and compares semver strings including prereleases', () => {
     expect(compareSemver(right!, left!)).toBeGreaterThan(0)
     expect(compareSemver(left!, left!)).toBe(0)
   }
+
+  const withBuild = parseSemver('1.0.0+build.1')
+  const plain = parseSemver('1.0.0')
+  expect(withBuild).toBeDefined()
+  expect(plain).toBeDefined()
+  expect(compareSemver(withBuild!, plain!)).toBe(0)
+  expect(
+    validateMinVersionConfig({ minVersion: '1.0.0+build.1' }, '.standards.json', '1.0.0+build.2'),
+  ).toBe('1.0.0+build.1')
 })
 
-test.each(['', '1.0', '01.0.0', '1.0.0-', '1.0.0-01', 'v1.0.0', 'abc'])(
+test.each(['', '1.0', '01.0.0', '1.0.0-', '1.0.0-01', 'v1.0.0', '=1.0.0', ' 1.0.0 ', 'abc'])(
   'rejects malformed semver %j',
   (raw) => {
     expect(parseSemver(raw)).toBeUndefined()
@@ -31,42 +40,74 @@ test.each(['', '1.0', '01.0.0', '1.0.0-', '1.0.0-01', 'v1.0.0', 'abc'])(
 )
 
 test('validateMinVersionConfig enforces installed >= minVersion and rejects bad shapes', () => {
-  expect(validateMinVersionConfig({ minVersion: '0.1.0' }, '.standards.json', '0.1.0')).toBe(
-    '0.1.0',
+  expect(validateMinVersionConfig({ minVersion: '0.1.1' }, '.standards.json', '0.1.1')).toBe(
+    '0.1.1',
   )
-  expect(validateMinVersionConfig({ minVersion: '0.1.0' }, '.standards.json', '0.2.0')).toBe(
-    '0.1.0',
+  expect(validateMinVersionConfig({ minVersion: '0.1.1' }, '.standards.json', '0.2.0')).toBe(
+    '0.1.1',
   )
   expect(() =>
     validateMinVersionConfig({ minVersion: '0.1.2' }, '.standards.json', '0.1.1'),
   ).toThrow('requires @shaulavo/standards >= 0.1.2, but 0.1.1 is installed')
-  expect(() => validateMinVersionConfig({}, '.standards.json', '0.1.0')).toThrow(
+  expect(() => validateMinVersionConfig({}, '.standards.json', '0.1.1')).toThrow(
     'must set "minVersion"',
   )
   expect(() =>
-    validateMinVersionConfig({ minVersion: '0.1.0', extra: 1 }, '.standards.json', '0.1.0'),
+    validateMinVersionConfig({ minVersion: '0.1.1', extra: 1 }, '.standards.json', '0.1.1'),
   ).toThrow('unknown field "extra"')
 })
 
-test('extractWorkflowUses ignores comments and block scalars while parsing quoted and unquoted refs', () => {
+test('extractWorkflowUses parses YAML jobs, steps, quoted keys, and flow mappings with comments', () => {
   const yaml = `on: push
 jobs:
   check:
-    uses: './.github/workflows/check.yml'
+    "uses": './.github/workflows/check.yml'
   build:
     runs-on: ubuntu-24.04
     steps:
       # uses: ignored/comment@v1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - { uses: actions/checkout@v4 }
+      - { uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 } # v7.0.1
       - name: Shell script
         run: |
           uses: not/an-action@v1
           echo done
-      - uses: "$/actions/setup"
+      - "uses": "$/actions/setup"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
 `
-  expect(extractWorkflowUses(yaml)).toEqual([
-    { line: 4, value: './.github/workflows/check.yml' },
-    { line: 9, value: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' },
-    { line: 14, value: '$/actions/setup' },
+  const uses = extractWorkflowUses(yaml, '.github/workflows/ci.yml')
+  expect(uses).toEqual([
+    { line: 4, value: './.github/workflows/check.yml', comment: undefined },
+    {
+      line: 9,
+      value: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
+      comment: 'v7.0.1',
+    },
+    { line: 10, value: 'actions/checkout@v4', comment: undefined },
+    {
+      line: 11,
+      value: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
+      comment: 'v7.0.1',
+    },
+    { line: 16, value: '$/actions/setup', comment: undefined },
+    {
+      line: 17,
+      value: 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9',
+      comment: undefined,
+    },
   ])
+
+  expect(workflowPinProblem(uses[0]!)).toBeUndefined()
+  expect(workflowPinProblem(uses[1]!)).toBeUndefined()
+  expect(workflowPinProblem(uses[2]!)).toContain('full 40-hex SHA')
+  expect(workflowPinProblem(uses[3]!)).toBeUndefined()
+  expect(workflowPinProblem(uses[4]!)).toBeUndefined()
+  expect(workflowPinProblem(uses[5]!)).toContain('missing trailing version comment')
+})
+
+test('extractWorkflowUses fails closed on malformed workflow YAML', () => {
+  expect(() =>
+    extractWorkflowUses('on: push\njobs:\n  build: [unterminated\n', '.github/workflows/bad.yml'),
+  ).toThrow('malformed workflow YAML')
 })

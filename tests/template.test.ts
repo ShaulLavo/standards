@@ -1,15 +1,19 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -84,45 +88,6 @@ const COMBINATIONS: readonly Combination[] = [
     expectAbsent: ['src/main.ts'],
   },
   {
-    label: 'dom react web public with hooks',
-    data: {
-      name: 'sample-react-web',
-      ts_runtime: 'dom',
-      react: 'true',
-      surface: 'web',
-      visibility: 'public',
-      hooks: 'true',
-    },
-    expectFiles: ['src/main.tsx', 'test/main.test.tsx', '.github/workflows/ci.yml'],
-    expectAbsent: ['tsconfig.build.json', 'src/index.ts', 'test/pack.test.ts'],
-  },
-  {
-    label: 'bun cli public without hooks',
-    data: {
-      name: 'sample-cli',
-      ts_runtime: 'bun',
-      react: 'false',
-      surface: 'cli',
-      visibility: 'public',
-      hooks: 'false',
-    },
-    expectFiles: ['src/cli.ts', 'test/cli.test.ts', '.github/workflows/ci.yml'],
-    expectAbsent: ['lefthook.yml', 'tsconfig.build.json', 'test/pack.test.ts'],
-  },
-  {
-    label: 'nodenext service private with hooks',
-    data: {
-      name: 'sample-private-svc',
-      ts_runtime: 'nodenext',
-      react: 'false',
-      surface: 'service',
-      visibility: 'private',
-      hooks: 'true',
-    },
-    expectFiles: ['src/main.ts', 'test/main.test.ts', 'lefthook.yml'],
-    expectAbsent: ['.github', 'tsconfig.build.json', 'test/pack.test.ts'],
-  },
-  {
     label: 'dom react library private without hooks',
     data: {
       name: 'sample-react-lib',
@@ -140,21 +105,98 @@ const COMBINATIONS: readonly Combination[] = [
     ],
     expectAbsent: ['.github', 'lefthook.yml'],
   },
+  {
+    label: 'bun cli public without hooks',
+    data: {
+      name: 'sample-cli',
+      ts_runtime: 'bun',
+      react: 'false',
+      surface: 'cli',
+      visibility: 'public',
+      hooks: 'false',
+    },
+    expectFiles: ['src/cli.ts', 'test/cli.test.ts', '.github/workflows/ci.yml'],
+    expectAbsent: ['lefthook.yml', 'tsconfig.build.json', 'test/pack.test.ts'],
+  },
+  {
+    label: 'bun react cli public without hooks',
+    data: {
+      name: 'sample-react-cli',
+      ts_runtime: 'bun',
+      react: 'true',
+      surface: 'cli',
+      visibility: 'public',
+      hooks: 'false',
+    },
+    expectFiles: ['src/cli.tsx', 'test/cli.test.tsx', '.github/workflows/ci.yml'],
+    expectAbsent: ['lefthook.yml', 'tsconfig.build.json', 'test/pack.test.ts'],
+  },
+  {
+    label: 'dom web private without hooks',
+    data: {
+      name: 'sample-web',
+      ts_runtime: 'dom',
+      react: 'false',
+      surface: 'web',
+      visibility: 'private',
+      hooks: 'false',
+    },
+    expectFiles: ['src/main.ts', 'test/main.test.ts'],
+    expectAbsent: ['.github', 'lefthook.yml', 'tsconfig.build.json', 'test/pack.test.ts'],
+  },
+  {
+    label: 'dom react web public with hooks',
+    data: {
+      name: 'sample-react-web',
+      ts_runtime: 'dom',
+      react: 'true',
+      surface: 'web',
+      visibility: 'public',
+      hooks: 'true',
+    },
+    expectFiles: ['src/main.tsx', 'test/main.test.tsx', '.github/workflows/ci.yml'],
+    expectAbsent: ['tsconfig.build.json', 'src/index.ts', 'test/pack.test.ts'],
+  },
+  {
+    label: 'nodenext service private with hooks',
+    data: {
+      name: 'sample-private-svc',
+      ts_runtime: 'nodenext',
+      react: 'false',
+      surface: 'service',
+      visibility: 'private',
+      hooks: 'true',
+    },
+    expectFiles: ['src/main.ts', 'test/main.test.ts', 'lefthook.yml'],
+    expectAbsent: ['.github', 'tsconfig.build.json', 'test/pack.test.ts'],
+  },
+  {
+    label: 'nodenext react service private with hooks',
+    data: {
+      name: 'sample-react-svc',
+      ts_runtime: 'nodenext',
+      react: 'true',
+      surface: 'service',
+      visibility: 'private',
+      hooks: 'true',
+    },
+    expectFiles: ['src/main.tsx', 'test/main.test.tsx', 'lefthook.yml'],
+    expectAbsent: ['.github', 'tsconfig.build.json', 'test/pack.test.ts'],
+  },
 ]
 
 function renderCombination(
   templateRepo: string,
   targetDir: string,
   data: Readonly<Record<string, string>>,
-  vcsRef?: string,
+  vcsRef: string,
+  includeTarballOverride = true,
 ): void {
-  const args = ['copier', 'copy', '--defaults']
-  if (vcsRef !== undefined) args.push('--vcs-ref', vcsRef)
-  const merged: Record<string, string> = {
-    languages: '["ts"]',
-    standards_package: `file:${tarball}`,
-    ...data,
-  }
+  const args = ['copier', 'copy', '--defaults', '--vcs-ref', vcsRef]
+  const base: Record<string, string> = includeTarballOverride
+    ? { languages: '["ts"]', standards_package: `file:${tarball}` }
+    : { languages: '["ts"]' }
+  const merged: Record<string, string> = { ...base, ...data }
   for (const [key, value] of Object.entries(merged)) {
     args.push('--data', `${key}=${value}`)
   }
@@ -162,13 +204,88 @@ function renderCombination(
   mustRun(args, scratch, copierEnv())
 }
 
+function findDanglingSymlinks(root: string): string[] {
+  const dangling: string[] = []
+  walkDir(root, root, dangling)
+  return dangling
+}
+
+function walkDir(root: string, current: string, dangling: string[]): void {
+  for (const entry of readdirSync(current, { withFileTypes: true })) {
+    if (entry.name === '.git' || entry.name === 'node_modules') continue
+    const full = join(current, entry.name)
+    if (entry.isSymbolicLink()) {
+      recordIfDangling(root, full, dangling)
+      continue
+    }
+    if (entry.isDirectory()) walkDir(root, full, dangling)
+  }
+}
+
+function recordIfDangling(root: string, full: string, dangling: string[]): void {
+  if (!existsSync(full)) dangling.push(full.slice(root.length + 1))
+}
+
+async function runAsyncCmd(
+  command: readonly string[],
+  cwd: string,
+  env: Record<string, string>,
+): Promise<{ readonly exitCode: number; readonly output: string }> {
+  const proc = Bun.spawn(command.slice(), {
+    cwd,
+    env,
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const [exitCode, stdout, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ])
+  return { exitCode, output: stdout + stderr }
+}
+
+describe('Template source tree integrity', () => {
+  test('template/CLAUDE.md resolves cleanly on disk and the repository has no dangling symlinks', () => {
+    const templateClaude = join(REPO_ROOT, 'template/CLAUDE.md')
+    expect(lstatSync(templateClaude).isSymbolicLink()).toBe(true)
+    expect(readlinkSync(templateClaude)).toBe('AGENTS.md')
+    expect(statSync(templateClaude).isFile()).toBe(true)
+    expect(findDanglingSymlinks(REPO_ROOT)).toEqual([])
+  })
+
+  test('copier.yml validator rejects invalid npm package names', () => {
+    const dir = join(scratch, 'bad-copier-name')
+    const failed = runCmd(
+      [
+        'copier',
+        'copy',
+        '--defaults',
+        '--vcs-ref',
+        'HEAD',
+        '--data',
+        'languages=["ts"]',
+        '--data',
+        'name=Invalid Name',
+        REPO_ROOT,
+        dir,
+      ],
+      scratch,
+      copierEnv(),
+    )
+    expect(failed.exitCode).not.toBe(0)
+    expect(failed.output).toContain('valid lowercase npm package name')
+  })
+})
+
 describe('Copier template rendering (no Git history)', () => {
   for (const combo of COMBINATIONS) {
     test(
       `${combo.label} renders and passes bun run check with zero commits`,
       () => {
         const dir = join(scratch, `combo-${combo.data.name}`)
-        renderCombination(REPO_ROOT, dir, combo.data)
+        renderCombination(REPO_ROOT, dir, combo.data, 'HEAD')
         for (const file of combo.expectFiles) {
           expect(existsSync(join(dir, file))).toBe(true)
         }
@@ -178,6 +295,13 @@ describe('Copier template rendering (no Git history)', () => {
         // CLAUDE.md must be a real symlink pointing to AGENTS.md.
         expect(lstatSync(join(dir, 'CLAUDE.md')).isSymbolicLink()).toBe(true)
         expect(readlinkSync(join(dir, 'CLAUDE.md'))).toBe('AGENTS.md')
+        expect(statSync(join(dir, 'CLAUDE.md')).isFile()).toBe(true)
+        if (combo.data.visibility === 'public') {
+          const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+          expect(ci).toMatch(
+            /uses:\s+ShaulLavo\/standards\/\.github\/workflows\/check\.yml@[0-9a-f]{40}\s+#\s+v\d+\.\d+\.\d+/,
+          )
+        }
         if (combo.data.visibility === 'private') {
           expect(readFileSync(join(dir, 'AGENTS.md'), 'utf8')).toContain(
             'GitHub Actions is disabled',
@@ -192,6 +316,111 @@ describe('Copier template rendering (no Git history)', () => {
       CAP_MS,
     )
   }
+
+  test(
+    'registry-style copy with no standards_package override installs 0.1.1 and passes bun run check',
+    async () => {
+      const tgzBytes = readFileSync(tarball)
+      const shasum = createHash('sha1').update(tgzBytes).digest('hex')
+      const integrity = `sha512-${createHash('sha512').update(tgzBytes).digest('base64')}`
+      const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as Record<
+        string,
+        unknown
+      >
+      const version = String(manifest.version)
+
+      const server = createServer((req, res) => {
+        const url = req.url ?? '/'
+        if (url === `/shaulavo-standards-${version}.tgz`) {
+          res.writeHead(200, { 'content-type': 'application/octet-stream' })
+          res.end(tgzBytes)
+          return
+        }
+        if (url === '/@shaulavo%2fstandards' || url === '/@shaulavo/standards') {
+          const addr = server.address()
+          const port = typeof addr === 'object' && addr ? addr.port : 0
+          const packument = {
+            name: '@shaulavo/standards',
+            'dist-tags': { latest: version },
+            versions: {
+              [version]: {
+                ...manifest,
+                dist: {
+                  tarball: `http://127.0.0.1:${port}/shaulavo-standards-${version}.tgz`,
+                  shasum,
+                  integrity,
+                },
+              },
+            },
+          }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(packument))
+          return
+        }
+        res.writeHead(404)
+        res.end('not found')
+      })
+
+      await new Promise<void>((resolveListen) => {
+        server.listen(0, '127.0.0.1', resolveListen)
+      })
+      try {
+        const addr = server.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+        const dir = join(scratch, 'combo-registry-copy')
+        renderCombination(
+          REPO_ROOT,
+          dir,
+          {
+            name: 'sample-registry-copy',
+            ts_runtime: 'bun',
+            react: 'false',
+            surface: 'cli',
+            visibility: 'public',
+            hooks: 'true',
+          },
+          'HEAD',
+          false,
+        )
+
+        const renderedPkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+          readonly devDependencies: Record<string, string>
+        }
+        expect(renderedPkg.devDependencies['@shaulavo/standards']).toBe('0.1.1')
+
+        const renderedStandards = JSON.parse(
+          readFileSync(join(dir, '.standards.json'), 'utf8'),
+        ) as { readonly minVersion: string }
+        expect(renderedStandards.minVersion).toBe('0.1.1')
+
+        const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+        expect(ci).toMatch(
+          /uses:\s+ShaulLavo\/standards\/\.github\/workflows\/check\.yml@[0-9a-f]{40}\s+#\s+v0\.1\.1/,
+        )
+
+        const bunfigPath = join(scratch, 'registry-bunfig.toml')
+        writeFileSync(bunfigPath, `[install.scopes]\n"@shaulavo" = "http://127.0.0.1:${port}/"\n`)
+        const env: Record<string, string> = {
+          ...copierEnv(),
+          BUN_INSTALL_CACHE_DIR: join(scratch, 'registry-bun-cache'),
+        }
+        mustRun(['git', 'init', '-q'], dir, env)
+        const installed = await runAsyncCmd(
+          ['bun', 'install', `--config=${bunfigPath}`, '--no-cache'],
+          dir,
+          env,
+        )
+        expect({ exitCode: installed.exitCode, output: installed.output }).toMatchObject({
+          exitCode: 0,
+        })
+        const check = await runAsyncCmd(['bun', 'run', 'check'], dir, env)
+        expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+      } finally {
+        server.close()
+      }
+    },
+    CAP_MS,
+  )
 })
 
 describe('Copier updates, starter exclusion, adopt_configs_only, and update orders', () => {
@@ -219,8 +448,16 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
         'v0.1.1',
       )
 
-      // Customize workflow pin, delete a starter file, and rename another starter file.
+      // Tagged copy should derive the workflow pin SHA from the tag commit and comment # v0.1.1.
       const ciPath = join(consumer, '.github/workflows/ci.yml')
+      const tagCommit = mustRun(
+        ['git', 'rev-parse', 'v0.1.1'],
+        templateRepo,
+        cleanGitEnv(),
+      ).stdout.trim()
+      expect(readFileSync(ciPath, 'utf8')).toContain(`check.yml@${tagCommit} # v0.1.1`)
+
+      // Customize workflow pin, delete a starter file, and rename another starter file.
       const customSha = '1111111111111111111111111111111111111111'
       writeFileSync(
         ciPath,
@@ -361,14 +598,14 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
     () => {
       const templateRepo = join(scratch, 'tpl-orders')
       createTaggedTemplateRepo(templateRepo, 'v0.1.1', {
-        'template/.standards.json': '{\n  "minVersion": "0.0.9"\n}\n',
+        'template/.standards.json': '{\n  "minVersion": "0.1.0"\n}\n',
       })
       commitTemplateChange(templateRepo, 'v0.1.2', {
-        'template/.standards.json': '{\n  "minVersion": "0.1.0"\n}\n',
+        'template/.standards.json': '{\n  "minVersion": "0.1.1"\n}\n',
         'template/.oxfmtignore': 'dist/\n.copier-answers.yml\ntmp/\n',
       })
 
-      // Order 1: package (0.1.0) is already newer than template v0.1.1 (minVersion 0.0.9), then template updates to v0.1.2.
+      // Order 1: package (0.1.1) is already newer than template v0.1.1 (minVersion 0.1.0), then template updates to v0.1.2.
       const pkgFirst = join(scratch, 'order-package-first')
       renderCombination(
         templateRepo,

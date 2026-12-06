@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
 } from 'node:fs'
@@ -101,14 +102,98 @@ export async function runCase(fixture: FixtureCase, timeoutMs = HANG_CAP_MS): Pr
 }
 
 function prepare(fixture: FixtureCase, work: string, env: Record<string, string>): void {
+  const realWork = realpathSync(work)
   for (const [path, target] of Object.entries(fixture.links)) {
-    mkdirSync(dirname(join(work, path)), { recursive: true })
-    const resolvedTarget = target.includes('$STANDARDS_REPO') ? expand(target) : target
-    symlinkSync(resolvedTarget, join(work, path))
+    createFixtureLink(fixture.name, work, realWork, path, target)
   }
+  verifyRelativeLinksStayInsideWork(fixture, work, realWork)
   if (!fixture.git) return
   const init = spawnSync('git', ['init', '-q'], { cwd: work, env, encoding: 'utf8' })
   if (init.status !== 0) throw new Error(`${fixture.name}: git init failed: ${init.stderr}`)
+}
+
+function createFixtureLink(
+  name: string,
+  work: string,
+  realWork: string,
+  linkPath: string,
+  target: string,
+): void {
+  const dest = join(work, linkPath)
+  const parent = dirname(dest)
+  assertAncestorsInsideWork(name, work, realWork, linkPath)
+  mkdirSync(parent, { recursive: true })
+  if (!isPathInside(realpathSync(parent), realWork)) {
+    throw new Error(`${name}: link ${linkPath} parent escapes scratch directory`)
+  }
+  if (target.includes('$STANDARDS_REPO')) {
+    const resolvedTarget = resolve(expand(target))
+    if (!isPathInside(resolvedTarget, REPO_ROOT)) {
+      throw new Error(`${name}: link ${linkPath} target escapes $STANDARDS_REPO`)
+    }
+    symlinkSync(resolvedTarget, dest)
+    return
+  }
+  const candidate = resolve(parent, target)
+  if (!isPathInside(deepestRealpath(candidate), realWork)) {
+    throw new Error(`${name}: link ${linkPath} target "${target}" escapes scratch directory`)
+  }
+  symlinkSync(target, dest)
+}
+
+function assertAncestorsInsideWork(
+  name: string,
+  work: string,
+  realWork: string,
+  linkPath: string,
+): void {
+  const parts = normalize(linkPath).split(sep).slice(0, -1)
+  let current = work
+  for (const part of parts) {
+    if (part === '' || part === '.') continue
+    current = join(current, part)
+    const stat = lstatSync(current, { throwIfNoEntry: false })
+    if (!stat) return
+    if (stat.isSymbolicLink() || !isPathInside(realpathSync(current), realWork)) {
+      throw new Error(`${name}: link ${linkPath} traverses symlinked parent "${part}"`)
+    }
+  }
+}
+
+function verifyRelativeLinksStayInsideWork(
+  fixture: FixtureCase,
+  work: string,
+  realWork: string,
+): void {
+  for (const [linkPath, target] of Object.entries(fixture.links)) {
+    if (target.includes('$STANDARDS_REPO')) continue
+    const dest = join(work, linkPath)
+    const candidate = resolve(dirname(dest), target)
+    if (!isPathInside(deepestRealpath(candidate), realWork)) {
+      throw new Error(
+        `${fixture.name}: link ${linkPath} target "${target}" escapes scratch directory`,
+      )
+    }
+    if (existsSync(dest) && !isPathInside(realpathSync(dest), realWork)) {
+      throw new Error(
+        `${fixture.name}: link ${linkPath} target "${target}" escapes scratch directory`,
+      )
+    }
+  }
+}
+
+function deepestRealpath(targetPath: string): string {
+  let current = resolve(targetPath)
+  while (!existsSync(current)) {
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return existsSync(current) ? realpathSync(current) : current
+}
+
+function isPathInside(candidate: string, root: string): boolean {
+  return candidate === root || candidate.startsWith(root + sep)
 }
 
 /**
@@ -119,7 +204,7 @@ function linkSpecs(value: unknown, name: string): Record<string, string> {
   if (value === undefined) return {}
   if (!isRecord(value)) throw new Error(`${name}: links must map paths to targets`)
   for (const [path, target] of Object.entries(value)) {
-    if (isAbsolute(path) || normalize(path).split(sep).includes('..')) {
+    if (path === '' || isAbsolute(path) || normalize(path).split(sep).includes('..')) {
       throw new Error(`${name}: link ${path} must be a relative path inside the tree`)
     }
     if (typeof target !== 'string' || !isAllowedLinkTarget(path, target)) {
@@ -131,11 +216,14 @@ function linkSpecs(value: unknown, name: string): Record<string, string> {
 
 function isAllowedLinkTarget(linkPath: string, target: string): boolean {
   if (target.includes('$STANDARDS_REPO')) {
-    return (expand(target) + sep).startsWith(REPO_ROOT + sep)
+    if (target !== '$STANDARDS_REPO' && !target.startsWith('$STANDARDS_REPO/')) return false
+    const expanded = resolve(expand(target))
+    return isPathInside(expanded, REPO_ROOT)
   }
-  if (isAbsolute(target)) return false
+  if (target === '' || isAbsolute(target)) return false
+  if (normalize(target).split(sep).includes('..')) return false
   const relativeTarget = normalize(join(dirname(linkPath), target))
-  return relativeTarget !== '' && !relativeTarget.startsWith('..')
+  return relativeTarget !== '' && relativeTarget !== '.' && !relativeTarget.startsWith('..')
 }
 
 async function execute(

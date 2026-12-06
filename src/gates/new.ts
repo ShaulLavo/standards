@@ -1,7 +1,18 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, readdirSync, statSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import { type SemVer, parse as parseLooseSemver, rcompare } from 'semver'
 import {
   STANDARDS_CONFIG,
   checkMinVersion,
@@ -13,9 +24,13 @@ import { readRecord } from '../files.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { PACKAGE_VERSION, runProcess } from '../package.ts'
 
-const DEFAULT_TEMPLATE = 'gh:ShaulLavo/standards'
+export const DEFAULT_TEMPLATE = 'https://github.com/ShaulLavo/standards.git'
 const PINNED_COPIER = '9.19.1'
 const MIN_COPIER = '9.6.0'
+const NPM_PACKAGE_NAME = /^(?:@[a-z0-9-][a-z0-9._-]*\/)?[a-z0-9-][a-z0-9._-]*$/
+const REMOTE_URL_PREFIX = /^(?:https?:\/\/|file:\/\/|ssh:\/\/|git:\/\/|git\+|gh:|gl:)/
+const SCP_GIT_URL = /^[^/\s@]+@[^/\s:]+:.+$/
+const TWO_PART_TAG = /^v?(\d+)\.(\d+)$/
 
 interface NewOptions {
   readonly dir: string
@@ -27,6 +42,16 @@ interface NewOptions {
   readonly packageSpec: string
   readonly noInstall: boolean
 }
+
+type TemplateTarget =
+  | { readonly kind: 'local-dir'; readonly path: string; readonly display: string }
+  | {
+      readonly kind: 'local-git'
+      readonly path: string
+      readonly gitUrl: string
+      readonly display: string
+    }
+  | { readonly kind: 'remote-git'; readonly gitUrl: string; readonly display: string }
 
 const PRESETS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   'ts-library': {
@@ -54,23 +79,22 @@ export async function newProject(cwd: string, args: readonly string[]): Promise<
   const options = parseArgs(args)
   checkPrerequisites(cwd)
   const targetDir = validateTargetDir(cwd, options.dir)
-  const templateSource = options.template ?? DEFAULT_TEMPLATE
-  const vcsRef = resolveVcsRef(options.template, options.vcsRef)
-  checkTemplateMinVersion(cwd, templateSource, vcsRef)
-
   const projectName = options.name ?? basename(targetDir)
-  const copierArgs = buildCopierArgs({
-    options,
-    templateSource,
-    vcsRef,
-    projectName,
-    targetDir,
-  })
-  const ran: CommandRecord[] = []
-  await runCopier(cwd, copierArgs, options.preset !== undefined)
-  ran.push({ command: formatCommand('copier', copierArgs), result: 'rendered template' })
+  validatePackageName(projectName)
 
-  checkMinVersion(targetDir)
+  const templateSource = options.template ?? DEFAULT_TEMPLATE
+  const templateTarget = resolveTemplateTarget(cwd, templateSource)
+  const vcsRef = resolveTemplateRevision(
+    templateTarget,
+    options.vcsRef,
+    options.template === undefined,
+  )
+  checkTemplateMinVersion(templateTarget, vcsRef)
+
+  const ran: CommandRecord[] = []
+  await renderIntoTarget({ cwd, options, templateSource, vcsRef, projectName, targetDir })
+  const displayArgs = buildCopierArgs({ options, templateSource, vcsRef, projectName, targetDir })
+  ran.push({ command: formatCommand('copier', displayArgs), result: 'rendered template' })
 
   if (!existsSync(join(targetDir, '.git'))) {
     const gitInit = await runProcess('git', 'git', ['init', '-q'], targetDir)
@@ -92,6 +116,54 @@ export async function newProject(cwd: string, args: readonly string[]): Promise<
 
   printSummary(targetDir, ran, options.noInstall)
   return EXIT.pass
+}
+
+/** Validates an npm package name before rendering a template. */
+function validatePackageName(name: string): void {
+  if (name.length === 0 || name.length > 214 || !NPM_PACKAGE_NAME.test(name)) {
+    throw new GateError(
+      `invalid package name "${name}": must be a lowercase npm package name (1-214 chars, no spaces, uppercase, control characters, or leading "." or "_").`,
+    )
+  }
+}
+
+async function renderIntoTarget(input: {
+  readonly cwd: string
+  readonly options: NewOptions
+  readonly templateSource: string
+  readonly vcsRef: string | undefined
+  readonly projectName: string
+  readonly targetDir: string
+}): Promise<void> {
+  mkdirSync(dirname(input.targetDir), { recursive: true })
+  const stagingDir = mkdtempSync(join(dirname(input.targetDir), '.standards-new-'))
+  try {
+    const copierArgs = buildCopierArgs({
+      options: input.options,
+      templateSource: input.templateSource,
+      vcsRef: input.vcsRef,
+      projectName: input.projectName,
+      targetDir: stagingDir,
+    })
+    await runCopier(input.cwd, copierArgs, input.options.preset !== undefined)
+    requireRenderedMinVersion(stagingDir)
+    moveStagingToTarget(stagingDir, input.targetDir)
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true })
+  }
+}
+
+function requireRenderedMinVersion(dir: string): void {
+  const manifestPath = join(dir, STANDARDS_CONFIG)
+  if (!existsSync(manifestPath)) {
+    throw new GateError(`rendered template is missing ${STANDARDS_CONFIG}.`)
+  }
+  checkMinVersion(dir)
+}
+
+function moveStagingToTarget(stagingDir: string, targetDir: string): void {
+  if (existsSync(targetDir)) rmdirSync(targetDir)
+  renameSync(stagingDir, targetDir)
 }
 
 interface MutableFlags {
@@ -280,44 +352,149 @@ function validateTargetDir(cwd: string, dir: string): string {
   return target
 }
 
-function resolveVcsRef(
-  template: string | undefined,
-  vcsRef: string | undefined,
-): string | undefined {
-  if (vcsRef !== undefined) return vcsRef
-  if (template === undefined) return `v${PACKAGE_VERSION}`
-  return undefined
+function resolveTemplateTarget(cwd: string, source: string): TemplateTarget {
+  if (isRemoteGitSource(source)) {
+    return { kind: 'remote-git', gitUrl: normalizeGitUrl(source), display: source }
+  }
+  const localDir = resolve(cwd, source)
+  if (!existsSync(localDir) || !statSync(localDir).isDirectory()) {
+    throw new GateError(`template "${source}" does not exist as a directory or Git URL.`)
+  }
+  const gitCheck = spawnSync('git', ['-C', localDir, 'rev-parse', '--git-dir'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  if (gitCheck.status === 0) {
+    return { kind: 'local-git', path: localDir, gitUrl: localDir, display: source }
+  }
+  return { kind: 'local-dir', path: localDir, display: source }
 }
 
-function checkTemplateMinVersion(
-  cwd: string,
-  templateSource: string,
-  vcsRef: string | undefined,
-): void {
-  const localDir = resolve(cwd, templateSource)
-  if (!existsSync(localDir) || !statSync(localDir).isDirectory()) return
-  if (vcsRef !== undefined) {
-    const shown = spawnSync(
-      'git',
-      ['-C', localDir, 'show', `${vcsRef}:template/${STANDARDS_CONFIG}`],
-      {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
+function isRemoteGitSource(source: string): boolean {
+  return REMOTE_URL_PREFIX.test(source) || SCP_GIT_URL.test(source)
+}
+
+function normalizeGitUrl(source: string): string {
+  if (source.startsWith('git+')) return source.slice(4)
+  if (source.startsWith('gh:')) return `https://github.com/${source.slice(3)}.git`
+  if (source.startsWith('gl:')) return `https://gitlab.com/${source.slice(3)}.git`
+  return source
+}
+
+function resolveTemplateRevision(
+  target: TemplateTarget,
+  explicitVcsRef: string | undefined,
+  usingDefaultTemplate: boolean,
+): string | undefined {
+  if (explicitVcsRef !== undefined) return explicitVcsRef
+  if (usingDefaultTemplate) return `v${PACKAGE_VERSION}`
+  if (target.kind === 'local-dir') return undefined
+  return resolveLatestVersionTag(target.gitUrl, target.display)
+}
+
+function resolveLatestVersionTag(gitUrl: string, display: string): string {
+  const ls = spawnSync('git', ['ls-remote', '--tags', '--refs', '--', gitUrl], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  if (ls.status !== 0) {
+    throw new GateError(
+      `failed to inspect template tags for ${display}: ${(ls.stderr + ls.stdout).trim()}`,
     )
-    if (shown.status !== 0) return
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(shown.stdout)
-    } catch {
-      throw new GateError(`cannot parse ${vcsRef}:template/${STANDARDS_CONFIG}.`)
+  }
+  const candidates = ls.stdout
+    .split('\n')
+    .flatMap((line) => parseTagCandidate(line))
+    .toSorted((left, right) => rcompare(left.version, right.version))
+  return candidates[0]?.tag ?? 'HEAD'
+}
+
+function parseTagCandidate(line: string): { readonly tag: string; readonly version: SemVer }[] {
+  const tab = line.indexOf('\t')
+  if (tab === -1) return []
+  const ref = line.slice(tab + 1).trim()
+  if (!ref.startsWith('refs/tags/')) return []
+  const tag = ref.slice('refs/tags/'.length)
+  const version = parseReleaseTag(tag)
+  if (!version) return []
+  return [{ tag, version }]
+}
+
+function parseReleaseTag(tag: string): SemVer | undefined {
+  const parsed = parseLooseSemver(tag, false)
+  if (parsed) return parsed.prerelease.length === 0 ? parsed : undefined
+  const twoPart = TWO_PART_TAG.exec(tag)
+  if (!twoPart) return undefined
+  return parseLooseSemver(`${twoPart[1]}.${twoPart[2]}.0`, false) ?? undefined
+}
+
+function checkTemplateMinVersion(target: TemplateTarget, vcsRef: string | undefined): void {
+  if (target.kind === 'local-dir') {
+    const configPath = join(target.path, 'template', STANDARDS_CONFIG)
+    if (!existsSync(configPath)) {
+      throw new GateError(`template ${target.display} is missing template/${STANDARDS_CONFIG}.`)
     }
-    validateMinVersionConfig(parsed, `${vcsRef}:template/${STANDARDS_CONFIG}`)
+    validateMinVersionConfig(readRecord(configPath), configPath)
     return
   }
-  const configPath = join(localDir, 'template', STANDARDS_CONFIG)
-  if (!existsSync(configPath)) return
-  validateMinVersionConfig(readRecord(configPath), configPath)
+  const ref = vcsRef ?? 'HEAD'
+  if (target.kind === 'local-git') {
+    const raw = readGitTemplateManifest(target.path, ref, target.display)
+    validateRawTemplateManifest(raw, `${ref}:template/${STANDARDS_CONFIG}`)
+    return
+  }
+  const raw = readRemoteTemplateManifest(target.gitUrl, ref, target.display)
+  validateRawTemplateManifest(raw, `${ref}:template/${STANDARDS_CONFIG}`)
+}
+
+function readGitTemplateManifest(repoDir: string, ref: string, display: string): string {
+  const shown = spawnSync('git', ['-C', repoDir, 'show', `${ref}:template/${STANDARDS_CONFIG}`], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  if (shown.status !== 0) {
+    const detail = (shown.stderr + shown.stdout).trim()
+    throw new GateError(
+      `template ${display} (${ref}) is missing template/${STANDARDS_CONFIG}: ${detail}`,
+    )
+  }
+  return shown.stdout
+}
+
+function readRemoteTemplateManifest(gitUrl: string, ref: string, display: string): string {
+  const tempDir = mkdtempSync(join(tmpdir(), 'standards-preflight-'))
+  try {
+    const init = spawnSync('git', ['-C', tempDir, 'init', '-q'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    if (init.status !== 0) {
+      throw new GateError(`git init failed during preflight: ${(init.stderr + init.stdout).trim()}`)
+    }
+    const fetched = spawnSync(
+      'git',
+      ['-C', tempDir, 'fetch', '--quiet', '--depth', '1', '--no-tags', '--', gitUrl, ref],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    if (fetched.status !== 0) {
+      throw new GateError(
+        `failed to fetch template ${display} at ${ref}: ${(fetched.stderr + fetched.stdout).trim()}`,
+      )
+    }
+    return readGitTemplateManifest(tempDir, 'FETCH_HEAD', `${display} (${ref})`)
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+}
+
+function validateRawTemplateManifest(raw: string, label: string): void {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new GateError(`cannot parse ${label}.`)
+  }
+  validateMinVersionConfig(parsed, label)
 }
 
 function buildCopierArgs(input: {
@@ -334,8 +511,15 @@ function buildCopierArgs(input: {
   for (const [key, value] of Object.entries(data)) {
     args.push('--data', `${key}=${value}`)
   }
-  args.push(input.templateSource, input.targetDir)
+  args.push(copierTemplateSource(input.templateSource), input.targetDir)
   return args
+}
+
+function copierTemplateSource(source: string): string {
+  if (source.startsWith('file://') && !source.endsWith('.git')) {
+    return `git+${source}`
+  }
+  return source
 }
 
 function presetData(

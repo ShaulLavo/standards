@@ -1,5 +1,5 @@
 {
-  "extends": "@shaulavo/standards/config/tsconfig/{{ ts_runtime }}.json",
+  "extends": {{ ('@shaulavo/standards/config/tsconfig/' ~ ts_runtime ~ '.json') | tojson }},
 {%- if ts_runtime == 'nodenext' and react %}
   "compilerOptions": {
     "jsx": "react-jsx",

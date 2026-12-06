@@ -39,7 +39,7 @@ Supported flags:
 - `--preset ts-library` selects the library preset and renders non-interactively.
 - `--name <name>` overrides the package name (defaults to the target directory name).
 - `--description <text>` sets the one-sentence description.
-- `--template <source>` overrides the template source (defaults to `gh:ShaulLavo/standards`).
+- `--template <source>` overrides the template source (defaults to `https://github.com/ShaulLavo/standards.git`).
 - `--vcs-ref <ref>` overrides the template Git ref (defaults to `v<installed version>`).
 - `--package <spec>` overrides the `@shaulavo/standards` dependency spec written to `package.json`.
 - `--no-install` skips `bun install` after rendering.

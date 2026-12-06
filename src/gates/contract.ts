@@ -7,10 +7,11 @@ import {
   realpathSync,
 } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
+import { LineCounter, type YAMLMap, isMap, isScalar, isSeq, parseDocument } from 'yaml'
 import { isRecord, readRecord } from '../files.ts'
 import { GateError } from '../gate.ts'
 import { PACKAGE_ROOT } from '../package.ts'
-import { workspacePackages } from '../workspace.ts'
+import { dependencyNames, workspacePackages } from '../workspace.ts'
 
 const PACKAGE_NAME = '@shaulavo/standards'
 
@@ -33,8 +34,13 @@ const RENOVATE_PRESETS = new Set([
 ])
 
 const SHA_PINNED_ACTION = /^[^/\s]+\/[^/\s]+(?:\/[^\s@]+)?@[0-9a-f]{40}$/
-const BLOCK_SCALAR = /^(?:-\s+)?[A-Za-z0-9_.-]+\s*:\s*[|>][+-]?\d*\s*(?:#.*)?$/
-const USES_LINE = /^(?:-\s+)?uses\s*:\s*(.+)$/
+const VERSION_COMMENT = /^(?:tag=)?v?\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+
+export interface WorkflowUse {
+  readonly line: number
+  readonly value: string
+  readonly comment: string | undefined
+}
 
 export interface ContractCheck {
   readonly label: string
@@ -118,8 +124,7 @@ function ownedTools(cwd: string): string {
 }
 
 function duplicatedTools(manifest: Record<string, unknown>): string[] {
-  const fields = [manifest.dependencies, manifest.devDependencies].filter(isRecord)
-  const names = new Set(fields.flatMap((deps) => Object.keys(deps)))
+  const names = new Set(dependencyNames(manifest))
   return OWNED_TOOLS.filter((tool) => names.has(tool))
 }
 
@@ -192,63 +197,92 @@ function workflowPins(cwd: string): string {
   if (files.length === 0) {
     return 'no workflow files (private repo or local-only checks)'
   }
-  const refs = files.flatMap((file) =>
-    extractWorkflowUses(readFileSync(join(workflowsDir, file), 'utf8')).map((entry) => ({
-      file: `.github/workflows/${file}`,
-      line: entry.line,
-      value: entry.value,
-    })),
-  )
-  const unpinned = refs.filter((entry) => !isPinnedActionRef(entry.value))
-  if (unpinned.length > 0) {
-    const details = unpinned.map((entry) => `${entry.file}:${entry.line} (${entry.value})`)
+  const refs = files.flatMap((file) => {
+    const relPath = `.github/workflows/${file}`
+    return extractWorkflowUses(readFileSync(join(workflowsDir, file), 'utf8'), relPath).map(
+      (entry) => ({ file: relPath, entry }),
+    )
+  })
+  const violations = refs.flatMap(({ file, entry }) => {
+    const reason = workflowPinProblem(entry)
+    return reason === undefined ? [] : [`${file}:${entry.line} (${entry.value}: ${reason})`]
+  })
+  if (violations.length > 0) {
     throw new GateError(
-      `workflow actions must be pinned by full 40-hex SHA: ${details.join(', ')} (docs/repo-contract.md#ci).`,
+      `workflow actions must be pinned by full 40-hex SHA with a version comment: ${violations.join(', ')} (docs/repo-contract.md#ci).`,
     )
   }
   return `checked ${refs.length} action reference${refs.length === 1 ? '' : 's'} across ${files.length} workflow file${files.length === 1 ? '' : 's'}`
 }
 
-/** Extracts `uses:` references from a workflow YAML file, skipping comments and block scalars. */
-export function extractWorkflowUses(
-  content: string,
-): { readonly line: number; readonly value: string }[] {
-  const results: { readonly line: number; readonly value: string }[] = []
-  const lines = content.split('\n')
-  let blockIndent: number | undefined
-  for (let index = 0; index < lines.length; index += 1) {
-    const raw = lines[index] ?? ''
-    const trimmed = raw.trim()
-    if (trimmed === '') continue
-    const indent = raw.length - raw.trimStart().length
-    if (blockIndent !== undefined && indent > blockIndent) continue
-    blockIndent = undefined
-    if (trimmed.startsWith('#')) continue
-    if (BLOCK_SCALAR.test(trimmed)) {
-      blockIndent = indent
-      continue
+/** Parses a workflow YAML file and returns job-level and step-level `uses` references. */
+export function extractWorkflowUses(content: string, file = 'workflow'): WorkflowUse[] {
+  const lineCounter = new LineCounter()
+  const doc = parseDocument(content, { lineCounter })
+  if (doc.errors.length > 0) {
+    const first = doc.errors[0]
+    const location = first?.linePos ? `:${first.linePos[0].line}` : ''
+    throw new GateError(
+      `${file}${location}: malformed workflow YAML: ${first?.message ?? 'parse error'} (docs/repo-contract.md#ci).`,
+    )
+  }
+  if (doc.contents === null) return []
+  if (!isMap(doc.contents)) {
+    throw new GateError(`${file}: workflow must be a YAML mapping (docs/repo-contract.md#ci).`)
+  }
+  const jobs = doc.contents.get('jobs', true)
+  if (jobs === undefined || jobs === null) return []
+  if (!isMap(jobs)) {
+    throw new GateError(
+      `${file}: workflow "jobs" must be a YAML mapping (docs/repo-contract.md#ci).`,
+    )
+  }
+  return jobs.items.flatMap((job) => extractJobUses(job.value, lineCounter, file))
+}
+
+function extractJobUses(jobNode: unknown, lineCounter: LineCounter, file: string): WorkflowUse[] {
+  if (!isMap(jobNode)) return []
+  const direct = extractUsesFromMap(jobNode, lineCounter, file)
+  const steps = jobNode.get('steps', true)
+  if (!isSeq(steps)) return direct
+  const stepUses = steps.items.flatMap((step) =>
+    isMap(step) ? extractUsesFromMap(step, lineCounter, file) : [],
+  )
+  return direct.concat(stepUses)
+}
+
+function extractUsesFromMap(map: YAMLMap, lineCounter: LineCounter, file: string): WorkflowUse[] {
+  const results: WorkflowUse[] = []
+  for (const pair of map.items) {
+    if (!isScalar(pair.key) || pair.key.value !== 'uses') continue
+    const line = nodeLine(pair.value, pair.key, lineCounter)
+    if (!isScalar(pair.value) || typeof pair.value.value !== 'string') {
+      throw new GateError(
+        `${file}:${line}: workflow "uses" value must be a string (docs/repo-contract.md#ci).`,
+      )
     }
-    const match = USES_LINE.exec(trimmed)
-    if (!match) continue
-    results.push({ line: index + 1, value: parseYamlScalar(match[1] ?? '') })
+    const rawComment = pair.value.comment ?? (map.flow ? map.comment : undefined)
+    const comment = typeof rawComment === 'string' ? rawComment.trim() : undefined
+    results.push({ line, value: pair.value.value.trim(), comment })
   }
   return results
 }
 
-function parseYamlScalar(raw: string): string {
-  const value = raw.trim()
-  if (value.startsWith("'") && value.indexOf("'", 1) > 0) {
-    return value.slice(1, value.indexOf("'", 1))
-  }
-  if (value.startsWith('"') && value.indexOf('"', 1) > 0) {
-    return value.slice(1, value.indexOf('"', 1))
-  }
-  return value.replace(/\s+#.*$/, '').trim()
+function nodeLine(value: unknown, key: unknown, lineCounter: LineCounter): number {
+  const range =
+    (isScalar(value) ? value.range : undefined) ?? (isScalar(key) ? key.range : undefined)
+  if (!range) return 1
+  return lineCounter.linePos(range[0]).line
 }
 
-function isPinnedActionRef(ref: string): boolean {
-  if (ref.startsWith('./') || ref.startsWith('$/')) return true
-  return SHA_PINNED_ACTION.test(ref)
+/** Returns the pin violation reason for a workflow `uses` entry, or `undefined` when valid. */
+export function workflowPinProblem(entry: WorkflowUse): string | undefined {
+  if (entry.value.startsWith('./') || entry.value.startsWith('$/')) return undefined
+  if (!SHA_PINNED_ACTION.test(entry.value)) return 'not pinned to a full 40-hex SHA'
+  if (entry.comment === undefined || !VERSION_COMMENT.test(entry.comment)) {
+    return 'missing trailing version comment (e.g. # v1.2.3)'
+  }
+  return undefined
 }
 
 function renovateConfig(cwd: string): string {

@@ -1,10 +1,10 @@
 {
-  "name": "{{ name }}",
+  "name": {{ name | tojson }},
   "version": "0.1.0",
 {%- if surface != 'library' %}
   "private": true,
 {%- endif %}
-  "description": "{{ description }}",
+  "description": {{ description | tojson }},
   "license": "MIT",
 {%- if surface == 'library' %}
   "files": [
@@ -39,7 +39,7 @@
   },
 {%- endif %}
   "devDependencies": {
-    "@shaulavo/standards": "{{ standards_package }}",
+    "@shaulavo/standards": {{ standards_package | tojson }},
     "@types/bun": "1.4.4",
 {%- if ts_runtime == 'nodenext' %}
     "@types/node": "24.10.1",

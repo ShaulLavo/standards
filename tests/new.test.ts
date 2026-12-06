@@ -12,12 +12,14 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import {
   REPO_ROOT,
   cleanGitEnv,
   commitTemplateChange,
   createTaggedTemplateRepo,
   ensureCopierBin,
+  mustRun,
   packStandardsTarball,
   runCmd,
   withPrependedPath,
@@ -34,7 +36,7 @@ beforeAll(() => {
   copierBinDir = ensureCopierBin()
   tarball = packStandardsTarball(join(scratch, 'pack'))
   templateRepo = join(scratch, 'template-repo')
-  createTaggedTemplateRepo(templateRepo, 'v0.1.0')
+  createTaggedTemplateRepo(templateRepo, 'v0.1.1')
   commitTemplateChange(templateRepo, 'v9.0.0', {
     'template/.standards.json': '{\n  "minVersion": "9.0.0"\n}\n',
   })
@@ -82,7 +84,7 @@ describe('standards new', () => {
           '--template',
           templateRepo,
           '--vcs-ref',
-          'v0.1.0',
+          'v0.1.1',
           '--package',
           `file:${tarball}`,
         ],
@@ -97,7 +99,7 @@ describe('standards new', () => {
 
       // Secret template inputs must not leak into .copier-answers.yml.
       const answers = readFileSync(join(target, '.copier-answers.yml'), 'utf8')
-      expect(answers).toContain('_commit: v0.1.0')
+      expect(answers).toContain('_commit: v0.1.1')
       expect(answers).not.toContain('standards_package')
       expect(answers).not.toContain(tarball)
 
@@ -115,6 +117,67 @@ describe('standards new', () => {
     },
     CAP_MS,
   )
+
+  test('JSON-escapes descriptions with quotes, backslashes, and newlines in package.json', () => {
+    const target = join(scratch, 'escaped-desc')
+    const description = 'He said "hello" \\ line1\nline2'
+    const created = runCmd(
+      [
+        'node',
+        CLI,
+        'new',
+        target,
+        '--preset',
+        'ts-library',
+        '--template',
+        templateRepo,
+        '--vcs-ref',
+        'v0.1.1',
+        '--description',
+        description,
+        '--no-install',
+      ],
+      scratch,
+      envWithCopier(),
+    )
+    expect({ exitCode: created.exitCode, output: created.output }).toMatchObject({ exitCode: 0 })
+    const manifest = JSON.parse(readFileSync(join(target, 'package.json'), 'utf8')) as {
+      readonly name: string
+      readonly description: string
+    }
+    expect(manifest.name).toBe('escaped-desc')
+    expect(manifest.description).toBe(description)
+  })
+
+  test('rejects invalid npm package names before rendering and leaves no output', () => {
+    const env = envWithCopier()
+    const badNames = ['UpperCase', '.leading-dot', '_leading-underscore', 'has space', 'bad"quote']
+    for (const badName of badNames) {
+      const target = join(scratch, `bad-name-${badNames.indexOf(badName)}`)
+      const result = runCmd(
+        [
+          'node',
+          CLI,
+          'new',
+          target,
+          '--preset',
+          'ts-library',
+          '--name',
+          badName,
+          '--template',
+          templateRepo,
+          '--vcs-ref',
+          'v0.1.1',
+          '--no-install',
+        ],
+        scratch,
+        env,
+      )
+      expect(result.exitCode).toBe(2)
+      expect(result.stderr).toContain('invalid package name')
+      expect(existsSync(target)).toBe(false)
+    }
+  })
 
   test('fails closed before rendering when template minVersion exceeds installed package', () => {
     const target = join(scratch, 'too-new-template')
@@ -137,6 +200,113 @@ describe('standards new', () => {
     expect(result.exitCode).toBe(2)
     expect(result.stderr).toContain('requires @shaulavo/standards >= 9.0.0')
     expect(result.stderr).toContain('Update @shaulavo/standards to 9.0.0 or later.')
+    expect(existsSync(target)).toBe(false)
+  })
+
+  test('preflights remote file:// templates before writing to targetDir so retries succeed', () => {
+    const remoteUrl = pathToFileURL(templateRepo).href
+    const target = join(scratch, 'remote-retry')
+    const env = envWithCopier()
+
+    // No --vcs-ref selects latest tag v9.0.0 (minVersion 9.0.0) and fails before writing target.
+    const rejected = runCmd(
+      [
+        'node',
+        CLI,
+        'new',
+        target,
+        '--preset',
+        'ts-library',
+        '--template',
+        remoteUrl,
+        '--no-install',
+      ],
+      scratch,
+      env,
+    )
+    expect(rejected.exitCode).toBe(2)
+    expect(rejected.stderr).toContain('requires @shaulavo/standards >= 9.0.0')
+    expect(existsSync(target)).toBe(false)
+
+    // Retry with compatible tag v0.1.1 succeeds cleanly in the same target path.
+    const retried = runCmd(
+      [
+        'node',
+        CLI,
+        'new',
+        target,
+        '--preset',
+        'ts-library',
+        '--template',
+        remoteUrl,
+        '--vcs-ref',
+        'v0.1.1',
+        '--no-install',
+      ],
+      scratch,
+      env,
+    )
+    expect({ exitCode: retried.exitCode, output: retried.output }).toMatchObject({ exitCode: 0 })
+    expect(existsSync(join(target, 'package.json'))).toBe(true)
+  })
+
+  test('checks the latest Git tag rather than a lower working-tree minVersion when --vcs-ref is omitted', () => {
+    const localTagged = join(scratch, 'local-tagged-dirty')
+    createTaggedTemplateRepo(localTagged, 'v0.1.1')
+    commitTemplateChange(localTagged, 'v9.0.0', {
+      'template/.standards.json': '{\n  "minVersion": "9.0.0"\n}\n',
+    })
+    // Lower the working tree file without committing; Copier still selects tag v9.0.0.
+    writeFileSync(join(localTagged, 'template/.standards.json'), '{\n  "minVersion": "0.1.1"\n}\n')
+
+    const target = join(scratch, 'tag-precedence')
+    const result = runCmd(
+      [
+        'node',
+        CLI,
+        'new',
+        target,
+        '--preset',
+        'ts-library',
+        '--template',
+        localTagged,
+        '--no-install',
+      ],
+      scratch,
+      envWithCopier(),
+    )
+    expect(result.exitCode).toBe(2)
+    expect(result.stderr).toContain('requires @shaulavo/standards >= 9.0.0')
+    expect(existsSync(target)).toBe(false)
+  })
+
+  test('fails closed when template/.standards.json is missing and leaves targetDir clean', () => {
+    const missingManifestRepo = join(scratch, 'missing-manifest-repo')
+    createTaggedTemplateRepo(missingManifestRepo, 'v0.1.1')
+    rmSync(join(missingManifestRepo, 'template/.standards.json'))
+    const gitEnv = cleanGitEnv()
+    mustRun(['git', 'add', '-A'], missingManifestRepo, gitEnv)
+    mustRun(['git', 'commit', '-q', '-m', 'Drop .standards.json'], missingManifestRepo, gitEnv)
+    mustRun(['git', 'tag', 'v0.1.2'], missingManifestRepo, gitEnv)
+
+    const target = join(scratch, 'missing-manifest-target')
+    const result = runCmd(
+      [
+        'node',
+        CLI,
+        'new',
+        target,
+        '--preset',
+        'ts-library',
+        '--template',
+        missingManifestRepo,
+        '--no-install',
+      ],
+      scratch,
+      envWithCopier(),
+    )
+    expect(result.exitCode).toBe(2)
+    expect(result.stderr).toContain('missing template/.standards.json')
     expect(existsSync(target)).toBe(false)
   })
 

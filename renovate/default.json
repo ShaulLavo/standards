@@ -43,8 +43,12 @@
     {
       "description": "Update internal first-party package pins weekly",
       "matchManagers": ["npm"],
-      "matchPackageNames": ["/^@waffle-os\\//", "/^@singapore-editor\\//", "/^@shaulavo\\//"],
-      "excludePackageNames": ["@shaulavo/standards"],
+      "matchPackageNames": [
+        "/^@waffle-os\\//",
+        "/^@singapore-editor\\//",
+        "/^@shaulavo\\//",
+        "!@shaulavo/standards"
+      ],
       "groupName": "internal packages",
       "groupSlug": "internal-packages",
       "rangeStrategy": "pin",

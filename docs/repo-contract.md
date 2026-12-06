@@ -49,14 +49,14 @@ This document defines the rules every repository built on `@shaulavo/standards` 
 
 `standards doctor` checks every observable rule above alongside tool preflights and lockfile verification:
 
-| Check             | Rule anchor        | What it checks                                                                             |
-| ----------------- | ------------------ | ------------------------------------------------------------------------------------------ |
-| `check-script`    | `#entry-points`    | `package.json` defines a non-empty `scripts.check`.                                        |
-| `agents-doc`      | `#entry-points`    | `AGENTS.md` contains `## Verification map` and `CLAUDE.md` symlinks to `AGENTS.md`.        |
-| `owned-tools`     | `#shared-config`   | No workspace package declares direct dependencies on tools owned by `@shaulavo/standards`. |
-| `tsconfig-preset` | `#shared-config`   | `tsconfig.json` extends a `@shaulavo/standards/config/tsconfig/*` preset.                  |
-| `workflow-pins`   | `#ci`              | Every external `uses:` in `.github/workflows/*.{yml,yaml}` uses a 40-hex commit SHA.       |
-| `renovate`        | `#staying-current` | `renovate.json` exists and extends `github>ShaulLavo/standards//renovate/default`.         |
+| Check             | Rule anchor        | What it checks                                                                                                       |
+| ----------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| `check-script`    | `#entry-points`    | `package.json` defines a non-empty `scripts.check`.                                                                  |
+| `agents-doc`      | `#entry-points`    | `AGENTS.md` contains `## Verification map` and `CLAUDE.md` symlinks to `AGENTS.md`.                                  |
+| `owned-tools`     | `#shared-config`   | No workspace package declares direct dependencies on tools owned by `@shaulavo/standards`.                           |
+| `tsconfig-preset` | `#shared-config`   | `tsconfig.json` extends a `@shaulavo/standards/config/tsconfig/*` preset.                                            |
+| `workflow-pins`   | `#ci`              | Every external `uses:` in `.github/workflows/*.{yml,yaml}` uses a 40-hex commit SHA with a trailing version comment. |
+| `renovate`        | `#staying-current` | `renovate.json` exists and extends `github>ShaulLavo/standards//renovate/default`.                                   |
 
 ## Exceptions for `ShaulLavo/standards` itself
 
