@@ -23,7 +23,7 @@ Keys depend on content, not position, so moving code without changing it keeps i
 }
 ```
 
-Every entry needs a non-empty `key`, a positive integer `allowance` and a non-empty `reason`. Other fields, on entries or at the top level, belong to the repository and are kept as they are, for local validators to read.
+Every entry needs a non-empty `key`, a positive integer `allowance`, and a trimmed, single-line, non-empty `reason`. Other fields, on entries or at the top level, belong to the repository and are kept as they are, for local validators to read.
 
 ## What fails
 

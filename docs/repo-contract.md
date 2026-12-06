@@ -26,7 +26,7 @@ This document defines the rules every repository built on `@shaulavo/standards` 
 ## Exceptions
 
 - **Exceptions live next to the code.** Keep overrides, inline suppressions, and baselines inside the consumer repository. `@shaulavo/standards` never names consumer repositories.
-- **Reasons required.** Every inline `oxlint-disable` directive carries `-- <reason>`, and every baseline entry carries a non-empty `reason`.
+- **Reasons required.** Every inline `oxlint-disable` directive carries `-- <reason>`, and every baseline entry carries a trimmed, single-line, non-empty `reason`.
 - **Shrink-only baselines.** Zero mode is the default. Where a baseline exists, it only shrinks over time; never add new debt without an explicit, reviewed change.
 - **Data PR before gate PR.** A new or relocated baseline file lands in a dedicated data pull request before the pull request that turns on the gate ([baselines](baselines.md)).
 

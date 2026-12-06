@@ -35,7 +35,7 @@ Adopt through a reviewed pull request, one gate set at a time:
 
 A baseline missing at the comparison base allows nothing, so every new or relocated baseline lands in two pull requests:
 
-1. **Data PR.** Land `.baselines/dupes.json` or `.baselines/structure.json` while the previous gate or zero mode is still active. Every entry needs a non-empty `key`, a positive integer `allowance`, and a non-empty `reason`. Review the baseline file as data.
+1. **Data PR.** Land `.baselines/dupes.json` or `.baselines/structure.json` while the previous gate or zero mode is still active. Every entry needs a non-empty `key`, a positive integer `allowance`, and a trimmed, single-line, non-empty `reason`. Review the baseline file as data.
 2. **Gate PR.** Turn on `standards dupes` or `standards structure` once the data PR is on the base branch.
 
 Baselines only shrink:
