@@ -1605,6 +1605,124 @@
         "verdict": "invalid",
         "contains": ["reviews pagination was truncated"]
       }
+    },
+    {
+      "name": "heading closing an open <details> leaves following verdict paragraph visible",
+      "overrides": {
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 115,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:00:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": {
+                        "oid": "1111111111111111111111111111111111111111"
+                      },
+                      "body": "<details>\n<summary>notes</summary>\n\n# Done </details>\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "verdict": "allow",
+        "head": "1111111111111111111111111111111111111111",
+        "approvedSha": "1111111111111111111111111111111111111111"
+      }
+    },
+    {
+      "name": "nested inline emphasis closing an open <details> leaves following verdict paragraph visible",
+      "overrides": {
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 116,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:00:00Z",
+                      "lastEditedAt": null,
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": {
+                        "oid": "1111111111111111111111111111111111111111"
+                      },
+                      "body": "<details>\n<summary>notes</summary>\n\n*end </details>*\n\nVerdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "verdict": "allow",
+        "head": "1111111111111111111111111111111111111111",
+        "approvedSha": "1111111111111111111111111111111111111111"
+      }
+    },
+    {
+      "name": "submitted review omitting lastEditedAt field fails closed as invalid",
+      "overrides": {
+        "reviews": {
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "reviews": {
+                  "pageInfo": {
+                    "hasNextPage": false,
+                    "endCursor": "MQ"
+                  },
+                  "nodes": [
+                    {
+                      "databaseId": 117,
+                      "state": "COMMENTED",
+                      "authorAssociation": "OWNER",
+                      "submittedAt": "2026-12-06T10:00:00Z",
+                      "author": {
+                        "login": "maintainer"
+                      },
+                      "commit": {
+                        "oid": "1111111111111111111111111111111111111111"
+                      },
+                      "body": "Verdict: APPROVE @ 1111111111111111111111111111111111111111\n"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "verdict": "invalid",
+        "contains": ["review 1.lastEditedAt must be an ISO timestamp string or null"]
+      }
     }
   ]
 }

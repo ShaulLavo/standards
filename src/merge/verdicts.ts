@@ -1,5 +1,5 @@
 import { Parser } from 'htmlparser2'
-import { Lexer, type Token } from 'marked'
+import { Lexer, marked, type Token } from 'marked'
 import { isRecord } from '../files.ts'
 
 type CandidateKind = 'approve' | 'changes-requested' | 'ambiguous'
@@ -295,27 +295,22 @@ function extractBodyVerdicts(body: string): BodyVerdict[] {
     { decodeEntities: false },
   )
   for (const token of tokens) {
-    if (token.type === 'html') {
-      htmlParser.write(token.raw)
-      continue
-    }
-    if (token.type !== 'paragraph') continue
-    const found = detailsDepth === 0 ? verdictFromParagraph(token) : null
+    const found =
+      token.type === 'paragraph' && detailsDepth === 0 ? verdictFromParagraph(token) : null
     if (found !== null) {
       verdicts.push(found)
       continue
     }
-    feedInlineHtml(token, htmlParser)
+    feedHtmlTokens(token, htmlParser)
   }
   htmlParser.end()
   return verdicts
 }
 
-function feedInlineHtml(token: Token, htmlParser: Parser): void {
-  if (!('tokens' in token) || !Array.isArray(token.tokens)) return
-  for (const child of token.tokens) {
-    if (child.type === 'html' && typeof child.raw === 'string') htmlParser.write(child.raw)
-  }
+function feedHtmlTokens(token: Token, htmlParser: Parser): void {
+  marked.walkTokens([token], (nested) => {
+    if (nested.type === 'html' && typeof nested.raw === 'string') htmlParser.write(nested.raw)
+  })
 }
 
 function verdictFromParagraph(token: Token): BodyVerdict | null {
@@ -450,13 +445,10 @@ function parseOneReview(
   const commitId = reviewCommitOid(item.commit, `${label}.commit`, errors)
   if (state === undefined || SKIPPED_REVIEW_STATES.has(state)) return
   const created = timestampField(item.submittedAt, `${label}.submittedAt`, errors)
-  const updated = optionalUpdatedField(
-    item.lastEditedAt,
-    created,
-    `${label}.lastEditedAt`,
-    errors,
-    true,
-  )
+  const updated =
+    item.lastEditedAt === undefined
+      ? missingRequiredNullableField(`${label}.lastEditedAt`, errors)
+      : optionalUpdatedField(item.lastEditedAt, created, `${label}.lastEditedAt`, errors, true)
   if (
     id === undefined ||
     association === undefined ||
@@ -615,6 +607,11 @@ function timestampField(
     return undefined
   }
   return { raw: value, ms }
+}
+
+function missingRequiredNullableField(label: string, errors: string[]): undefined {
+  errors.push(`${label} must be an ISO timestamp string or null`)
+  return undefined
 }
 
 function optionalUpdatedField(
