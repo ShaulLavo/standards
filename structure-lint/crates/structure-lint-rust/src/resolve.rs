@@ -176,11 +176,19 @@ fn init_module_scope(
 
 #[derive(Debug, Clone, Default)]
 struct LocalOverlay {
+    parent: Option<usize>,
     mod_aliases: FxHashMap<String, usize>,
     sym_imports: FxHashMap<String, (usize, String)>,
     external_bindings: FxHashSet<String>,
+    external_sym_targets: FxHashMap<String, Vec<String>>,
     glob_sources: Vec<usize>,
     has_external_glob: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BlockScopeRef<'a> {
+    overlays: &'a [LocalOverlay],
+    idx: usize,
 }
 
 fn run_use_round(
@@ -221,15 +229,18 @@ fn resolve_module_block_scopes(
     }
     let mut overlays: Vec<LocalOverlay> = Vec::with_capacity(block_scopes.len());
     for block in block_scopes {
-        let mut overlay = block
-            .parent
-            .and_then(|p| overlays.get(p))
-            .cloned()
-            .unwrap_or_default();
-        converge_block_overlay(env, mod_idx, &block.uses, &mut overlay);
-        check_module_final_uses(env, mod_idx, rel_path, Some(&overlay), &block.uses, out);
-        record_qualified_path_edges(env, mod_idx, rel_path, Some(&overlay), &block.paths, out);
-        overlays.push(overlay);
+        let idx = overlays.len();
+        overlays.push(LocalOverlay {
+            parent: block.parent,
+            ..LocalOverlay::default()
+        });
+        converge_block_overlay(env, mod_idx, &block.uses, &mut overlays, idx);
+        let scope_ref = BlockScopeRef {
+            overlays: &overlays,
+            idx,
+        };
+        check_module_final_uses(env, mod_idx, rel_path, Some(scope_ref), &block.uses, out);
+        record_qualified_path_edges(env, mod_idx, rel_path, Some(scope_ref), &block.paths, out);
     }
 }
 
@@ -237,14 +248,16 @@ fn converge_block_overlay(
     env: &ResolveEnv<'_>,
     mod_idx: usize,
     uses: &[FlatUse],
-    overlay: &mut LocalOverlay,
+    overlays: &mut [LocalOverlay],
+    idx: usize,
 ) {
     let max_rounds = uses.len().saturating_add(8);
     for _ in 0..max_rounds {
         let mut changed = false;
         for flat in uses {
-            let outcome = resolve_flat_use(env, mod_idx, Some(overlay), flat, false);
-            changed |= apply_overlay_outcome(outcome, overlay);
+            let scope_ref = BlockScopeRef { overlays, idx };
+            let outcome = resolve_flat_use(env, mod_idx, Some(scope_ref), flat, false);
+            changed |= apply_overlay_outcome(outcome, &mut overlays[idx]);
         }
         if !changed {
             break;
@@ -259,6 +272,7 @@ fn apply_overlay_outcome(outcome: UseOutcome, overlay: &mut LocalOverlay) -> boo
             bind_name: Some(name),
         } => {
             overlay.external_bindings.remove(&name);
+            overlay.external_sym_targets.remove(&name);
             overlay.sym_imports.remove(&name);
             overlay.mod_aliases.insert(name, target_mod) != Some(target_mod)
         }
@@ -270,26 +284,33 @@ fn apply_overlay_outcome(outcome: UseOutcome, overlay: &mut LocalOverlay) -> boo
         } => {
             overlay.mod_aliases.remove(&name);
             overlay.external_bindings.remove(&name);
+            overlay.external_sym_targets.remove(&name);
             let sym = (def_mod, def_name);
             overlay.sym_imports.insert(name, sym.clone()) != Some(sym)
         }
-        UseOutcome::InternalGlob { source_mod } => {
-            if overlay.glob_sources.contains(&source_mod) {
-                return false;
-            }
-            overlay.glob_sources.push(source_mod);
-            true
-        }
+        UseOutcome::InternalGlob { source_mod } => apply_overlay_glob(overlay, source_mod),
         UseOutcome::External {
-            bind_name, is_glob, ..
-        } => apply_overlay_external(overlay, bind_name, is_glob),
+            bind_name,
+            target_segs,
+            is_glob,
+            ..
+        } => apply_overlay_external(overlay, bind_name, target_segs, is_glob),
         _ => false,
     }
+}
+
+fn apply_overlay_glob(overlay: &mut LocalOverlay, source_mod: usize) -> bool {
+    if overlay.glob_sources.contains(&source_mod) {
+        return false;
+    }
+    overlay.glob_sources.push(source_mod);
+    true
 }
 
 fn apply_overlay_external(
     overlay: &mut LocalOverlay,
     bind_name: Option<String>,
+    target_segs: Vec<String>,
     is_glob: bool,
 ) -> bool {
     let mut changed = false;
@@ -300,7 +321,13 @@ fn apply_overlay_external(
     if let Some(name) = bind_name {
         overlay.mod_aliases.remove(&name);
         overlay.sym_imports.remove(&name);
-        changed |= overlay.external_bindings.insert(name);
+        changed |= overlay.external_bindings.insert(name.clone());
+        if !target_segs.is_empty() {
+            changed |= overlay
+                .external_sym_targets
+                .insert(name, target_segs.clone())
+                != Some(target_segs);
+        }
     }
     changed
 }
@@ -309,7 +336,7 @@ fn check_module_final_uses(
     env: &ResolveEnv<'_>,
     mod_idx: usize,
     rel_path: &str,
-    overlay: Option<&LocalOverlay>,
+    overlay: Option<BlockScopeRef<'_>>,
     uses: &[FlatUse],
     out: &mut UseOutput,
 ) {
@@ -370,7 +397,7 @@ fn record_qualified_path_edges(
     env: &ResolveEnv<'_>,
     mod_idx: usize,
     rel_path: &str,
-    overlay: Option<&LocalOverlay>,
+    overlay: Option<BlockScopeRef<'_>>,
     paths: &[(Vec<String>, u32)],
     out: &mut UseOutput,
 ) {
@@ -416,7 +443,7 @@ enum QualifiedPathResult {
 fn resolve_qualified_path(
     env: &ResolveEnv<'_>,
     mod_idx: usize,
-    overlay: Option<&LocalOverlay>,
+    overlay: Option<BlockScopeRef<'_>>,
     segs: &[String],
 ) -> QualifiedPathResult {
     if segs.len() < 2 {
@@ -543,7 +570,7 @@ fn resolve_root_mod_with_overlay(
     target: &LoadedTarget,
     scopes: &[ModuleScope],
     mod_idx: usize,
-    overlay: Option<&LocalOverlay>,
+    overlay: Option<BlockScopeRef<'_>>,
     first: &str,
 ) -> RootModLookup {
     if first == "crate" {
@@ -558,18 +585,110 @@ fn resolve_root_mod_with_overlay(
             None => RootModLookup::SuperPastRoot,
         };
     }
-    if let Some(ov) = overlay {
-        if let Some(&aliased) = ov.mod_aliases.get(first) {
-            return RootModLookup::Found(aliased);
-        }
-        if ov.external_bindings.contains(first) || ov.sym_imports.contains_key(first) {
-            return RootModLookup::NotInternalMod;
-        }
-        if let Some(glob_mod) = lookup_overlay_glob_mod(target, scopes, &ov.glob_sources, first) {
-            return RootModLookup::Found(glob_mod);
-        }
+    if let Some(scope_ref) = overlay
+        && let Some(hit) = lookup_block_scope_chain(target, scopes, scope_ref, first)
+    {
+        return hit;
     }
     resolve_root_mod(target, scopes, mod_idx, first)
+}
+
+fn lookup_block_scope_chain(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    scope_ref: BlockScopeRef<'_>,
+    first: &str,
+) -> Option<RootModLookup> {
+    let mut cur = Some(scope_ref.idx);
+    while let Some(idx) = cur {
+        let ov = &scope_ref.overlays[idx];
+        if let Some(&aliased) = ov.mod_aliases.get(first) {
+            return Some(RootModLookup::Found(aliased));
+        }
+        if ov.external_bindings.contains(first) || ov.sym_imports.contains_key(first) {
+            return Some(RootModLookup::NotInternalMod);
+        }
+        if let Some(glob_mod) = lookup_overlay_glob_mod(target, scopes, &ov.glob_sources, first) {
+            return Some(RootModLookup::Found(glob_mod));
+        }
+        cur = ov.parent;
+    }
+    None
+}
+
+fn overlay_chain_has_external(overlay: Option<BlockScopeRef<'_>>, first: &str) -> bool {
+    let Some(scope_ref) = overlay else {
+        return false;
+    };
+    let mut cur = Some(scope_ref.idx);
+    while let Some(idx) = cur {
+        let ov = &scope_ref.overlays[idx];
+        if ov.external_bindings.contains(first) {
+            return true;
+        }
+        if ov.mod_aliases.contains_key(first) || ov.sym_imports.contains_key(first) {
+            return false;
+        }
+        cur = ov.parent;
+    }
+    false
+}
+
+fn overlay_chain_find_sym(
+    overlay: Option<BlockScopeRef<'_>>,
+    first: &str,
+) -> Option<(usize, String)> {
+    let scope_ref = overlay?;
+    let mut cur = Some(scope_ref.idx);
+    while let Some(idx) = cur {
+        let ov = &scope_ref.overlays[idx];
+        if let Some(sym) = ov.sym_imports.get(first) {
+            return Some(sym.clone());
+        }
+        if ov.mod_aliases.contains_key(first) || ov.external_bindings.contains(first) {
+            return None;
+        }
+        cur = ov.parent;
+    }
+    None
+}
+
+fn expand_external_use_segs(
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    overlay: Option<BlockScopeRef<'_>>,
+    segs: &[String],
+) -> Vec<String> {
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let first = &segs[0];
+    let mapped = overlay_chain_external_target(overlay, first)
+        .or_else(|| scopes[mod_idx].external_sym_targets.get(first).cloned());
+    let Some(mut prefix) = mapped else {
+        return segs.to_vec();
+    };
+    prefix.extend_from_slice(&segs[1..]);
+    prefix
+}
+
+fn overlay_chain_external_target(
+    overlay: Option<BlockScopeRef<'_>>,
+    first: &str,
+) -> Option<Vec<String>> {
+    let scope_ref = overlay?;
+    let mut cur = Some(scope_ref.idx);
+    while let Some(idx) = cur {
+        let ov = &scope_ref.overlays[idx];
+        if let Some(target) = ov.external_sym_targets.get(first) {
+            return Some(target.clone());
+        }
+        if ov.mod_aliases.contains_key(first) || ov.sym_imports.contains_key(first) {
+            return None;
+        }
+        cur = ov.parent;
+    }
+    None
 }
 
 fn lookup_overlay_glob_mod(
@@ -635,7 +754,7 @@ fn resolve_root_mod(
 fn resolve_flat_use(
     env: &ResolveEnv<'_>,
     mod_idx: usize,
-    overlay: Option<&LocalOverlay>,
+    overlay: Option<BlockScopeRef<'_>>,
     flat: &FlatUse,
     is_final: bool,
 ) -> UseOutcome {
@@ -667,9 +786,11 @@ fn resolve_flat_use(
         match classify_use_root(env.target, env.scopes, mod_idx, overlay, first) {
             RootKind::Internal(m, idx) => (m, idx),
             RootKind::External(unknown_crate) => {
+                let target_segs =
+                    expand_external_use_segs(env.scopes, mod_idx, overlay, &flat.segments);
                 return UseOutcome::External {
                     bind_name,
-                    target_segs: flat.segments.clone(),
+                    target_segs,
                     is_glob: flat.is_glob,
                     unknown_crate,
                 };
@@ -694,15 +815,15 @@ fn resolve_flat_use(
 fn resolve_single_segment_use(
     env: &ResolveEnv<'_>,
     mod_idx: usize,
-    overlay: Option<&LocalOverlay>,
+    overlay: Option<BlockScopeRef<'_>>,
     first: &str,
     bind_name: &Option<String>,
 ) -> Option<UseOutcome> {
-    if let Some((def_mod, def_name)) = overlay.and_then(|ov| ov.sym_imports.get(first)) {
+    if let Some((def_mod, def_name)) = overlay_chain_find_sym(overlay, first) {
         return Some(UseOutcome::InternalSym {
             edge_mod: mod_idx,
-            def_mod: *def_mod,
-            def_name: def_name.clone(),
+            def_mod,
+            def_name,
             bind_name: bind_name.clone(),
         });
     }
@@ -729,7 +850,7 @@ fn classify_use_root(
     target: &LoadedTarget,
     scopes: &[ModuleScope],
     mod_idx: usize,
-    overlay: Option<&LocalOverlay>,
+    overlay: Option<BlockScopeRef<'_>>,
     first: &str,
 ) -> RootKind {
     match resolve_root_mod_with_overlay(target, scopes, mod_idx, overlay, first) {
@@ -737,16 +858,19 @@ fn classify_use_root(
         RootModLookup::SuperPastRoot => return RootKind::SuperPastRoot,
         RootModLookup::NotInternalMod => {}
     }
-    if overlay.is_some_and(|ov| ov.external_bindings.contains(first)) {
+    if overlay_chain_has_external(overlay, first) {
         return RootKind::External(false);
     }
-    if overlay.is_some_and(|ov| ov.sym_imports.contains_key(first)) {
+    if overlay_chain_find_sym(overlay, first).is_some() {
         return RootKind::LocalOrPrelude;
     }
     if target.modules[mod_idx].external_children.contains(first) {
         return RootKind::External(false);
     }
-    if target.external_crates.contains(first) || scopes[mod_idx].external_aliases.contains(first) {
+    if target.external_crates.contains(first)
+        || scopes[mod_idx].external_aliases.contains(first)
+        || scopes[mod_idx].priv_external_bindings.contains(first)
+    {
         return RootKind::External(false);
     }
     if scopes[mod_idx].local_defs.contains(first)

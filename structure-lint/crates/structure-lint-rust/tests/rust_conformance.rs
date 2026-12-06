@@ -2003,3 +2003,285 @@ impl CrossFileWrapper {
         "cross-file split impl 3/11 must NOT trigger shallow-module: {shallow:?}"
     );
 }
+
+#[test]
+fn round3_lexical_block_glob_workspace_errors_cfg_atomics_inline_lines_symlink_ignore_and_guards() {
+    // 1. Inner block glob `use crate::b::*;` shadows outer block explicit `use crate::a::child;`.
+    let block_glob = tempdir().unwrap();
+    write_files(
+        block_glob.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"block-glob\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod child { pub fn other() {} }\n"),
+            ("src/b.rs", "pub mod child { pub fn g() {} }\n"),
+            (
+                "src/caller.rs",
+                r#"pub fn f() {
+    #[allow(unused_imports)]
+    use crate::a::child;
+    {
+        use crate::b::*;
+        child::g();
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let (_m_bg, out_bg) = run_rust(block_glob.path(), &Config::default()).unwrap();
+    assert_eq!(out_bg.exit_code, EXIT_CLEAN);
+    assert!(out_bg.report.complete);
+
+    // 2a. Unmatched workspace member glob `nonesuch/*` fails closed.
+    let bad_glob = tempdir().unwrap();
+    write_files(
+        bad_glob.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"nonesuch/*\", \"good\"]\n",
+            ),
+            (
+                "good/Cargo.toml",
+                "[package]\nname = \"good\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("good/src/lib.rs", "pub fn ok() -> u32 { 1 }\n"),
+        ],
+    );
+    let err_glob = run_rust(bad_glob.path(), &Config::default()).unwrap_err();
+    assert!(
+        err_glob.contains("matched no directories"),
+        "unexpected error: {err_glob}"
+    );
+
+    // 2b. Missing manifest for inherited in-workspace path dependency fails closed.
+    let missing_inh = tempdir().unwrap();
+    write_files(
+        missing_inh.path(),
+        &[
+            (
+                "Cargo.toml",
+                r#"[package]
+name = "root-pkg"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[workspace.dependencies]
+renamed = { package = "member", path = "member" }
+
+[dependencies]
+renamed.workspace = true
+"#,
+            ),
+            ("src/lib.rs", "pub fn ok() -> u32 { 1 }\n"),
+            ("member/src/lib.rs", "pub fn orphan() {}\n"),
+        ],
+    );
+    let cfg_proj = Config {
+        projects: Some(vec!["Cargo.toml".to_string()]),
+        ..Config::default()
+    };
+    let err_inh = run_rust(missing_inh.path(), &cfg_proj).unwrap_err();
+    assert!(
+        err_inh.contains("missing Cargo.toml"),
+        "expected missing Cargo.toml for inherited workspace path dep, got: {err_inh}"
+    );
+
+    // 3. Obsolete `target_has_atomic_equal_alignment` is disabled and contradictory `--rust-cfg target_has_atomic=128` fails closed.
+    let atomic_dir = tempdir().unwrap();
+    write_files(
+        atomic_dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"atomic-cfg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "#[cfg(target_has_atomic_equal_alignment = \"64\")]\nmod nonexistent;\npub fn ok() -> u32 { 1 }\n",
+            ),
+        ],
+    );
+    let (_m_at, out_at) = run_rust(atomic_dir.path(), &Config::default()).unwrap();
+    assert_eq!(out_at.exit_code, EXIT_CLEAN);
+    let bad_atomic_cfg = Config {
+        rust_cfgs: vec!["target_has_atomic=\"128\"".to_string()],
+        ..Config::default()
+    };
+    assert!(run_rust(atomic_dir.path(), &bad_atomic_cfg).is_err());
+
+    // 4. Inline inactive node sharing a line with active code STILL counts the line;
+    //    multiline gated fn args / generics / struct literal fields are excluded from line count.
+    let line_dir = tempdir().unwrap();
+    let mut big_gated = String::from("pub struct S { #[cfg(windows)] x: u64, live: u64 }\n");
+    big_gated.push_str(
+        "pub fn one_line(v: u32) -> u32 { match v { #[cfg(windows)] 0 => 1, _ => 2 } }\n",
+    );
+    big_gated.push_str("pub fn with_args(\n");
+    for i in 0..25 {
+        big_gated.push_str(&format!("    #[cfg(windows)]\n    _a{i}: u32,\n"));
+    }
+    big_gated.push_str("    live: u32,\n) -> u32 { live }\n");
+    write_files(
+        line_dir.path(),
+        &[
+            ("structure-lint.toml", "[rules.\"long-file\"]\nmax = 10\n"),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"line-spans\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", &big_gated),
+        ],
+    );
+    let line_cfg = Config::load(line_dir.path()).unwrap();
+    let (m_line, out_line) = run_rust(line_dir.path(), &line_cfg).unwrap();
+    assert_eq!(out_line.exit_code, EXIT_CLEAN);
+    let lib_file = m_line
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/lib.rs")
+        .unwrap();
+    assert_eq!(
+        lib_file.code_lines, 5,
+        "expected exactly 5 active lines (1 struct + 1 match + 3 fn lines), got {}",
+        lib_file.code_lines
+    );
+
+    // 5. Missing file through symlinked prefix `alias -> ignored` respects `ignore = ["src/ignored/**"]`.
+    #[cfg(unix)]
+    {
+        let sym_ign = tempdir().unwrap();
+        write_files(
+            sym_ign.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"sym-ign\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                ),
+                ("src/lib.rs", "#[path = \"alias/missing.rs\"]\nmod m;\n"),
+                ("src/ignored/keep.txt", "keep\n"),
+            ],
+        );
+        std::os::unix::fs::symlink(
+            sym_ign.path().join("src/ignored"),
+            sym_ign.path().join("src/alias"),
+        )
+        .unwrap();
+        let sym_ign_cfg = Config {
+            ignore: vec!["src/ignored/**".to_string()],
+            ..Config::default()
+        };
+        let (_m_si, out_si) = run_rust(sym_ign.path(), &sym_ign_cfg).unwrap();
+        assert_eq!(out_si.exit_code, EXIT_CLEAN);
+        assert!(out_si.report.complete);
+    }
+
+    // 6. Chained external Copy alias (`use core::marker as m; use m::Copy as Real;`),
+    //    `let g = { g.n += 1; 0 };` initializer order, and match/tuple pattern guard shadowing.
+    let chain_guard = tempdir().unwrap();
+    write_files(
+        chain_guard.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"chain-guard\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod copy_chain;\npub mod state;\npub mod w1;\npub mod w2;\n",
+            ),
+            (
+                "src/copy_chain.rs",
+                r#"use core::marker as m;
+use m::Copy as Real;
+#[derive(Clone)] pub struct K0; impl K0 { pub fn f(&self) {} } impl Real for K0 {}
+#[derive(Clone)] pub struct K1; impl K1 { pub fn f(&self) {} } impl Real for K1 {}
+#[derive(Clone)] pub struct K2; impl K2 { pub fn f(&self) {} } impl Real for K2 {}
+#[derive(Clone)] pub struct K3; impl K3 { pub fn f(&self) {} } impl Real for K3 {}
+#[derive(Clone)] pub struct K4; impl K4 { pub fn f(&self) {} } impl Real for K4 {}
+#[derive(Clone)] pub struct K5; impl K5 { pub fn f(&self) {} } impl Real for K5 {}
+#[derive(Clone)] pub struct K6; impl K6 { pub fn f(&self) {} } impl Real for K6 {}
+#[derive(Clone)] pub struct K7; impl K7 { pub fn f(&self) {} } impl Real for K7 {}
+#[derive(Clone)] pub struct K8; impl K8 { pub fn f(&self) {} } impl Real for K8 {}
+#[derive(Clone)] pub struct K9; impl K9 { pub fn f(&self) {} } impl Real for K9 {}
+pub struct Consumer {
+    pub k0: K0, pub k1: K1, pub k2: K2, pub k3: K3, pub k4: K4,
+    pub k5: K5, pub k6: K6, pub k7: K7, pub k8: K8, pub k9: K9,
+}
+"#,
+            ),
+            (
+                "src/state.rs",
+                r#"use std::sync::Mutex;
+pub struct Boxed { pub n: u32 }
+pub static INIT_WRITE: Mutex<Boxed> = Mutex::new(Boxed { n: 0 });
+pub static PAT_SHADOW: Mutex<Boxed> = Mutex::new(Boxed { n: 0 });
+"#,
+            ),
+            (
+                "src/w1.rs",
+                r#"use crate::state::{Boxed, INIT_WRITE, PAT_SHADOW};
+pub fn run() {
+    let mut g = INIT_WRITE.lock().unwrap();
+    let g = { g.n += 1; 0u32 };
+    let _ = g;
+
+    let _p = PAT_SHADOW.lock().unwrap();
+    let (mut p, _) = (Boxed { n: 0 }, 1u32);
+    p.n += 1;
+}
+"#,
+            ),
+            (
+                "src/w2.rs",
+                r#"use crate::state::{Boxed, INIT_WRITE, PAT_SHADOW};
+pub fn run() {
+    let mut g = INIT_WRITE.lock().unwrap();
+    let g = { g.n += 2; 0u32 };
+    let _ = g;
+
+    let p = PAT_SHADOW.lock().unwrap();
+    let _ = p.n;
+    match (Boxed { n: 0 }) {
+        mut p => { p.n += 2; }
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let (_m_cg, out_cg) = run_rust(chain_guard.path(), &Config::default()).unwrap();
+    assert!(out_cg.report.complete);
+    let wide_cg: Vec<&str> = out_cg
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "wide-injection")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(
+        wide_cg.is_empty(),
+        "chained `use core::marker as m; use m::Copy as Real;` must exempt wide-injection: {wide_cg:?}"
+    );
+    let shared_cg: Vec<&str> = out_cg
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "shared-state")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(
+        shared_cg.contains(&"[rust] src/state.rs#INIT_WRITE"),
+        "`let g = {{ g.n += 1; 0 }};` must detect write through old guard: {shared_cg:?}"
+    );
+    assert!(
+        !shared_cg.contains(&"[rust] src/state.rs#PAT_SHADOW"),
+        "tuple and match pattern bindings must shadow outer guard: {shared_cg:?}"
+    );
+}

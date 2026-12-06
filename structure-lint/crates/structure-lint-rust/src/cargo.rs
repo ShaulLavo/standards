@@ -396,9 +396,15 @@ fn resolve_implicit_member_manifest(
     if excludes.is_match(&rel_str) {
         return Ok(None);
     }
+    if !explicit && is_dir_filtered(dep_dir, filter_ctx)? {
+        return Ok(None);
+    }
     let manifest = dep_dir.join("Cargo.toml");
     if manifest.symlink_metadata().is_err() {
-        return Ok(None);
+        return Err(ScanError::Setup(format!(
+            "workspace path dependency missing Cargo.toml at {}",
+            manifest.display()
+        )));
     }
     if !explicit && is_manifest_filtered(&manifest, filter_ctx)? {
         return Ok(None);
@@ -490,9 +496,9 @@ fn expand_workspace_member(
     out: &mut Vec<PathBuf>,
 ) -> Result<(), ScanError> {
     let matched_dirs = resolve_member_dirs(ws_dir, pattern)?;
-    if matched_dirs.is_empty() && !has_glob_meta(pattern) {
+    if matched_dirs.is_empty() {
         return Err(ScanError::Setup(format!(
-            "Cargo workspace member \"{pattern}\" under {} does not exist",
+            "Cargo workspace member \"{pattern}\" under {} matched no directories",
             ws_dir.display()
         )));
     }

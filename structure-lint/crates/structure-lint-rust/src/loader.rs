@@ -182,14 +182,23 @@ fn collect_initial_wave(
 ) -> Vec<FileCacheKey> {
     let mut wave = Vec::new();
     for (crate_idx, krate) in crates.iter().enumerate() {
-        for target in &krate.targets {
-            if is_crate_target_ignored(root, filter, target) {
-                continue;
-            }
+        append_crate_wave_targets(root, filter, crate_idx, krate, &mut wave);
+    }
+    wave
+}
+
+fn append_crate_wave_targets(
+    root: &Path,
+    filter: &IgnoreFilter,
+    crate_idx: usize,
+    krate: &CrateSpec,
+    wave: &mut Vec<FileCacheKey>,
+) {
+    for target in &krate.targets {
+        if !is_crate_target_ignored(root, filter, target) {
             wave.push((crate_idx, target.canon_root_file.clone()));
         }
     }
-    wave
 }
 
 fn build_initial_targets(
@@ -575,30 +584,49 @@ fn path_has_parent_dir(path: &Path) -> bool {
         .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-/// Resolves real existing prefix components (including `..` through existing directories and
-/// symlinks) and checks whether the target falls under `filter`. Never collapses `absent/..`.
+/// Resolves real existing prefix components (including `..` and symlinks on existing prefixes)
+/// and checks both lexical and canonical-prefix targets against `filter`. Never collapses `absent/..`.
 fn is_missing_path_ignored(root: &Path, filter: &IgnoreFilter, raw: &Path) -> bool {
-    let Some(resolved) = resolve_existing_prefix(raw) else {
+    let Some((lexical_resolved, canon_resolved)) = resolve_existing_prefix_candidates(raw) else {
         return false;
     };
-    is_path_ignored_by_filter(root, filter, &resolved)
+    is_path_ignored_by_filter(root, filter, &lexical_resolved)
+        || is_path_ignored_by_filter(root, filter, &canon_resolved)
 }
 
-fn resolve_existing_prefix(raw: &Path) -> Option<PathBuf> {
+fn resolve_existing_prefix_candidates(raw: &Path) -> Option<(PathBuf, PathBuf)> {
     let comps: Vec<std::path::Component<'_>> = raw.components().collect();
     let mut cur = PathBuf::new();
+    let mut last_existing: Option<PathBuf> = None;
     for (idx, comp) in comps.iter().enumerate() {
         if matches!(comp, std::path::Component::ParentDir) {
             cur.push("..");
             cur = cur.canonicalize().ok()?;
+            last_existing = Some(cur.clone());
             continue;
         }
-        cur.push(comp.as_os_str());
-        if cur.symlink_metadata().is_err() {
-            return append_remaining_without_parent(cur, &comps[idx + 1..]);
+        let next = cur.join(comp.as_os_str());
+        if next.symlink_metadata().is_err() {
+            return build_missing_candidates(&cur, last_existing.as_deref(), &comps[idx..]);
         }
+        cur = next;
+        last_existing = Some(cur.clone());
     }
-    Some(cur)
+    let canon = cur.canonicalize().unwrap_or_else(|_| cur.clone());
+    Some((cur, canon))
+}
+
+fn build_missing_candidates(
+    lexical_prefix: &Path,
+    existing_prefix: Option<&Path>,
+    rest: &[std::path::Component<'_>],
+) -> Option<(PathBuf, PathBuf)> {
+    let lexical = append_remaining_without_parent(lexical_prefix.to_path_buf(), rest)?;
+    let canon_base = existing_prefix
+        .and_then(|p| p.canonicalize().ok())
+        .unwrap_or_else(|| lexical_prefix.to_path_buf());
+    let canon = append_remaining_without_parent(canon_base, rest)?;
+    Some((lexical, canon))
 }
 
 fn append_remaining_without_parent(

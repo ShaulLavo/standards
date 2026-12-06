@@ -1401,7 +1401,49 @@ impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
         if !self.profile.is_item_active(&arm.attrs) {
             return;
         }
-        visit::visit_arm(self, arm);
+        let saved = self.save_bindings();
+        self.shadow_pattern_bindings(&arm.pat);
+        if let Some((_, guard)) = &arm.guard {
+            self.visit_expr(guard);
+        }
+        self.visit_expr(&arm.body);
+        self.restore_bindings(saved);
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        self.visit_expr(&node.expr);
+        let saved = self.save_bindings();
+        self.shadow_pattern_bindings(&node.pat);
+        self.visit_block(&node.body);
+        self.restore_bindings(saved);
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        self.visit_expr(&node.cond);
+        let saved = self.save_bindings();
+        self.shadow_cond_let_bindings(&node.cond);
+        self.visit_block(&node.then_branch);
+        self.restore_bindings(saved);
+        if let Some((_, else_branch)) = &node.else_branch {
+            self.visit_expr(else_branch);
+        }
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        self.visit_expr(&node.cond);
+        let saved = self.save_bindings();
+        self.shadow_cond_let_bindings(&node.cond);
+        self.visit_block(&node.body);
+        self.restore_bindings(saved);
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        let saved = self.save_bindings();
+        for pat in &node.inputs {
+            self.shadow_pattern_bindings(pat);
+        }
+        self.visit_expr(&node.body);
+        self.restore_bindings(saved);
     }
 
     fn visit_field_value(&mut self, fv: &'ast FieldValue) {
@@ -1423,7 +1465,16 @@ impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
             return;
         }
         if let Stmt::Local(local) = stmt {
+            // Visit initializer and diverge branch BEFORE installing new local bindings
+            // so `let g = { g.n += 1; 0 };` sees the outer binding `g`.
+            if let Some(init) = &local.init {
+                self.visit_expr(&init.expr);
+                if let Some((_, diverge)) = &init.diverge {
+                    self.visit_expr(diverge);
+                }
+            }
             self.record_local(local);
+            return;
         }
         visit::visit_stmt(self, stmt);
     }
@@ -1476,13 +1527,55 @@ impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
     }
 }
 
+type SavedBodyBindings = (
+    FxHashSet<String>,
+    FxHashMap<String, ReceiverRef>,
+    FxHashMap<String, Vec<String>>,
+);
+
 impl BodyFactVisitor<'_> {
+    fn save_bindings(&self) -> SavedBodyBindings {
+        (
+            self.local_names.clone(),
+            self.locals.clone(),
+            self.locked_static_locals.clone(),
+        )
+    }
+
+    fn restore_bindings(&mut self, saved: SavedBodyBindings) {
+        self.local_names = saved.0;
+        self.locals = saved.1;
+        self.locked_static_locals = saved.2;
+    }
+
+    fn shadow_pattern_bindings(&mut self, pat: &Pat) {
+        let mut names = Vec::new();
+        collect_pat_bound_idents(pat, &mut names);
+        for name in names {
+            self.local_names.insert(name.clone());
+            self.locals.remove(&name);
+            self.locked_static_locals.remove(&name);
+        }
+    }
+
+    fn shadow_cond_let_bindings(&mut self, expr: &Expr) {
+        match unwrap_expr(expr) {
+            Expr::Let(expr_let) => self.shadow_pattern_bindings(&expr_let.pat),
+            Expr::Binary(bin) if matches!(bin.op, BinOp::And(_)) => {
+                self.shadow_cond_let_bindings(&bin.left);
+                self.shadow_cond_let_bindings(&bin.right);
+            }
+            _ => {}
+        }
+    }
+
     fn record_local(&mut self, local: &syn::Local) {
         let (var_name, annotated_ty) = match &local.pat {
             Pat::Type(pt) => (simple_pat_ident(&pt.pat), Some(&*pt.ty)),
             other => (simple_pat_ident(other), None),
         };
         let Some(name) = var_name else {
+            self.shadow_pattern_bindings(&local.pat);
             return;
         };
         self.local_names.insert(name.clone());
@@ -1880,22 +1973,23 @@ fn collect_sig_api_types(
 
 fn collect_simple_types(ty: &Type, out: &mut Vec<SimpleType>) {
     match ty {
-        Type::Path(tp) => {
-            if let Some(st) = type_path_to_simple(tp) {
-                out.push(st);
-            }
-        }
+        Type::Path(tp) => out.extend(type_path_to_simple(tp)),
         Type::Reference(r) => collect_simple_types(&r.elem, out),
         Type::Slice(s) => collect_simple_types(&s.elem, out),
         Type::Array(a) => collect_simple_types(&a.elem, out),
         Type::Paren(p) => collect_simple_types(&p.elem, out),
         Type::Group(g) => collect_simple_types(&g.elem, out),
-        Type::Tuple(t) => {
-            for elem in &t.elems {
-                collect_simple_types(elem, out);
-            }
-        }
+        Type::Tuple(t) => collect_tuple_simple_types(&t.elems, out),
         _ => {}
+    }
+}
+
+fn collect_tuple_simple_types(
+    elems: &syn::punctuated::Punctuated<Type, syn::Token![,]>,
+    out: &mut Vec<SimpleType>,
+) {
+    for elem in elems {
+        collect_simple_types(elem, out);
     }
 }
 
@@ -2066,11 +2160,12 @@ fn flatten_use_tree(
         UseTree::Rename(r) => {
             let mut segments = prefix.clone();
             segments.push(strip_raw_ident(&r.ident.to_string()));
-            let alias = strip_raw_ident(&r.rename.to_string());
+            let raw_alias = strip_raw_ident(&r.rename.to_string());
+            let alias = (raw_alias != "_").then_some(raw_alias);
             out.push(FlatUse {
                 segments,
                 leading_colon,
-                alias: if alias == "_" { None } else { Some(alias) },
+                alias,
                 is_glob: false,
                 is_pub,
                 line,
@@ -2087,10 +2182,21 @@ fn flatten_use_tree(
             });
         }
         UseTree::Group(g) => {
-            for item in &g.items {
-                flatten_use_tree(item, prefix, leading_colon, is_pub, line, out);
-            }
+            flatten_use_group(&g.items, prefix, leading_colon, is_pub, line, out);
         }
+    }
+}
+
+fn flatten_use_group(
+    items: &syn::punctuated::Punctuated<UseTree, syn::Token![,]>,
+    prefix: &mut Vec<String>,
+    leading_colon: bool,
+    is_pub: bool,
+    line: u32,
+    out: &mut Vec<FlatUse>,
+) {
+    for item in items {
+        flatten_use_tree(item, prefix, leading_colon, is_pub, line, out);
     }
 }
 
@@ -2100,41 +2206,58 @@ fn record_foreign_items(
     local_defs: &mut Vec<String>,
 ) {
     for fi in &fm.items {
-        match fi {
-            syn::ForeignItem::Fn(f) if profile.is_item_active(&f.attrs) => {
-                local_defs.push(strip_raw_ident(&f.sig.ident.to_string()));
-            }
-            syn::ForeignItem::Static(s) if profile.is_item_active(&s.attrs) => {
-                local_defs.push(strip_raw_ident(&s.ident.to_string()));
-            }
-            syn::ForeignItem::Type(t) if profile.is_item_active(&t.attrs) => {
-                local_defs.push(strip_raw_ident(&t.ident.to_string()));
-            }
-            _ => {}
+        if let Some(name) = active_foreign_item_name(fi, profile) {
+            local_defs.push(name);
         }
     }
 }
 
+fn active_foreign_item_name(fi: &ForeignItem, profile: &TargetProfile) -> Option<String> {
+    if !profile.is_item_active(foreign_item_attrs(fi)) {
+        return None;
+    }
+    match fi {
+        ForeignItem::Fn(f) => Some(strip_raw_ident(&f.sig.ident.to_string())),
+        ForeignItem::Static(s) => Some(strip_raw_ident(&s.ident.to_string())),
+        ForeignItem::Type(t) => Some(strip_raw_ident(&t.ident.to_string())),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ExcludedSpan {
+    start_line: usize,
+    start_col: usize,
+    end_line: usize,
+    end_col: usize,
+}
+
 fn compute_code_lines(source: &str, syntax: &syn::File, profile: &TargetProfile) -> u32 {
-    let mut excluded: Vec<(usize, usize)> = Vec::new();
+    let mut excluded: Vec<ExcludedSpan> = Vec::new();
     let mut visitor = ExcludedLineVisitor {
         profile,
         excluded: &mut excluded,
     };
     visitor.visit_file(syntax);
     excluded.sort_unstable();
-    let merged = merge_ranges(excluded);
-    count_active_source_lines(source, &merged)
+    count_active_source_lines(source, &excluded)
 }
 
 struct ExcludedLineVisitor<'a> {
     profile: &'a TargetProfile,
-    excluded: &'a mut Vec<(usize, usize)>,
+    excluded: &'a mut Vec<ExcludedSpan>,
 }
 
 impl ExcludedLineVisitor<'_> {
     fn push_span(&mut self, span: proc_macro2::Span) {
-        self.excluded.push((span.start().line, span.end().line));
+        let start = span.start();
+        let end = span.end();
+        self.excluded.push(ExcludedSpan {
+            start_line: start.line,
+            start_col: start.column,
+            end_line: end.line,
+            end_col: end.column,
+        });
     }
 }
 
@@ -2179,12 +2302,44 @@ impl<'ast> Visit<'ast> for ExcludedLineVisitor<'_> {
         visit::visit_field(self, field);
     }
 
+    fn visit_field_value(&mut self, fv: &'ast FieldValue) {
+        if !self.profile.is_item_active(&fv.attrs) {
+            self.push_span(fv.span());
+            return;
+        }
+        visit::visit_field_value(self, fv);
+    }
+
+    fn visit_field_pat(&mut self, fp: &'ast FieldPat) {
+        if !self.profile.is_item_active(&fp.attrs) {
+            self.push_span(fp.span());
+            return;
+        }
+        visit::visit_field_pat(self, fp);
+    }
+
     fn visit_variant(&mut self, variant: &'ast Variant) {
         if !self.profile.is_item_active(&variant.attrs) {
             self.push_span(variant.span());
             return;
         }
         visit::visit_variant(self, variant);
+    }
+
+    fn visit_fn_arg(&mut self, arg: &'ast FnArg) {
+        if !self.profile.is_item_active(fn_arg_attrs(arg)) {
+            self.push_span(arg.span());
+            return;
+        }
+        visit::visit_fn_arg(self, arg);
+    }
+
+    fn visit_generic_param(&mut self, param: &'ast GenericParam) {
+        if !self.profile.is_item_active(generic_param_attrs(param)) {
+            self.push_span(param.span());
+            return;
+        }
+        visit::visit_generic_param(self, param);
     }
 
     fn visit_arm(&mut self, arm: &'ast Arm) {
@@ -2214,6 +2369,41 @@ impl<'ast> Visit<'ast> for ExcludedLineVisitor<'_> {
     }
 }
 
+fn collect_pat_bound_idents(pat: &Pat, out: &mut Vec<String>) {
+    match pat {
+        Pat::Ident(pi) => {
+            out.push(strip_raw_ident(&pi.ident.to_string()));
+            if let Some((_, sub)) = &pi.subpat {
+                collect_pat_bound_idents(sub, out);
+            }
+        }
+        Pat::Type(pt) => collect_pat_bound_idents(&pt.pat, out),
+        Pat::Reference(pr) => collect_pat_bound_idents(&pr.pat, out),
+        Pat::Paren(pp) => collect_pat_bound_idents(&pp.pat, out),
+        Pat::Tuple(pt) => collect_pat_list_idents(&pt.elems, out),
+        Pat::TupleStruct(pts) => collect_pat_list_idents(&pts.elems, out),
+        Pat::Slice(ps) => collect_pat_list_idents(&ps.elems, out),
+        Pat::Or(po) => collect_pat_list_idents(&po.cases, out),
+        Pat::Struct(ps) => collect_struct_pat_idents(&ps.fields, out),
+        _ => {}
+    }
+}
+
+fn collect_pat_list_idents<P>(items: &syn::punctuated::Punctuated<Pat, P>, out: &mut Vec<String>) {
+    for pat in items {
+        collect_pat_bound_idents(pat, out);
+    }
+}
+
+fn collect_struct_pat_idents(
+    fields: &syn::punctuated::Punctuated<FieldPat, syn::Token![,]>,
+    out: &mut Vec<String>,
+) {
+    for fp in fields {
+        collect_pat_bound_idents(&fp.pat, out);
+    }
+}
+
 fn is_data_table_item(item: &Item) -> bool {
     let (expr, span) = match item {
         Item::Const(c) => (&*c.expr, c.span()),
@@ -2234,75 +2424,112 @@ fn is_static_data_expr(expr: &Expr) -> bool {
     }
 }
 
-fn merge_ranges(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1 + 1
-        {
-            last.1 = last.1.max(end);
-            continue;
-        }
-        merged.push((start, end));
-    }
-    merged
-}
-
-fn count_active_source_lines(source: &str, excluded: &[(usize, usize)]) -> u32 {
+fn count_active_source_lines(source: &str, excluded: &[ExcludedSpan]) -> u32 {
     let mut count = 0u32;
     let mut block_depth = 0u32;
-    let mut range_idx = 0usize;
+    let mut active_start = 0usize;
+    let mut line_cols: Vec<(usize, usize)> = Vec::new();
 
     for (zero_idx, line) in source.lines().enumerate() {
         let line_no = zero_idx + 1;
-        let has_code = scan_line_for_code(line, &mut block_depth);
-        while range_idx < excluded.len() && excluded[range_idx].1 < line_no {
-            range_idx += 1;
+        while active_start < excluded.len() && excluded[active_start].end_line < line_no {
+            active_start += 1;
         }
-        let is_excluded = range_idx < excluded.len()
-            && line_no >= excluded[range_idx].0
-            && line_no <= excluded[range_idx].1;
-        if has_code && !is_excluded {
+        collect_line_excluded_cols(line, line_no, &excluded[active_start..], &mut line_cols);
+        if scan_line_for_active_code(line, &line_cols, &mut block_depth) {
             count = count.saturating_add(1);
         }
     }
     count
 }
 
-fn scan_line_for_code(line: &str, block_depth: &mut u32) -> bool {
-    let bytes = line.as_bytes();
+fn collect_line_excluded_cols(
+    line: &str,
+    line_no: usize,
+    spans: &[ExcludedSpan],
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    let chars: Vec<char> = line.chars().collect();
+    for sp in spans {
+        if sp.start_line > line_no {
+            break;
+        }
+        if sp.end_line < line_no {
+            continue;
+        }
+        let c0 = if sp.start_line == line_no {
+            sp.start_col
+        } else {
+            0
+        };
+        let mut c1 = if sp.end_line == line_no {
+            sp.end_col
+        } else {
+            chars.len()
+        };
+        if sp.end_line == line_no {
+            c1 = extend_past_trailing_delimiter(&chars, c1);
+        }
+        out.push((c0, c1));
+    }
+}
+
+fn extend_past_trailing_delimiter(chars: &[char], mut col: usize) -> usize {
+    let mut probe = col;
+    while probe < chars.len() && chars[probe].is_whitespace() {
+        probe += 1;
+    }
+    if probe < chars.len() && matches!(chars[probe], ',' | ';') {
+        col = probe + 1;
+    }
+    col
+}
+
+fn is_col_excluded(col: usize, excluded_cols: &[(usize, usize)]) -> bool {
+    excluded_cols.iter().any(|&(c0, c1)| col >= c0 && col < c1)
+}
+
+fn scan_line_for_active_code(
+    line: &str,
+    excluded_cols: &[(usize, usize)],
+    block_depth: &mut u32,
+) -> bool {
+    let chars: Vec<char> = line.chars().collect();
     let mut i = 0usize;
     let mut has_code = false;
 
-    while i < bytes.len() {
+    while i < chars.len() {
         if *block_depth > 0 {
-            i = advance_block_comment(bytes, i, block_depth);
+            i = advance_block_comment_chars(&chars, i, block_depth);
             continue;
         }
-        if bytes[i].is_ascii_whitespace() {
+        if chars[i].is_whitespace() {
             i += 1;
             continue;
         }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
             break;
         }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
             *block_depth += 1;
             i += 2;
             continue;
         }
-        has_code = true;
+        if !is_col_excluded(i, excluded_cols) {
+            has_code = true;
+        }
         i += 1;
     }
     has_code
 }
 
-fn advance_block_comment(bytes: &[u8], i: usize, block_depth: &mut u32) -> usize {
-    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+fn advance_block_comment_chars(chars: &[char], i: usize, block_depth: &mut u32) -> usize {
+    if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
         *block_depth += 1;
         return i + 2;
     }
-    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+    if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '/' {
         *block_depth -= 1;
         return i + 2;
     }

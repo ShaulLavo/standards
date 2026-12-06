@@ -495,8 +495,6 @@ impl TargetProfile {
         }
         for &width in spec.atomics {
             profile.insert_value("target_has_atomic", width);
-            profile.insert_value("target_has_atomic_load_store", width);
-            profile.insert_value("target_has_atomic_equal_alignment", width);
         }
         for &width in spec.atomic_prim_align {
             profile.insert_value("target_has_atomic_primitive_alignment", width);
@@ -705,6 +703,10 @@ fn is_fixed_target_cfg_key(key: &str) -> bool {
             | "target_endian"
             | "target_pointer_width"
             | "target_family"
+            | "target_has_atomic"
+            | "target_has_atomic_primitive_alignment"
+            | "target_has_atomic_load_store"
+            | "target_has_atomic_equal_alignment"
             | "panic"
     )
 }
