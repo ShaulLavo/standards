@@ -1753,3 +1753,798 @@ fn active_null_export_blocks_conditional_redirect_stays_stable_and_native_js_lib
         );
     }
 }
+
+#[test]
+fn type_alias_intersection_and_chained_contracts_exempt_shallow_methods_and_fields() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/backend.ts",
+                r#"export class Backend {
+  open(id: string) { return id; }
+  close(id: string) { return id; }
+  stat(id: string) { return id; }
+  flush(id: string) { return id; }
+  extra(id: string) { return id; }
+  extra2(id: string) { return id; }
+  extra3(id: string) { return id; }
+}
+"#,
+            ),
+            (
+                "src/models.ts",
+                r#"export interface Contract {}
+export interface Empty {}
+"#,
+            ),
+            (
+                "src/contracts.ts",
+                r#"import type * as Models from './models';
+
+export interface BaseSession {
+  open(id: string): string;
+  close(id: string): string;
+  stat(id: string): string;
+}
+export type ExtendedSession = Readonly<BaseSession> & {
+  flush(id: string): string;
+  tag: string;
+};
+export type ChainedSession = ExtendedSession;
+export type CyclicA = CyclicB & { open(id: string): string };
+export type CyclicB = CyclicA;
+
+// Collision controls: local `Contract` and `T` must NEVER be inherited via `Models.Contract` or `<T>`.
+interface Contract {
+  open(id: string): string;
+  close(id: string): string;
+  stat(id: string): string;
+  count: number;
+}
+export type QualifiedAlias = Models.Contract;
+
+interface T {
+  open(id: string): string;
+  close(id: string): string;
+  stat(id: string): string;
+  count: number;
+}
+export type GenericParamAlias<T> = T & {};
+export const _keepLocalRefs: [Contract | null, T | null] = [null, null];
+"#,
+            ),
+            (
+                "src/shadow_empty_readonly.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+
+interface Readonly<T> {
+  _phantom?: T;
+}
+type ShadowedEmpty = Readonly<BaseSession>;
+
+export class ShadowEmptyImpl implements ShadowedEmpty {
+  public _phantom?: BaseSession;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            (
+                "src/shadow_member_readonly.ts",
+                r#"import { Backend } from './backend';
+import type { Empty } from './models';
+
+interface Readonly<T> {
+  _phantom?: T;
+  open(id: string): string;
+  close(id: string): string;
+  stat(id: string): string;
+}
+type ShadowedMembers = Readonly<Empty>;
+
+export class ShadowMembersImpl implements ShadowedMembers {
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            (
+                "src/adapter.ts",
+                r#"import { Backend } from './backend';
+import type { ChainedSession } from './contracts';
+
+export class SessionAdapter implements ChainedSession {
+  public tag = 'v1';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+  flush(id: string) { return this.backend.flush(id); }
+}
+"#,
+            ),
+            (
+                "src/qualified_collision.ts",
+                r#"import { Backend } from './backend';
+import type { QualifiedAlias } from './contracts';
+
+export class QualifiedCollision implements QualifiedAlias {
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            (
+                "src/generic_collision.ts",
+                r#"import { Backend } from './backend';
+import type { GenericParamAlias } from './contracts';
+import type { Empty } from './models';
+
+export class GenericCollision implements GenericParamAlias<Empty> {
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            (
+                "src/external_writer.ts",
+                r#"import { SessionAdapter } from './adapter';
+import { QualifiedCollision } from './qualified_collision';
+import { GenericCollision } from './generic_collision';
+
+export function rewrite(
+  adapter: SessionAdapter,
+  qualified: QualifiedCollision,
+  generic: GenericCollision,
+) {
+  adapter.tag = 'external';
+  qualified.count = 1;
+  generic.count = 2;
+}
+"#,
+            ),
+            (
+                "src/uncontracted.ts",
+                r#"import { Backend } from './backend';
+import type { CyclicA } from './contracts';
+
+export class NonContractWrapper implements CyclicA {
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  extra(id: string) { return this.backend.extra(id); }
+  extra2(id: string) { return this.backend.extra2(id); }
+  extra3(id: string) { return this.backend.extra3(id); }
+}
+"#,
+            ),
+            // External imported type shadows built-in Readonly even without scanning its .d.ts.
+            (
+                "src/shadow_external_readonly.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+import type { Readonly } from 'external-types';
+
+type ExternalShadowed = Readonly<BaseSession & { count: number }>;
+
+export class ExternalShadowImpl implements ExternalShadowed {
+  public _phantom?: BaseSession & { count: number };
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Value-only `export const Readonly = 0` must NOT shadow built-in type `Readonly<T>`.
+            (
+                "src/value_only_readonly.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+
+export const Readonly = 0;
+type ValueOnlyAlias = Readonly<BaseSession & { tag: string }>;
+
+export class ValueOnlyReadonlyImpl implements ValueOnlyAlias {
+  public tag = 'ok';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Barrel with private `interface Readonly<T>` + explicit re-export `export type { Empty as Readonly }`.
+            (
+                "src/barrel_shadow.ts",
+                r#"export type Empty<T> = { _phantom?: T };
+"#,
+            ),
+            (
+                "src/barrel_private_conflict.ts",
+                r#"interface Readonly<T> {
+  _phantom?: T;
+  open(id: string): string;
+  close(id: string): string;
+  stat(id: string): string;
+  count: number;
+}
+export type { Empty as Readonly } from './barrel_shadow';
+export const _keepPrivate: Readonly<unknown> | null = null;
+"#,
+            ),
+            (
+                "src/barrel_consumer.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+import type { Readonly } from './barrel_private_conflict';
+
+type BarrelShadowed = Required<Readonly<BaseSession & { count: number }>>;
+
+export class BarrelShadowImpl implements BarrelShadowed {
+  public _phantom = null as unknown as BaseSession & { count: number };
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Default export class named `Readonly` must not shadow explicit named re-export `Readonly`.
+            (
+                "src/barrel_default_class_conflict.ts",
+                r#"export default class Readonly<T> {
+  public _phantom?: T;
+  public count = 0;
+  open(id: string) { return id; }
+  close(id: string) { return id; }
+  stat(id: string) { return id; }
+}
+export type { Empty as Readonly } from './barrel_shadow';
+"#,
+            ),
+            (
+                "src/default_class_consumer.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+import type { Readonly } from './barrel_default_class_conflict';
+
+type NamedOverDefault = Readonly<BaseSession & { count: number }>;
+
+export class DefaultClassNamedConsumer implements NamedOverDefault {
+  public _phantom?: BaseSession & { count: number };
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // `export default interface Empty<T> {}` imported as `Readonly` must shadow built-in `Readonly`.
+            (
+                "src/default_empty_iface.ts",
+                r#"export default interface Empty<T> {
+  _phantom?: T;
+}
+"#,
+            ),
+            (
+                "src/default_iface_consumer.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+import type Readonly from './default_empty_iface';
+
+type DefaultIfaceShadowed = Readonly<BaseSession & { count: number }>;
+
+export class DefaultIfaceConsumer implements DefaultIfaceShadowed {
+  public _phantom?: BaseSession & { count: number };
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // `export * as Whatever` is a namespace export, not a star export; `export * from` wins.
+            (
+                "src/ns_noncontract.ts",
+                r#"export type Readonly<T> = { _phantom?: T };
+"#,
+            ),
+            (
+                "src/ns_contract.ts",
+                r#"export interface Readonly<T> {
+  _phantom?: T;
+  open(id: string): string;
+  close(id: string): string;
+  stat(id: string): string;
+  tag: string;
+}
+"#,
+            ),
+            (
+                "src/ns_barrel.ts",
+                r#"export * as Whatever from './ns_noncontract';
+export * from './ns_contract';
+"#,
+            ),
+            (
+                "src/ns_export_consumer.ts",
+                r#"import { Backend } from './backend';
+import type { Empty } from './models';
+import type { Readonly } from './ns_barrel';
+
+type FromStarBarrel = Readonly<Empty>;
+
+export class NsExportConsumer implements FromStarBarrel {
+  public tag = 'ok';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // `import * as Readonly from './models'` is a namespace import, not a bare type shadow.
+            (
+                "src/ns_import_consumer.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+import * as Readonly from './models';
+
+export const _useNs = Readonly;
+type UnshadowedByNsImport = Readonly<BaseSession & { tag: string }>;
+
+export class NsImportConsumer implements UnshadowedByNsImport {
+  public tag = 'ok';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Anonymous `export default class<T> {}` binds in type space and shadows built-in `Readonly`.
+            (
+                "src/default_anon_class.ts",
+                r#"export default class<T> {
+  public _phantom?: T;
+}
+"#,
+            ),
+            (
+                "src/default_anon_consumer.ts",
+                r#"import { Backend } from './backend';
+import type { BaseSession } from './contracts';
+import type Readonly from './default_anon_class';
+
+type AnonClassShadowed = Readonly<BaseSession & { count: number }>;
+
+export class DefaultAnonClassConsumer implements AnonClassShadowed {
+  public _phantom?: BaseSession & { count: number };
+  public count = 0;
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Value-only `export default numberFrom(Marker)` must NOT bind Marker's type as default export.
+            (
+                "src/default_value_expr.ts",
+                r#"class Marker {
+  public tag = 'marker';
+  open(id: string) { return id; }
+  close(id: string) { return id; }
+  stat(id: string) { return id; }
+}
+function numberFrom(_cls: typeof Marker): number {
+  return 1;
+}
+export default numberFrom(Marker);
+"#,
+            ),
+            (
+                "src/default_value_expr_consumer.ts",
+                r#"import { Backend } from './backend';
+import type { Empty } from './models';
+import Readonly from './default_value_expr';
+
+export const _useVal = Readonly;
+type ValueExprAlias = Readonly<Empty>;
+
+export class DefaultValueExprConsumer implements ValueExprAlias {
+  public tag = 'ok';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Anonymous default class static members must NOT suppress instance findings.
+            (
+                "src/default_anon_static.ts",
+                r#"export default class<T> {
+  public _phantom?: T;
+  static tag = '';
+  static open(id: string) { return id; }
+  static close(id: string) { return id; }
+  static stat(id: string) { return id; }
+}
+"#,
+            ),
+            (
+                "src/default_anon_static_consumer.ts",
+                r#"import { Backend } from './backend';
+import type Readonly from './default_anon_static';
+
+type AnonStaticAlias = Readonly<Record<never, never>>;
+
+export class DefaultAnonStaticConsumer implements AnonStaticAlias {
+  public _phantom?: Record<never, never>;
+  public tag = 'inst';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // `export * from './other'; export default 1;` must NOT forward other's default class.
+            (
+                "src/star_default_source.ts",
+                r#"export default class DefaultSource<T> {
+  public _phantom?: T;
+  public tag = 'src';
+  open(id: string) { return id; }
+  close(id: string) { return id; }
+  stat(id: string) { return id; }
+}
+"#,
+            ),
+            (
+                "src/star_default_barrel.ts",
+                r#"export * from './star_default_source';
+export default 1;
+"#,
+            ),
+            (
+                "src/star_default_consumer.ts",
+                r#"import { Backend } from './backend';
+import Readonly from './star_default_barrel';
+
+export const _useBarrelDefault = Readonly;
+type StarDefaultAlias = Readonly<Record<never, never>>;
+
+export class StarDefaultConsumer implements StarDefaultAlias {
+  public tag = 'inst';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Parenthesized `export default (Marker);` exports a value, not Marker's type binding.
+            (
+                "src/default_paren_expr.ts",
+                r#"class Marker {
+  public tag = 'marker';
+  open(id: string) { return id; }
+  close(id: string) { return id; }
+  stat(id: string) { return id; }
+}
+export default (Marker);
+"#,
+            ),
+            (
+                "src/default_paren_consumer.ts",
+                r#"import { Backend } from './backend';
+import Readonly from './default_paren_expr';
+
+export const _useParenDefault = Readonly;
+type ParenDefaultAlias = Readonly<Record<never, never>>;
+
+export class DefaultParenConsumer implements ParenDefaultAlias {
+  public tag = 'inst';
+  constructor(private readonly backend: Backend) {}
+  open(id: string) { return this.backend.open(id); }
+  close(id: string) { return this.backend.close(id); }
+  stat(id: string) { return this.backend.stat(id); }
+}
+"#,
+            ),
+            // Anonymous default class public and override-only constructor parameter properties ARE contract fields.
+            (
+                "src/default_anon_ctor_prop.ts",
+                r#"class Base {
+  protected overridden = 'base';
+}
+export default class extends Base {
+  constructor(public tag: string, override overridden: string) {
+    super();
+  }
+}
+"#,
+            ),
+            (
+                "src/default_anon_ctor_consumer.ts",
+                r#"import type AnonCtorContract from './default_anon_ctor_prop';
+
+type AnonCtorAlias = AnonCtorContract;
+
+export class DefaultAnonCtorConsumer implements AnonCtorAlias {
+  public tag = 'ok';
+  public overridden = 'ok';
+  public bump() {
+    this.tag = 'bumped';
+    this.overridden = 'bumped';
+  }
+}
+"#,
+            ),
+            (
+                "src/external_writer_extra.ts",
+                r#"import { ExternalShadowImpl } from './shadow_external_readonly';
+import { ValueOnlyReadonlyImpl } from './value_only_readonly';
+import { BarrelShadowImpl } from './barrel_consumer';
+import { DefaultClassNamedConsumer } from './default_class_consumer';
+import { DefaultIfaceConsumer } from './default_iface_consumer';
+import { NsExportConsumer } from './ns_export_consumer';
+import { NsImportConsumer } from './ns_import_consumer';
+import { DefaultAnonClassConsumer } from './default_anon_consumer';
+import { DefaultValueExprConsumer } from './default_value_expr_consumer';
+import { DefaultAnonStaticConsumer } from './default_anon_static_consumer';
+import { StarDefaultConsumer } from './star_default_consumer';
+import { DefaultParenConsumer } from './default_paren_consumer';
+import { DefaultAnonCtorConsumer } from './default_anon_ctor_consumer';
+
+export function rewriteExtra(
+  ext: ExternalShadowImpl,
+  val: ValueOnlyReadonlyImpl,
+  barrel: BarrelShadowImpl,
+  defCls: DefaultClassNamedConsumer,
+  defIface: DefaultIfaceConsumer,
+  nsExp: NsExportConsumer,
+  nsImp: NsImportConsumer,
+  defAnon: DefaultAnonClassConsumer,
+  defValExpr: DefaultValueExprConsumer,
+  defAnonStatic: DefaultAnonStaticConsumer,
+  starDef: StarDefaultConsumer,
+  defParen: DefaultParenConsumer,
+  defAnonCtor: DefaultAnonCtorConsumer,
+) {
+  ext.count = 1;
+  val.tag = 'changed';
+  barrel.count = 2;
+  defCls.count = 3;
+  defIface.count = 4;
+  nsExp.tag = 'changed';
+  nsImp.tag = 'changed';
+  defAnon.count = 5;
+  defValExpr.tag = 'changed';
+  defAnonStatic.tag = 'changed';
+  starDef.tag = 'changed';
+  defParen.tag = 'changed';
+  defAnonCtor.tag = 'changed';
+  defAnonCtor.overridden = 'changed';
+}
+"#,
+            ),
+        ],
+    );
+
+    let (_model, outcome) = run_ts(dir.path()).unwrap();
+    assert!(outcome.report.complete);
+    let shallow_findings: Vec<_> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "shallow-module")
+        .collect();
+    let shallow_keys: Vec<&str> = shallow_findings.iter().map(|f| f.key.as_str()).collect();
+
+    // Unshadowed Readonly<BaseSession> (3 methods) + inline flush exempts SessionAdapter.
+    assert!(
+        !shallow_keys.contains(&"src/adapter.ts"),
+        "methods satisfying chained/Readonly/intersection contract must be exempt: {shallow_keys:?}"
+    );
+    // Shadowed local `Readonly<T>` declaring 3 methods exempts ShadowMembersImpl.
+    assert!(
+        !shallow_keys.contains(&"src/shadow_member_readonly.ts"),
+        "local Readonly<T> declaring members must be resolved normally: {shallow_keys:?}"
+    );
+    // Value-only `const Readonly = 0` must NOT shadow built-in `Readonly<BaseSession>`.
+    assert!(
+        !shallow_keys.contains(&"src/value_only_readonly.ts"),
+        "value-only const Readonly must not shadow built-in Readonly type: {shallow_keys:?}"
+    );
+    // `export * as Whatever` must not pollute `export * from './ns_contract'`.
+    assert!(
+        !shallow_keys.contains(&"src/ns_export_consumer.ts"),
+        "namespace export must not override star export: {shallow_keys:?}"
+    );
+    // `import * as Readonly` is a namespace import and must not shadow built-in `Readonly<T>`.
+    assert!(
+        !shallow_keys.contains(&"src/ns_import_consumer.ts"),
+        "namespace import must not shadow built-in Readonly type: {shallow_keys:?}"
+    );
+    // Shadowed empty local `Readonly<T>` must NOT unwrap BaseSession's members.
+    assert!(
+        shallow_keys.contains(&"src/shadow_empty_readonly.ts"),
+        "shadowed empty Readonly<T> must not unwrap BaseSession: {shallow_keys:?}"
+    );
+    // External imported `Readonly` must shadow built-in even when unscanned.
+    assert!(
+        shallow_keys.contains(&"src/shadow_external_readonly.ts"),
+        "external imported Readonly must shadow built-in: {shallow_keys:?}"
+    );
+    // Barrel private `interface Readonly` must not override explicit `export type { Empty as Readonly }`.
+    assert!(
+        shallow_keys.contains(&"src/barrel_consumer.ts"),
+        "explicit re-export in barrel must beat private local declaration: {shallow_keys:?}"
+    );
+    // Default class named `Readonly` must not override explicit named re-export `Readonly`.
+    assert!(
+        shallow_keys.contains(&"src/default_class_consumer.ts"),
+        "explicit named re-export must beat export default class Readonly: {shallow_keys:?}"
+    );
+    // Default interface `export default interface Empty<T> {}` imported as `Readonly` must shadow built-in.
+    assert!(
+        shallow_keys.contains(&"src/default_iface_consumer.ts"),
+        "export default interface imported as Readonly must shadow built-in: {shallow_keys:?}"
+    );
+    // Anonymous `export default class<T> {}` imported as `Readonly` must shadow built-in.
+    assert!(
+        shallow_keys.contains(&"src/default_anon_consumer.ts"),
+        "anonymous export default class imported as Readonly must shadow built-in: {shallow_keys:?}"
+    );
+    // Value-only `export default numberFrom(Marker)` must NOT inherit Marker's members.
+    assert!(
+        shallow_keys.contains(&"src/default_value_expr_consumer.ts"),
+        "value-only default call expression must not bind argument class in type space: {shallow_keys:?}"
+    );
+    // Static members of anonymous default class must NOT suppress instance shallow-module findings.
+    assert!(
+        shallow_keys.contains(&"src/default_anon_static_consumer.ts"),
+        "static members of anonymous default class must not suppress instance shallow-module: {shallow_keys:?}"
+    );
+    // `export * from` must NOT forward default export in type space.
+    assert!(
+        shallow_keys.contains(&"src/star_default_consumer.ts"),
+        "export * must not forward default class in type space: {shallow_keys:?}"
+    );
+    // Parenthesized `export default (Marker)` must NOT bind Marker in type space.
+    assert!(
+        shallow_keys.contains(&"src/default_paren_consumer.ts"),
+        "parenthesized export default (Marker) must not bind Marker in type space: {shallow_keys:?}"
+    );
+    // Qualified `Models.Contract` and generic `<T>` must NOT collide with local `Contract` or `T`.
+    assert!(
+        shallow_keys.contains(&"src/qualified_collision.ts"),
+        "Models.Contract must not inherit local Contract: {shallow_keys:?}"
+    );
+    assert!(
+        shallow_keys.contains(&"src/generic_collision.ts"),
+        "GenericParamAlias<Empty> must not inherit local T: {shallow_keys:?}"
+    );
+
+    // CyclicA exempts `open`, leaving exactly the 3 non-contract forwards (extra, extra2, extra3).
+    let uncontracted = shallow_findings
+        .iter()
+        .find(|f| f.key == "src/uncontracted.ts")
+        .expect("non-contract forwarding methods must be flagged");
+    assert_eq!(uncontracted.measure, 3);
+    let reported_methods: Vec<&str> = uncontracted
+        .notes
+        .iter()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .collect();
+    assert_eq!(
+        reported_methods,
+        vec![
+            "NonContractWrapper.extra",
+            "NonContractWrapper.extra2",
+            "NonContractWrapper.extra3",
+        ],
+        "expected exact non-contract methods, got notes: {:?}",
+        uncontracted.notes
+    );
+
+    // Field-leak: contract fields are exempt; shadowed/collision fields remain flagged.
+    let field_leaks: Vec<&str> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "field-leak")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert!(!field_leaks.contains(&"src/adapter.ts#SessionAdapter.tag"));
+    assert!(
+        !field_leaks.contains(&"src/value_only_readonly.ts#ValueOnlyReadonlyImpl.tag"),
+        "value-only const Readonly must not block contract field exemption: {field_leaks:?}"
+    );
+    assert!(
+        !field_leaks.contains(&"src/ns_export_consumer.ts#NsExportConsumer.tag"),
+        "namespace export must not block star export field exemption: {field_leaks:?}"
+    );
+    assert!(
+        !field_leaks.contains(&"src/ns_import_consumer.ts#NsImportConsumer.tag"),
+        "namespace import must not block built-in Readonly field exemption: {field_leaks:?}"
+    );
+    assert!(
+        !field_leaks.contains(&"src/default_anon_ctor_consumer.ts#DefaultAnonCtorConsumer.tag"),
+        "anonymous default class public constructor parameter property must exempt field-leak: {field_leaks:?}"
+    );
+    assert!(
+        !field_leaks
+            .contains(&"src/default_anon_ctor_consumer.ts#DefaultAnonCtorConsumer.overridden"),
+        "anonymous default class override-only constructor parameter property must exempt field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/shadow_external_readonly.ts#ExternalShadowImpl.count"),
+        "external imported Readonly must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/barrel_consumer.ts#BarrelShadowImpl.count"),
+        "barrel private Readonly must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/default_class_consumer.ts#DefaultClassNamedConsumer.count"),
+        "export default class Readonly must not suppress field-leak on named import: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/default_iface_consumer.ts#DefaultIfaceConsumer.count"),
+        "export default interface imported as Readonly must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/default_anon_consumer.ts#DefaultAnonClassConsumer.count"),
+        "anonymous export default class must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/default_value_expr_consumer.ts#DefaultValueExprConsumer.tag"),
+        "value-only default call expression must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/default_anon_static_consumer.ts#DefaultAnonStaticConsumer.tag"),
+        "static members of anonymous default class must not suppress instance field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/star_default_consumer.ts#StarDefaultConsumer.tag"),
+        "export * must not forward default class to suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/default_paren_consumer.ts#DefaultParenConsumer.tag"),
+        "parenthesized export default (Marker) must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/qualified_collision.ts#QualifiedCollision.count"),
+        "Models.Contract must not suppress field-leak: {field_leaks:?}"
+    );
+    assert!(
+        field_leaks.contains(&"src/generic_collision.ts#GenericCollision.count"),
+        "GenericParamAlias<Empty> must not suppress field-leak: {field_leaks:?}"
+    );
+}

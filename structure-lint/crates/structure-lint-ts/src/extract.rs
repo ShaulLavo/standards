@@ -119,9 +119,11 @@ pub fn extract_file(
         code_lines: count_code_lines(&parsed.program, &source_text, &lines),
         imports: Vec::new(),
         local_decls: FxHashMap::default(),
+        local_type_decls: FxHashSet::default(),
         local_exports: FxHashMap::default(),
         type_only_local_exports: FxHashSet::default(),
         default_export_local: None,
+        default_type_export: None,
         classes: Vec::new(),
         interfaces: FxHashMap::default(),
         type_shapes: Vec::new(),
@@ -202,77 +204,108 @@ fn extract_top_level(
 ) {
     let metadata_used = collect_decorator_metadata_type_names(program);
     for stmt in &program.body {
-        match stmt {
-            Statement::ImportDeclaration(imp) => {
-                facts.is_module = true;
-                record_import(imp, lines, semantic, &metadata_used, facts);
-            }
-            Statement::ExportDeclaration(exp) => {
-                facts.is_module = true;
-                record_declaration(
-                    &exp.declaration,
-                    source,
-                    lines,
-                    semantic,
-                    literal_spans,
-                    Some(true),
-                    facts,
-                );
-            }
-            Statement::ExportNamedDeclaration(exp) => {
-                facts.is_module = true;
-                record_export_named(exp, facts);
-            }
-            Statement::ExportFromDeclaration(exp) => {
-                facts.is_module = true;
-                record_export_from(exp, lines, facts);
-            }
-            Statement::ExportAllDeclaration(exp) => {
-                facts.is_module = true;
-                facts.imports.push(ImportSpec {
-                    specifier: exp.source.value.display().to_string(),
-                    line: lines.line_of(exp.span.start),
-                    is_type_only: exp.export_kind.is_type(),
-                    is_side_effect_only: false,
-                    is_reexport: true,
-                    is_export_all: true,
-                    is_dynamic_require: false,
-                    bindings: Vec::new(),
-                });
-            }
-            Statement::ExportDefaultDeclaration(exp) => {
-                facts.is_module = true;
-                record_export_default(exp, source, lines, semantic, facts);
-            }
-            Statement::TSImportEqualsDeclaration(imp_eq) => {
-                facts.is_module = true;
-                if let TSModuleReference::ExternalModuleReference(ext) = &imp_eq.module_reference {
-                    let local = imp_eq.id.name.to_string();
-                    let is_val = is_symbol_value_used(semantic, imp_eq.id.symbol_id.get());
-                    facts.imports.push(ImportSpec {
-                        specifier: ext.expression.value.display().to_string(),
-                        line: lines.line_of(imp_eq.span.start),
-                        is_type_only: imp_eq.import_kind.is_type(),
-                        is_side_effect_only: false,
-                        is_reexport: false,
-                        is_export_all: false,
-                        is_dynamic_require: false,
-                        bindings: vec![ImportedBinding {
-                            local: local.clone(),
-                            imported: "*".to_string(),
-                            is_type_only: imp_eq.import_kind.is_type(),
-                            used_as_value: is_val,
-                            used_in_decorator_metadata: metadata_used.contains(&local),
-                        }],
-                    });
-                }
-            }
-            _ => {
-                if let Some(decl) = stmt.as_declaration() {
-                    record_declaration(decl, source, lines, semantic, literal_spans, None, facts);
-                }
-            }
+        record_top_level_statement(
+            stmt,
+            source,
+            lines,
+            semantic,
+            literal_spans,
+            &metadata_used,
+            facts,
+        );
+    }
+}
+
+fn record_top_level_statement(
+    stmt: &Statement<'_>,
+    source: &str,
+    lines: &LineIndex,
+    semantic: &Semantic<'_>,
+    literal_spans: &[(usize, usize)],
+    metadata_used: &FxHashSet<String>,
+    facts: &mut FileFacts,
+) {
+    match stmt {
+        Statement::ImportDeclaration(imp) => {
+            facts.is_module = true;
+            record_import(imp, lines, semantic, metadata_used, facts);
         }
+        Statement::ExportDeclaration(exp) => {
+            facts.is_module = true;
+            record_declaration(
+                &exp.declaration,
+                source,
+                lines,
+                semantic,
+                literal_spans,
+                Some(true),
+                facts,
+            );
+        }
+        Statement::ExportNamedDeclaration(exp) => {
+            facts.is_module = true;
+            record_export_named(exp, facts);
+        }
+        Statement::ExportFromDeclaration(exp) => {
+            facts.is_module = true;
+            record_export_from(exp, lines, facts);
+        }
+        Statement::ExportAllDeclaration(exp) => {
+            facts.is_module = true;
+            record_export_all(exp, lines, facts);
+        }
+        Statement::ExportDefaultDeclaration(exp) => {
+            facts.is_module = true;
+            record_export_default(exp, source, lines, semantic, literal_spans, facts);
+        }
+        Statement::TSImportEqualsDeclaration(imp_eq) => {
+            facts.is_module = true;
+            record_ts_import_equals(imp_eq, lines, semantic, metadata_used, facts);
+        }
+        _ => record_non_module_statement(stmt, source, lines, semantic, literal_spans, facts),
+    }
+}
+
+fn record_ts_import_equals(
+    imp_eq: &TSImportEqualsDeclaration<'_>,
+    lines: &LineIndex,
+    semantic: &Semantic<'_>,
+    metadata_used: &FxHashSet<String>,
+    facts: &mut FileFacts,
+) {
+    let TSModuleReference::ExternalModuleReference(ext) = &imp_eq.module_reference else {
+        return;
+    };
+    let local = imp_eq.id.name.to_string();
+    let is_val = is_symbol_value_used(semantic, imp_eq.id.symbol_id.get());
+    facts.imports.push(ImportSpec {
+        specifier: ext.expression.value.display().to_string(),
+        line: lines.line_of(imp_eq.span.start),
+        is_type_only: imp_eq.import_kind.is_type(),
+        is_side_effect_only: false,
+        is_reexport: false,
+        is_export_all: false,
+        is_dynamic_require: false,
+        bindings: vec![ImportedBinding {
+            local: local.clone(),
+            imported: "*".to_string(),
+            is_type_only: imp_eq.import_kind.is_type(),
+            used_as_value: is_val,
+            used_in_decorator_metadata: metadata_used.contains(&local),
+        }],
+    });
+}
+
+fn record_non_module_statement(
+    stmt: &Statement<'_>,
+    source: &str,
+    lines: &LineIndex,
+    semantic: &Semantic<'_>,
+    literal_spans: &[(usize, usize)],
+    facts: &mut FileFacts,
+) {
+    if let Some(decl) = stmt.as_declaration() {
+        record_declaration(decl, source, lines, semantic, literal_spans, None, facts);
     }
 }
 
@@ -397,52 +430,201 @@ fn record_export_from(exp: &ExportFromDeclaration<'_>, lines: &LineIndex, facts:
     });
 }
 
+fn record_export_all(exp: &ExportAllDeclaration<'_>, lines: &LineIndex, facts: &mut FileFacts) {
+    let type_only = exp.export_kind.is_type();
+    let (is_export_all, bindings) = match &exp.exported {
+        Some(exported) => (
+            false,
+            vec![ImportedBinding {
+                local: exported.name().to_string(),
+                imported: "*".to_string(),
+                is_type_only: type_only,
+                used_as_value: !type_only,
+                used_in_decorator_metadata: false,
+            }],
+        ),
+        None => (true, Vec::new()),
+    };
+    facts.imports.push(ImportSpec {
+        specifier: exp.source.value.display().to_string(),
+        line: lines.line_of(exp.span.start),
+        is_type_only: type_only,
+        is_side_effect_only: false,
+        is_reexport: true,
+        is_export_all,
+        is_dynamic_require: false,
+        bindings,
+    });
+}
+
 fn record_export_default(
     exp: &ExportDefaultDeclaration<'_>,
     source: &str,
     lines: &LineIndex,
     semantic: &Semantic<'_>,
+    literal_spans: &[(usize, usize)],
     facts: &mut FileFacts,
 ) {
     match &exp.declaration {
         ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
-            let name = func
-                .id
-                .as_ref()
-                .map(|id| id.name.to_string())
-                .unwrap_or_else(|| default_component_name(&facts.rel_path));
-            if let Some(id) = &func.id {
-                facts.default_export_local = Some(id.name.to_string());
-                record_local_decl(
-                    &id.name,
-                    DeclKind::Function,
-                    lines.line_of(func.span.start),
-                    true,
-                    facts,
-                );
-            }
-            record_function_facts(&name, func, source, lines, semantic, true, facts);
+            record_default_function(func, source, lines, semantic, facts);
         }
         ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-            if let Some(id) = &class.id {
-                facts.default_export_local = Some(id.name.to_string());
-            }
-            record_class(class, source, lines, semantic, true, facts);
+            record_default_class(class, source, lines, semantic, facts);
         }
-        _ => {
-            if let Some(expr) = exp.declaration.as_expression() {
-                if let Some(ident) = wrapped_component_ident(expr) {
-                    facts.default_export_local = Some(ident.clone());
-                    facts
-                        .component_wrappers
-                        .insert("default".to_string(), ident);
-                }
-                if let Some(wrapped) = unwrap_component_expr(expr) {
-                    let display = default_component_name(&facts.rel_path);
-                    record_wrapped_component("default", &display, wrapped, lines, semantic, facts);
-                }
-            }
+        ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
+            record_default_interface(iface, source, literal_spans, lines, facts);
         }
+        _ => record_export_default_expr(&exp.declaration, lines, semantic, facts),
+    }
+}
+
+fn record_default_function(
+    func: &Function<'_>,
+    source: &str,
+    lines: &LineIndex,
+    semantic: &Semantic<'_>,
+    facts: &mut FileFacts,
+) {
+    let name = func
+        .id
+        .as_ref()
+        .map(|id| id.name.to_string())
+        .unwrap_or_else(|| default_component_name(&facts.rel_path));
+    if let Some(id) = &func.id {
+        facts.default_export_local = Some(id.name.to_string());
+        record_local_decl(
+            &id.name,
+            DeclKind::Function,
+            lines.line_of(func.span.start),
+            false,
+            facts,
+        );
+    }
+    record_function_facts(&name, func, source, lines, semantic, true, facts);
+}
+
+fn record_default_class(
+    class: &Class<'_>,
+    source: &str,
+    lines: &LineIndex,
+    semantic: &Semantic<'_>,
+    facts: &mut FileFacts,
+) {
+    if let Some(id) = &class.id {
+        let name = id.name.to_string();
+        facts.default_export_local = Some(name.clone());
+        facts.default_type_export = Some(crate::facts::DefaultTypeExport::Local(name));
+        record_class(class, source, lines, semantic, false, facts);
+        return;
+    }
+    let members = collect_anonymous_class_members(class);
+    facts.default_type_export = Some(crate::facts::DefaultTypeExport::AnonymousClass(members));
+}
+
+fn collect_anonymous_class_members(class: &Class<'_>) -> FxHashSet<String> {
+    let mut members = FxHashSet::default();
+    for el in &class.body.body {
+        collect_anonymous_class_element(el, &mut members);
+    }
+    members
+}
+
+fn collect_anonymous_class_element(el: &ClassElement<'_>, members: &mut FxHashSet<String>) {
+    if let ClassElement::MethodDefinition(m) = el
+        && m.kind == MethodDefinitionKind::Constructor
+    {
+        collect_public_ctor_param_properties(&m.value.params.items, members);
+        return;
+    }
+    if let Some(name) = anonymous_class_element_name(el) {
+        members.insert(name);
+    }
+}
+
+fn collect_public_ctor_param_properties(
+    params: &[FormalParameter<'_>],
+    members: &mut FxHashSet<String>,
+) {
+    for param in params {
+        if !param.has_modifier() || is_non_public_accessibility(param.accessibility) {
+            continue;
+        }
+        if let Some(name) = binding_ident_name(&param.pattern) {
+            members.insert(name);
+        }
+    }
+}
+
+fn anonymous_class_element_name(el: &ClassElement<'_>) -> Option<String> {
+    match el {
+        ClassElement::MethodDefinition(m)
+            if !m.r#static
+                && m.kind != MethodDefinitionKind::Constructor
+                && !is_non_public_accessibility(m.accessibility) =>
+        {
+            property_key_name(&m.key)
+        }
+        ClassElement::PropertyDefinition(p)
+            if !p.r#static && !is_non_public_accessibility(p.accessibility) =>
+        {
+            property_key_name(&p.key)
+        }
+        ClassElement::AccessorProperty(p)
+            if !p.r#static && !is_non_public_accessibility(p.accessibility) =>
+        {
+            property_key_name(&p.key)
+        }
+        _ => None,
+    }
+}
+
+fn is_non_public_accessibility(acc: Option<TSAccessibility>) -> bool {
+    matches!(
+        acc,
+        Some(TSAccessibility::Private | TSAccessibility::Protected)
+    )
+}
+
+fn record_default_interface(
+    iface: &TSInterfaceDeclaration<'_>,
+    source: &str,
+    literal_spans: &[(usize, usize)],
+    lines: &LineIndex,
+    facts: &mut FileFacts,
+) {
+    let name = iface.id.name.to_string();
+    let line = lines.line_of(iface.span.start);
+    facts.default_export_local = Some(name.clone());
+    facts.default_type_export = Some(crate::facts::DefaultTypeExport::Local(name.clone()));
+    record_local_decl(&name, DeclKind::Interface, line, false, facts);
+    if !iface.declare {
+        record_interface(iface, source, literal_spans, line, facts);
+    }
+}
+
+fn record_export_default_expr(
+    decl: &ExportDefaultDeclarationKind<'_>,
+    lines: &LineIndex,
+    semantic: &Semantic<'_>,
+    facts: &mut FileFacts,
+) {
+    let Some(expr) = decl.as_expression() else {
+        return;
+    };
+    if let Expression::Identifier(id) = expr {
+        facts.default_type_export =
+            Some(crate::facts::DefaultTypeExport::Local(id.name.to_string()));
+    }
+    if let Some(ident) = wrapped_component_ident(expr) {
+        facts.default_export_local = Some(ident.clone());
+        facts
+            .component_wrappers
+            .insert("default".to_string(), ident);
+    }
+    if let Some(wrapped) = unwrap_component_expr(expr) {
+        let display = default_component_name(&facts.rel_path);
+        record_wrapped_component("default", &display, wrapped, lines, semantic, facts);
     }
 }
 
@@ -457,6 +639,9 @@ fn default_component_name(rel_path: &str) -> String {
 }
 
 fn record_local_decl(name: &str, kind: DeclKind, line: u32, exported: bool, facts: &mut FileFacts) {
+    if kind.is_type_decl() {
+        facts.local_type_decls.insert(name.to_string());
+    }
     let entry = facts
         .local_decls
         .entry(name.to_string())
@@ -1081,38 +1266,8 @@ fn record_interface(
     line: u32,
     facts: &mut FileFacts,
 ) {
-    let mut members = FxHashSet::default();
-    let mut parts = Vec::new();
-    let mut has_any = false;
-    let mut all_callable = true;
-
-    for sig in &iface.body.body {
-        has_any = true;
-        parts.push(normalize_type_text(sig.span(), source, literal_spans));
-        match sig {
-            TSSignature::TSCallSignatureDeclaration(_) => {}
-            TSSignature::TSMethodSignature(m) => {
-                if let Some(n) = property_key_name(&m.key) {
-                    members.insert(n);
-                }
-            }
-            TSSignature::TSPropertySignature(p) => {
-                if let Some(n) = property_key_name(&p.key) {
-                    members.insert(n);
-                }
-                let callable_prop = p
-                    .type_annotation
-                    .as_ref()
-                    .is_some_and(|ta| is_callable_ts_type(&ta.type_annotation));
-                if !callable_prop {
-                    all_callable = false;
-                }
-            }
-            _ => {
-                all_callable = false;
-            }
-        }
-    }
+    let (members, mut parts, is_callback_only) =
+        collect_signature_members(&iface.body.body, source, literal_spans);
 
     let mut extends = Vec::new();
     let mut heritage_parts = Vec::new();
@@ -1129,7 +1284,8 @@ fn record_interface(
             name: iface.id.name.to_string(),
             members,
             extends,
-            is_callback_only: has_any && all_callable,
+            utilities: Vec::new(),
+            is_callback_only,
         },
     );
 
@@ -1160,6 +1316,45 @@ fn record_interface(
     }
 }
 
+fn collect_signature_members(
+    sigs: &[TSSignature<'_>],
+    source: &str,
+    literal_spans: &[(usize, usize)],
+) -> (FxHashSet<String>, Vec<String>, bool) {
+    let mut members = FxHashSet::default();
+    let mut parts = Vec::with_capacity(sigs.len());
+    let mut all_callable = !sigs.is_empty();
+    for sig in sigs {
+        parts.push(normalize_type_text(sig.span(), source, literal_spans));
+        record_single_signature(sig, &mut members, &mut all_callable);
+    }
+    (members, parts, all_callable)
+}
+
+fn record_single_signature(
+    sig: &TSSignature<'_>,
+    members: &mut FxHashSet<String>,
+    all_callable: &mut bool,
+) {
+    if let Some(name) = signature_member_name(sig) {
+        members.insert(name);
+    }
+    if !is_callable_signature(sig) {
+        *all_callable = false;
+    }
+}
+
+fn is_callable_signature(sig: &TSSignature<'_>) -> bool {
+    match sig {
+        TSSignature::TSCallSignatureDeclaration(_) | TSSignature::TSMethodSignature(_) => true,
+        TSSignature::TSPropertySignature(p) => p
+            .type_annotation
+            .as_ref()
+            .is_some_and(|ta| is_callable_ts_type(&ta.type_annotation)),
+        _ => false,
+    }
+}
+
 fn record_type_alias(
     alias: &TSTypeAliasDeclaration<'_>,
     source: &str,
@@ -1169,46 +1364,19 @@ fn record_type_alias(
 ) {
     let (head, mut parts) = match &alias.type_annotation {
         TSType::TSTypeLiteral(lit) => {
-            let mut all_callable = !lit.members.is_empty();
-            let mut members = FxHashSet::default();
-            let p: Vec<String> = lit
-                .members
-                .iter()
-                .map(|m| {
-                    match m {
-                        TSSignature::TSCallSignatureDeclaration(_) => {}
-                        TSSignature::TSMethodSignature(ms) => {
-                            if let Some(n) = property_key_name(&ms.key) {
-                                members.insert(n);
-                            }
-                        }
-                        TSSignature::TSPropertySignature(ps) => {
-                            if let Some(n) = property_key_name(&ps.key) {
-                                members.insert(n);
-                            }
-                            if !ps
-                                .type_annotation
-                                .as_ref()
-                                .is_some_and(|ta| is_callable_ts_type(&ta.type_annotation))
-                            {
-                                all_callable = false;
-                            }
-                        }
-                        _ => all_callable = false,
-                    }
-                    normalize_type_text(m.span(), source, literal_spans)
-                })
-                .collect();
+            let (members, parts, is_callback_only) =
+                collect_signature_members(&lit.members, source, literal_spans);
             facts.interfaces.insert(
                 alias.id.name.to_string(),
                 InterfaceDeclInfo {
                     name: alias.id.name.to_string(),
                     members,
                     extends: Vec::new(),
-                    is_callback_only: all_callable,
+                    utilities: Vec::new(),
+                    is_callback_only,
                 },
             );
-            ("interface ", p)
+            ("interface ", parts)
         }
         TSType::TSUnionType(u) => (
             "union",
@@ -1224,9 +1392,16 @@ fn record_type_alias(
                     name: alias.id.name.to_string(),
                     members: FxHashSet::default(),
                     extends: Vec::new(),
+                    utilities: Vec::new(),
                     is_callback_only: true,
                 },
             );
+            return;
+        }
+        TSType::TSIntersectionType(_)
+        | TSType::TSTypeReference(_)
+        | TSType::TSParenthesizedType(_) => {
+            record_type_alias_contract(alias, facts);
             return;
         }
         _ => return,
@@ -1252,6 +1427,131 @@ fn record_type_alias(
         line,
         shape: format!("{head}<{params}>{}", parts.join(";")),
         member_count: u32::try_from(parts.len()).unwrap_or(0),
+    });
+}
+
+#[derive(Default)]
+struct ContractAccum {
+    members: FxHashSet<String>,
+    extends: Vec<String>,
+    utilities: Vec<UtilityContractBranch>,
+}
+
+fn record_type_alias_contract(alias: &TSTypeAliasDeclaration<'_>, facts: &mut FileFacts) {
+    let type_params: FxHashSet<String> = alias
+        .type_parameters
+        .as_ref()
+        .map(|tp| tp.params.iter().map(|p| p.name.name.to_string()).collect())
+        .unwrap_or_default();
+    let mut acc = ContractAccum::default();
+    collect_contract_type_info(&alias.type_annotation, &type_params, &mut acc);
+    if acc.members.is_empty() && acc.extends.is_empty() && acc.utilities.is_empty() {
+        return;
+    }
+    let name = alias.id.name.to_string();
+    facts.interfaces.insert(
+        name.clone(),
+        InterfaceDeclInfo {
+            name,
+            members: acc.members,
+            extends: acc.extends,
+            utilities: acc.utilities,
+            is_callback_only: false,
+        },
+    );
+}
+
+fn collect_contract_type_info(
+    ty: &TSType<'_>,
+    type_params: &FxHashSet<String>,
+    acc: &mut ContractAccum,
+) {
+    match ty {
+        TSType::TSParenthesizedType(paren) => {
+            collect_contract_type_info(&paren.type_annotation, type_params, acc);
+        }
+        TSType::TSIntersectionType(inter) => {
+            collect_intersection_contract(&inter.types, type_params, acc);
+        }
+        TSType::TSTypeLiteral(lit) => {
+            collect_type_literal_member_names(lit, &mut acc.members);
+        }
+        TSType::TSTypeReference(tr) => {
+            collect_type_ref_contract(tr, type_params, acc);
+        }
+        _ => {}
+    }
+}
+
+fn collect_intersection_contract(
+    branches: &[TSType<'_>],
+    type_params: &FxHashSet<String>,
+    acc: &mut ContractAccum,
+) {
+    for branch in branches {
+        collect_contract_type_info(branch, type_params, acc);
+    }
+}
+
+fn collect_type_literal_member_names(
+    lit: &oxc_ast::ast::TSTypeLiteral<'_>,
+    members: &mut FxHashSet<String>,
+) {
+    for sig in &lit.members {
+        if let Some(name) = signature_member_name(sig) {
+            members.insert(name);
+        }
+    }
+}
+
+fn signature_member_name(sig: &TSSignature<'_>) -> Option<String> {
+    match sig {
+        TSSignature::TSMethodSignature(ms) => property_key_name(&ms.key),
+        TSSignature::TSPropertySignature(ps) => property_key_name(&ps.key),
+        _ => None,
+    }
+}
+
+fn collect_type_ref_contract(
+    tr: &oxc_ast::ast::TSTypeReference<'_>,
+    type_params: &FxHashSet<String>,
+    acc: &mut ContractAccum,
+) {
+    let TSTypeName::IdentifierReference(ident) = &tr.type_name else {
+        return;
+    };
+    let name = ident.name.as_str();
+    if type_params.contains(name) {
+        return;
+    }
+    if matches!(name, "Readonly" | "Partial" | "Required") {
+        collect_utility_ref_contract(name, tr, type_params, acc);
+        return;
+    }
+    acc.extends.push(name.to_string());
+}
+
+fn collect_utility_ref_contract(
+    name: &str,
+    tr: &oxc_ast::ast::TSTypeReference<'_>,
+    type_params: &FxHashSet<String>,
+    acc: &mut ContractAccum,
+) {
+    let Some(args) = &tr.type_arguments else {
+        acc.extends.push(name.to_string());
+        return;
+    };
+    if args.params.len() != 1 {
+        acc.extends.push(name.to_string());
+        return;
+    }
+    let mut inner = ContractAccum::default();
+    collect_contract_type_info(&args.params[0], type_params, &mut inner);
+    acc.utilities.push(UtilityContractBranch {
+        name: name.to_string(),
+        members: inner.members,
+        extends: inner.extends,
+        utilities: inner.utilities,
     });
 }
 

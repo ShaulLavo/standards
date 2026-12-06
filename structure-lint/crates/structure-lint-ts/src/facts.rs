@@ -20,6 +20,17 @@ impl DeclKind {
             DeclKind::Interface | DeclKind::TypeAlias => false,
         }
     }
+
+    pub fn is_type_decl(self) -> bool {
+        matches!(
+            self,
+            DeclKind::Class
+                | DeclKind::Enum
+                | DeclKind::ConstEnum
+                | DeclKind::Interface
+                | DeclKind::TypeAlias
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -111,10 +122,19 @@ pub struct ForwardCandidate {
 }
 
 #[derive(Debug, Clone)]
+pub struct UtilityContractBranch {
+    pub name: String,
+    pub members: FxHashSet<String>,
+    pub extends: Vec<String>,
+    pub utilities: Vec<UtilityContractBranch>,
+}
+
+#[derive(Debug, Clone)]
 pub struct InterfaceDeclInfo {
     pub name: String,
     pub members: FxHashSet<String>,
     pub extends: Vec<String>,
+    pub utilities: Vec<UtilityContractBranch>,
     /// True if every member is a call signature or function-typed property (handler/callback slot).
     pub is_callback_only: bool,
 }
@@ -210,6 +230,12 @@ pub struct StateMutationSite {
 }
 
 #[derive(Debug, Clone)]
+pub enum DefaultTypeExport {
+    Local(String),
+    AnonymousClass(FxHashSet<String>),
+}
+
+#[derive(Debug, Clone)]
 pub struct FileFacts {
     pub abs_path: PathBuf,
     pub rel_path: String,
@@ -224,11 +250,15 @@ pub struct FileFacts {
     pub code_lines: u32,
     pub imports: Vec<ImportSpec>,
     pub local_decls: FxHashMap<String, LocalDecl>,
+    /// Local declarations that bind in TypeScript's type space (class/enum/interface/type alias).
+    pub local_type_decls: FxHashSet<String>,
     /// Exported local symbol name -> original local name (for `export { a as b }`).
     pub local_exports: FxHashMap<String, String>,
     /// Export names explicitly marked type-only (`export type { a as b }`).
     pub type_only_local_exports: FxHashSet<String>,
     pub default_export_local: Option<String>,
+    /// Type-space default export (`export default class`, `export default interface`, or bare `export default Ident`).
+    pub default_type_export: Option<DefaultTypeExport>,
     pub classes: Vec<ClassDeclInfo>,
     pub interfaces: FxHashMap<String, InterfaceDeclInfo>,
     pub type_shapes: Vec<TypeShapeInfo>,

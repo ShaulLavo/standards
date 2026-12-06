@@ -548,6 +548,14 @@ fn is_runtime_import_edge(
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TypeBinding {
+    Internal(usize, String),
+    InlineMembers(FxHashSet<String>),
+    ExternalOrUnavailable,
+    Unbound,
+}
+
 struct SymbolIndex<'a> {
     facts: &'a [FileFacts],
     /// file_idx -> local_ident -> (target_file_idx, imported_name)
@@ -556,6 +564,12 @@ struct SymbolIndex<'a> {
     reexport_map: Vec<FxHashMap<String, (usize, String)>>,
     /// file_idx -> list of `export * from` target file indices
     export_all_map: Vec<Vec<usize>>,
+    /// file_idx -> local import names whose source did not resolve to an internal file
+    external_import_locals: Vec<FxHashSet<String>>,
+    /// file_idx -> explicit re-exported names whose source did not resolve to an internal file
+    external_reexport_names: Vec<FxHashSet<String>>,
+    /// file_idx -> whether the file contains `export * from '<external>'`
+    has_external_export_all: Vec<bool>,
 }
 
 impl<'a> SymbolIndex<'a> {
@@ -564,24 +578,29 @@ impl<'a> SymbolIndex<'a> {
         let mut import_map = vec![FxHashMap::default(); n];
         let mut reexport_map = vec![FxHashMap::default(); n];
         let mut export_all_map = vec![Vec::new(); n];
+        let mut external_import_locals = vec![FxHashSet::default(); n];
+        let mut external_reexport_names = vec![FxHashSet::default(); n];
+        let mut has_external_export_all = vec![false; n];
 
         for (file_idx, list) in resolved.iter().enumerate() {
+            let mut resolved_specs = FxHashSet::default();
             for res in list {
-                let imp = &facts[file_idx].imports[res.spec_idx];
-                if imp.is_export_all {
-                    export_all_map[file_idx].push(res.target_file);
-                    continue;
-                }
-                for b in &imp.bindings {
-                    if imp.is_reexport {
-                        reexport_map[file_idx]
-                            .insert(b.local.clone(), (res.target_file, b.imported.clone()));
-                    } else {
-                        import_map[file_idx]
-                            .insert(b.local.clone(), (res.target_file, b.imported.clone()));
-                    }
-                }
+                resolved_specs.insert(res.spec_idx);
+                record_resolved_import(
+                    &facts[file_idx].imports[res.spec_idx],
+                    res.target_file,
+                    &mut import_map[file_idx],
+                    &mut reexport_map[file_idx],
+                    &mut export_all_map[file_idx],
+                );
             }
+            record_external_imports(
+                &facts[file_idx].imports,
+                &resolved_specs,
+                &mut external_import_locals[file_idx],
+                &mut external_reexport_names[file_idx],
+                &mut has_external_export_all[file_idx],
+            );
         }
 
         Self {
@@ -589,6 +608,9 @@ impl<'a> SymbolIndex<'a> {
             import_map,
             reexport_map,
             export_all_map,
+            external_import_locals,
+            external_reexport_names,
+            has_external_export_all,
         }
     }
 
@@ -603,9 +625,30 @@ impl<'a> SymbolIndex<'a> {
         self.resolve_export(*target_file, imported_name)
     }
 
+    fn resolve_local_type(&self, file_idx: usize, local_name: &str) -> TypeBinding {
+        if self.facts[file_idx].local_type_decls.contains(local_name) {
+            return TypeBinding::Internal(file_idx, local_name.to_string());
+        }
+        if let Some((target_file, imported_name)) = self.import_map[file_idx].get(local_name) {
+            if imported_name == "*" {
+                return TypeBinding::Unbound;
+            }
+            return self.resolve_export_type(*target_file, imported_name);
+        }
+        if self.external_import_locals[file_idx].contains(local_name) {
+            return TypeBinding::ExternalOrUnavailable;
+        }
+        TypeBinding::Unbound
+    }
+
     fn resolve_export(&self, file_idx: usize, export_name: &str) -> Option<(usize, String)> {
         let mut visited = FxHashSet::default();
         self.resolve_export_inner(file_idx, export_name, &mut visited)
+    }
+
+    fn resolve_export_type(&self, file_idx: usize, export_name: &str) -> TypeBinding {
+        let mut visited = FxHashSet::default();
+        self.resolve_export_type_inner(file_idx, export_name, &mut visited)
     }
 
     fn resolve_export_inner(
@@ -618,32 +661,19 @@ impl<'a> SymbolIndex<'a> {
             return None;
         }
         let f = &self.facts[file_idx];
-        if export_name == "default" {
-            if let Some(local) = &f.default_export_local {
-                if f.local_decls.contains_key(local) {
-                    return Some((file_idx, local.clone()));
-                }
-                if let Some((tf, tn)) = self.import_map[file_idx].get(local) {
-                    return self.resolve_export_inner(*tf, tn, visited);
-                }
-            }
-            if f.components.iter().any(|c| c.id == "default") {
-                return Some((file_idx, "default".to_string()));
-            }
+        if export_name == "default"
+            && let Some(hit) = self.resolve_default_export(file_idx, visited)
+        {
+            return Some(hit);
         }
         if let Some(local) = f.local_exports.get(export_name) {
-            if f.local_decls.contains_key(local) {
-                return Some((file_idx, local.clone()));
-            }
-            if let Some((tf, tn)) = self.import_map[file_idx].get(local) {
-                return self.resolve_export_inner(*tf, tn, visited);
-            }
-        }
-        if f.local_decls.contains_key(export_name) {
-            return Some((file_idx, export_name.to_string()));
+            return self.resolve_exported_local(file_idx, local, visited);
         }
         if let Some((tf, tn)) = self.reexport_map[file_idx].get(export_name) {
             return self.resolve_export_inner(*tf, tn, visited);
+        }
+        if export_name == "default" {
+            return None;
         }
         for &star_target in &self.export_all_map[file_idx] {
             if let Some(hit) = self.resolve_export_inner(star_target, export_name, visited) {
@@ -651,6 +681,127 @@ impl<'a> SymbolIndex<'a> {
             }
         }
         None
+    }
+
+    fn resolve_default_export(
+        &self,
+        file_idx: usize,
+        visited: &mut FxHashSet<(usize, String)>,
+    ) -> Option<(usize, String)> {
+        let f = &self.facts[file_idx];
+        if let Some(local) = &f.default_export_local
+            && let Some(hit) = self.resolve_exported_local(file_idx, local, visited)
+        {
+            return Some(hit);
+        }
+        if f.components.iter().any(|c| c.id == "default") {
+            return Some((file_idx, "default".to_string()));
+        }
+        None
+    }
+
+    fn resolve_exported_local(
+        &self,
+        file_idx: usize,
+        local: &str,
+        visited: &mut FxHashSet<(usize, String)>,
+    ) -> Option<(usize, String)> {
+        if self.facts[file_idx].local_decls.contains_key(local) {
+            return Some((file_idx, local.to_string()));
+        }
+        let (tf, tn) = self.import_map[file_idx].get(local)?;
+        self.resolve_export_inner(*tf, tn, visited)
+    }
+
+    fn resolve_export_type_inner(
+        &self,
+        file_idx: usize,
+        export_name: &str,
+        visited: &mut FxHashSet<(usize, String)>,
+    ) -> TypeBinding {
+        if !visited.insert((file_idx, export_name.to_string())) {
+            return TypeBinding::Unbound;
+        }
+        let f = &self.facts[file_idx];
+        if export_name == "default"
+            && let Some(default_exp) = &f.default_type_export
+        {
+            return self.resolve_default_type_export(file_idx, default_exp, visited);
+        }
+        if let Some(local) = f.local_exports.get(export_name) {
+            return self.resolve_exported_local_type(file_idx, local, visited);
+        }
+        if let Some((tf, tn)) = self.reexport_map[file_idx].get(export_name) {
+            if tn == "*" {
+                return TypeBinding::Unbound;
+            }
+            return self.resolve_export_type_inner(*tf, tn, visited);
+        }
+        if self.external_reexport_names[file_idx].contains(export_name) {
+            return TypeBinding::ExternalOrUnavailable;
+        }
+        if export_name == "default" {
+            return TypeBinding::Unbound;
+        }
+        self.resolve_export_all_type(file_idx, export_name, visited)
+    }
+
+    fn resolve_default_type_export(
+        &self,
+        file_idx: usize,
+        default_exp: &crate::facts::DefaultTypeExport,
+        visited: &mut FxHashSet<(usize, String)>,
+    ) -> TypeBinding {
+        match default_exp {
+            crate::facts::DefaultTypeExport::Local(local) => {
+                self.resolve_exported_local_type(file_idx, local, visited)
+            }
+            crate::facts::DefaultTypeExport::AnonymousClass(members) => {
+                TypeBinding::InlineMembers(members.clone())
+            }
+        }
+    }
+
+    fn resolve_exported_local_type(
+        &self,
+        file_idx: usize,
+        local: &str,
+        visited: &mut FxHashSet<(usize, String)>,
+    ) -> TypeBinding {
+        if self.facts[file_idx].local_type_decls.contains(local) {
+            return TypeBinding::Internal(file_idx, local.to_string());
+        }
+        if let Some((tf, tn)) = self.import_map[file_idx].get(local) {
+            if tn == "*" {
+                return TypeBinding::Unbound;
+            }
+            return self.resolve_export_type_inner(*tf, tn, visited);
+        }
+        if self.external_import_locals[file_idx].contains(local) {
+            return TypeBinding::ExternalOrUnavailable;
+        }
+        TypeBinding::Unbound
+    }
+
+    fn resolve_export_all_type(
+        &self,
+        file_idx: usize,
+        export_name: &str,
+        visited: &mut FxHashSet<(usize, String)>,
+    ) -> TypeBinding {
+        let mut saw_external = self.has_external_export_all[file_idx];
+        for &star_target in &self.export_all_map[file_idx] {
+            match self.resolve_export_type_inner(star_target, export_name, visited) {
+                TypeBinding::Internal(df, dn) => return TypeBinding::Internal(df, dn),
+                TypeBinding::InlineMembers(members) => return TypeBinding::InlineMembers(members),
+                TypeBinding::ExternalOrUnavailable => saw_external = true,
+                TypeBinding::Unbound => (),
+            }
+        }
+        if saw_external {
+            return TypeBinding::ExternalOrUnavailable;
+        }
+        TypeBinding::Unbound
     }
 
     fn decl_kind(&self, file_idx: usize, name: &str) -> Option<DeclKind> {
@@ -687,28 +838,123 @@ impl<'a> SymbolIndex<'a> {
         out: &mut FxHashSet<String>,
         visited: &mut FxHashSet<(usize, String)>,
     ) {
-        let Some((df, dn)) = self.resolve_local(file_idx, name) else {
-            return;
-        };
-        if !visited.insert((df, dn.clone())) {
+        match self.resolve_local_type(file_idx, name) {
+            TypeBinding::Internal(df, dn) => {
+                self.collect_resolved_contract_members(df, &dn, out, visited);
+            }
+            TypeBinding::InlineMembers(members) => out.extend(members),
+            TypeBinding::ExternalOrUnavailable | TypeBinding::Unbound => {}
+        }
+    }
+
+    fn collect_resolved_contract_members(
+        &self,
+        df: usize,
+        dn: &str,
+        out: &mut FxHashSet<String>,
+        visited: &mut FxHashSet<(usize, String)>,
+    ) {
+        if !visited.insert((df, dn.to_string())) {
             return;
         }
-        if let Some(iface) = self.facts[df].interfaces.get(&dn) {
+        if let Some(iface) = self.facts[df].interfaces.get(dn) {
             out.extend(iface.members.iter().cloned());
             for parent in &iface.extends {
                 self.collect_contract_members(df, parent, out, visited);
             }
-        }
-        if let Some(cls) = self.find_class(df, &dn) {
-            for f in &cls.public_mutable_fields {
-                out.insert(f.name.clone());
-            }
-            for m in &cls.method_forwards {
-                if let Some(mn) = &m.method_name {
-                    out.insert(mn.clone());
-                }
+            for util in &iface.utilities {
+                self.collect_utility_contract(df, util, out, visited);
             }
         }
+        if let Some(cls) = self.find_class(df, dn) {
+            collect_class_contract_members(cls, out);
+        }
+    }
+
+    fn collect_utility_contract(
+        &self,
+        df: usize,
+        util: &UtilityContractBranch,
+        out: &mut FxHashSet<String>,
+        visited: &mut FxHashSet<(usize, String)>,
+    ) {
+        match self.resolve_local_type(df, &util.name) {
+            TypeBinding::Internal(target_file, target_name) => {
+                self.collect_resolved_contract_members(target_file, &target_name, out, visited);
+                return;
+            }
+            TypeBinding::InlineMembers(members) => {
+                out.extend(members);
+                return;
+            }
+            TypeBinding::ExternalOrUnavailable => return,
+            TypeBinding::Unbound => {}
+        }
+        out.extend(util.members.iter().cloned());
+        for parent in &util.extends {
+            self.collect_contract_members(df, parent, out, visited);
+        }
+        for nested in &util.utilities {
+            self.collect_utility_contract(df, nested, out, visited);
+        }
+    }
+}
+
+fn collect_class_contract_members(cls: &ClassDeclInfo, out: &mut FxHashSet<String>) {
+    out.extend(cls.public_mutable_fields.iter().map(|f| f.name.clone()));
+    out.extend(
+        cls.method_forwards
+            .iter()
+            .filter_map(|m| m.method_name.clone()),
+    );
+}
+
+fn record_resolved_import(
+    imp: &crate::facts::ImportSpec,
+    target_file: usize,
+    import_map: &mut FxHashMap<String, (usize, String)>,
+    reexport_map: &mut FxHashMap<String, (usize, String)>,
+    export_all: &mut Vec<usize>,
+) {
+    if imp.is_export_all {
+        export_all.push(target_file);
+        return;
+    }
+    for b in &imp.bindings {
+        if imp.is_reexport {
+            reexport_map.insert(b.local.clone(), (target_file, b.imported.clone()));
+        } else {
+            import_map.insert(b.local.clone(), (target_file, b.imported.clone()));
+        }
+    }
+}
+
+fn record_external_imports(
+    imports: &[crate::facts::ImportSpec],
+    resolved_specs: &FxHashSet<usize>,
+    external_import_locals: &mut FxHashSet<String>,
+    external_reexport_names: &mut FxHashSet<String>,
+    has_external_export_all: &mut bool,
+) {
+    for (spec_idx, imp) in imports.iter().enumerate() {
+        if resolved_specs.contains(&spec_idx) {
+            continue;
+        }
+        if imp.is_export_all {
+            *has_external_export_all = true;
+            continue;
+        }
+        let target = if imp.is_reexport {
+            &mut *external_reexport_names
+        } else {
+            &mut *external_import_locals
+        };
+        target.extend(
+            imp.bindings
+                .iter()
+                .filter(|b| b.imported != "*")
+                .map(|b| b.local.clone()),
+        );
     }
 }
 
