@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
@@ -97,10 +97,12 @@ function validateScopeSetting(name: string, value: unknown): void {
   }
 }
 
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
 function readTomlRecord(path: string): Record<string, unknown> {
   let text: string
   try {
-    text = readFileSync(path, 'utf8')
+    text = UTF8_DECODER.decode(readFileSync(path))
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
     throw new GateError(`cannot read ${CONFIG_FILE}: ${detail}`)
@@ -130,6 +132,7 @@ function scanDir(cwd: string, args: readonly string[]): string {
   }
   const dir = resolve(cwd, args[0] ?? '.')
   if (!existsSync(dir)) throw new GateError(`${dir} does not exist.`)
+  if (!statSync(dir).isDirectory()) throw new GateError(`${dir} is not a directory.`)
   return dir
 }
 

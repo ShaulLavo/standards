@@ -484,6 +484,20 @@ test('structurePreflight rejects an empty unknown TOML key and non-string-array 
   mkdirSync(danglingDir, { recursive: true })
   symlinkSync(join(danglingDir, 'missing.toml'), join(danglingDir, 'structure-lint.toml'))
   expect(() => structurePreflight(danglingDir)).toThrow('cannot read structure-lint.toml')
+
+  const invalidUtf8Dir = join(scratch, 'invalid-utf8-config')
+  mkdirSync(invalidUtf8Dir, { recursive: true })
+  writeFileSync(
+    join(invalidUtf8Dir, 'structure-lint.toml'),
+    Buffer.concat([Buffer.from([0x23, 0x20, 0xff, 0x0a]), Buffer.from('ignore = []\n')]),
+  )
+  expect(() => structurePreflight(invalidUtf8Dir)).toThrow('cannot read structure-lint.toml')
+
+  const fileArgDir = join(scratch, 'file-as-scan-dir')
+  writeFiles(fileArgDir, { 'src/a.ts': 'export const a = 1\n' })
+  const fileResult = runStructure(fileArgDir, ['src/a.ts'])
+  expect(fileResult.exitCode).toBe(2)
+  expect(fileResult.stderr).toContain('is not a directory')
 })
 
 test('owned-tools reports direct unknot dependency as retired rather than supplied by standards', () => {
