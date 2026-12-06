@@ -1099,3 +1099,25 @@ test('CLI does not pair string or numeric computed methods/fields across renamed
     expect(currentOnly).toEqual(expected)
   })
 })
+
+test('CLI matches both an unchanged arrow and a multiline numeric method after an unrelated edit', () => {
+  fixture((root) => {
+    const source = (version: number) => [
+      'export const stable = { value: (() => 1)(), [',
+      '  42',
+      ']() { return 2 } };',
+      `export const version = ${version};`,
+    ]
+    writeLines(root, 'multiline.ts', source(1))
+    const base = commitFixture(root)
+
+    writeLines(root, 'multiline.ts', source(2))
+    const { matched, baseOnly, currentOnly } = pathChangeRows(runComparisonJson(root, base).changes)
+    expect(baseOnly).toEqual([])
+    expect(currentOnly).toEqual([])
+    expect(matched).toEqual([
+      ['multiline.ts', '<anonymous>', 1, 1],
+      ['multiline.ts', '<anonymous>', 3, 3],
+    ])
+  })
+})

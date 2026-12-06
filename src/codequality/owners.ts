@@ -263,6 +263,20 @@ function collectChildNodes(node: AstNode): AstNode[] {
   return children
 }
 
+function candidateLines(
+  node: AstNode,
+  nameNode: AstNode | undefined,
+  lineAt: (position: number) => number,
+): readonly number[] {
+  if ((node.type === 'MethodDefinition' || isMethodProperty(node)) && isAstNode(node.value)) {
+    return [lineAt(node.value.start)]
+  }
+  const start = lineAt(node.start)
+  if (nameNode === undefined) return [start]
+  const nameLine = lineAt(nameNode.start)
+  return nameLine === start ? [start] : [start, nameLine]
+}
+
 interface Candidate {
   readonly name: string | undefined
   readonly owners: OwnerPath
@@ -324,7 +338,7 @@ export class SourceOwners {
     return owners.concat(segment)
   }
 
-  /** cccc reports a function on its name line; index the start line too for unnamed ones. */
+  /** cccc reports a method at its parameter list (`value.start`) and other functions at `node.start` or name. */
   private add(
     node: AstNode,
     parent: AstNode | undefined,
@@ -333,16 +347,7 @@ export class SourceOwners {
   ): void {
     const { reported, nameNode } = functionNameInfo(node, parent)
     const candidate: Candidate = { name: reported, owners }
-    const startLines = [lineAt(node.start)]
-    if (nameNode !== undefined) startLines.push(lineAt(nameNode.start))
-    if (
-      (node.type === 'MethodDefinition' || isMethodProperty(node)) &&
-      isAstNode(node.value) &&
-      nameNode === undefined
-    ) {
-      startLines.push(lineAt(node.value.start))
-    }
-    for (const at of new Set(startLines)) {
+    for (const at of candidateLines(node, nameNode, lineAt)) {
       const existing = this.candidates.get(at)
       if (existing) existing.push(candidate)
       else this.candidates.set(at, [candidate])
