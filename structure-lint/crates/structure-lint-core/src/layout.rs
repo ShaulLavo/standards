@@ -1,7 +1,8 @@
 use crate::config::Config;
 use crate::model::{Finding, Model, dir_of, scoped_key};
 use crate::rules::Language;
-use std::collections::{BTreeMap, BTreeSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 
 fn is_flat_by_convention(dir: &str) -> bool {
     let parts: Vec<&str> = dir.split('/').collect();
@@ -14,77 +15,91 @@ fn is_flat_by_convention(dir: &str) -> bool {
     parts.len() >= 2 && parts[0] == "registry" && parts.last() == Some(&"ui")
 }
 
+fn record_directory_ancestors<'a>(
+    lang: Language,
+    file_path: &'a str,
+    file_dir: &'a str,
+    members: &mut BTreeMap<&'a str, FxHashSet<&'a str>>,
+) {
+    // For Go, files inside one package are governed by `go/wide-package` (added in S4);
+    // `wide-directory` counts child sub-packages (subdirectories) only.
+    let mut child = file_path;
+    let mut is_file_entry = true;
+    let mut dir = file_dir;
+    loop {
+        let skip_go_file = lang == Language::Go && is_file_entry;
+        if !skip_go_file && !members.entry(dir).or_default().insert(child) {
+            break;
+        }
+        if dir == "." {
+            break;
+        }
+        child = dir;
+        dir = dir_of(dir);
+        is_file_entry = false;
+    }
+}
+
 pub fn run_wide_directories(model: &Model, config: &Config) -> Vec<Finding> {
     let max = usize::try_from(config.rule_limit("wide-directory", "max")).expect("fits in usize");
-    let mut by_lang: BTreeMap<Language, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
-    let mut first_file: BTreeMap<(Language, String), String> = BTreeMap::new();
+    let mut by_lang: BTreeMap<Language, BTreeMap<&str, FxHashSet<&str>>> = BTreeMap::new();
+    let mut first_file: FxHashMap<(Language, &str), &str> = FxHashMap::default();
 
     for file in &model.files {
         let lang = file.language;
         let members = by_lang.entry(lang).or_default();
-        let file_dir = dir_of(&file.rel_path).to_string();
+        let file_path = file.rel_path.as_str();
+        let file_dir = dir_of(file_path);
         first_file
-            .entry((lang, file_dir.clone()))
-            .and_modify(|existing| {
-                if file.rel_path < *existing {
-                    *existing = file.rel_path.clone();
-                }
-            })
-            .or_insert_with(|| file.rel_path.clone());
-
-        // For Go, files inside one package are governed by `go/wide-package` (added in S4);
-        // `wide-directory` counts child sub-packages (subdirectories) only.
-        let mut child = file.rel_path.as_str();
-        let mut is_file_entry = true;
-        let mut dir = dir_of(child);
-        loop {
-            if !(lang == Language::Go && is_file_entry) {
-                members
-                    .entry(dir.to_string())
-                    .or_default()
-                    .insert(child.to_string());
-            }
-            if dir == "." {
-                break;
-            }
-            child = dir;
-            dir = dir_of(dir);
-            is_file_entry = false;
-        }
+            .entry((lang, file_dir))
+            .and_modify(|existing| *existing = (*existing).min(file_path))
+            .or_insert(file_path);
+        record_directory_ancestors(lang, file_path, file_dir, members);
     }
 
     let mut out = Vec::new();
     for (language, dirs) in by_lang {
-        for (dir, entries) in dirs {
-            if entries.len() <= max || is_flat_by_convention(&dir) {
-                continue;
-            }
-            let at = first_file
-                .get(&(language, dir.clone()))
-                .cloned()
-                .unwrap_or_else(|| dir.clone());
-            let label = if language == Language::Go {
-                "sub-packages"
-            } else {
-                "files and directories"
-            };
-            out.push(Finding {
-                rule: "wide-directory".to_string(),
-                language,
-                key: scoped_key(language, "", dir.clone()),
-                measure: u32::try_from(entries.len()).expect("entry count fits in u32"),
-                unit: "entries".to_string(),
-                title: format!(
-                    "`{dir}/` is wide: it holds {} {label}, more than {max}",
-                    entries.len()
-                ),
-                at,
-                notes: Vec::new(),
-                body: Vec::new(),
-            });
-        }
+        emit_wide_dirs_for_language(language, dirs, &first_file, max, &mut out);
     }
     out
+}
+
+fn emit_wide_dirs_for_language(
+    language: Language,
+    dirs: BTreeMap<&str, FxHashSet<&str>>,
+    first_file: &FxHashMap<(Language, &str), &str>,
+    max: usize,
+    out: &mut Vec<Finding>,
+) {
+    let label = if language == Language::Go {
+        "sub-packages"
+    } else {
+        "files and directories"
+    };
+    for (dir, entries) in dirs {
+        if entries.len() <= max || is_flat_by_convention(dir) {
+            continue;
+        }
+        let at = first_file
+            .get(&(language, dir))
+            .copied()
+            .unwrap_or(dir)
+            .to_string();
+        out.push(Finding {
+            rule: "wide-directory".to_string(),
+            language,
+            key: scoped_key(language, "", dir.to_string()),
+            measure: u32::try_from(entries.len()).expect("entry count fits in u32"),
+            unit: "entries".to_string(),
+            title: format!(
+                "`{dir}/` is wide: it holds {} {label}, more than {max}",
+                entries.len()
+            ),
+            at,
+            notes: Vec::new(),
+            body: Vec::new(),
+        });
+    }
 }
 
 pub fn run_long_files(model: &Model, config: &Config) -> Vec<Finding> {
@@ -201,5 +216,42 @@ mod tests {
         assert_eq!(findings[0].key, "src/huge.ts");
         assert_eq!(findings[0].measure, 1501);
         assert_eq!(findings[0].unit, "lines");
+    }
+
+    #[test]
+    fn wide_directory_early_break_preserves_ancestors_and_first_file_for_ts_and_go() {
+        let run = |reverse: bool| {
+            let mut model = Model::new(PathBuf::from("/repo"));
+            let config =
+                Config::parse_toml("[rules.wide-directory]\nmax = 2\n", "structure-lint.toml")
+                    .unwrap();
+            let mut entries = vec![
+                ("pkg/a/b/c1/z.ts", Language::Ts),
+                ("pkg/a/b/c1/a.ts", Language::Ts),
+                ("pkg/a/b/c2/f.ts", Language::Ts),
+                ("pkg/a/b/c3/f.ts", Language::Ts),
+                ("go/root/s1/a.go", Language::Go),
+                ("go/root/s1/b.go", Language::Go),
+                ("go/root/s2/a.go", Language::Go),
+                ("go/root/s3/a.go", Language::Go),
+            ];
+            if reverse {
+                entries.reverse();
+            }
+            for (path, lang) in entries {
+                model.add_file(path, lang, PackageId(0), 10);
+            }
+            run_wide_directories(&model, &config)
+        };
+
+        let fwd = run(false);
+        let rev = run(true);
+        assert_eq!(fwd, rev);
+        assert_eq!(fwd.len(), 2);
+        assert_eq!(fwd[0].key, "pkg/a/b");
+        assert_eq!(fwd[0].measure, 3);
+        assert_eq!(fwd[0].at, "pkg/a/b");
+        assert_eq!(fwd[1].key, "[go] go/root");
+        assert_eq!(fwd[1].measure, 3);
     }
 }
