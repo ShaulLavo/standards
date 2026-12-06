@@ -125,3 +125,114 @@ fn ts_scan_and_graph_json_enforce_exit_code_contract() {
     assert!(stderr.contains("unresolved-import"));
     assert!(stderr.contains("./missing"));
 }
+
+#[test]
+fn explicit_projects_route_by_language_and_reject_unowned_entries() {
+    // 1. TS-only explicit `projects = ["tsconfig.json"]` passes without `--lang`.
+    let ts_dir = tempdir().unwrap();
+    std::fs::create_dir_all(ts_dir.path().join("src")).unwrap();
+    std::fs::write(
+        ts_dir.path().join("structure-lint.toml"),
+        "projects = [\"tsconfig.json\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ts_dir.path().join("tsconfig.json"),
+        r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+    )
+    .unwrap();
+    std::fs::write(ts_dir.path().join("src/index.ts"), "export const ok = 1;\n").unwrap();
+
+    let ts_out = bin()
+        .args([ts_dir.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ts_out.status.code(), Some(0));
+    let ts_json: serde_json::Value = serde_json::from_slice(&ts_out.stdout).unwrap();
+    assert_eq!(ts_json["complete"], true);
+    assert_eq!(ts_json["languages"]["ts"], 1);
+
+    // 2. Rust-only explicit `projects = ["Cargo.toml"]` passes without `--lang`.
+    let rs_dir = tempdir().unwrap();
+    std::fs::create_dir_all(rs_dir.path().join("src")).unwrap();
+    std::fs::write(
+        rs_dir.path().join("structure-lint.toml"),
+        "projects = [\"Cargo.toml\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rs_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rs_dir.path().join("src/lib.rs"),
+        "pub fn ok() -> u32 { 1 }\n",
+    )
+    .unwrap();
+
+    let rs_out = bin()
+        .args([rs_dir.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(rs_out.status.code(), Some(0));
+    let rs_json: serde_json::Value = serde_json::from_slice(&rs_out.stdout).unwrap();
+    assert_eq!(rs_json["complete"], true);
+    assert_eq!(rs_json["languages"]["rust"], 1);
+
+    // 3. Mixed TS + Rust explicit projects scans both languages cleanly without `--lang`.
+    let mix_dir = tempdir().unwrap();
+    std::fs::create_dir_all(mix_dir.path().join("web/src")).unwrap();
+    std::fs::create_dir_all(mix_dir.path().join("core/src")).unwrap();
+    std::fs::write(
+        mix_dir.path().join("structure-lint.toml"),
+        "projects = [\"web/tsconfig.json\", \"core/Cargo.toml\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mix_dir.path().join("web/tsconfig.json"),
+        r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mix_dir.path().join("web/src/index.ts"),
+        "export const x = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mix_dir.path().join("core/Cargo.toml"),
+        "[package]\nname = \"core-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mix_dir.path().join("core/src/lib.rs"),
+        "pub fn y() -> u32 { 2 }\n",
+    )
+    .unwrap();
+
+    let mix_out = bin()
+        .args([mix_dir.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(mix_out.status.code(), Some(0));
+    let mix_json: serde_json::Value = serde_json::from_slice(&mix_out.stdout).unwrap();
+    assert_eq!(mix_json["complete"], true);
+    assert_eq!(mix_json["languages"]["ts"], 1);
+    assert_eq!(mix_json["languages"]["rust"], 1);
+
+    // 4. Unowned explicit project entry fails closed with exit 2.
+    std::fs::write(
+        ts_dir.path().join("structure-lint.toml"),
+        "projects = [\"tsconfig.json\", \"unknown.py\"]\n",
+    )
+    .unwrap();
+    let bad_out = bin()
+        .args([ts_dir.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr)
+            .contains("is not owned by any selected language frontend")
+    );
+}

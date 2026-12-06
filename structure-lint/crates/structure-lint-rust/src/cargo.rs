@@ -3,7 +3,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use structure_lint_core::config::Config;
 use structure_lint_core::discover::{
     IgnoreFilter, is_excluded_rel_path, is_skip_dir_name, normalize_rel_path,
@@ -16,14 +16,15 @@ pub struct CrateTarget {
     /// Scoped target identifier unique across a workspace, e.g. `shell_engine:lib` or
     /// `shell_engine:bin:shell-runtime`.
     pub target_id: String,
-    pub root_file: PathBuf,
+    pub lexical_root_file: PathBuf,
+    pub canon_root_file: PathBuf,
 }
 
 #[derive(Debug, Clone)]
 pub struct CrateSpec {
     pub package_index: u32,
-    pub crate_name: String,
-    pub default_features: Vec<String>,
+    pub package_key: String,
+    pub active_features: Vec<String>,
     pub external_crates: FxHashSet<String>,
     pub targets: Vec<CrateTarget>,
 }
@@ -34,25 +35,50 @@ pub fn discover_crates(
     filter: &IgnoreFilter,
     base_profile: &TargetProfile,
 ) -> Result<Vec<CrateSpec>, ScanError> {
+    let is_explicit = config.projects.is_some();
     let manifest_paths = if let Some(explicit) = &config.projects {
         resolve_explicit_manifests(root, explicit)?
     } else {
         auto_discover_manifests(root, filter)?
     };
 
+    let configured_features = base_profile.configured_features();
     let mut specs = Vec::new();
+    let mut used_target_ids: FxHashSet<String> = FxHashSet::default();
+
     for (idx, manifest_path) in manifest_paths.into_iter().enumerate() {
-        let Some(spec) = load_crate_spec(
+        let Some(mut spec) = load_crate_spec(
+            root,
             u32::try_from(idx).expect("crate count fits in u32"),
             &manifest_path,
             base_profile,
+            &configured_features,
+            is_explicit,
         )?
         else {
             continue;
         };
+        disambiguate_target_ids(&mut spec, &mut used_target_ids);
         specs.push(spec);
     }
+
+    if is_explicit && specs.is_empty() {
+        return Err(ScanError::Setup(
+            "explicit Rust projects admitted no library or binary targets".to_string(),
+        ));
+    }
     Ok(specs)
+}
+
+fn disambiguate_target_ids(spec: &mut CrateSpec, used: &mut FxHashSet<String>) {
+    for target in &mut spec.targets {
+        if used.insert(target.target_id.clone()) {
+            continue;
+        }
+        let scoped = format!("{}@{}", spec.package_key, target.target_id);
+        used.insert(scoped.clone());
+        target.target_id = scoped;
+    }
 }
 
 fn resolve_explicit_manifests(root: &Path, projects: &[String]) -> Result<Vec<PathBuf>, ScanError> {
@@ -121,9 +147,9 @@ fn walk_cargo_manifests(
     ws_excludes: &mut Vec<(PathBuf, GlobSet)>,
 ) -> Result<(), ScanError> {
     if let Some(canon) = discover_dir_manifest(root, dir, filter)? {
-        let is_package_only = inspect_manifest_kind(&canon, ws_excludes)?;
+        let is_package = inspect_manifest_kind(&canon, ws_excludes)?;
         out.insert(canon);
-        if is_package_only {
+        if is_package {
             return Ok(());
         }
     }
@@ -219,8 +245,6 @@ fn should_skip_manifest_dir(
     else {
         return Ok(false);
     };
-    // Probe a synthetic `.rs` child so shared product-dir exclusions (`tests/`, `examples/`, `vendor/`,
-    // `third_party/`, `benches/`, etc.) skip non-product Rust crates consistently.
     Ok(is_excluded_rel_path(&format!("{rel}/lib.rs"), filter))
 }
 
@@ -231,8 +255,10 @@ fn expand_manifest_entry(
     out: &mut BTreeSet<PathBuf>,
 ) -> Result<(), ScanError> {
     let table = parse_cargo_toml(manifest_path)?;
+    let mut ws_members: Vec<PathBuf> = Vec::new();
     if table.get("package").is_some() {
         out.insert(manifest_path.to_path_buf());
+        ws_members.push(manifest_path.to_path_buf());
     }
     let Some(workspace) = table.get("workspace").and_then(Value::as_table) else {
         return Ok(());
@@ -241,9 +267,141 @@ fn expand_manifest_entry(
     let excludes = build_glob_set(string_array(workspace.get("exclude")))?;
     let members = string_array(workspace.get("members"));
     for member_pat in members {
-        expand_workspace_member(ws_dir, &member_pat, &excludes, filter_ctx, explicit, out)?;
+        expand_workspace_member(
+            ws_dir,
+            &member_pat,
+            &excludes,
+            filter_ctx,
+            explicit,
+            &mut ws_members,
+        )?;
+    }
+    expand_implicit_path_members(ws_dir, &excludes, filter_ctx, explicit, &mut ws_members)?;
+    for member in ws_members {
+        out.insert(member);
     }
     Ok(())
+}
+
+/// Expands implicit Cargo workspace members referenced via local `path = "..."` dependencies inside
+/// `ws_dir` that are not excluded by `[workspace] exclude` (matching Cargo's workspace rules).
+fn expand_implicit_path_members(
+    ws_dir: &Path,
+    excludes: &GlobSet,
+    filter_ctx: Option<(&Path, &IgnoreFilter)>,
+    explicit: bool,
+    members: &mut Vec<PathBuf>,
+) -> Result<(), ScanError> {
+    let mut seen: FxHashSet<PathBuf> = members.iter().cloned().collect();
+    let mut cursor = 0usize;
+
+    while cursor < members.len() {
+        let current = members[cursor].clone();
+        cursor += 1;
+        expand_single_manifest_path_deps(
+            &current, ws_dir, excludes, filter_ctx, explicit, &mut seen, members,
+        )?;
+    }
+    Ok(())
+}
+
+fn expand_single_manifest_path_deps(
+    current: &Path,
+    ws_dir: &Path,
+    excludes: &GlobSet,
+    filter_ctx: Option<(&Path, &IgnoreFilter)>,
+    explicit: bool,
+    seen: &mut FxHashSet<PathBuf>,
+    members: &mut Vec<PathBuf>,
+) -> Result<(), ScanError> {
+    let table = parse_cargo_toml(current)?;
+    let pkg_dir = current.parent().expect("manifest has parent dir");
+    for rel_dep in collect_local_path_deps(&table) {
+        let dep_dir = lexically_normalize(&pkg_dir.join(&rel_dep));
+        let Some(canon) =
+            resolve_implicit_member_manifest(ws_dir, &dep_dir, excludes, filter_ctx, explicit)?
+        else {
+            continue;
+        };
+        if seen.insert(canon.clone()) {
+            members.push(canon);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_implicit_member_manifest(
+    ws_dir: &Path,
+    dep_dir: &Path,
+    excludes: &GlobSet,
+    filter_ctx: Option<(&Path, &IgnoreFilter)>,
+    explicit: bool,
+) -> Result<Option<PathBuf>, ScanError> {
+    let Ok(rel_to_ws) = dep_dir.strip_prefix(ws_dir) else {
+        return Ok(None);
+    };
+    if rel_to_ws.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let rel_str = rel_to_ws.to_string_lossy().replace('\\', "/");
+    if excludes.is_match(&rel_str) {
+        return Ok(None);
+    }
+    let manifest = dep_dir.join("Cargo.toml");
+    if manifest.symlink_metadata().is_err() {
+        return Ok(None);
+    }
+    if !explicit && is_manifest_filtered(&manifest, filter_ctx)? {
+        return Ok(None);
+    }
+    if !manifest.is_file() {
+        return Err(ScanError::Setup(format!(
+            "workspace path dependency manifest at {} is unreadable or a broken symlink",
+            manifest.display()
+        )));
+    }
+    let canon = manifest.canonicalize().map_err(|err| {
+        ScanError::Setup(format!("cannot canonicalize {}: {err}", manifest.display()))
+    })?;
+    let table = parse_cargo_toml(&canon)?;
+    if table.get("workspace").is_some() {
+        return Ok(None);
+    }
+    Ok(table.get("package").is_some().then_some(canon))
+}
+
+fn collect_local_path_deps(table: &toml::Table) -> Vec<String> {
+    let mut out = Vec::new();
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        collect_path_deps_in_table(table.get(section).and_then(Value::as_table), &mut out);
+    }
+    let Some(targets) = table.get("target").and_then(Value::as_table) else {
+        return out;
+    };
+    for target_val in targets.values() {
+        let Some(tbl) = target_val.as_table() else {
+            continue;
+        };
+        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            collect_path_deps_in_table(tbl.get(section).and_then(Value::as_table), &mut out);
+        }
+    }
+    out
+}
+
+fn collect_path_deps_in_table(tbl: Option<&toml::Table>, out: &mut Vec<String>) {
+    let Some(deps) = tbl else {
+        return;
+    };
+    for val in deps.values() {
+        if let Some(path) = val
+            .as_table()
+            .and_then(|t| t.get("path"))
+            .and_then(Value::as_str)
+        {
+            out.push(path.to_string());
+        }
+    }
 }
 
 fn expand_workspace_member(
@@ -252,7 +410,7 @@ fn expand_workspace_member(
     excludes: &GlobSet,
     filter_ctx: Option<(&Path, &IgnoreFilter)>,
     explicit: bool,
-    out: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
 ) -> Result<(), ScanError> {
     let matched_dirs = resolve_member_dirs(ws_dir, pattern)?;
     if matched_dirs.is_empty() && !has_glob_meta(pattern) {
@@ -265,7 +423,7 @@ fn expand_workspace_member(
         if let Some(canon) =
             resolve_member_manifest(ws_dir, &dir, pattern, excludes, filter_ctx, explicit)?
         {
-            out.insert(canon);
+            out.push(canon);
         }
     }
     Ok(())
@@ -285,7 +443,17 @@ fn resolve_member_manifest(
         return Ok(None);
     }
     let member_manifest = dir.join("Cargo.toml");
+    let has_entry = member_manifest.symlink_metadata().is_ok();
+    if !explicit && has_entry && is_manifest_filtered(&member_manifest, filter_ctx)? {
+        return Ok(None);
+    }
     if !member_manifest.is_file() {
+        if has_entry {
+            return Err(ScanError::Setup(format!(
+                "Cargo workspace member \"{pattern}\" has unreadable or broken symlink Cargo.toml at {}",
+                member_manifest.display()
+            )));
+        }
         if !has_glob_meta(pattern) {
             return Err(ScanError::Setup(format!(
                 "Cargo workspace member \"{pattern}\" missing Cargo.toml at {}",
@@ -372,9 +540,12 @@ fn collect_glob_dirs(
 }
 
 fn load_crate_spec(
+    root: &Path,
     package_index: u32,
     manifest_path: &Path,
     base_profile: &TargetProfile,
+    configured_features: &[String],
+    is_explicit: bool,
 ) -> Result<Option<CrateSpec>, ScanError> {
     let table = parse_cargo_toml(manifest_path)?;
     let Some(pkg) = table.get("package").and_then(Value::as_table) else {
@@ -392,9 +563,20 @@ fn load_crate_spec(
         .expect("manifest has parent dir")
         .to_path_buf();
 
-    let default_features =
-        resolve_default_features(table.get("features").and_then(Value::as_table));
-    let crate_profile = base_profile.with_features(&default_features);
+    let rel_dir = normalize_rel_path(root, &manifest_dir)
+        .map_err(|err| ScanError::Setup(err.to_string()))?
+        .unwrap_or_else(|| ".".to_string());
+    let package_key = if rel_dir.is_empty() || rel_dir == "." {
+        crate_name.clone()
+    } else {
+        format!("{rel_dir}#{crate_name}")
+    };
+
+    let active_features = resolve_active_features(
+        table.get("features").and_then(Value::as_table),
+        configured_features,
+    );
+    let crate_profile = base_profile.with_features(&active_features);
     let mut external_crates = collect_external_crates(&table, &crate_profile);
     external_crates.insert(crate_name.clone());
     if let Some(lib_name) = table
@@ -407,13 +589,19 @@ fn load_crate_spec(
     }
     let targets = discover_targets(&manifest_dir, manifest_path, &crate_name, pkg, &table)?;
     if targets.is_empty() {
+        if is_explicit {
+            return Err(ScanError::Setup(format!(
+                "{}: explicitly selected Rust package \"{raw_name}\" has no library or binary targets",
+                manifest_path.display()
+            )));
+        }
         return Ok(None);
     }
 
     Ok(Some(CrateSpec {
         package_index,
-        crate_name,
-        default_features,
+        package_key,
+        active_features,
         external_crates,
         targets,
     }))
@@ -432,7 +620,7 @@ fn discover_targets(
     if let Some(lib_target) =
         resolve_lib_target(manifest_dir, manifest_path, crate_name, pkg, table)?
     {
-        seen_roots.insert(lib_target.root_file.clone());
+        seen_roots.insert(lib_target.canon_root_file.clone());
         targets.push(lib_target);
     }
 
@@ -469,7 +657,7 @@ fn append_explicit_bins(
         else {
             continue;
         };
-        seen_roots.insert(target.root_file.clone());
+        seen_roots.insert(target.canon_root_file.clone());
         targets.push(target);
     }
     Ok(())
@@ -487,19 +675,20 @@ fn resolve_lib_target(
             .get("path")
             .and_then(Value::as_str)
             .unwrap_or("src/lib.rs");
-        let path = manifest_dir.join(rel);
-        if !path.is_file() {
+        let lexical = lexically_normalize(&manifest_dir.join(rel));
+        if !lexical.is_file() {
             return Err(ScanError::Setup(format!(
                 "{}: [lib] path \"{rel}\" does not exist",
                 manifest_path.display()
             )));
         }
-        let canon = path.canonicalize().map_err(|err| {
-            ScanError::Setup(format!("cannot canonicalize {}: {err}", path.display()))
+        let canon = lexical.canonicalize().map_err(|err| {
+            ScanError::Setup(format!("cannot canonicalize {}: {err}", lexical.display()))
         })?;
         return Ok(Some(CrateTarget {
             target_id: format!("{crate_name}:lib"),
-            root_file: canon,
+            lexical_root_file: lexical,
+            canon_root_file: canon,
         }));
     }
 
@@ -507,7 +696,7 @@ fn resolve_lib_target(
     if !autolib {
         return Ok(None);
     }
-    let default_lib = manifest_dir.join("src/lib.rs");
+    let default_lib = lexically_normalize(&manifest_dir.join("src/lib.rs"));
     if !default_lib.is_file() {
         return Ok(None);
     }
@@ -519,7 +708,8 @@ fn resolve_lib_target(
     })?;
     Ok(Some(CrateTarget {
         target_id: format!("{crate_name}:lib"),
-        root_file: canon,
+        lexical_root_file: default_lib,
+        canon_root_file: canon,
     }))
 }
 
@@ -550,19 +740,20 @@ fn resolve_explicit_bin(
     } else {
         "src/main.rs".to_string()
     };
-    let path = manifest_dir.join(&rel);
-    if !path.is_file() {
+    let lexical = lexically_normalize(&manifest_dir.join(&rel));
+    if !lexical.is_file() {
         return Err(ScanError::Setup(format!(
             "{}: [[bin]] \"{name}\" path \"{rel}\" does not exist",
             manifest_path.display()
         )));
     }
-    let canon = path.canonicalize().map_err(|err| {
-        ScanError::Setup(format!("cannot canonicalize {}: {err}", path.display()))
+    let canon = lexical.canonicalize().map_err(|err| {
+        ScanError::Setup(format!("cannot canonicalize {}: {err}", lexical.display()))
     })?;
     Ok(Some(CrateTarget {
         target_id: format!("{crate_name}:bin:{name}"),
-        root_file: canon,
+        lexical_root_file: lexical,
+        canon_root_file: canon,
     }))
 }
 
@@ -573,7 +764,7 @@ fn discover_auto_bins(
     seen_roots: &mut FxHashSet<PathBuf>,
     targets: &mut Vec<CrateTarget>,
 ) -> Result<(), ScanError> {
-    let main_rs = manifest_dir.join("src/main.rs");
+    let main_rs = lexically_normalize(&manifest_dir.join("src/main.rs"));
     if main_rs.is_file() {
         let canon = main_rs.canonicalize().map_err(|err| {
             ScanError::Setup(format!("cannot canonicalize {}: {err}", main_rs.display()))
@@ -585,7 +776,8 @@ fn discover_auto_bins(
                 .unwrap_or(crate_name);
             targets.push(CrateTarget {
                 target_id: format!("{crate_name}:bin:{bin_name}"),
-                root_file: canon,
+                lexical_root_file: main_rs,
+                canon_root_file: canon,
             });
         }
     }
@@ -597,19 +789,17 @@ fn discover_auto_bins(
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
     for entry_path in paths {
-        let Some((name, root_file)) = classify_bin_dir_entry(entry_path) else {
+        let Some((name, lexical)) = classify_bin_dir_entry(entry_path) else {
             continue;
         };
-        let canon = root_file.canonicalize().map_err(|err| {
-            ScanError::Setup(format!(
-                "cannot canonicalize {}: {err}",
-                root_file.display()
-            ))
+        let canon = lexical.canonicalize().map_err(|err| {
+            ScanError::Setup(format!("cannot canonicalize {}: {err}", lexical.display()))
         })?;
         if seen_roots.insert(canon.clone()) {
             targets.push(CrateTarget {
                 target_id: format!("{crate_name}:bin:{name}"),
-                root_file: canon,
+                lexical_root_file: lexically_normalize(&lexical),
+                canon_root_file: canon,
             });
         }
     }
@@ -636,18 +826,25 @@ fn classify_bin_dir_entry(entry_path: PathBuf) -> Option<(String, PathBuf)> {
     None
 }
 
-fn resolve_default_features(features_table: Option<&toml::Table>) -> Vec<String> {
-    let Some(tbl) = features_table else {
-        return Vec::new();
-    };
+fn resolve_active_features(
+    features_table: Option<&toml::Table>,
+    configured_features: &[String],
+) -> Vec<String> {
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (name, val) in tbl {
-        map.insert(name.clone(), string_array(Some(val)));
+    if let Some(tbl) = features_table {
+        for (name, val) in tbl {
+            map.insert(name.clone(), string_array(Some(val)));
+        }
     }
     let mut active = BTreeSet::new();
-    let mut stack: Vec<String> = map.get("default").cloned().unwrap_or_default();
-    if tbl.contains_key("default") {
-        active.insert("default".to_string());
+    let mut stack: Vec<String> = Vec::new();
+    if let Some(tbl) = features_table
+        && tbl.contains_key("default")
+    {
+        stack.push("default".to_string());
+    }
+    for feat in configured_features {
+        stack.push(feat.clone());
     }
     while let Some(feat) = stack.pop() {
         if feat.starts_with("dep:") || feat.contains('/') {
@@ -735,4 +932,24 @@ fn has_glob_meta(pattern: &str) -> bool {
 
 pub fn normalize_crate_ident(name: &str) -> String {
     name.replace('-', "_")
+}
+
+pub fn lexically_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        push_normalized_component(&mut out, comp);
+    }
+    out
+}
+
+fn push_normalized_component(out: &mut PathBuf, comp: Component<'_>) {
+    match comp {
+        Component::CurDir => {}
+        Component::ParentDir => {
+            if !out.pop() {
+                out.push(comp.as_os_str());
+            }
+        }
+        other => out.push(other.as_os_str()),
+    }
 }

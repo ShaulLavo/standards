@@ -5,6 +5,335 @@ use syn::{Attribute, Expr, ExprLit, Lit, Meta, Token};
 
 pub const DEFAULT_RUST_TARGET: &str = "x86_64-unknown-linux-gnu";
 
+const MAX_CFG_ATTR_DEPTH: usize = 8;
+
+struct TargetSpec {
+    triple: &'static str,
+    arch: &'static str,
+    vendor: &'static str,
+    os: &'static str,
+    env: &'static str,
+    abi: &'static str,
+    pointer_width: &'static str,
+    endian: &'static str,
+    panic: &'static str,
+    families: &'static [&'static str],
+    atomics: &'static [&'static str],
+}
+
+const ATOMICS_64: &[&str] = &["8", "16", "32", "64", "ptr"];
+const ATOMICS_64_128: &[&str] = &["8", "16", "32", "64", "128", "ptr"];
+
+const KNOWN_TARGETS: &[TargetSpec] = &[
+    TargetSpec {
+        triple: "x86_64-unknown-linux-gnu",
+        arch: "x86_64",
+        vendor: "unknown",
+        os: "linux",
+        env: "gnu",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "x86_64-unknown-linux-musl",
+        arch: "x86_64",
+        vendor: "unknown",
+        os: "linux",
+        env: "musl",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "aarch64-unknown-linux-gnu",
+        arch: "aarch64",
+        vendor: "unknown",
+        os: "linux",
+        env: "gnu",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64_128,
+    },
+    TargetSpec {
+        triple: "aarch64-unknown-linux-musl",
+        arch: "aarch64",
+        vendor: "unknown",
+        os: "linux",
+        env: "musl",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64_128,
+    },
+    TargetSpec {
+        triple: "i686-unknown-linux-gnu",
+        arch: "x86",
+        vendor: "unknown",
+        os: "linux",
+        env: "gnu",
+        abi: "",
+        pointer_width: "32",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "i686-unknown-linux-musl",
+        arch: "x86",
+        vendor: "unknown",
+        os: "linux",
+        env: "musl",
+        abi: "",
+        pointer_width: "32",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "x86_64-apple-darwin",
+        arch: "x86_64",
+        vendor: "apple",
+        os: "macos",
+        env: "",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "aarch64-apple-darwin",
+        arch: "aarch64",
+        vendor: "apple",
+        os: "macos",
+        env: "",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64_128,
+    },
+    TargetSpec {
+        triple: "aarch64-apple-ios",
+        arch: "aarch64",
+        vendor: "apple",
+        os: "ios",
+        env: "",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64_128,
+    },
+    TargetSpec {
+        triple: "aarch64-apple-ios-sim",
+        arch: "aarch64",
+        vendor: "apple",
+        os: "ios",
+        env: "",
+        abi: "sim",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64_128,
+    },
+    TargetSpec {
+        triple: "x86_64-pc-windows-msvc",
+        arch: "x86_64",
+        vendor: "pc",
+        os: "windows",
+        env: "msvc",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["windows"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "x86_64-pc-windows-gnu",
+        arch: "x86_64",
+        vendor: "pc",
+        os: "windows",
+        env: "gnu",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["windows"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "aarch64-pc-windows-msvc",
+        arch: "aarch64",
+        vendor: "pc",
+        os: "windows",
+        env: "msvc",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["windows"],
+        atomics: ATOMICS_64_128,
+    },
+    TargetSpec {
+        triple: "i686-pc-windows-msvc",
+        arch: "x86",
+        vendor: "pc",
+        os: "windows",
+        env: "msvc",
+        abi: "",
+        pointer_width: "32",
+        endian: "little",
+        panic: "unwind",
+        families: &["windows"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "i686-pc-windows-gnu",
+        arch: "x86",
+        vendor: "pc",
+        os: "windows",
+        env: "gnu",
+        abi: "",
+        pointer_width: "32",
+        endian: "little",
+        panic: "unwind",
+        families: &["windows"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "wasm32-unknown-unknown",
+        arch: "wasm32",
+        vendor: "unknown",
+        os: "unknown",
+        env: "",
+        abi: "",
+        pointer_width: "32",
+        endian: "little",
+        panic: "abort",
+        families: &["wasm"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "wasm32-wasip1",
+        arch: "wasm32",
+        vendor: "unknown",
+        os: "wasi",
+        env: "p1",
+        abi: "",
+        pointer_width: "32",
+        endian: "little",
+        panic: "abort",
+        families: &["wasm"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "wasm32-wasip2",
+        arch: "wasm32",
+        vendor: "unknown",
+        os: "wasi",
+        env: "p2",
+        abi: "",
+        pointer_width: "32",
+        endian: "little",
+        panic: "abort",
+        families: &["wasm"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "x86_64-unknown-freebsd",
+        arch: "x86_64",
+        vendor: "unknown",
+        os: "freebsd",
+        env: "",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "x86_64-unknown-openbsd",
+        arch: "x86_64",
+        vendor: "unknown",
+        os: "openbsd",
+        env: "",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "x86_64-unknown-netbsd",
+        arch: "x86_64",
+        vendor: "unknown",
+        os: "netbsd",
+        env: "",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64,
+    },
+    TargetSpec {
+        triple: "aarch64-linux-android",
+        arch: "aarch64",
+        vendor: "unknown",
+        os: "android",
+        env: "",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64_128,
+    },
+    TargetSpec {
+        triple: "x86_64-linux-android",
+        arch: "x86_64",
+        vendor: "unknown",
+        os: "android",
+        env: "",
+        abi: "",
+        pointer_width: "64",
+        endian: "little",
+        panic: "unwind",
+        families: &["unix"],
+        atomics: ATOMICS_64,
+    },
+];
+
+#[derive(Debug, Default)]
+pub struct EffectiveAttrs {
+    pub is_active: bool,
+    pub path: Option<String>,
+    pub derives: Vec<String>,
+    pub has_repr_c: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct TargetProfile {
     flags: FxHashSet<String>,
@@ -12,8 +341,8 @@ pub struct TargetProfile {
 }
 
 impl TargetProfile {
-    /// Builds one concrete production target profile from a target triple, crate/config features,
-    /// and optional `--rust-cfg key[=val]` overrides. `test` is always false in production scans.
+    /// Builds one concrete production target profile from a known Rust target triple, configured
+    /// features, and optional `--rust-cfg key[=val]` overrides. `test` is always false.
     pub fn build(triple: &str, features: &[String], extra_cfgs: &[String]) -> Result<Self, String> {
         let mut profile = Self::from_triple(triple)?;
         for feature in features {
@@ -33,53 +362,49 @@ impl TargetProfile {
         cloned
     }
 
+    pub fn configured_features(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .values
+            .get("feature")
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
     fn from_triple(triple: &str) -> Result<Self, String> {
-        let parts: Vec<&str> = triple.split('-').collect();
-        if parts.len() < 2 {
+        let trimmed = triple.trim();
+        let Some(spec) = KNOWN_TARGETS.iter().find(|t| t.triple == trimmed) else {
             return Err(format!(
-                "invalid Rust target triple \"{triple}\" (expected <arch>-<vendor>-<os>[-<env>])"
+                "unsupported Rust target triple \"{trimmed}\" (expected a standard target triple such as x86_64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-msvc, or wasm32-wasip1)"
             ));
-        }
-        let arch = parts[0];
-        let (vendor, os, env) = match parts.as_slice() {
-            [_, "wasip1"] => ("unknown", "wasi", "p1"),
-            [_, "wasip2"] => ("unknown", "wasi", "p2"),
-            [_, os_part] => ("unknown", *os_part, ""),
-            [_, v, os_part] => (*v, *os_part, ""),
-            [_, v, os_part, env_part, ..] => (*v, *os_part, *env_part),
-            _ => unreachable!(),
         };
 
         let mut profile = Self {
             flags: FxHashSet::default(),
             values: FxHashMap::default(),
         };
-        profile.insert_value("target_arch", normalize_arch(arch));
-        profile.insert_value("target_vendor", vendor);
-        profile.insert_value("target_os", normalize_os(os));
-        profile.insert_value("target_env", normalize_env(os, env));
-        profile.insert_value("target_endian", "little");
-        profile.insert_value("target_pointer_width", pointer_width(arch));
-        profile.apply_families(arch, os);
+        profile.insert_value("target_arch", spec.arch);
+        profile.insert_value("target_vendor", spec.vendor);
+        profile.insert_value("target_os", spec.os);
+        profile.insert_value("target_env", spec.env);
+        profile.insert_value("target_abi", spec.abi);
+        profile.insert_value("target_endian", spec.endian);
+        profile.insert_value("target_pointer_width", spec.pointer_width);
+        profile.insert_value("panic", spec.panic);
+        for &family in spec.families {
+            profile.insert_value("target_family", family);
+            if family == "unix" || family == "windows" {
+                profile.flags.insert(family.to_string());
+            }
+        }
+        for &width in spec.atomics {
+            profile.insert_value("target_has_atomic", width);
+            profile.insert_value("target_has_atomic_load_store", width);
+            profile.insert_value("target_has_atomic_equal_alignment", width);
+            profile.insert_value("target_has_atomic_primitive_alignment", width);
+        }
         Ok(profile)
-    }
-
-    fn apply_families(&mut self, arch: &str, os: &str) {
-        if matches!(
-            os,
-            "linux" | "darwin" | "macos" | "ios" | "freebsd" | "netbsd" | "openbsd" | "android"
-        ) {
-            self.flags.insert("unix".to_string());
-            self.insert_value("target_family", "unix");
-        }
-        if os == "windows" {
-            self.flags.insert("windows".to_string());
-            self.insert_value("target_family", "windows");
-        }
-        if arch.starts_with("wasm") || os.starts_with("wasi") {
-            self.flags.insert("wasm".to_string());
-            self.insert_value("target_family", "wasm");
-        }
     }
 
     fn apply_cli_cfg(&mut self, raw: &str) -> Result<(), String> {
@@ -93,8 +418,18 @@ impl TargetProfile {
             if k.is_empty() {
                 return Err(format!("invalid --rust-cfg \"{raw}\""));
             }
+            if is_forbidden_production_cfg_key(k) {
+                return Err(format!(
+                    "--rust-cfg \"{raw}\" contradicts the production scan profile"
+                ));
+            }
             self.insert_value(k, v);
             return Ok(());
+        }
+        if is_forbidden_production_cfg_key(trimmed) {
+            return Err(format!(
+                "--rust-cfg \"{raw}\" cannot enable test or doctest in production scans"
+            ));
         }
         self.flags.insert(trimmed.to_string());
         Ok(())
@@ -107,25 +442,22 @@ impl TargetProfile {
             .insert(value.to_string());
     }
 
-    /// Returns true when all `#[cfg(...)]` attributes on an item pass and the item is not `#[test]`.
-    pub fn is_item_active(&self, attrs: &[Attribute]) -> bool {
+    /// Expands outer/inner attributes including nested `#[cfg_attr(...)]` into effective
+    /// production status, `#[path]`, `#[derive]`, and `#[repr(C|transparent)]`.
+    pub fn effective_attrs(&self, attrs: &[Attribute]) -> EffectiveAttrs {
+        let mut out = EffectiveAttrs {
+            is_active: true,
+            ..EffectiveAttrs::default()
+        };
         for attr in attrs {
-            if is_test_attribute(attr) {
-                return false;
-            }
-            if attr.path().is_ident("cfg") && !self.eval_cfg_attr(attr) {
-                return false;
-            }
+            self.apply_effective_meta(&attr.meta, 0, &mut out);
         }
-        true
+        out
     }
 
-    /// Evaluates a single `#[cfg(...)]` attribute. Unknown predicates fail conservatively to false.
-    pub fn eval_cfg_attr(&self, attr: &Attribute) -> bool {
-        let Ok(meta) = attr.parse_args::<Meta>() else {
-            return false;
-        };
-        self.eval_meta(&meta)
+    /// Returns true when all effective `#[cfg(...)]` attributes pass and no effective `#[test]` applies.
+    pub fn is_item_active(&self, attrs: &[Attribute]) -> bool {
+        self.effective_attrs(attrs).is_active
     }
 
     /// Evaluates a raw cfg expression string (e.g. Cargo `[target.'cfg(...)'.dependencies]`).
@@ -141,67 +473,63 @@ impl TargetProfile {
         self.eval_meta(&meta)
     }
 
-    /// Extracts an active `#[path = "..."]` or `#[cfg_attr(cond, path = "...")]` literal if present.
-    pub fn active_path_attr(&self, attrs: &[Attribute]) -> Option<String> {
-        for attr in attrs {
-            if let Some(path) = extract_direct_path_attr(attr) {
-                return Some(path);
-            }
-            if let Some(path) = self.extract_cfg_attr_path(attr) {
-                return Some(path);
-            }
+    fn apply_effective_meta(&self, meta: &Meta, depth: usize, out: &mut EffectiveAttrs) {
+        if depth > MAX_CFG_ATTR_DEPTH {
+            return;
         }
-        None
-    }
-
-    /// Returns active derive trait names from `#[derive(...)]` and matching `#[cfg_attr(cond, derive(...))]`.
-    pub fn active_derives(&self, attrs: &[Attribute]) -> Vec<String> {
-        let mut out = Vec::new();
-        for attr in attrs {
-            if attr.path().is_ident("derive") {
-                collect_derive_names(attr, &mut out);
-                continue;
+        if is_test_meta(meta) {
+            out.is_active = false;
+            return;
+        }
+        if let Some(path) = extract_path_from_meta(meta) {
+            if out.path.is_none() {
+                out.path = Some(path);
             }
-            if attr.path().is_ident("cfg_attr") {
-                self.collect_cfg_attr_derives(attr, &mut out);
-            }
+            return;
         }
-        out
-    }
-
-    fn extract_cfg_attr_path(&self, attr: &Attribute) -> Option<String> {
-        if !attr.path().is_ident("cfg_attr") {
-            return None;
-        }
-        let args = parse_meta_list(attr)?;
-        let (cond, rest) = args.split_first()?;
-        if !self.eval_meta(cond) {
-            return None;
-        }
-        for nested in rest {
-            if let Some(path) = extract_path_from_meta(nested) {
-                return Some(path);
-            }
-        }
-        None
-    }
-
-    fn collect_cfg_attr_derives(&self, attr: &Attribute, out: &mut Vec<String>) {
-        let Some(args) = parse_meta_list(attr) else {
+        let Meta::List(list) = meta else {
             return;
         };
-        let Some((cond, rest)) = args.split_first() else {
+        if list.path.is_ident("cfg") {
+            let active =
+                syn::parse2::<Meta>(list.tokens.clone()).is_ok_and(|inner| self.eval_meta(&inner));
+            if !active {
+                out.is_active = false;
+            }
+            return;
+        }
+        if list.path.is_ident("cfg_attr") {
+            self.expand_cfg_attr_list(&list.tokens, depth + 1, out);
+            return;
+        }
+        if list.path.is_ident("derive") {
+            collect_derive_tokens(&list.tokens, &mut out.derives);
+            return;
+        }
+        if list.path.is_ident("repr") && repr_tokens_has_c(&list.tokens) {
+            out.has_repr_c = true;
+        }
+    }
+
+    fn expand_cfg_attr_list(
+        &self,
+        tokens: &proc_macro2::TokenStream,
+        next_depth: usize,
+        out: &mut EffectiveAttrs,
+    ) {
+        let Ok(parsed) = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(tokens.clone())
+        else {
+            return;
+        };
+        let items: Vec<Meta> = parsed.into_iter().collect();
+        let Some((cond, rest)) = items.split_first() else {
             return;
         };
         if !self.eval_meta(cond) {
             return;
         }
         for nested in rest {
-            if let Meta::List(list) = nested
-                && list.path.is_ident("derive")
-            {
-                collect_derive_tokens(&list.tokens, out);
-            }
+            self.apply_effective_meta(nested, next_depth, out);
         }
     }
 
@@ -257,8 +585,12 @@ impl TargetProfile {
     }
 }
 
-pub fn is_test_attribute(attr: &Attribute) -> bool {
-    let path = attr.path();
+fn is_forbidden_production_cfg_key(key: &str) -> bool {
+    matches!(key, "test" | "doctest")
+}
+
+fn is_test_meta(meta: &Meta) -> bool {
+    let path = meta.path();
     if path.is_ident("test") || path.is_ident("bench") {
         return true;
     }
@@ -267,37 +599,13 @@ pub fn is_test_attribute(attr: &Attribute) -> bool {
         .is_some_and(|seg| seg.ident == "test" || seg.ident == "bench")
 }
 
-pub fn has_repr_c(attrs: &[Attribute]) -> bool {
-    for attr in attrs {
-        if !attr.path().is_ident("repr") {
-            continue;
-        }
-        let Some(items) = parse_meta_list(attr) else {
-            continue;
-        };
-        if items.iter().any(is_repr_c_meta) {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_repr_c_meta(meta: &Meta) -> bool {
-    matches!(meta, Meta::Path(p) if p.is_ident("C") || p.is_ident("transparent"))
-}
-
-fn parse_meta_list(attr: &Attribute) -> Option<Vec<Meta>> {
-    let Meta::List(list) = &attr.meta else {
-        return None;
+fn repr_tokens_has_c(tokens: &proc_macro2::TokenStream) -> bool {
+    let Ok(items) = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(tokens.clone()) else {
+        return false;
     };
-    let parsed = Punctuated::<Meta, Token![,]>::parse_terminated
-        .parse2(list.tokens.clone())
-        .ok()?;
-    Some(parsed.into_iter().collect())
-}
-
-fn extract_direct_path_attr(attr: &Attribute) -> Option<String> {
-    extract_path_from_meta(&attr.meta)
+    items
+        .iter()
+        .any(|m| matches!(m, Meta::Path(p) if p.is_ident("C") || p.is_ident("transparent")))
 }
 
 fn extract_path_from_meta(meta: &Meta) -> Option<String> {
@@ -308,13 +616,6 @@ fn extract_path_from_meta(meta: &Meta) -> Option<String> {
         return None;
     }
     expr_string_lit(&nv.value)
-}
-
-fn collect_derive_names(attr: &Attribute, out: &mut Vec<String>) {
-    let Meta::List(list) = &attr.meta else {
-        return;
-    };
-    collect_derive_tokens(&list.tokens, out);
 }
 
 fn collect_derive_tokens(tokens: &proc_macro2::TokenStream, out: &mut Vec<String>) {
@@ -337,39 +638,4 @@ fn expr_string_lit(expr: &Expr) -> Option<String> {
         return None;
     };
     Some(lit.value())
-}
-
-fn normalize_arch(arch: &str) -> &str {
-    match arch {
-        "amd64" => "x86_64",
-        "arm64" => "aarch64",
-        "i686" | "i586" | "i386" => "x86",
-        other => other,
-    }
-}
-
-fn normalize_os(os: &str) -> &str {
-    match os {
-        "darwin" => "macos",
-        "wasip1" | "wasip2" => "wasi",
-        other => other,
-    }
-}
-
-fn normalize_env<'a>(os: &'a str, env: &'a str) -> &'a str {
-    if !env.is_empty() {
-        return env;
-    }
-    match os {
-        "wasip1" => "p1",
-        "wasip2" => "p2",
-        _ => "",
-    }
-}
-
-fn pointer_width(arch: &str) -> &str {
-    if matches!(arch, "wasm32" | "x86" | "i686" | "i586" | "i386" | "arm") {
-        return "32";
-    }
-    "64"
 }

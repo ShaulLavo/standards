@@ -1,4 +1,4 @@
-use crate::cfg::{TargetProfile, has_repr_c};
+use crate::cfg::TargetProfile;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs;
 use std::path::Path;
@@ -7,10 +7,10 @@ use structure_lint_core::engine::{CollectMode, ScanError};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, BinOp, Expr, ExprAssign, ExprBinary, ExprCall, ExprMacro, ExprMethodCall, Fields,
-    FnArg, GenericArgument, ImplItem, ImplItemFn, Item, ItemEnum, ItemFn, ItemImpl, ItemMacro,
-    ItemMod, ItemStatic, ItemStruct, ItemUse, Pat, PathArguments, ReturnType, StaticMutability,
-    Stmt, Type, UseTree, Visibility,
+    Attribute, BinOp, Expr, ExprAssign, ExprBinary, ExprCall, ExprMacro, ExprMethodCall, Field,
+    Fields, FnArg, GenericArgument, ImplItem, ImplItemFn, Item, ItemEnum, ItemFn, ItemImpl,
+    ItemMacro, ItemMod, ItemStatic, ItemStruct, ItemUse, Pat, PathArguments, ReturnType,
+    StaticMutability, Stmt, Type, UseTree, Variant, Visibility,
 };
 
 const RUST_STDLIB_VALUES: &[&str] = &[
@@ -186,6 +186,20 @@ pub struct InlineModData {
 }
 
 #[derive(Debug, Clone)]
+pub struct SimpleType {
+    pub leading_colon: bool,
+    pub path: Vec<String>,
+    pub args: Vec<SimpleType>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiTypeSite {
+    pub line: u32,
+    pub owner: String,
+    pub types: Vec<SimpleType>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ExtractedField {
     pub name: String,
     pub is_pub: bool,
@@ -219,13 +233,6 @@ pub struct ExtractedEnum {
 pub struct ExtractedStatic {
     pub name: String,
     pub line: u32,
-}
-
-#[derive(Debug, Clone)]
-pub struct LockLeakSite {
-    pub line: u32,
-    pub owner: String,
-    pub pattern: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +283,7 @@ pub struct TypeRefSite {
     pub owner_path: Vec<String>,
     pub target_path: Vec<String>,
     pub line: u32,
+    pub is_non_wiring: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -295,9 +303,10 @@ pub struct ModRuleFacts {
     pub structs: Vec<ExtractedStruct>,
     pub enums: Vec<ExtractedEnum>,
     pub traits: Vec<String>,
+    pub manual_copy_types: Vec<Vec<String>>,
     pub mutable_statics: Vec<ExtractedStatic>,
     pub impls: Vec<ExtractedImpl>,
-    pub lock_leaks: Vec<LockLeakSite>,
+    pub pub_api_types: Vec<ApiTypeSite>,
     pub free_pub_fn_count: usize,
     pub free_forwards: Vec<ForwardCandidate>,
     pub field_writes: Vec<FieldWriteSite>,
@@ -310,11 +319,13 @@ pub struct ExtractedModule {
     pub external_mods: Vec<ExternalModDecl>,
     pub inline_mods: Vec<InlineModData>,
     pub opaque_includes: u32,
+    pub has_item_opaque_include: bool,
     pub local_defs: Vec<String>,
     pub local_macros: Vec<String>,
     pub external_aliases: Vec<String>,
     pub has_macro_item: bool,
     pub uses: Vec<FlatUse>,
+    pub block_uses: Vec<FlatUse>,
     pub qualified_paths: Vec<(Vec<String>, u32)>,
     pub rule_facts: ModRuleFacts,
 }
@@ -323,6 +334,7 @@ pub struct ExtractedModule {
 pub struct ExtractedFile {
     pub rel_path: String,
     pub is_generated: bool,
+    pub is_active: bool,
     pub code_lines: u32,
     pub root_module: ExtractedModule,
 }
@@ -341,6 +353,15 @@ pub fn extract_rust_file(
     let syntax = syn::parse_file(&source)
         .map_err(|err| ScanError::Setup(format!("{rel_path}: Rust syntax error: {err}")))?;
     let is_generated = has_generated_header_str(&source);
+    if !profile.is_item_active(&syntax.attrs) {
+        return Ok(ExtractedFile {
+            rel_path,
+            is_generated,
+            is_active: false,
+            code_lines: 0,
+            root_module: ExtractedModule::default(),
+        });
+    }
     let code_lines = if is_generated {
         0
     } else {
@@ -351,6 +372,7 @@ pub fn extract_rust_file(
     Ok(ExtractedFile {
         rel_path,
         is_generated,
+        is_active: true,
         code_lines,
         root_module,
     })
@@ -375,64 +397,89 @@ fn extract_module_items(
 }
 
 fn dedup_module_vectors(out: &mut ExtractedModule) {
-    if !out.qualified_paths.is_empty() {
-        let mut min_lines: FxHashMap<Vec<String>, u32> = FxHashMap::default();
-        for (segs, line) in out.qualified_paths.drain(..) {
-            min_lines
-                .entry(segs)
-                .and_modify(|l| *l = (*l).min(line))
-                .or_insert(line);
-        }
-        out.qualified_paths = min_lines.into_iter().collect();
-        out.qualified_paths.sort();
+    dedup_qualified_paths(&mut out.qualified_paths);
+    dedup_type_refs(&mut out.rule_facts.type_refs);
+    dedup_field_writes(&mut out.rule_facts.field_writes);
+    dedup_static_writes(&mut out.rule_facts.static_writes);
+}
+
+fn dedup_qualified_paths(paths: &mut Vec<(Vec<String>, u32)>) {
+    if paths.is_empty() {
+        return;
     }
-    if !out.rule_facts.type_refs.is_empty() {
-        let mut min_lines: FxHashMap<(Vec<String>, Vec<String>), u32> = FxHashMap::default();
-        for tr in out.rule_facts.type_refs.drain(..) {
-            min_lines
-                .entry((tr.owner_path, tr.target_path))
-                .and_modify(|l| *l = (*l).min(tr.line))
-                .or_insert(tr.line);
-        }
-        out.rule_facts.type_refs = min_lines
-            .into_iter()
-            .map(|((owner_path, target_path), line)| TypeRefSite {
+    let mut min_lines: FxHashMap<Vec<String>, u32> = FxHashMap::default();
+    for (segs, line) in paths.drain(..) {
+        min_lines
+            .entry(segs)
+            .and_modify(|l| *l = (*l).min(line))
+            .or_insert(line);
+    }
+    *paths = min_lines.into_iter().collect();
+    paths.sort();
+}
+
+fn dedup_type_refs(refs: &mut Vec<TypeRefSite>) {
+    if refs.is_empty() {
+        return;
+    }
+    let mut map: FxHashMap<(Vec<String>, Vec<String>), (u32, bool)> = FxHashMap::default();
+    for tr in refs.drain(..) {
+        map.entry((tr.owner_path, tr.target_path))
+            .and_modify(|(line, non_wiring)| {
+                *line = (*line).min(tr.line);
+                *non_wiring |= tr.is_non_wiring;
+            })
+            .or_insert((tr.line, tr.is_non_wiring));
+    }
+    *refs = map
+        .into_iter()
+        .map(
+            |((owner_path, target_path), (line, is_non_wiring))| TypeRefSite {
                 owner_path,
                 target_path,
                 line,
-            })
-            .collect();
+                is_non_wiring,
+            },
+        )
+        .collect();
+}
+
+fn dedup_field_writes(writes: &mut Vec<FieldWriteSite>) {
+    if writes.is_empty() {
+        return;
     }
-    if !out.rule_facts.field_writes.is_empty() {
-        let mut min_lines: FxHashMap<(ReceiverRef, String), u32> = FxHashMap::default();
-        for fw in out.rule_facts.field_writes.drain(..) {
-            min_lines
-                .entry((fw.receiver, fw.field))
-                .and_modify(|l| *l = (*l).min(fw.line))
-                .or_insert(fw.line);
-        }
-        out.rule_facts.field_writes = min_lines
-            .into_iter()
-            .map(|((receiver, field), line)| FieldWriteSite {
-                receiver,
-                field,
-                line,
-            })
-            .collect();
+    let mut min_lines: FxHashMap<(ReceiverRef, String), u32> = FxHashMap::default();
+    for fw in writes.drain(..) {
+        min_lines
+            .entry((fw.receiver, fw.field))
+            .and_modify(|l| *l = (*l).min(fw.line))
+            .or_insert(fw.line);
     }
-    if !out.rule_facts.static_writes.is_empty() {
-        let mut min_lines: FxHashMap<Vec<String>, u32> = FxHashMap::default();
-        for sw in out.rule_facts.static_writes.drain(..) {
-            min_lines
-                .entry(sw.path)
-                .and_modify(|l| *l = (*l).min(sw.line))
-                .or_insert(sw.line);
-        }
-        out.rule_facts.static_writes = min_lines
-            .into_iter()
-            .map(|(path, line)| StaticWriteSite { path, line })
-            .collect();
+    *writes = min_lines
+        .into_iter()
+        .map(|((receiver, field), line)| FieldWriteSite {
+            receiver,
+            field,
+            line,
+        })
+        .collect();
+}
+
+fn dedup_static_writes(writes: &mut Vec<StaticWriteSite>) {
+    if writes.is_empty() {
+        return;
     }
+    let mut min_lines: FxHashMap<Vec<String>, u32> = FxHashMap::default();
+    for sw in writes.drain(..) {
+        min_lines
+            .entry(sw.path)
+            .and_modify(|l| *l = (*l).min(sw.line))
+            .or_insert(sw.line);
+    }
+    *writes = min_lines
+        .into_iter()
+        .map(|(path, line)| StaticWriteSite { path, line })
+        .collect();
 }
 
 fn extract_single_item(
@@ -450,40 +497,14 @@ fn extract_single_item(
                 &mut out.uses,
             );
         }
-        Item::ExternCrate(ec) => {
-            let bind = ec
-                .rename
-                .as_ref()
-                .map(|(_, alias)| strip_raw_ident(&alias.to_string()))
-                .unwrap_or_else(|| strip_raw_ident(&ec.ident.to_string()));
-            out.external_aliases.push(bind);
-        }
-        Item::Struct(s) => {
-            out.local_defs.push(strip_raw_ident(&s.ident.to_string()));
-            collect_paths_and_includes(item, profile, out);
-            if collect_rules {
-                extract_struct_facts(s, profile, &mut out.rule_facts);
-            }
-        }
-        Item::Enum(e) => {
-            out.local_defs.push(strip_raw_ident(&e.ident.to_string()));
-            collect_paths_and_includes(item, profile, out);
-            if collect_rules {
-                extract_enum_facts(e, &mut out.rule_facts);
-            }
-        }
+        Item::ExternCrate(ec) => record_extern_crate(ec, out),
+        Item::Struct(s) => extract_struct_item(item, s, profile, collect_rules, out),
+        Item::Enum(e) => extract_enum_item(item, e, profile, collect_rules, out),
         Item::Union(u) => {
             out.local_defs.push(strip_raw_ident(&u.ident.to_string()));
             collect_paths_and_includes(item, profile, out);
         }
-        Item::Trait(t) => {
-            let name = strip_raw_ident(&t.ident.to_string());
-            out.local_defs.push(name.clone());
-            if collect_rules {
-                out.rule_facts.traits.push(name);
-            }
-            collect_paths_and_includes(item, profile, out);
-        }
+        Item::Trait(t) => extract_trait_item(item, t, profile, collect_rules, out),
         Item::TraitAlias(t) => {
             out.local_defs.push(strip_raw_ident(&t.ident.to_string()));
             collect_paths_and_includes(item, profile, out);
@@ -492,43 +513,14 @@ fn extract_single_item(
             out.local_defs.push(strip_raw_ident(&t.ident.to_string()));
             collect_paths_and_includes(item, profile, out);
         }
-        Item::Fn(f) => {
-            out.local_defs
-                .push(strip_raw_ident(&f.sig.ident.to_string()));
-            collect_paths_and_includes(item, profile, out);
-            if collect_rules {
-                extract_free_fn_facts(f, &mut out.rule_facts);
-            }
-        }
+        Item::Fn(f) => extract_fn_item(item, f, profile, collect_rules, out),
         Item::Const(c) => {
             out.local_defs.push(strip_raw_ident(&c.ident.to_string()));
             collect_paths_and_includes(item, profile, out);
         }
-        Item::Static(st) => {
-            out.local_defs.push(strip_raw_ident(&st.ident.to_string()));
-            collect_paths_and_includes(item, profile, out);
-            if collect_rules {
-                extract_static_facts(st, &mut out.rule_facts);
-            }
-        }
-        Item::Impl(item_impl) => {
-            collect_paths_and_includes(item, profile, out);
-            if collect_rules {
-                extract_impl_facts(item_impl, profile, &mut out.rule_facts);
-            }
-        }
-        Item::Macro(mac) => {
-            if is_include_macro_path(&mac.mac.path) {
-                out.opaque_includes = out.opaque_includes.saturating_add(1);
-            }
-            if let Some(ident) = &mac.ident {
-                let name = strip_raw_ident(&ident.to_string());
-                out.local_macros.push(name.clone());
-                out.local_defs.push(name);
-            } else {
-                out.has_macro_item = true;
-            }
-        }
+        Item::Static(st) => extract_static_item(item, st, profile, collect_rules, out),
+        Item::Impl(item_impl) => extract_impl_item(item, item_impl, profile, collect_rules, out),
+        Item::Macro(mac) => extract_macro_item(mac, out),
         Item::ForeignMod(fm) => {
             record_foreign_items(fm, profile, &mut out.local_defs);
             collect_paths_and_includes(item, profile, out);
@@ -537,21 +529,132 @@ fn extract_single_item(
     }
 }
 
+fn record_extern_crate(ec: &syn::ItemExternCrate, out: &mut ExtractedModule) {
+    let bind = ec
+        .rename
+        .as_ref()
+        .map(|(_, alias)| strip_raw_ident(&alias.to_string()))
+        .unwrap_or_else(|| strip_raw_ident(&ec.ident.to_string()));
+    out.external_aliases.push(bind);
+}
+
+fn extract_struct_item(
+    item: &Item,
+    s: &ItemStruct,
+    profile: &TargetProfile,
+    collect_rules: bool,
+    out: &mut ExtractedModule,
+) {
+    out.local_defs.push(strip_raw_ident(&s.ident.to_string()));
+    collect_paths_and_includes(item, profile, out);
+    if collect_rules {
+        extract_struct_facts(s, profile, &mut out.rule_facts);
+    }
+}
+
+fn extract_enum_item(
+    item: &Item,
+    e: &ItemEnum,
+    profile: &TargetProfile,
+    collect_rules: bool,
+    out: &mut ExtractedModule,
+) {
+    out.local_defs.push(strip_raw_ident(&e.ident.to_string()));
+    collect_paths_and_includes(item, profile, out);
+    if collect_rules {
+        extract_enum_facts(e, profile, &mut out.rule_facts);
+    }
+}
+
+fn extract_trait_item(
+    item: &Item,
+    t: &syn::ItemTrait,
+    profile: &TargetProfile,
+    collect_rules: bool,
+    out: &mut ExtractedModule,
+) {
+    let name = strip_raw_ident(&t.ident.to_string());
+    out.local_defs.push(name.clone());
+    if collect_rules {
+        out.rule_facts.traits.push(name);
+    }
+    collect_paths_and_includes(item, profile, out);
+}
+
+fn extract_fn_item(
+    item: &Item,
+    f: &ItemFn,
+    profile: &TargetProfile,
+    collect_rules: bool,
+    out: &mut ExtractedModule,
+) {
+    out.local_defs
+        .push(strip_raw_ident(&f.sig.ident.to_string()));
+    collect_paths_and_includes(item, profile, out);
+    if collect_rules {
+        extract_free_fn_facts(f, profile, &mut out.rule_facts);
+    }
+}
+
+fn extract_static_item(
+    item: &Item,
+    st: &ItemStatic,
+    profile: &TargetProfile,
+    collect_rules: bool,
+    out: &mut ExtractedModule,
+) {
+    out.local_defs.push(strip_raw_ident(&st.ident.to_string()));
+    collect_paths_and_includes(item, profile, out);
+    if collect_rules {
+        extract_static_facts(st, &mut out.rule_facts);
+    }
+}
+
+fn extract_impl_item(
+    item: &Item,
+    item_impl: &ItemImpl,
+    profile: &TargetProfile,
+    collect_rules: bool,
+    out: &mut ExtractedModule,
+) {
+    collect_paths_and_includes(item, profile, out);
+    if collect_rules {
+        extract_impl_facts(item_impl, profile, &mut out.rule_facts);
+    }
+}
+
+fn extract_macro_item(mac: &ItemMacro, out: &mut ExtractedModule) {
+    if is_include_macro_path(&mac.mac.path) {
+        out.opaque_includes = out.opaque_includes.saturating_add(1);
+        out.has_item_opaque_include = true;
+    }
+    if let Some(ident) = &mac.ident {
+        let name = strip_raw_ident(&ident.to_string());
+        out.local_macros.push(name.clone());
+        out.local_defs.push(name);
+        return;
+    }
+    out.has_macro_item = true;
+}
+
 fn extract_mod_item(
     item_mod: &ItemMod,
     profile: &TargetProfile,
     collect_rules: bool,
     out: &mut ExtractedModule,
 ) {
+    let eff = profile.effective_attrs(&item_mod.attrs);
+    if !eff.is_active {
+        return;
+    }
     let name = strip_raw_ident(&item_mod.ident.to_string());
     let line = u32::try_from(item_mod.ident.span().start().line).unwrap_or(1);
-    let path_attr = profile.active_path_attr(&item_mod.attrs);
 
     if let Some((_, inner_items)) = &item_mod.content {
         let sub = extract_module_items(inner_items, profile, collect_rules);
         out.inline_mods.push(InlineModData {
             name,
-            path_attr,
+            path_attr: eff.path,
             line,
             module: sub,
         });
@@ -560,7 +663,7 @@ fn extract_mod_item(
 
     out.external_mods.push(ExternalModDecl {
         name,
-        path_attr,
+        path_attr: eff.path,
         line,
     });
 }
@@ -584,7 +687,7 @@ impl<'ast> Visit<'ast> for ItemGraphVisitor<'_> {
             return;
         }
         if let Item::Use(item_use) = item {
-            flatten_item_use(item_use, false, &mut self.out.uses);
+            flatten_item_use(item_use, false, &mut self.out.block_uses);
             return;
         }
         visit::visit_item(self, item);
@@ -595,6 +698,20 @@ impl<'ast> Visit<'ast> for ItemGraphVisitor<'_> {
             return;
         }
         visit::visit_impl_item(self, item);
+    }
+
+    fn visit_field(&mut self, field: &'ast Field) {
+        if !self.profile.is_item_active(&field.attrs) {
+            return;
+        }
+        visit::visit_field(self, field);
+    }
+
+    fn visit_variant(&mut self, variant: &'ast Variant) {
+        if !self.profile.is_item_active(&variant.attrs) {
+            return;
+        }
+        visit::visit_variant(self, variant);
     }
 
     fn visit_item_macro(&mut self, node: &'ast ItemMacro) {
@@ -614,14 +731,20 @@ impl<'ast> Visit<'ast> for ItemGraphVisitor<'_> {
         visit::visit_expr_macro(self, node);
     }
 
-    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-        if let Stmt::Item(item) = stmt
-            && !self.profile.is_item_active(item_attrs(item))
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Some(attrs) = expr_attrs(expr)
+            && !self.profile.is_item_active(attrs)
         {
             return;
         }
+        visit::visit_expr(self, expr);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if !is_stmt_active(stmt, self.profile) {
+            return;
+        }
         if let Stmt::Macro(mac) = stmt
-            && self.profile.is_item_active(&mac.attrs)
             && is_include_macro_path(&mac.mac.path)
         {
             self.out.opaque_includes = self.out.opaque_includes.saturating_add(1);
@@ -630,70 +753,92 @@ impl<'ast> Visit<'ast> for ItemGraphVisitor<'_> {
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
-        if path.leading_colon.is_none() && path.segments.len() >= 2 {
-            let first = path.segments[0].ident.to_string();
-            let first_clean = first.strip_prefix("r#").unwrap_or(&first);
-            let is_mod_prefix = matches!(first_clean, "crate" | "super" | "self")
-                || first_clean
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| b.is_ascii_lowercase() || *b == b'_');
-            if is_mod_prefix && !matches!(first_clean, "std" | "core" | "alloc") {
-                let line = u32::try_from(path.span().start().line).unwrap_or(1);
-                self.out.qualified_paths.push((path_to_segs(path), line));
-            }
+        if path.leading_colon.is_none() && path.segments.len() >= 2 && is_mod_prefix_path(path) {
+            let line = u32::try_from(path.span().start().line).unwrap_or(1);
+            self.out.qualified_paths.push((path_to_segs(path), line));
         }
         visit::visit_path(self, path);
     }
 }
 
+fn is_mod_prefix_path(path: &syn::Path) -> bool {
+    let first = path.segments[0].ident.to_string();
+    let clean = first.strip_prefix("r#").unwrap_or(&first);
+    if matches!(clean, "std" | "core" | "alloc") {
+        return false;
+    }
+    matches!(clean, "crate" | "super" | "self")
+        || clean
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || *b == b'_')
+}
+
 fn extract_struct_facts(s: &ItemStruct, profile: &TargetProfile, facts: &mut ModRuleFacts) {
+    let eff = profile.effective_attrs(&s.attrs);
     let name = strip_raw_ident(&s.ident.to_string());
     let line = u32::try_from(s.ident.span().start().line).unwrap_or(1);
-    let derives = profile.active_derives(&s.attrs);
-    let is_serde = derives
+    let is_serde = eff
+        .derives
         .iter()
         .any(|d| d == "Serialize" || d == "Deserialize");
-    let is_copy = derives.iter().any(|d| d == "Copy");
+    let is_copy = eff.derives.iter().any(|d| d == "Copy");
     let is_pub_struct = is_cross_module_vis(&s.vis);
+
+    let ctx = StructFieldCtx {
+        struct_name: &name,
+        struct_line: line,
+        is_pub_struct,
+        profile,
+    };
     let mut fields = Vec::new();
     let mut shape_parts = Vec::new();
+    let is_tuple = matches!(&s.fields, Fields::Unnamed(_));
 
-    if let Fields::Named(named) = &s.fields {
-        let ctx = StructFieldCtx {
-            struct_name: &name,
-            struct_line: line,
-            is_pub_struct,
-            profile,
-        };
-        collect_named_struct_fields(
-            named,
-            &ctx,
-            &mut fields,
-            &mut shape_parts,
-            &mut facts.lock_leaks,
-        );
+    match &s.fields {
+        Fields::Named(named) => {
+            collect_struct_fields(
+                named.named.iter(),
+                &ctx,
+                &mut fields,
+                &mut shape_parts,
+                &mut facts.pub_api_types,
+            );
+        }
+        Fields::Unnamed(unnamed) => {
+            collect_struct_fields(
+                unnamed.unnamed.iter(),
+                &ctx,
+                &mut fields,
+                &mut shape_parts,
+                &mut facts.pub_api_types,
+            );
+        }
+        Fields::Unit => {}
     }
 
-    let shape = if shape_parts.is_empty() {
-        None
-    } else {
-        shape_parts.sort();
-        Some((
-            u32::try_from(shape_parts.len()).unwrap_or(0),
-            format!("struct:{}", shape_parts.join(";")),
-        ))
-    };
-
+    let shape = build_struct_shape(is_tuple, shape_parts);
     facts.structs.push(ExtractedStruct {
         name,
         line,
-        is_repr_c: has_repr_c(&s.attrs),
+        is_repr_c: eff.has_repr_c,
         is_copy,
         is_serde_dto_candidate: is_serde,
         fields,
         shape,
     });
+}
+
+fn build_struct_shape(is_tuple: bool, mut parts: Vec<String>) -> Option<(u32, String)> {
+    if parts.is_empty() {
+        return None;
+    }
+    let count = u32::try_from(parts.len()).unwrap_or(0);
+    if is_tuple {
+        return Some((count, format!("tuple:({})", parts.join(","))));
+    }
+    parts.sort();
+    Some((count, format!("struct:{}", parts.join(";"))))
 }
 
 struct StructFieldCtx<'a> {
@@ -703,36 +848,38 @@ struct StructFieldCtx<'a> {
     profile: &'a TargetProfile,
 }
 
-fn collect_named_struct_fields(
-    named: &syn::FieldsNamed,
+fn collect_struct_fields<'a>(
+    iter: impl Iterator<Item = &'a Field>,
     ctx: &StructFieldCtx<'_>,
     fields: &mut Vec<ExtractedField>,
     shape_parts: &mut Vec<String>,
-    lock_leaks: &mut Vec<LockLeakSite>,
+    pub_api_types: &mut Vec<ApiTypeSite>,
 ) {
-    for field in &named.named {
+    for (idx, field) in iter.enumerate() {
         if !ctx.profile.is_item_active(&field.attrs) {
             continue;
         }
-        let Some(ident) = &field.ident else {
-            continue;
+        let (fname, fline) = match &field.ident {
+            Some(ident) => (
+                strip_raw_ident(&ident.to_string()),
+                u32::try_from(ident.span().start().line).unwrap_or(ctx.struct_line),
+            ),
+            None => (
+                idx.to_string(),
+                u32::try_from(field.ty.span().start().line).unwrap_or(ctx.struct_line),
+            ),
         };
-        let fname = strip_raw_ident(&ident.to_string());
-        let fline = u32::try_from(ident.span().start().line).unwrap_or(ctx.struct_line);
         let is_pub_field = is_cross_module_vis(&field.vis);
-        if ctx.is_pub_struct
-            && is_pub_field
-            && let Some(pat) = find_leaked_lock_type(&field.ty)
-        {
-            lock_leaks.push(LockLeakSite {
-                line: fline,
-                owner: format!("{}.{fname}", ctx.struct_name),
-                pattern: pat,
-            });
+        if ctx.is_pub_struct && is_pub_field {
+            record_pub_field_api_types(ctx.struct_name, &fname, fline, &field.ty, pub_api_types);
         }
         let (type_path, raw_type_name, is_trait_object, is_std_value) =
             analyze_type_for_facts(&field.ty);
-        shape_parts.push(format!("{fname}:{}", normalize_type_str(&field.ty)));
+        if field.ident.is_some() {
+            shape_parts.push(format!("{fname}:{}", normalize_type_str(&field.ty)));
+        } else {
+            shape_parts.push(normalize_type_str(&field.ty));
+        }
         fields.push(ExtractedField {
             name: fname,
             is_pub: is_pub_field,
@@ -745,17 +892,37 @@ fn collect_named_struct_fields(
     }
 }
 
-fn extract_enum_facts(e: &ItemEnum, facts: &mut ModRuleFacts) {
+fn record_pub_field_api_types(
+    struct_name: &str,
+    field_name: &str,
+    line: u32,
+    ty: &Type,
+    pub_api_types: &mut Vec<ApiTypeSite>,
+) {
+    let mut api_types = Vec::new();
+    collect_simple_types(ty, &mut api_types);
+    if !api_types.is_empty() {
+        pub_api_types.push(ApiTypeSite {
+            line,
+            owner: format!("{struct_name}.{field_name}"),
+            types: api_types,
+        });
+    }
+}
+
+fn extract_enum_facts(e: &ItemEnum, profile: &TargetProfile, facts: &mut ModRuleFacts) {
+    let eff = profile.effective_attrs(&e.attrs);
     let name = strip_raw_ident(&e.ident.to_string());
     let line = u32::try_from(e.ident.span().start().line).unwrap_or(1);
     let mut parts: Vec<String> = e
         .variants
         .iter()
+        .filter(|v| profile.is_item_active(&v.attrs))
         .map(|v| {
             format!(
                 "{}:{}",
                 strip_raw_ident(&v.ident.to_string()),
-                normalize_fields_str(&v.fields)
+                normalize_fields_str(&v.fields, profile)
             )
         })
         .collect();
@@ -771,7 +938,7 @@ fn extract_enum_facts(e: &ItemEnum, facts: &mut ModRuleFacts) {
     facts.enums.push(ExtractedEnum {
         name,
         line,
-        is_repr_c: has_repr_c(&e.attrs),
+        is_repr_c: eff.has_repr_c,
         shape,
     });
 }
@@ -790,14 +957,14 @@ fn extract_static_facts(st: &ItemStatic, facts: &mut ModRuleFacts) {
     });
 }
 
-fn extract_free_fn_facts(func: &ItemFn, facts: &mut ModRuleFacts) {
+fn extract_free_fn_facts(func: &ItemFn, profile: &TargetProfile, facts: &mut ModRuleFacts) {
     let fname = strip_raw_ident(&func.sig.ident.to_string());
     let fline = u32::try_from(func.sig.ident.span().start().line).unwrap_or(1);
     let is_ffi = func.sig.abi.is_some();
 
     if is_cross_module_vis(&func.vis) && !is_ffi {
         facts.free_pub_fn_count += 1;
-        check_sig_lock_leaks(&func.sig, &fname, fline, &mut facts.lock_leaks);
+        collect_sig_api_types(&func.sig, &fname, fline, &mut facts.pub_api_types);
         if let Some(target) = detect_forward_target(&func.sig, &func.block, false) {
             facts.free_forwards.push(ForwardCandidate {
                 name: fname,
@@ -807,7 +974,7 @@ fn extract_free_fn_facts(func: &ItemFn, facts: &mut ModRuleFacts) {
         }
     }
 
-    extract_body_facts(&func.sig, &func.block, None, facts);
+    extract_body_facts(&func.sig, &func.block, None, false, profile, facts);
 }
 
 fn extract_impl_facts(item_impl: &ItemImpl, profile: &TargetProfile, facts: &mut ModRuleFacts) {
@@ -818,9 +985,17 @@ fn extract_impl_facts(item_impl: &ItemImpl, profile: &TargetProfile, facts: &mut
     if self_ty_path.is_empty() {
         return;
     }
-    let owner_label = self_ty_path.last().cloned().unwrap_or_default();
     let is_trait_impl = item_impl.trait_.is_some();
+    if let Some((_, trait_path, _)) = &item_impl.trait_
+        && trait_path
+            .segments
+            .last()
+            .is_some_and(|seg| strip_raw_ident(&seg.ident.to_string()) == "Copy")
+    {
+        facts.manual_copy_types.push(self_ty_path.clone());
+    }
 
+    let owner_label = self_ty_path.last().cloned().unwrap_or_default();
     let mut active_method_count = 0u32;
     let mut has_mutating_method = false;
     let mut impl_acc = ImplAccum {
@@ -844,7 +1019,7 @@ fn extract_impl_facts(item_impl: &ItemImpl, profile: &TargetProfile, facts: &mut
         if method_takes_mut_self(&method.sig) {
             has_mutating_method = true;
         }
-        process_extracted_impl_method(method, &mut impl_acc, facts);
+        process_extracted_impl_method(method, &mut impl_acc, profile, facts);
     }
 
     let ImplAccum {
@@ -880,6 +1055,7 @@ struct ImplAccum<'a> {
 fn process_extracted_impl_method(
     method: &ImplItemFn,
     acc: &mut ImplAccum<'_>,
+    profile: &TargetProfile,
     facts: &mut ModRuleFacts,
 ) {
     let mname = strip_raw_ident(&method.sig.ident.to_string());
@@ -897,7 +1073,7 @@ fn process_extracted_impl_method(
     if !acc.is_trait_impl && is_cross_module_vis(&method.vis) && !is_ffi {
         acc.pub_method_count += 1;
         let label = format!("{}::{mname}", acc.owner_label);
-        check_sig_lock_leaks(&method.sig, &label, mline, &mut facts.lock_leaks);
+        collect_sig_api_types(&method.sig, &label, mline, &mut facts.pub_api_types);
         if let Some(target) = detect_forward_target(&method.sig, &method.block, true) {
             acc.forwards.push(ForwardCandidate {
                 name: label,
@@ -907,8 +1083,59 @@ fn process_extracted_impl_method(
         }
     }
 
-    collect_sig_type_refs(&method.sig, acc.self_ty_path, &mut facts.type_refs);
-    extract_body_facts(&method.sig, &method.block, Some(acc.self_ty_path), facts);
+    let is_static_fn = !method_takes_any_self(&method.sig);
+    let is_pure_wiring = is_static_fn && is_pure_static_wiring_body(&method.block);
+    collect_sig_type_refs(
+        &method.sig,
+        acc.self_ty_path,
+        !is_pure_wiring,
+        &mut facts.type_refs,
+    );
+    extract_body_facts(
+        &method.sig,
+        &method.block,
+        Some(acc.self_ty_path),
+        is_pure_wiring,
+        profile,
+        facts,
+    );
+}
+
+fn is_pure_static_wiring_body(block: &syn::Block) -> bool {
+    let Some(expr) = extract_single_body_expr(block) else {
+        return false;
+    };
+    is_pure_construction_expr(expr)
+}
+
+fn is_pure_construction_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Struct(_) => true,
+        Expr::Call(call) => is_constructor_call(call),
+        _ => false,
+    }
+}
+
+fn is_constructor_call(call: &ExprCall) -> bool {
+    let Expr::Path(p) = &*call.func else {
+        return false;
+    };
+    let Some(last) = p.path.segments.last() else {
+        return false;
+    };
+    let fname = strip_raw_ident(&last.ident.to_string());
+    if !matches!(fname.as_str(), "new" | "default" | "from" | "with_capacity") {
+        return false;
+    }
+    call.args.iter().all(is_simple_wiring_arg)
+}
+
+fn is_simple_wiring_arg(expr: &Expr) -> bool {
+    match unwrap_expr(expr) {
+        Expr::Path(_) | Expr::Lit(_) | Expr::Struct(_) => true,
+        Expr::Call(c) => is_constructor_call(c),
+        _ => false,
+    }
 }
 
 fn extract_ctor_params(sig: &syn::Signature) -> Vec<CtorParam> {
@@ -929,13 +1156,23 @@ fn extract_ctor_params(sig: &syn::Signature) -> Vec<CtorParam> {
     out
 }
 
-fn collect_sig_type_refs(sig: &syn::Signature, owner_path: &[String], out: &mut Vec<TypeRefSite>) {
-    let mut v = SigTypeVisitor { owner_path, out };
+fn collect_sig_type_refs(
+    sig: &syn::Signature,
+    owner_path: &[String],
+    is_non_wiring: bool,
+    out: &mut Vec<TypeRefSite>,
+) {
+    let mut v = SigTypeVisitor {
+        owner_path,
+        is_non_wiring,
+        out,
+    };
     v.visit_signature(sig);
 }
 
 struct SigTypeVisitor<'a> {
     owner_path: &'a [String],
+    is_non_wiring: bool,
     out: &'a mut Vec<TypeRefSite>,
 }
 
@@ -947,6 +1184,7 @@ impl<'ast> Visit<'ast> for SigTypeVisitor<'_> {
                 owner_path: self.owner_path.to_vec(),
                 target_path: path_to_segs(&tp.path),
                 line,
+                is_non_wiring: self.is_non_wiring,
             });
         }
         visit::visit_type_path(self, tp);
@@ -999,6 +1237,8 @@ fn extract_body_facts(
     sig: &syn::Signature,
     block: &syn::Block,
     owner_path: Option<&[String]>,
+    is_pure_wiring: bool,
+    profile: &TargetProfile,
     facts: &mut ModRuleFacts,
 ) {
     let mut locals: FxHashMap<String, ReceiverRef> = FxHashMap::default();
@@ -1021,18 +1261,24 @@ fn extract_body_facts(
     }
 
     let mut visitor = BodyFactVisitor {
+        profile,
         owner_path,
+        is_pure_wiring,
         locals,
         local_names,
+        locked_static_locals: FxHashMap::default(),
         facts,
     };
     visitor.visit_block(block);
 }
 
 struct BodyFactVisitor<'a> {
+    profile: &'a TargetProfile,
     owner_path: Option<&'a [String]>,
+    is_pure_wiring: bool,
     locals: FxHashMap<String, ReceiverRef>,
     local_names: FxHashSet<String>,
+    locked_static_locals: FxHashMap<String, Vec<String>>,
     facts: &'a mut ModRuleFacts,
 }
 
@@ -1040,10 +1286,22 @@ impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
     fn visit_item(&mut self, _item: &'ast Item) {}
 
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if !is_stmt_active(stmt, self.profile) {
+            return;
+        }
         if let Stmt::Local(local) = stmt {
             self.record_local(local);
         }
         visit::visit_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Some(attrs) = expr_attrs(expr)
+            && !self.profile.is_item_active(attrs)
+        {
+            return;
+        }
+        visit::visit_expr(self, expr);
     }
 
     fn visit_expr_assign(&mut self, node: &'ast ExprAssign) {
@@ -1078,6 +1336,7 @@ impl<'ast> Visit<'ast> for BodyFactVisitor<'_> {
                 owner_path: owner.to_vec(),
                 target_path: path_to_segs(path),
                 line,
+                is_non_wiring: !self.is_pure_wiring,
             });
         }
         visit::visit_path(self, path);
@@ -1094,6 +1353,11 @@ impl BodyFactVisitor<'_> {
             return;
         };
         self.local_names.insert(name.clone());
+        if let Some(init) = &local.init
+            && let Some(static_path) = find_locked_static_path(&init.expr)
+        {
+            self.locked_static_locals.insert(name.clone(), static_path);
+        }
         if let Some(ty) = annotated_ty
             && let Some(tpath) = extract_primary_type_path(ty)
         {
@@ -1117,19 +1381,7 @@ impl BodyFactVisitor<'_> {
                 let id = p.path.get_ident()?;
                 self.locals.get(&strip_raw_ident(&id.to_string())).cloned()
             }
-            Expr::Field(f) => {
-                let fname = member_name(&f.member)?;
-                if let Expr::Path(p) = unwrap_expr(&f.base)
-                    && p.path.is_ident("self")
-                    && let Some(owner) = self.owner_path
-                {
-                    return Some(ReceiverRef::SelfField {
-                        owner_path: owner.to_vec(),
-                        field: fname,
-                    });
-                }
-                None
-            }
+            Expr::Field(f) => self.infer_field_receiver(f),
             Expr::Reference(r) => self.infer_receiver(&r.expr),
             Expr::Paren(p) => self.infer_receiver(&p.expr),
             Expr::Try(t) => self.infer_receiver(&t.expr),
@@ -1138,44 +1390,80 @@ impl BodyFactVisitor<'_> {
         }
     }
 
+    fn infer_field_receiver(&self, f: &syn::ExprField) -> Option<ReceiverRef> {
+        let fname = member_name(&f.member)?;
+        let Expr::Path(p) = unwrap_expr(&f.base) else {
+            return None;
+        };
+        if !p.path.is_ident("self") {
+            return None;
+        }
+        let owner = self.owner_path?;
+        Some(ReceiverRef::SelfField {
+            owner_path: owner.to_vec(),
+            field: fname,
+        })
+    }
+
     fn check_mutation_lhs(&mut self, lhs: &Expr, line: u32) {
         match lhs {
-            Expr::Field(f) => {
-                if let Some(field) = member_name(&f.member)
-                    && let Some(receiver) = self.infer_receiver(&f.base)
-                {
-                    self.facts.field_writes.push(FieldWriteSite {
-                        receiver,
-                        field,
-                        line,
-                    });
-                }
-            }
-            Expr::Path(p) if p.path.leading_colon.is_none() => {
-                let is_local = p
-                    .path
-                    .get_ident()
-                    .is_some_and(|id| self.local_names.contains(&strip_raw_ident(&id.to_string())));
-                if !is_local {
-                    self.facts.static_writes.push(StaticWriteSite {
-                        path: path_to_segs(&p.path),
-                        line,
-                    });
-                }
-            }
+            Expr::Field(f) => self.record_field_lhs(f, line),
+            Expr::Path(p) if p.path.leading_colon.is_none() => self.record_path_lhs(&p.path, line),
             Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
-                if let Some(path) = find_locked_static_path(&u.expr) {
-                    self.facts
-                        .static_writes
-                        .push(StaticWriteSite { path, line });
-                } else {
-                    self.check_mutation_lhs(&u.expr, line);
-                }
+                self.record_deref_lhs(&u.expr, line);
             }
             Expr::Index(idx) => self.check_mutation_lhs(&idx.expr, line),
             Expr::Paren(p) => self.check_mutation_lhs(&p.expr, line),
             _ => {}
         }
+    }
+
+    fn record_field_lhs(&mut self, f: &syn::ExprField, line: u32) {
+        let Some(field) = member_name(&f.member) else {
+            return;
+        };
+        if let Some(receiver) = self.infer_receiver(&f.base) {
+            self.facts.field_writes.push(FieldWriteSite {
+                receiver,
+                field,
+                line,
+            });
+        }
+    }
+
+    fn record_path_lhs(&mut self, path: &syn::Path, line: u32) {
+        let is_local = path
+            .get_ident()
+            .is_some_and(|id| self.local_names.contains(&strip_raw_ident(&id.to_string())));
+        if !is_local {
+            self.facts.static_writes.push(StaticWriteSite {
+                path: path_to_segs(path),
+                line,
+            });
+        }
+    }
+
+    fn record_deref_lhs(&mut self, inner: &Expr, line: u32) {
+        if let Some(path) = self.resolve_guard_or_locked_static(inner) {
+            self.facts
+                .static_writes
+                .push(StaticWriteSite { path, line });
+            return;
+        }
+        self.check_mutation_lhs(inner, line);
+    }
+
+    fn resolve_guard_or_locked_static(&self, expr: &Expr) -> Option<Vec<String>> {
+        if let Some(path) = find_locked_static_path(expr) {
+            return Some(path);
+        }
+        let Expr::Path(p) = unwrap_expr(expr) else {
+            return None;
+        };
+        let id = p.path.get_ident()?;
+        self.locked_static_locals
+            .get(&strip_raw_ident(&id.to_string()))
+            .cloned()
     }
 
     fn check_method_mutation(&mut self, receiver: &Expr, method: &str, line: u32) {
@@ -1190,8 +1478,16 @@ impl BodyFactVisitor<'_> {
                 line,
             });
         }
-        if STATIC_WRITE_METHODS.contains(&method)
-            && let Some(path) = find_static_path(receiver)
+        if !STATIC_WRITE_METHODS.contains(&method) {
+            return;
+        }
+        if let Some(path) = self.resolve_guard_or_locked_static(receiver) {
+            self.facts
+                .static_writes
+                .push(StaticWriteSite { path, line });
+            return;
+        }
+        if let Some(path) = find_static_path(receiver)
             && !(path.len() == 1 && self.local_names.contains(&path[0]))
         {
             self.facts
@@ -1209,6 +1505,7 @@ impl BodyFactVisitor<'_> {
                 owner_path: owner.to_vec(),
                 target_path: tpath,
                 line,
+                is_non_wiring: true,
             });
         }
     }
@@ -1238,20 +1535,25 @@ fn find_static_path(expr: &Expr) -> Option<Vec<String>> {
 
 fn find_locked_static_path(expr: &Expr) -> Option<Vec<String>> {
     match unwrap_expr(expr) {
-        Expr::MethodCall(mc) => {
-            let m = strip_raw_ident(&mc.method.to_string());
-            if matches!(
-                m.as_str(),
-                "lock" | "write" | "borrow_mut" | "unwrap" | "expect"
-            ) {
-                return find_static_path(&mc.receiver);
-            }
-            None
-        }
+        Expr::MethodCall(mc) => find_locked_method_call_static(mc),
         Expr::Try(t) => find_locked_static_path(&t.expr),
         Expr::Await(a) => find_locked_static_path(&a.base),
         _ => None,
     }
+}
+
+fn find_locked_method_call_static(mc: &ExprMethodCall) -> Option<Vec<String>> {
+    let m = strip_raw_ident(&mc.method.to_string());
+    if matches!(
+        m.as_str(),
+        "lock" | "write" | "try_write" | "borrow_mut" | "try_borrow_mut"
+    ) {
+        return find_static_path(&mc.receiver);
+    }
+    if matches!(m.as_str(), "unwrap" | "expect") {
+        return find_locked_static_path(&mc.receiver);
+    }
+    None
 }
 
 fn detect_forward_target(
@@ -1270,42 +1572,49 @@ fn detect_forward_target(
         .collect();
 
     match expr {
-        Expr::Call(call) => {
-            if !args_forward_params(&call.args, &params) {
-                return None;
-            }
-            let Expr::Path(p) = &*call.func else {
-                return None;
-            };
-            if p.path.leading_colon.is_some() {
-                return None;
-            }
-            let segs = path_to_segs(&p.path);
-            let display = segs.join("::");
-            Some(ForwardTarget::CallPath {
-                path: segs,
-                display,
-            })
-        }
-        Expr::MethodCall(mc) if allow_self_field => {
-            if !args_forward_params(&mc.args, &params) {
-                return None;
-            }
-            let Expr::Field(f) = unwrap_expr(&mc.receiver) else {
-                return None;
-            };
-            let Expr::Path(p) = unwrap_expr(&f.base) else {
-                return None;
-            };
-            if !p.path.is_ident("self") {
-                return None;
-            }
-            let field = member_name(&f.member)?;
-            let method = strip_raw_ident(&mc.method.to_string());
-            Some(ForwardTarget::SelfFieldMethod { field, method })
-        }
+        Expr::Call(call) => detect_call_forward(call, &params),
+        Expr::MethodCall(mc) if allow_self_field => detect_self_field_forward(mc, &params),
         _ => None,
     }
+}
+
+fn detect_call_forward(call: &ExprCall, params: &FxHashSet<String>) -> Option<ForwardTarget> {
+    if !args_forward_params(&call.args, params) {
+        return None;
+    }
+    let Expr::Path(p) = &*call.func else {
+        return None;
+    };
+    if p.path.leading_colon.is_some() {
+        return None;
+    }
+    let segs = path_to_segs(&p.path);
+    let display = segs.join("::");
+    Some(ForwardTarget::CallPath {
+        path: segs,
+        display,
+    })
+}
+
+fn detect_self_field_forward(
+    mc: &ExprMethodCall,
+    params: &FxHashSet<String>,
+) -> Option<ForwardTarget> {
+    if !args_forward_params(&mc.args, params) {
+        return None;
+    }
+    let Expr::Field(f) = unwrap_expr(&mc.receiver) else {
+        return None;
+    };
+    let Expr::Path(p) = unwrap_expr(&f.base) else {
+        return None;
+    };
+    if !p.path.is_ident("self") {
+        return None;
+    }
+    let field = member_name(&f.member)?;
+    let method = strip_raw_ident(&mc.method.to_string());
+    Some(ForwardTarget::SelfFieldMethod { field, method })
 }
 
 fn extract_single_body_expr(block: &syn::Block) -> Option<&Expr> {
@@ -1371,84 +1680,82 @@ fn expr_is_forwarded_param(expr: &Expr, params: &FxHashSet<String>) -> bool {
     }
 }
 
-fn check_sig_lock_leaks(
+fn collect_sig_api_types(
     sig: &syn::Signature,
     owner: &str,
     fallback_line: u32,
-    out: &mut Vec<LockLeakSite>,
+    out: &mut Vec<ApiTypeSite>,
 ) {
     for arg in &sig.inputs {
         let FnArg::Typed(pt) = arg else {
             continue;
         };
-        if let Some(pattern) = find_leaked_lock_type(&pt.ty) {
-            out.push(LockLeakSite {
+        let mut types = Vec::new();
+        collect_simple_types(&pt.ty, &mut types);
+        if !types.is_empty() {
+            out.push(ApiTypeSite {
                 line: u32::try_from(pt.ty.span().start().line).unwrap_or(fallback_line),
                 owner: owner.to_string(),
-                pattern,
+                types,
             });
         }
     }
-    if let ReturnType::Type(_, ret) = &sig.output
-        && let Some(pattern) = find_leaked_lock_type(ret)
-    {
-        out.push(LockLeakSite {
-            line: u32::try_from(ret.span().start().line).unwrap_or(fallback_line),
-            owner: owner.to_string(),
-            pattern,
-        });
+    if let ReturnType::Type(_, ret) = &sig.output {
+        let mut types = Vec::new();
+        collect_simple_types(ret, &mut types);
+        if !types.is_empty() {
+            out.push(ApiTypeSite {
+                line: u32::try_from(ret.span().start().line).unwrap_or(fallback_line),
+                owner: owner.to_string(),
+                types,
+            });
+        }
     }
 }
 
-fn find_leaked_lock_type(ty: &Type) -> Option<&'static str> {
+fn collect_simple_types(ty: &Type, out: &mut Vec<SimpleType>) {
     match ty {
-        Type::Path(tp) => find_leaked_lock_in_path(tp),
-        Type::Reference(r) => find_leaked_lock_type(&r.elem),
-        Type::Slice(s) => find_leaked_lock_type(&s.elem),
-        Type::Array(a) => find_leaked_lock_type(&a.elem),
-        Type::Paren(p) => find_leaked_lock_type(&p.elem),
-        Type::Group(g) => find_leaked_lock_type(&g.elem),
-        Type::Tuple(t) => t.elems.iter().find_map(find_leaked_lock_type),
-        _ => None,
+        Type::Path(tp) => {
+            if let Some(st) = type_path_to_simple(tp) {
+                out.push(st);
+            }
+        }
+        Type::Reference(r) => collect_simple_types(&r.elem, out),
+        Type::Slice(s) => collect_simple_types(&s.elem, out),
+        Type::Array(a) => collect_simple_types(&a.elem, out),
+        Type::Paren(p) => collect_simple_types(&p.elem, out),
+        Type::Group(g) => collect_simple_types(&g.elem, out),
+        Type::Tuple(t) => {
+            for elem in &t.elems {
+                collect_simple_types(elem, out);
+            }
+        }
+        _ => {}
     }
 }
 
-fn find_leaked_lock_in_path(tp: &syn::TypePath) -> Option<&'static str> {
+fn type_path_to_simple(tp: &syn::TypePath) -> Option<SimpleType> {
     let last = tp.path.segments.last()?;
-    let ident = strip_raw_ident(&last.ident.to_string());
-    let PathArguments::AngleBracketed(ab) = &last.arguments else {
-        return None;
-    };
-    if ident == "Arc" {
-        if args_contain_ident(&ab.args, &["Mutex"]) {
-            return Some("Arc<Mutex<...>>");
-        }
-        if args_contain_ident(&ab.args, &["RwLock"]) {
-            return Some("Arc<RwLock<...>>");
-        }
+    let mut args = Vec::new();
+    if let PathArguments::AngleBracketed(ab) = &last.arguments {
+        collect_angle_arg_simple_types(&ab.args, &mut args);
     }
-    if ident == "Rc" && args_contain_ident(&ab.args, &["RefCell"]) {
-        return Some("Rc<RefCell<...>>");
-    }
-    ab.args.iter().find_map(|arg| match arg {
-        GenericArgument::Type(inner) => find_leaked_lock_type(inner),
-        _ => None,
+    Some(SimpleType {
+        leading_colon: tp.path.leading_colon.is_some(),
+        path: path_to_segs(&tp.path),
+        args,
     })
 }
 
-fn args_contain_ident(
+fn collect_angle_arg_simple_types(
     args: &syn::punctuated::Punctuated<GenericArgument, syn::Token![,]>,
-    names: &[&str],
-) -> bool {
-    args.iter().any(|arg| {
-        let GenericArgument::Type(Type::Path(tp)) = arg else {
-            return false;
-        };
-        tp.path
-            .segments
-            .last()
-            .is_some_and(|seg| names.contains(&strip_raw_ident(&seg.ident.to_string()).as_str()))
-    })
+    out: &mut Vec<SimpleType>,
+) {
+    for arg in args {
+        if let GenericArgument::Type(inner) = arg {
+            collect_simple_types(inner, out);
+        }
+    }
 }
 
 fn type_has_interior_mutability(ty: &Type) -> bool {
@@ -1483,23 +1790,25 @@ fn analyze_type_for_facts(ty: &Type) -> (Option<Vec<String>>, String, bool, bool
         Type::TraitObject(_) | Type::ImplTrait(_) => {
             (None, normalize_type_str(unwrapped), true, false)
         }
-        Type::Path(tp) => {
-            let last = tp
-                .path
-                .segments
-                .last()
-                .map(|s| strip_raw_ident(&s.ident.to_string()))
-                .unwrap_or_default();
-            let is_std = RUST_STDLIB_VALUES.contains(&last.as_str());
-            let path = if tp.path.leading_colon.is_none() {
-                Some(path_to_segs(&tp.path))
-            } else {
-                None
-            };
-            (path, last, false, is_std)
-        }
+        Type::Path(tp) => analyze_path_for_facts(tp),
         _ => (None, normalize_type_str(unwrapped), false, true),
     }
+}
+
+fn analyze_path_for_facts(tp: &syn::TypePath) -> (Option<Vec<String>>, String, bool, bool) {
+    let last = tp
+        .path
+        .segments
+        .last()
+        .map(|s| strip_raw_ident(&s.ident.to_string()))
+        .unwrap_or_default();
+    let is_std = RUST_STDLIB_VALUES.contains(&last.as_str());
+    let path = tp
+        .path
+        .leading_colon
+        .is_none()
+        .then(|| path_to_segs(&tp.path));
+    (path, last, false, is_std)
 }
 
 fn extract_primary_type_path(ty: &Type) -> Option<Vec<String>> {
@@ -1794,6 +2103,12 @@ fn is_include_macro_path(path: &syn::Path) -> bool {
         .is_some_and(|seg| seg.ident == "include")
 }
 
+fn method_takes_any_self(sig: &syn::Signature) -> bool {
+    sig.inputs
+        .first()
+        .is_some_and(|arg| matches!(arg, FnArg::Receiver(_)))
+}
+
 fn method_takes_mut_self(sig: &syn::Signature) -> bool {
     sig.inputs
         .first()
@@ -1851,13 +2166,66 @@ fn is_compound_assign(op: &BinOp) -> bool {
     )
 }
 
-fn normalize_fields_str(fields: &Fields) -> String {
+fn is_stmt_active(stmt: &Stmt, profile: &TargetProfile) -> bool {
+    match stmt {
+        Stmt::Local(local) => profile.is_item_active(&local.attrs),
+        Stmt::Item(item) => profile.is_item_active(item_attrs(item)),
+        Stmt::Macro(mac) => profile.is_item_active(&mac.attrs),
+        Stmt::Expr(expr, _) => expr_attrs(expr).is_none_or(|a| profile.is_item_active(a)),
+    }
+}
+
+fn expr_attrs(expr: &Expr) -> Option<&[Attribute]> {
+    match expr {
+        Expr::Array(e) => Some(&e.attrs),
+        Expr::Assign(e) => Some(&e.attrs),
+        Expr::Async(e) => Some(&e.attrs),
+        Expr::Await(e) => Some(&e.attrs),
+        Expr::Binary(e) => Some(&e.attrs),
+        Expr::Block(e) => Some(&e.attrs),
+        Expr::Break(e) => Some(&e.attrs),
+        Expr::Call(e) => Some(&e.attrs),
+        Expr::Cast(e) => Some(&e.attrs),
+        Expr::Closure(e) => Some(&e.attrs),
+        Expr::Const(e) => Some(&e.attrs),
+        Expr::Continue(e) => Some(&e.attrs),
+        Expr::Field(e) => Some(&e.attrs),
+        Expr::ForLoop(e) => Some(&e.attrs),
+        Expr::Group(e) => Some(&e.attrs),
+        Expr::If(e) => Some(&e.attrs),
+        Expr::Index(e) => Some(&e.attrs),
+        Expr::Let(e) => Some(&e.attrs),
+        Expr::Lit(e) => Some(&e.attrs),
+        Expr::Loop(e) => Some(&e.attrs),
+        Expr::Macro(e) => Some(&e.attrs),
+        Expr::Match(e) => Some(&e.attrs),
+        Expr::MethodCall(e) => Some(&e.attrs),
+        Expr::Paren(e) => Some(&e.attrs),
+        Expr::Path(e) => Some(&e.attrs),
+        Expr::Range(e) => Some(&e.attrs),
+        Expr::Reference(e) => Some(&e.attrs),
+        Expr::Repeat(e) => Some(&e.attrs),
+        Expr::Return(e) => Some(&e.attrs),
+        Expr::Struct(e) => Some(&e.attrs),
+        Expr::Try(e) => Some(&e.attrs),
+        Expr::TryBlock(e) => Some(&e.attrs),
+        Expr::Tuple(e) => Some(&e.attrs),
+        Expr::Unary(e) => Some(&e.attrs),
+        Expr::Unsafe(e) => Some(&e.attrs),
+        Expr::While(e) => Some(&e.attrs),
+        Expr::Yield(e) => Some(&e.attrs),
+        _ => None,
+    }
+}
+
+fn normalize_fields_str(fields: &Fields, profile: &TargetProfile) -> String {
     match fields {
         Fields::Unit => "unit".to_string(),
         Fields::Unnamed(u) => {
             let parts: Vec<String> = u
                 .unnamed
                 .iter()
+                .filter(|f| profile.is_item_active(&f.attrs))
                 .map(|f| normalize_type_str(&f.ty))
                 .collect();
             format!("({})", parts.join(","))
@@ -1866,6 +2234,7 @@ fn normalize_fields_str(fields: &Fields) -> String {
             let mut parts: Vec<String> = n
                 .named
                 .iter()
+                .filter(|f| profile.is_item_active(&f.attrs))
                 .filter_map(|f| {
                     f.ident.as_ref().map(|id| {
                         format!(

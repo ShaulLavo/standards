@@ -1,5 +1,6 @@
 use crate::extract::{
-    CtorParam, ExtractedField, ForwardCandidate, ForwardTarget, LockLeakSite, ReceiverRef,
+    ApiTypeSite, CtorParam, ExtractedField, ForwardCandidate, ForwardTarget, ReceiverRef,
+    SimpleType,
 };
 use crate::loader::LoadedTarget;
 use crate::resolve::{
@@ -70,6 +71,13 @@ struct ShapeInfo {
 }
 
 #[derive(Debug, Clone)]
+struct LockLeakSite {
+    line: u32,
+    owner: String,
+    pattern: &'static str,
+}
+
+#[derive(Debug, Clone)]
 struct ForwardSite {
     name: String,
     line: u32,
@@ -77,8 +85,9 @@ struct ForwardSite {
 }
 
 type TypeKey = (usize, String);
-type TypeRefMap = BTreeMap<TypeKey, BTreeMap<TypeKey, u32>>;
+type TypeRefMap = BTreeMap<TypeKey, BTreeMap<TypeKey, (u32, bool)>>;
 type DupTypeGroups = BTreeMap<(String, String, String), BTreeMap<String, (u32, u32)>>;
+type ImplForwardKey = (String, TypeKey);
 
 #[derive(Default)]
 struct TargetFacts {
@@ -91,6 +100,7 @@ struct TargetFacts {
     field_writes: BTreeMap<(usize, String, String), BTreeMap<String, u32>>,
     static_writes: BTreeMap<TypeKey, BTreeMap<String, u32>>,
     file_forwards: BTreeMap<String, Vec<ForwardSite>>,
+    impl_forward_groups: BTreeMap<ImplForwardKey, (usize, Vec<ForwardSite>)>,
 }
 
 pub fn run_rust_rules(
@@ -98,33 +108,30 @@ pub fn run_rust_rules(
     resolved: &[ResolvedTarget],
     config: &Config,
 ) -> Vec<Finding> {
-    let mut all_findings: Vec<Finding> = Vec::new();
-    let mut seen_keys: FxHashSet<(String, String)> = FxHashSet::default();
+    let mut best_findings: BTreeMap<(String, String), Finding> = BTreeMap::new();
     let mut dup_groups: DupTypeGroups = BTreeMap::new();
     let min_members = config.rule_limit("duplicate-type", "minMembers");
 
     for (target, res) in targets.iter().zip(resolved.iter()) {
         let facts = collect_target_facts(target, res);
         record_dup_shapes(
-            &target.crate_name,
+            &target.package_key,
             &facts.shapes,
             min_members,
             &mut dup_groups,
         );
-        append_target_findings(&facts, config, &mut seen_keys, &mut all_findings);
+        merge_target_findings(&facts, config, &mut best_findings);
     }
 
     for finding in emit_duplicate_types(dup_groups) {
-        if seen_keys.insert((finding.rule.clone(), finding.key.clone())) {
-            all_findings.push(finding);
-        }
+        insert_best_finding(&mut best_findings, finding);
     }
 
-    all_findings
+    best_findings.into_values().collect()
 }
 
 fn record_dup_shapes(
-    crate_name: &str,
+    package_key: &str,
     shapes: &[ShapeInfo],
     min_members: u32,
     dup_groups: &mut DupTypeGroups,
@@ -135,7 +142,7 @@ fn record_dup_shapes(
         }
         dup_groups
             .entry((
-                crate_name.to_string(),
+                package_key.to_string(),
                 shape.name.clone(),
                 shape.shape.clone(),
             ))
@@ -145,11 +152,10 @@ fn record_dup_shapes(
     }
 }
 
-fn append_target_findings(
+fn merge_target_findings(
     facts: &TargetFacts,
     config: &Config,
-    seen_keys: &mut FxHashSet<(String, String)>,
-    all_findings: &mut Vec<Finding>,
+    best_findings: &mut BTreeMap<(String, String), Finding>,
 ) {
     let mut target_findings = Vec::new();
     target_findings.extend(emit_arc_mutex_leaks(facts));
@@ -160,9 +166,22 @@ fn append_target_findings(
     target_findings.extend(emit_wide_injections(facts, config));
 
     for finding in target_findings {
-        if seen_keys.insert((finding.rule.clone(), finding.key.clone())) {
-            all_findings.push(finding);
+        insert_best_finding(best_findings, finding);
+    }
+}
+
+/// Retains the highest-measure finding for each `(rule, key)` so an earlier-sorted target
+/// (e.g. a narrow `bin`) never hides a larger measure reported by `lib`.
+fn insert_best_finding(best_findings: &mut BTreeMap<(String, String), Finding>, finding: Finding) {
+    let id = (finding.rule.clone(), finding.key.clone());
+    match best_findings.get_mut(&id) {
+        Some(existing) if finding.measure > existing.measure => {
+            *existing = finding;
         }
+        None => {
+            best_findings.insert(id, finding);
+        }
+        Some(_) => {}
     }
 }
 
@@ -170,7 +189,6 @@ fn collect_target_facts(target: &LoadedTarget, resolved: &ResolvedTarget) -> Tar
     let mut facts = TargetFacts::default();
     let scopes = &resolved.scopes;
 
-    // Pass 1: declarations (structs, enums, traits, mutable statics, shapes, lock leaks).
     for (mod_idx, module) in target.modules.iter().enumerate() {
         if module.is_generated {
             continue;
@@ -185,7 +203,6 @@ fn collect_target_facts(target: &LoadedTarget, resolved: &ResolvedTarget) -> Tar
         );
     }
 
-    // Pass 2: inherent impl method counts & mutating flags.
     for (mod_idx, module) in target.modules.iter().enumerate() {
         if module.is_generated {
             continue;
@@ -193,7 +210,6 @@ fn collect_target_facts(target: &LoadedTarget, resolved: &ResolvedTarget) -> Tar
         register_impl_method_counts(target, scopes, mod_idx, &module.data.rule_facts, &mut facts);
     }
 
-    // Pass 3: ctor collaborators (needs pass 2 behavior flags), field/body tangle refs, writes, forwards.
     for (mod_idx, module) in target.modules.iter().enumerate() {
         if module.is_generated {
             continue;
@@ -208,6 +224,7 @@ fn collect_target_facts(target: &LoadedTarget, resolved: &ResolvedTarget) -> Tar
         );
     }
 
+    finalize_impl_forward_groups(&mut facts);
     facts
 }
 
@@ -219,13 +236,7 @@ fn register_module_decls(
     rf: &crate::extract::ModRuleFacts,
     facts: &mut TargetFacts,
 ) {
-    if !rf.lock_leaks.is_empty() {
-        facts
-            .lock_leaks
-            .entry(file_rel.to_string())
-            .or_default()
-            .extend(rf.lock_leaks.iter().cloned());
-    }
+    collect_resolved_lock_leaks(target, scopes, mod_idx, file_rel, &rf.pub_api_types, facts);
     for tr in &rf.traits {
         facts.traits.insert((mod_idx, tr.clone()));
     }
@@ -300,6 +311,139 @@ fn register_module_decls(
     }
 }
 
+fn collect_resolved_lock_leaks(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    file_rel: &str,
+    api_sites: &[ApiTypeSite],
+    facts: &mut TargetFacts,
+) {
+    for site in api_sites {
+        let Some(pattern) = site
+            .types
+            .iter()
+            .find_map(|st| find_resolved_lock_leak(target, scopes, mod_idx, st))
+        else {
+            continue;
+        };
+        facts
+            .lock_leaks
+            .entry(file_rel.to_string())
+            .or_default()
+            .push(LockLeakSite {
+                line: site.line,
+                owner: site.owner.clone(),
+                pattern,
+            });
+    }
+}
+
+fn find_resolved_lock_leak(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    st: &SimpleType,
+) -> Option<&'static str> {
+    if let Some(direct) = match_direct_lock_leak(target, scopes, mod_idx, st) {
+        return Some(direct);
+    }
+    st.args
+        .iter()
+        .find_map(|inner| find_resolved_lock_leak(target, scopes, mod_idx, inner))
+}
+
+fn match_direct_lock_leak(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    st: &SimpleType,
+) -> Option<&'static str> {
+    let outer = classify_lock_wrapper_type(target, scopes, mod_idx, st)?;
+    let has_inner = |kind: &str| {
+        st.args
+            .iter()
+            .any(|a| classify_lock_inner_type(target, scopes, mod_idx, a) == Some(kind))
+    };
+    if outer == "Arc" && has_inner("Mutex") {
+        return Some("Arc<Mutex<...>>");
+    }
+    if outer == "Arc" && has_inner("RwLock") {
+        return Some("Arc<RwLock<...>>");
+    }
+    if outer == "Rc" && has_inner("RefCell") {
+        return Some("Rc<RefCell<...>>");
+    }
+    None
+}
+
+fn classify_lock_wrapper_type(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    st: &SimpleType,
+) -> Option<&'static str> {
+    let resolved = resolve_external_type_canonical(target, scopes, mod_idx, st)?;
+    let last = resolved.last()?.as_str();
+    let root = resolved.first()?.as_str();
+    let is_std_or_alloc = matches!(root, "std" | "alloc" | "core") || resolved.len() == 1;
+    if !is_std_or_alloc {
+        return None;
+    }
+    match last {
+        "Arc" => Some("Arc"),
+        "Rc" => Some("Rc"),
+        _ => None,
+    }
+}
+
+fn classify_lock_inner_type(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    st: &SimpleType,
+) -> Option<&'static str> {
+    let resolved = resolve_external_type_canonical(target, scopes, mod_idx, st)?;
+    let last = resolved.last()?.as_str();
+    let root = resolved.first()?.as_str();
+    let known_lock_crate = matches!(
+        root,
+        "std" | "alloc" | "core" | "parking_lot" | "tokio" | "async_lock" | "futures" | "spin"
+    ) || resolved.len() == 1;
+    if !known_lock_crate {
+        return None;
+    }
+    match last {
+        "Mutex" => Some("Mutex"),
+        "RwLock" => Some("RwLock"),
+        "RefCell" => Some("RefCell"),
+        _ => None,
+    }
+}
+
+/// Resolves a type path to its canonical external path, returning `None` if it resolves to a
+/// first-party definition inside the crate (preventing false positives on local `struct Arc<T>`).
+fn resolve_external_type_canonical(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    st: &SimpleType,
+) -> Option<Vec<String>> {
+    if st.path.is_empty() {
+        return None;
+    }
+    if !st.leading_colon && resolve_symbol_segs(target, scopes, mod_idx, &st.path).is_some() {
+        return None;
+    }
+    if !st.leading_colon
+        && st.path.len() == 1
+        && let Some(mapped) = scopes[mod_idx].external_sym_targets.get(&st.path[0])
+    {
+        return Some(mapped.clone());
+    }
+    Some(st.path.clone())
+}
+
 fn resolve_struct_fields(
     target: &LoadedTarget,
     scopes: &[ModuleScope],
@@ -330,6 +474,13 @@ fn register_impl_method_counts(
     rf: &crate::extract::ModRuleFacts,
     facts: &mut TargetFacts,
 ) {
+    for copy_path in &rf.manual_copy_types {
+        if let Some(owner) = resolve_symbol_segs(target, scopes, mod_idx, copy_path)
+            && let Some(ty) = facts.types.get_mut(&owner)
+        {
+            ty.is_copy = true;
+        }
+    }
     for imp in &rf.impls {
         if imp.is_trait_impl {
             continue;
@@ -353,12 +504,10 @@ fn register_module_behaviors(
     rf: &crate::extract::ModRuleFacts,
     facts: &mut TargetFacts,
 ) {
-    // Struct field references for tangle.
     for s in &rf.structs {
         record_struct_field_refs(&(mod_idx, s.name.clone()), facts);
     }
 
-    // Impl ctor collaborators and method forwards.
     for imp in &rf.impls {
         if imp.is_trait_impl {
             continue;
@@ -374,36 +523,20 @@ fn register_module_behaviors(
                 &imp.ctor_params,
                 facts,
             );
+            accumulate_impl_forwards(target, scopes, mod_idx, file_rel, owner_key, imp, facts);
         }
-        collect_qualifying_forwards(
-            target,
-            scopes,
-            ForwardGroup {
-                mod_idx,
-                file_rel,
-                total_pub: imp.pub_method_count,
-                candidates: &imp.forwards,
-                owner_key: owner.as_ref(),
-            },
-            facts,
-        );
     }
 
-    // Free function forwards.
-    collect_qualifying_forwards(
+    collect_free_forwards(
         target,
         scopes,
-        ForwardGroup {
-            mod_idx,
-            file_rel,
-            total_pub: rf.free_pub_fn_count,
-            candidates: &rf.free_forwards,
-            owner_key: None,
-        },
+        mod_idx,
+        file_rel,
+        rf.free_pub_fn_count,
+        &rf.free_forwards,
         facts,
     );
 
-    // Body type references (tangle).
     for tr in &rf.type_refs {
         let Some(owner) = resolve_symbol_segs(target, scopes, mod_idx, &tr.owner_path) else {
             continue;
@@ -412,18 +545,16 @@ fn register_module_behaviors(
             continue;
         };
         if owner != dest && facts.types.contains_key(&dest) {
-            record_type_ref(&mut facts.type_refs, owner, dest, tr.line);
+            record_type_ref(&mut facts.type_refs, owner, dest, tr.line, tr.is_non_wiring);
         }
     }
 
-    // External field writes (field-leak).
     for fw in &rf.field_writes {
         if let Some(owner) = resolve_receiver_ref(target, scopes, mod_idx, &fw.receiver, facts) {
             record_field_write(owner, &fw.field, file_rel, fw.line, facts);
         }
     }
 
-    // External static writes (shared-state).
     for sw in &rf.static_writes {
         if let Some(sym) = resolve_symbol_segs(target, scopes, mod_idx, &sw.path) {
             record_static_write(sym, file_rel, sw.line, facts);
@@ -431,21 +562,21 @@ fn register_module_behaviors(
     }
 }
 
-fn record_struct_field_refs(owner_key: &(usize, String), facts: &mut TargetFacts) {
+fn record_struct_field_refs(owner_key: &TypeKey, facts: &mut TargetFacts) {
     let Some(ty) = facts.types.get(owner_key) else {
         return;
     };
     if ty.is_repr_c || ty.is_dto() {
         return;
     }
-    let refs: Vec<((usize, String), u32)> = ty
+    let refs: Vec<(TypeKey, u32)> = ty
         .fields
         .iter()
         .filter_map(|f| f.type_ref.clone().map(|r| (r, f.line)))
         .collect();
     for (dest, line) in refs {
         if dest != *owner_key && facts.types.contains_key(&dest) {
-            record_type_ref(&mut facts.type_refs, owner_key.clone(), dest, line);
+            record_type_ref(&mut facts.type_refs, owner_key.clone(), dest, line, true);
         }
     }
 }
@@ -454,7 +585,7 @@ fn update_ctor_collaborators(
     target: &LoadedTarget,
     scopes: &[ModuleScope],
     mod_idx: usize,
-    owner_key: &(usize, String),
+    owner_key: &TypeKey,
     ctor_line: Option<u32>,
     params: &[CtorParam],
     facts: &mut TargetFacts,
@@ -502,42 +633,73 @@ fn is_ctor_param_collaborator(
             .is_some_and(TypeInfo::is_collaborator)
 }
 
-struct ForwardGroup<'a> {
-    mod_idx: usize,
-    file_rel: &'a str,
-    total_pub: usize,
-    candidates: &'a [ForwardCandidate],
-    owner_key: Option<&'a (usize, String)>,
-}
-
-fn collect_qualifying_forwards(
+fn accumulate_impl_forwards(
     target: &LoadedTarget,
     scopes: &[ModuleScope],
-    group: ForwardGroup<'_>,
+    mod_idx: usize,
+    file_rel: &str,
+    owner_key: &TypeKey,
+    imp: &crate::extract::ExtractedImpl,
     facts: &mut TargetFacts,
 ) {
-    if group.total_pub == 0 || group.candidates.is_empty() {
-        return;
-    }
-    let accepted: Vec<ForwardSite> = group
-        .candidates
+    let accepted: Vec<ForwardSite> = imp
+        .forwards
         .iter()
         .filter_map(|cand| {
             resolve_forward_candidate(
                 target,
                 scopes,
-                group.mod_idx,
-                group.file_rel,
+                mod_idx,
+                file_rel,
                 cand,
-                group.owner_key,
+                Some(owner_key),
                 facts,
             )
         })
         .collect();
-    if accepted.len() * 2 >= group.total_pub {
+    let entry = facts
+        .impl_forward_groups
+        .entry((file_rel.to_string(), owner_key.clone()))
+        .or_insert_with(|| (0, Vec::new()));
+    entry.0 += imp.pub_method_count;
+    entry.1.extend(accepted);
+}
+
+fn finalize_impl_forward_groups(facts: &mut TargetFacts) {
+    let groups = std::mem::take(&mut facts.impl_forward_groups);
+    for ((file_rel, _owner), (total_pub, forwards)) in groups {
+        if total_pub > 0 && forwards.len() * 2 >= total_pub {
+            facts
+                .file_forwards
+                .entry(file_rel)
+                .or_default()
+                .extend(forwards);
+        }
+    }
+}
+
+fn collect_free_forwards(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    file_rel: &str,
+    total_pub: usize,
+    candidates: &[ForwardCandidate],
+    facts: &mut TargetFacts,
+) {
+    if total_pub == 0 || candidates.is_empty() {
+        return;
+    }
+    let accepted: Vec<ForwardSite> = candidates
+        .iter()
+        .filter_map(|cand| {
+            resolve_forward_candidate(target, scopes, mod_idx, file_rel, cand, None, facts)
+        })
+        .collect();
+    if accepted.len() * 2 >= total_pub {
         facts
             .file_forwards
-            .entry(group.file_rel.to_string())
+            .entry(file_rel.to_string())
             .or_default()
             .extend(accepted);
     }
@@ -549,42 +711,66 @@ fn resolve_forward_candidate(
     mod_idx: usize,
     file_rel: &str,
     cand: &ForwardCandidate,
-    owner_key: Option<&(usize, String)>,
+    owner_key: Option<&TypeKey>,
     facts: &TargetFacts,
 ) -> Option<ForwardSite> {
     match &cand.target {
         ForwardTarget::CallPath { path, display } => {
-            let dest_mod = if path.len() >= 2 {
-                resolve_qualified_segs_mod(target, scopes, mod_idx, path)?
-            } else {
-                resolve_symbol_segs(target, scopes, mod_idx, path)?.0
-            };
-            let dest_rel = &target.modules[dest_mod].file_rel;
-            if dest_rel == file_rel {
-                return None;
-            }
-            Some(ForwardSite {
-                name: cand.name.clone(),
-                line: cand.line,
-                target_desc: format!("{display} ({dest_rel})"),
-            })
+            resolve_call_forward(target, scopes, mod_idx, file_rel, cand, path, display)
         }
         ForwardTarget::SelfFieldMethod { field, method } => {
-            let owner = owner_key?;
-            let ty = facts.types.get(owner)?;
-            let fld = ty.fields.iter().find(|f| f.name == *field)?;
-            let (dest_mod, _) = fld.type_ref.as_ref()?;
-            let dest_rel = &target.modules[*dest_mod].file_rel;
-            if dest_rel == file_rel {
-                return None;
-            }
-            Some(ForwardSite {
-                name: cand.name.clone(),
-                line: cand.line,
-                target_desc: format!("{method}() ({dest_rel})"),
-            })
+            resolve_self_field_forward(target, file_rel, cand, owner_key, field, method, facts)
         }
     }
+}
+
+fn resolve_call_forward(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    mod_idx: usize,
+    file_rel: &str,
+    cand: &ForwardCandidate,
+    path: &[String],
+    display: &str,
+) -> Option<ForwardSite> {
+    let dest_mod = if path.len() >= 2 {
+        resolve_qualified_segs_mod(target, scopes, mod_idx, path)?
+    } else {
+        resolve_symbol_segs(target, scopes, mod_idx, path)?.0
+    };
+    let dest_rel = &target.modules[dest_mod].file_rel;
+    if dest_rel == file_rel {
+        return None;
+    }
+    Some(ForwardSite {
+        name: cand.name.clone(),
+        line: cand.line,
+        target_desc: format!("{display} ({dest_rel})"),
+    })
+}
+
+fn resolve_self_field_forward(
+    target: &LoadedTarget,
+    file_rel: &str,
+    cand: &ForwardCandidate,
+    owner_key: Option<&TypeKey>,
+    field: &str,
+    method: &str,
+    facts: &TargetFacts,
+) -> Option<ForwardSite> {
+    let owner = owner_key?;
+    let ty = facts.types.get(owner)?;
+    let fld = ty.fields.iter().find(|f| f.name == field)?;
+    let (dest_mod, _) = fld.type_ref.as_ref()?;
+    let dest_rel = &target.modules[*dest_mod].file_rel;
+    if dest_rel == file_rel {
+        return None;
+    }
+    Some(ForwardSite {
+        name: cand.name.clone(),
+        line: cand.line,
+        target_desc: format!("{method}() ({dest_rel})"),
+    })
 }
 
 fn resolve_receiver_ref(
@@ -593,7 +779,7 @@ fn resolve_receiver_ref(
     mod_idx: usize,
     recv: &ReceiverRef,
     facts: &TargetFacts,
-) -> Option<(usize, String)> {
+) -> Option<TypeKey> {
     match recv {
         ReceiverRef::TypePath(path) => resolve_symbol_segs(target, scopes, mod_idx, path),
         ReceiverRef::SelfField { owner_path, field } => {
@@ -608,7 +794,7 @@ fn resolve_receiver_ref(
 }
 
 fn record_field_write(
-    owner: (usize, String),
+    owner: TypeKey,
     field_name: &str,
     writer_rel: &str,
     line: u32,
@@ -634,7 +820,7 @@ fn record_field_write(
     }
 }
 
-fn record_static_write(sym: (usize, String), writer_rel: &str, line: u32, facts: &mut TargetFacts) {
+fn record_static_write(sym: TypeKey, writer_rel: &str, line: u32, facts: &mut TargetFacts) {
     let Some(st) = facts.mutable_statics.get(&sym) else {
         return;
     };
@@ -652,11 +838,22 @@ fn record_static_write(sym: (usize, String), writer_rel: &str, line: u32, facts:
     }
 }
 
-fn record_type_ref(map: &mut TypeRefMap, from: TypeKey, to: TypeKey, line: u32) {
-    let entry = map.entry(from).or_default().entry(to).or_insert(line);
-    if line < *entry {
-        *entry = line;
+fn record_type_ref(
+    map: &mut TypeRefMap,
+    from: TypeKey,
+    to: TypeKey,
+    line: u32,
+    is_non_wiring: bool,
+) {
+    let entry = map
+        .entry(from)
+        .or_default()
+        .entry(to)
+        .or_insert((line, is_non_wiring));
+    if line < entry.0 {
+        entry.0 = line;
     }
+    entry.1 |= is_non_wiring;
 }
 
 fn emit_arc_mutex_leaks(facts: &TargetFacts) -> Vec<Finding> {
@@ -714,17 +911,20 @@ fn emit_tangles(facts: &TargetFacts) -> Vec<Finding> {
 }
 
 fn emit_tangles_for_type(
-    a: &(usize, String),
+    a: &TypeKey,
     ty_a: &TypeInfo,
-    targets: &BTreeMap<(usize, String), u32>,
+    targets: &BTreeMap<TypeKey, (u32, bool)>,
     facts: &TargetFacts,
     seen: &mut FxHashSet<String>,
     out: &mut Vec<Finding>,
 ) {
-    for (b, &line_a) in targets {
-        let Some(&line_b) = facts.type_refs.get(b).and_then(|m| m.get(a)) else {
+    for (b, &(line_a, non_wiring_a)) in targets {
+        let Some(&(line_b, non_wiring_b)) = facts.type_refs.get(b).and_then(|m| m.get(a)) else {
             continue;
         };
+        if !non_wiring_a || !non_wiring_b {
+            continue;
+        }
         let Some(ty_b) = facts.types.get(b) else {
             continue;
         };
@@ -945,14 +1145,14 @@ fn emit_duplicate_types(groups: DupTypeGroups) -> Vec<Finding> {
     let mut out = Vec::new();
     let mut used_keys: FxHashSet<String> = FxHashSet::default();
 
-    for ((crate_name, name, shape), copies) in groups {
+    for ((package_key, name, shape), copies) in groups {
         if copies.len() < 2 {
             continue;
         }
         let first_file = copies.keys().next().expect("at least 2 copies");
         let (first_line, member_count) = copies[first_file];
         let hash = fnv1a_64_hex(&shape);
-        let base_key = scoped_key(Language::Rust, "", format!("{crate_name}#{name}#{hash}"));
+        let base_key = scoped_key(Language::Rust, "", format!("{package_key}#{name}#{hash}"));
         let mut key = base_key.clone();
         let mut suffix = 2u32;
         while !used_keys.insert(key.clone()) {

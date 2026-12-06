@@ -1,11 +1,14 @@
-use crate::cargo::CrateSpec;
+use crate::cargo::{CrateSpec, lexically_normalize};
 use crate::cfg::TargetProfile;
-use crate::extract::{ExtractedFile, ExtractedModule, extract_rust_file};
+use crate::extract::{
+    ExternalModDecl, ExtractedFile, ExtractedModule, InlineModData, extract_rust_file,
+};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use structure_lint_core::discover::{IgnoreFilter, normalize_rel_path};
 use structure_lint_core::engine::{CollectMode, ScanError};
 use structure_lint_core::model::UnresolvedImport;
 
@@ -25,7 +28,7 @@ pub struct LoadedModule {
 
 pub struct LoadedTarget {
     pub package_index: u32,
-    pub crate_name: String,
+    pub package_key: String,
     pub target_id: String,
     pub external_crates: FxHashSet<String>,
     pub modules: Vec<LoadedModule>,
@@ -52,6 +55,8 @@ struct PendingTarget {
 }
 
 struct FrontierState<'a> {
+    root: &'a Path,
+    filter: &'a IgnoreFilter,
     discoveries: &'a mut Vec<ChildModDiscovery>,
     unresolved: &'a mut Vec<UnresolvedImport>,
     external_unresolved: &'a mut u32,
@@ -77,68 +82,30 @@ struct ChildModDiscovery {
     parent_mod_idx: usize,
     child_name: String,
     decl_line: u32,
-    file_path: PathBuf,
+    canon_path: PathBuf,
     child_dir_ctx: DirContext,
 }
+
+type FileCacheKey = (usize, PathBuf);
+type WaveResult = Result<Vec<(FileCacheKey, ExtractedFile)>, ScanError>;
 
 pub fn load_workspace(
     root: &Path,
     crates: &[CrateSpec],
     base_profile: &TargetProfile,
+    filter: &IgnoreFilter,
     mode: CollectMode,
 ) -> Result<LoadedWorkspace, ScanError> {
     let crate_profiles: Vec<TargetProfile> = crates
         .iter()
-        .map(|k| base_profile.with_features(&k.default_features))
+        .map(|k| base_profile.with_features(&k.active_features))
         .collect();
 
-    let mut file_cache: BTreeMap<(usize, PathBuf), Arc<ExtractedFile>> = BTreeMap::new();
-    let mut initial_wave: Vec<(usize, PathBuf)> = Vec::new();
-
-    for (crate_idx, krate) in crates.iter().enumerate() {
-        for target in &krate.targets {
-            initial_wave.push((crate_idx, target.root_file.clone()));
-        }
-    }
+    let mut file_cache: BTreeMap<FileCacheKey, Arc<ExtractedFile>> = BTreeMap::new();
+    let initial_wave = collect_initial_wave(crates);
     extract_wave(root, initial_wave, &crate_profiles, mode, &mut file_cache)?;
 
-    let mut pending_targets = Vec::new();
-    for (crate_idx, krate) in crates.iter().enumerate() {
-        for (target_idx, target) in krate.targets.iter().enumerate() {
-            let extracted = &file_cache[&(crate_idx, target.root_file.clone())];
-            let dir = target
-                .root_file
-                .parent()
-                .expect("crate root file has parent dir")
-                .to_path_buf();
-            let root_mod = LoadedModule {
-                mod_idx: 0,
-                parent: None,
-                logical_path: "crate".to_string(),
-                file_path: target.root_file.clone(),
-                file_rel: extracted.rel_path.clone(),
-                is_generated: extracted.is_generated,
-                code_lines: extracted.code_lines,
-                data: extracted.root_module.clone(),
-                children: BTreeMap::new(),
-                external_children: FxHashSet::default(),
-                mod_decl_edges: Vec::new(),
-            };
-            pending_targets.push(PendingTarget {
-                crate_idx,
-                target_idx,
-                modules: vec![root_mod],
-                frontier: vec![(
-                    0,
-                    DirContext {
-                        default_dir: dir.clone(),
-                        path_attr_dir: dir,
-                    },
-                )],
-            });
-        }
-    }
-
+    let mut pending_targets = build_initial_targets(crates, &file_cache);
     let mut unresolved: Vec<UnresolvedImport> = Vec::new();
     let mut external_unresolved = 0u32;
     let mut counted_include_keys: FxHashSet<(PathBuf, String)> = FxHashSet::default();
@@ -147,6 +114,8 @@ pub fn load_workspace(
     loop {
         let mut discoveries: Vec<ChildModDiscovery> = Vec::new();
         let mut state = FrontierState {
+            root,
+            filter,
             discoveries: &mut discoveries,
             unresolved: &mut unresolved,
             external_unresolved: &mut external_unresolved,
@@ -160,15 +129,15 @@ pub fn load_workspace(
         if discoveries.is_empty() {
             break;
         }
-        let next_wave: Vec<(usize, PathBuf)> = discoveries
+        let next_wave: Vec<FileCacheKey> = discoveries
             .iter()
-            .filter(|d| !file_cache.contains_key(&(d.crate_idx, d.file_path.clone())))
-            .map(|d| (d.crate_idx, d.file_path.clone()))
+            .filter(|d| !file_cache.contains_key(&(d.crate_idx, d.canon_path.clone())))
+            .map(|d| (d.crate_idx, d.canon_path.clone()))
             .collect();
         extract_wave(root, next_wave, &crate_profiles, mode, &mut file_cache)?;
 
         for disc in discoveries {
-            let extracted = &file_cache[&(disc.crate_idx, disc.file_path.clone())];
+            let extracted = &file_cache[&(disc.crate_idx, disc.canon_path.clone())];
             attach_external_child(
                 &mut pending_targets[disc.pt_idx],
                 disc,
@@ -185,7 +154,7 @@ pub fn load_workspace(
             let target = &krate.targets[pt.target_idx];
             LoadedTarget {
                 package_index: krate.package_index,
-                crate_name: krate.crate_name.clone(),
+                package_key: krate.package_key.clone(),
                 target_id: target.target_id.clone(),
                 external_crates: krate.external_crates.clone(),
                 modules: pt.modules,
@@ -201,8 +170,70 @@ pub fn load_workspace(
     })
 }
 
-type FileCacheKey = (usize, PathBuf);
-type WaveResult = Result<Vec<(FileCacheKey, ExtractedFile)>, ScanError>;
+fn collect_initial_wave(crates: &[CrateSpec]) -> Vec<FileCacheKey> {
+    let mut wave = Vec::new();
+    for (crate_idx, krate) in crates.iter().enumerate() {
+        for target in &krate.targets {
+            wave.push((crate_idx, target.canon_root_file.clone()));
+        }
+    }
+    wave
+}
+
+fn build_initial_targets(
+    crates: &[CrateSpec],
+    file_cache: &BTreeMap<FileCacheKey, Arc<ExtractedFile>>,
+) -> Vec<PendingTarget> {
+    let mut pending = Vec::new();
+    for (crate_idx, krate) in crates.iter().enumerate() {
+        append_crate_initial_targets(crate_idx, krate, file_cache, &mut pending);
+    }
+    pending
+}
+
+fn append_crate_initial_targets(
+    crate_idx: usize,
+    krate: &CrateSpec,
+    file_cache: &BTreeMap<FileCacheKey, Arc<ExtractedFile>>,
+    pending: &mut Vec<PendingTarget>,
+) {
+    for (target_idx, target) in krate.targets.iter().enumerate() {
+        let extracted = &file_cache[&(crate_idx, target.canon_root_file.clone())];
+        if !extracted.is_active {
+            continue;
+        }
+        let dir = target
+            .lexical_root_file
+            .parent()
+            .expect("crate root file has parent dir")
+            .to_path_buf();
+        let root_mod = LoadedModule {
+            mod_idx: 0,
+            parent: None,
+            logical_path: "crate".to_string(),
+            file_path: target.canon_root_file.clone(),
+            file_rel: extracted.rel_path.clone(),
+            is_generated: extracted.is_generated,
+            code_lines: extracted.code_lines,
+            data: extracted.root_module.clone(),
+            children: BTreeMap::new(),
+            external_children: FxHashSet::default(),
+            mod_decl_edges: Vec::new(),
+        };
+        pending.push(PendingTarget {
+            crate_idx,
+            target_idx,
+            modules: vec![root_mod],
+            frontier: vec![(
+                0,
+                DirContext {
+                    default_dir: dir.clone(),
+                    path_attr_dir: dir,
+                },
+            )],
+        });
+    }
+}
 
 fn extract_wave(
     root: &Path,
@@ -264,7 +295,7 @@ fn attach_inline_mods(
     pt: &mut PendingTarget,
     mod_idx: usize,
     dir_ctx: &DirContext,
-    inline_mods: Vec<crate::extract::InlineModData>,
+    inline_mods: Vec<InlineModData>,
     stack: &mut Vec<(usize, DirContext)>,
     unresolved: &mut Vec<UnresolvedImport>,
 ) {
@@ -275,7 +306,7 @@ fn attach_inline_mods(
 
     for inline in inline_mods {
         let child_dir = match inline.path_attr {
-            Some(explicit) => dir_ctx.path_attr_dir.join(explicit),
+            Some(explicit) => lexically_normalize(&dir_ctx.path_attr_dir.join(explicit)),
             None => dir_ctx.default_dir.join(&inline.name),
         };
         let spec = ChildSpec {
@@ -307,41 +338,114 @@ fn queue_external_mods(
     pt: &mut PendingTarget,
     mod_idx: usize,
     dir_ctx: &DirContext,
-    external_mods: Vec<crate::extract::ExternalModDecl>,
+    external_mods: Vec<ExternalModDecl>,
     state: &mut FrontierState<'_>,
 ) {
     let parent_rel = pt.modules[mod_idx].file_rel.clone();
     for ext in external_mods {
-        match resolve_external_mod_file(dir_ctx, &ext.name, ext.path_attr.as_deref()) {
-            ExternalModResolution::Found(canon_path, child_dir_ctx) => {
-                state.discoveries.push(ChildModDiscovery {
+        queue_single_external_mod(pt_idx, pt, mod_idx, &parent_rel, dir_ctx, ext, state);
+    }
+}
+
+fn queue_single_external_mod(
+    pt_idx: usize,
+    pt: &mut PendingTarget,
+    mod_idx: usize,
+    parent_rel: &str,
+    dir_ctx: &DirContext,
+    ext: ExternalModDecl,
+    state: &mut FrontierState<'_>,
+) {
+    match resolve_external_mod_file(
+        state.root,
+        state.filter,
+        dir_ctx,
+        &ext.name,
+        ext.path_attr.as_deref(),
+    ) {
+        ExternalModResolution::Found(canon_path, child_dir_ctx) => {
+            enqueue_found_external_mod(
+                pt,
+                parent_rel,
+                FoundMod {
                     pt_idx,
-                    crate_idx: pt.crate_idx,
-                    parent_mod_idx: mod_idx,
-                    child_name: ext.name,
-                    decl_line: ext.line,
-                    file_path: canon_path,
+                    mod_idx,
+                    ext,
+                    canon_path,
                     child_dir_ctx,
-                });
-            }
-            ExternalModResolution::VendoredExcluded => {
-                pt.modules[mod_idx].external_children.insert(ext.name);
-                *state.external_unresolved = state.external_unresolved.saturating_add(1);
-            }
-            ExternalModResolution::Missing(reason) => {
-                let specifier = match ext.path_attr {
-                    Some(p) => format!("#[path = \"{p}\"] mod {};", ext.name),
-                    None => format!("mod {};", ext.name),
-                };
-                state.unresolved.push(UnresolvedImport {
-                    file: parent_rel.clone(),
-                    line: ext.line,
-                    specifier,
-                    reason,
-                });
-            }
+                },
+                state,
+            );
+        }
+        ExternalModResolution::IgnoredExternal => {
+            pt.modules[mod_idx].external_children.insert(ext.name);
+            *state.external_unresolved = state.external_unresolved.saturating_add(1);
+        }
+        ExternalModResolution::Missing(reason) => {
+            state.unresolved.push(UnresolvedImport {
+                file: parent_rel.to_string(),
+                line: ext.line,
+                specifier: format_mod_specifier(&ext.name, ext.path_attr.as_deref()),
+                reason,
+            });
         }
     }
+}
+
+struct FoundMod {
+    pt_idx: usize,
+    mod_idx: usize,
+    ext: ExternalModDecl,
+    canon_path: PathBuf,
+    child_dir_ctx: DirContext,
+}
+
+fn enqueue_found_external_mod(
+    pt: &PendingTarget,
+    parent_rel: &str,
+    found: FoundMod,
+    state: &mut FrontierState<'_>,
+) {
+    if has_ancestor_file(pt, found.mod_idx, &found.canon_path) {
+        state.unresolved.push(UnresolvedImport {
+            file: parent_rel.to_string(),
+            line: found.ext.line,
+            specifier: format_mod_specifier(&found.ext.name, found.ext.path_attr.as_deref()),
+            reason: format!(
+                "circular module file include: {} is already an ancestor of {}",
+                found.canon_path.display(),
+                pt.modules[found.mod_idx].logical_path
+            ),
+        });
+        return;
+    }
+    state.discoveries.push(ChildModDiscovery {
+        pt_idx: found.pt_idx,
+        crate_idx: pt.crate_idx,
+        parent_mod_idx: found.mod_idx,
+        child_name: found.ext.name,
+        decl_line: found.ext.line,
+        canon_path: found.canon_path,
+        child_dir_ctx: found.child_dir_ctx,
+    });
+}
+
+fn format_mod_specifier(name: &str, path_attr: Option<&str>) -> String {
+    match path_attr {
+        Some(p) => format!("#[path = \"{p}\"] mod {name};"),
+        None => format!("mod {name};"),
+    }
+}
+
+fn has_ancestor_file(pt: &PendingTarget, start_mod: usize, canon_path: &Path) -> bool {
+    let mut cur = Some(start_mod);
+    while let Some(idx) = cur {
+        if pt.modules[idx].file_path == canon_path {
+            return true;
+        }
+        cur = pt.modules[idx].parent;
+    }
+    false
 }
 
 fn record_opaque_includes(
@@ -363,10 +467,13 @@ fn attach_external_child(
     extracted: &ExtractedFile,
     unresolved: &mut Vec<UnresolvedImport>,
 ) {
+    if !extracted.is_active {
+        return;
+    }
     let spec = ChildSpec {
         parent_mod_idx: disc.parent_mod_idx,
         child_name: disc.child_name,
-        file_path: disc.file_path,
+        file_path: disc.canon_path,
         file_rel: extracted.rel_path.clone(),
         is_generated: extracted.is_generated,
         code_lines: extracted.code_lines,
@@ -433,27 +540,30 @@ fn register_child(
 
 enum ExternalModResolution {
     Found(PathBuf, DirContext),
-    VendoredExcluded,
+    IgnoredExternal,
     Missing(String),
 }
 
-fn is_vendored_path_attr(explicit: &str) -> bool {
-    explicit
-        .split(['/', '\\'])
-        .any(|seg| matches!(seg, "vendor" | "third_party" | "third-party" | "vendored"))
+fn is_path_ignored_by_filter(root: &Path, filter: &IgnoreFilter, lexical_path: &Path) -> bool {
+    let Ok(Some(rel)) = normalize_rel_path(root, lexical_path) else {
+        return false;
+    };
+    filter.is_ignored(&rel)
 }
 
 fn resolve_external_mod_file(
+    root: &Path,
+    filter: &IgnoreFilter,
     dir_ctx: &DirContext,
     child_name: &str,
     path_attr: Option<&str>,
 ) -> ExternalModResolution {
     if let Some(explicit) = path_attr {
-        return resolve_explicit_path_attr(dir_ctx, explicit);
+        return resolve_explicit_path_attr(root, filter, dir_ctx, explicit);
     }
 
-    let named = dir_ctx.default_dir.join(format!("{child_name}.rs"));
-    let nested = dir_ctx.default_dir.join(child_name).join("mod.rs");
+    let named = lexically_normalize(&dir_ctx.default_dir.join(format!("{child_name}.rs")));
+    let nested = lexically_normalize(&dir_ctx.default_dir.join(child_name).join("mod.rs"));
     let has_named = named.is_file();
     let has_nested = nested.is_file();
     if has_named && has_nested {
@@ -464,10 +574,21 @@ fn resolve_external_mod_file(
         ));
     }
     if has_named {
+        if is_path_ignored_by_filter(root, filter, &named) {
+            return ExternalModResolution::IgnoredExternal;
+        }
         return resolve_named_mod_file(&named, child_name);
     }
     if has_nested {
+        if is_path_ignored_by_filter(root, filter, &nested) {
+            return ExternalModResolution::IgnoredExternal;
+        }
         return resolve_nested_mod_rs(&nested);
+    }
+    if is_path_ignored_by_filter(root, filter, &named)
+        || is_path_ignored_by_filter(root, filter, &nested)
+    {
+        return ExternalModResolution::IgnoredExternal;
     }
     ExternalModResolution::Missing(format!(
         "module file not found (tried {} and {})",
@@ -476,66 +597,77 @@ fn resolve_external_mod_file(
     ))
 }
 
-fn resolve_explicit_path_attr(dir_ctx: &DirContext, explicit: &str) -> ExternalModResolution {
-    let candidate = dir_ctx.path_attr_dir.join(explicit);
-    if !candidate.is_file() {
-        if is_vendored_path_attr(explicit) {
-            return ExternalModResolution::VendoredExcluded;
-        }
+fn resolve_explicit_path_attr(
+    root: &Path,
+    filter: &IgnoreFilter,
+    dir_ctx: &DirContext,
+    explicit: &str,
+) -> ExternalModResolution {
+    let lexical = lexically_normalize(&dir_ctx.path_attr_dir.join(explicit));
+    if is_path_ignored_by_filter(root, filter, &lexical) {
+        return ExternalModResolution::IgnoredExternal;
+    }
+    if !lexical.is_file() {
         return ExternalModResolution::Missing(format!(
             "#[path = \"{explicit}\"] target not found at {}",
-            candidate.display()
+            lexical.display()
         ));
     }
-    let Ok(canon) = candidate.canonicalize() else {
+    let Ok(canon) = lexical.canonicalize() else {
         return ExternalModResolution::Missing(format!(
             "cannot canonicalize {}",
-            candidate.display()
+            lexical.display()
         ));
     };
-    let parent = canon
+    let lexical_parent = lexical
         .parent()
         .expect("module file has parent dir")
         .to_path_buf();
     ExternalModResolution::Found(
         canon,
         DirContext {
-            default_dir: parent.clone(),
-            path_attr_dir: parent,
+            default_dir: lexical_parent.clone(),
+            path_attr_dir: lexical_parent,
         },
     )
 }
 
-fn resolve_named_mod_file(named: &Path, child_name: &str) -> ExternalModResolution {
-    let Ok(canon) = named.canonicalize() else {
-        return ExternalModResolution::Missing(format!("cannot canonicalize {}", named.display()));
+fn resolve_named_mod_file(lexical: &Path, child_name: &str) -> ExternalModResolution {
+    let Ok(canon) = lexical.canonicalize() else {
+        return ExternalModResolution::Missing(format!(
+            "cannot canonicalize {}",
+            lexical.display()
+        ));
     };
-    let file_dir = canon
+    let lexical_dir = lexical
         .parent()
         .expect("module file has parent dir")
         .to_path_buf();
     ExternalModResolution::Found(
         canon,
         DirContext {
-            default_dir: file_dir.join(child_name),
-            path_attr_dir: file_dir,
+            default_dir: lexical_dir.join(child_name),
+            path_attr_dir: lexical_dir,
         },
     )
 }
 
-fn resolve_nested_mod_rs(nested: &Path) -> ExternalModResolution {
-    let Ok(canon) = nested.canonicalize() else {
-        return ExternalModResolution::Missing(format!("cannot canonicalize {}", nested.display()));
+fn resolve_nested_mod_rs(lexical: &Path) -> ExternalModResolution {
+    let Ok(canon) = lexical.canonicalize() else {
+        return ExternalModResolution::Missing(format!(
+            "cannot canonicalize {}",
+            lexical.display()
+        ));
     };
-    let file_dir = canon
+    let lexical_dir = lexical
         .parent()
         .expect("module file has parent dir")
         .to_path_buf();
     ExternalModResolution::Found(
         canon,
         DirContext {
-            default_dir: file_dir.clone(),
-            path_attr_dir: file_dir,
+            default_dir: lexical_dir.clone(),
+            path_attr_dir: lexical_dir,
         },
     )
 }

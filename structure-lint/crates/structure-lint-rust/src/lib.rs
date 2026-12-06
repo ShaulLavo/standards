@@ -45,7 +45,7 @@ impl LanguageFrontend for RustFrontend {
             return Ok(());
         }
 
-        let workspace = load_workspace(root, &crates, &base_profile, mode)?;
+        let workspace = load_workspace(root, &crates, &base_profile, &filter, mode)?;
         if workspace.targets.is_empty() {
             return Ok(());
         }
