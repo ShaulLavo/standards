@@ -350,7 +350,10 @@ async function executeCodequality(
     )
   }
 
-  recordGateNote({ summary: summarizeNote(expectedVersion, current, comparison) })
+  recordGateNote({
+    summary: summarizeNote(expectedVersion, current, comparison),
+    details: renderCodequalityReport(current, comparison, 10),
+  })
   const output = options.json ? json : renderCodequalitySummary(current, comparison)
   process.stdout.write(`${output}\n`)
   return EXIT.pass

@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { marked } from 'marked'
 import { parseCandidateVerdicts } from '../src/merge/verdicts.ts'
 import {
+  capDetails,
   capExcerpt,
   escapeTableCell,
   fencedCodeBlock,
@@ -830,6 +831,252 @@ describe('standards report CLI argument validation (fail-closed exit 2)', () => 
       'duplicate --comment',
     ],
   ])('%s fails closed with exit 2', (_label, args, expectedMessage) => {
+    const run = runCli(args, REPO_ROOT)
+    expect(run.exitCode).toBe(2)
+    expect(run.stderr).toContain(expectedMessage)
+  })
+})
+
+describe('rich gate details and standards report record', () => {
+  test('sanitizes details against embedded tags and report markers and enforces maxChars cleanly', () => {
+    const hostile = [
+      '### Artifact sizes',
+      '<!-- standards:ci-report:check -->',
+      '</details><script>alert(1)</script>',
+      '| Artifact | Bytes |',
+    ].join('\n')
+    const sanitized = capDetails(hostile) ?? ''
+    expect(sanitized).not.toContain('<!-- standards:ci-report:')
+    expect(sanitized).not.toContain('</details>')
+    expect(sanitized).not.toContain('<script>')
+    expect(sanitized).toContain('| Artifact | Bytes |')
+
+    const rendered = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: [
+        {
+          kind: 'gate',
+          gate: 'size',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 40,
+          timestamp: 100,
+          summary: '2 artifacts measured',
+          details: '| Artifact | Bytes |\n| --- | ---: |\n| dist/cli.js | 1000 |',
+        },
+        {
+          kind: 'gate',
+          gate: 'codequality',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 250,
+          timestamp: 200,
+          summary: 'cccc 1.9.1: 4 files',
+          details: 'x'.repeat(2000),
+        },
+      ],
+      invalid: [],
+      runUrl: 'https://github.com/example/widget/actions/runs/88',
+      maxChars: 750,
+    })
+    expect(rendered.length).toBeLessThanOrEqual(750)
+    expect(rendered).toContain('| ✅ | **size** | 2 artifacts measured | 40ms |')
+    expect(rendered).toContain('| ✅ | **codequality** | cccc 1.9.1: 4 files | 250ms |')
+    expect(rendered).toContain('<summary>Details: size</summary>')
+    expect(rendered).not.toContain('<summary>Details: codequality</summary>')
+    expect(rendered).toContain('Additional gate details were omitted')
+  })
+
+  test('standards report record appends custom rows and details files, and no-ops without STANDARDS_REPORT_DIR', () => {
+    const dir = join(scratch, 'custom-record')
+    const detailsPath = join(scratch, 'custom-details.md')
+    writeFileSync(detailsPath, '| Suite | Passed |\n| --- | ---: |\n| unit | 42 |\n')
+    const excerptPath = join(scratch, 'custom-excerpt.txt')
+    writeFileSync(excerptPath, 'assertion failed on line 12\n')
+
+    // Local no-op when STANDARDS_REPORT_DIR is unset and --dir is omitted.
+    const noop = runCli(
+      ['report', 'record', '--gate', 'tests', '--status', 'pass', '--summary', '42 passed'],
+      REPO_ROOT,
+      { STANDARDS_REPORT_DIR: '' },
+    )
+    expect(noop.exitCode).toBe(0)
+
+    const recordedPass = runCli(
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--status',
+        'pass',
+        '--summary',
+        '42 passed',
+        '--duration-ms',
+        '1800',
+        '--details-file',
+        detailsPath,
+      ],
+      REPO_ROOT,
+      { STANDARDS_REPORT_DIR: dir },
+    )
+    expect(recordedPass.exitCode).toBe(0)
+
+    const recordedFail = runCli(
+      [
+        'report',
+        'record',
+        '--gate',
+        'e2e',
+        '--status',
+        'findings',
+        '--summary',
+        '1 failed',
+        '--excerpt-file',
+        excerptPath,
+      ],
+      REPO_ROOT,
+      { STANDARDS_REPORT_DIR: dir },
+    )
+    expect(recordedFail.exitCode).toBe(0)
+
+    const summaryFile = join(scratch, 'custom-summary.md')
+    const renderedRun = runCli(
+      ['report', '--status', 'failure', '--dir', dir, '--summary-file', summaryFile],
+      REPO_ROOT,
+    )
+    expect(renderedRun.exitCode).toBe(0)
+    const summary = readFileSync(summaryFile, 'utf8')
+    expect(summary).toContain('| ✅ | **tests** | 42 passed | 1.8s |')
+    expect(summary).toContain('| ❌ | **e2e** | 1 failed | 0ms |')
+    expect(summary).toContain('<summary>Failure output: e2e (Findings)</summary>')
+    expect(summary).toContain('assertion failed on line 12')
+    expect(summary).toContain('<summary>Details: tests</summary>')
+    expect(summary).toContain('| unit | 42 |')
+  })
+
+  test('standards size records its Markdown table as collapsible details in the unified report', () => {
+    const dir = join(scratch, 'size-details-report')
+    const artifact = join(scratch, 'sample.bin')
+    writeFileSync(artifact, 'hello world\n')
+    const measured = runCli(['size', 'measure', `sample=${artifact}`], REPO_ROOT, {
+      STANDARDS_REPORT_DIR: dir,
+    })
+    expect(measured.exitCode).toBe(0)
+
+    const summaryFile = join(scratch, 'size-details-summary.md')
+    const rendered = runCli(
+      ['report', '--status', 'success', '--dir', dir, '--summary-file', summaryFile],
+      REPO_ROOT,
+    )
+    expect(rendered.exitCode).toBe(0)
+    const body = readFileSync(summaryFile, 'utf8')
+    expect(body).toContain('| ✅ | **size** | 1 artifact measured (12 B total) |')
+    expect(body).toContain('<summary>Details: size</summary>')
+    expect(body).toContain('| sample | 12 |')
+  })
+
+  test('standards codequality records its bounded complexity breakdown as collapsible details', () => {
+    const dir = join(scratch, 'codequality-details-report')
+    const sampleRoot = join(scratch, 'codequality-sample-src')
+    mkdirSync(sampleRoot, { recursive: true })
+    writeFileSync(
+      join(sampleRoot, 'demo.ts'),
+      'export function add(a: number, b: number): number {\n  return a + b\n}\n',
+    )
+    const cq = runCli(['codequality', '--root', sampleRoot], REPO_ROOT, {
+      STANDARDS_REPORT_DIR: dir,
+    })
+    expect(cq.exitCode).toBe(0)
+
+    const summaryFile = join(scratch, 'codequality-details-summary.md')
+    const rendered = runCli(
+      ['report', '--status', 'success', '--dir', dir, '--summary-file', summaryFile],
+      REPO_ROOT,
+    )
+    expect(rendered.exitCode).toBe(0)
+    const body = readFileSync(summaryFile, 'utf8')
+    expect(body).toContain('| ✅ | **codequality** | cccc 1.9.1:')
+    expect(body).toContain('<summary>Details: codequality</summary>')
+    expect(body).toContain('# Code quality')
+    expect(body).toContain('Highest cognitive complexity')
+  })
+
+  test.each([
+    [
+      'missing --gate',
+      ['report', 'record', '--status', 'pass', '--summary', 'ok'],
+      'missing --gate',
+    ],
+    [
+      'missing --status',
+      ['report', 'record', '--gate', 'tests', '--summary', 'ok'],
+      'missing --status',
+    ],
+    [
+      'missing --summary',
+      ['report', 'record', '--gate', 'tests', '--status', 'pass'],
+      'missing --summary',
+    ],
+    [
+      'invalid --status',
+      ['report', 'record', '--gate', 'tests', '--status', 'warn', '--summary', 'ok'],
+      'invalid --status',
+    ],
+    [
+      'conflicting details flags',
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--details',
+        'a',
+        '--details-file',
+        'b',
+      ],
+      'either --details or --details-file',
+    ],
+    [
+      'missing details file',
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--dir',
+        join(scratch, 'missing-dir'),
+        '--details-file',
+        join(scratch, 'does-not-exist.md'),
+      ],
+      'cannot read --details-file',
+    ],
+    [
+      'negative duration',
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--duration-ms',
+        '-5',
+      ],
+      'invalid --duration-ms',
+    ],
+  ])('report record %s fails closed with exit 2', (_label, args, expectedMessage) => {
     const run = runCli(args, REPO_ROOT)
     expect(run.exitCode).toBe(2)
     expect(run.stderr).toContain(expectedMessage)

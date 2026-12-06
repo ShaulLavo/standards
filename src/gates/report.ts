@@ -1,9 +1,17 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { isRecord } from '../files.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { validateRepo } from '../merge/github.ts'
-import { markerComment, readReportDir, renderReport, type ReportStatus } from '../report.ts'
+import {
+  MAX_COMMENT_CHARS,
+  markerComment,
+  readReportDir,
+  renderReport,
+  writeGateRecord,
+  type GateStatus,
+  type ReportStatus,
+} from '../report.ts'
 
 interface ReportOptions {
   readonly status: ReportStatus
@@ -42,12 +50,15 @@ const DEFAULT_API_URL = 'https://api.github.com'
 const DEFAULT_SERVER_URL = 'https://github.com'
 const USAGE =
   'usage: standards report --status <success|failure|cancelled> [--dir <path>] [--summary-file <path>] [--comment] [--repo <owner/repo>] [--pr <number>] [--sha <sha>] [--run-url <url>] [--marker <id>]'
+const RECORD_USAGE =
+  'usage: standards report record --gate <name> --status <pass|findings|failed> --summary <text> [--duration-ms <n>] [--exit-code <n>] [--details <md> | --details-file <path>] [--excerpt <text> | --excerpt-file <path>] [--dir <path>]'
 
 /**
  * `standards report`: summarizes recorded gate results into a Markdown step summary and/or
- * sticky pull request comment.
+ * sticky pull request comment, or records a custom gate row via `standards report record`.
  */
-export async function report(_cwd: string, args: readonly string[]): Promise<number> {
+export async function report(cwd: string, args: readonly string[]): Promise<number> {
+  if (args[0] === 'record') return recordCustomGate(cwd, args.slice(1))
   const options = parseArgs(args)
   const env = process.env
   const event = readPullRequestEvent(env)
@@ -64,7 +75,7 @@ export async function report(_cwd: string, args: readonly string[]): Promise<num
     process.stderr.write(`standards report: invalid record ${problem.file}: ${problem.reason}.\n`)
   }
 
-  const markdown = renderReport({
+  const renderInput = {
     status: options.status,
     marker: options.marker,
     gates: loaded.gates,
@@ -73,11 +84,12 @@ export async function report(_cwd: string, args: readonly string[]): Promise<num
     repo,
     serverUrl,
     runUrl,
-  })
+  }
+  const summaryMarkdown = renderReport(renderInput)
 
   if (summaryFile !== undefined) {
     mkdirSync(dirname(summaryFile), { recursive: true })
-    appendFileSync(summaryFile, markdown)
+    appendFileSync(summaryFile, summaryMarkdown)
   }
 
   if (!options.comment) return EXIT.pass
@@ -97,8 +109,200 @@ export async function report(_cwd: string, args: readonly string[]): Promise<num
     return EXIT.pass
   }
   const apiUrl = trimTrailingSlashes(nonEmpty(env.GITHUB_API_URL) ?? DEFAULT_API_URL)
-  await upsertStickyComment({ apiUrl, repo, pr, marker: options.marker, body: markdown, token })
+  const commentMarkdown = renderReport({ ...renderInput, maxChars: MAX_COMMENT_CHARS })
+  await upsertStickyComment({
+    apiUrl,
+    repo,
+    pr,
+    marker: options.marker,
+    body: commentMarkdown,
+    token,
+  })
   return EXIT.pass
+}
+
+interface RecordOptions {
+  readonly gate: string
+  readonly status: GateStatus
+  readonly summary: string
+  readonly durationMs: number
+  readonly exitCode: number
+  readonly details?: string
+  readonly detailsFile?: string
+  readonly excerpt?: string
+  readonly excerptFile?: string
+  readonly dir?: string
+}
+
+interface MutableRecordOptions {
+  gate?: string
+  status?: GateStatus
+  summary?: string
+  durationMs?: number
+  exitCode?: number
+  details?: string
+  detailsFile?: string
+  excerpt?: string
+  excerptFile?: string
+  dir?: string
+}
+
+const RECORD_VALUE_FLAGS = new Set([
+  '--gate',
+  '--status',
+  '--summary',
+  '--duration-ms',
+  '--exit-code',
+  '--details',
+  '--details-file',
+  '--excerpt',
+  '--excerpt-file',
+  '--dir',
+])
+
+function recordCustomGate(cwd: string, args: readonly string[]): number {
+  const options = parseRecordArgs(args)
+  const dir = options.dir ?? nonEmpty(process.env.STANDARDS_REPORT_DIR)
+  if (dir === undefined) return EXIT.pass
+  const details =
+    options.detailsFile !== undefined
+      ? readTextArgFile(cwd, options.detailsFile, '--details-file')
+      : options.details
+  const excerpt =
+    options.excerptFile !== undefined
+      ? readTextArgFile(cwd, options.excerptFile, '--excerpt-file')
+      : options.excerpt
+  writeGateRecord(dir, {
+    gate: options.gate,
+    status: options.status,
+    exitCode: options.exitCode,
+    durationMs: options.durationMs,
+    timestamp: Date.now(),
+    summary: options.summary,
+    excerpt,
+    details,
+  })
+  return EXIT.pass
+}
+
+function parseRecordArgs(args: readonly string[]): RecordOptions {
+  const parsed: MutableRecordOptions = {}
+  const seen = new Set<string>()
+  for (let index = 0; index < args.length; index += 1) {
+    index += parseRecordFlag(args[index] ?? '', args[index + 1], seen, parsed)
+  }
+  if (parsed.gate === undefined) throw new GateError(`missing --gate: ${RECORD_USAGE}.`)
+  if (parsed.status === undefined) throw new GateError(`missing --status: ${RECORD_USAGE}.`)
+  if (parsed.summary === undefined) throw new GateError(`missing --summary: ${RECORD_USAGE}.`)
+  if (parsed.details !== undefined && parsed.detailsFile !== undefined) {
+    throw new GateError('pass either --details or --details-file, not both.')
+  }
+  if (parsed.excerpt !== undefined && parsed.excerptFile !== undefined) {
+    throw new GateError('pass either --excerpt or --excerpt-file, not both.')
+  }
+  return {
+    gate: parsed.gate,
+    status: parsed.status,
+    summary: parsed.summary,
+    durationMs: parsed.durationMs ?? 0,
+    exitCode: parsed.exitCode ?? defaultExitForStatus(parsed.status),
+    details: parsed.details,
+    detailsFile: parsed.detailsFile,
+    excerpt: parsed.excerpt,
+    excerptFile: parsed.excerptFile,
+    dir: parsed.dir,
+  }
+}
+
+function parseRecordFlag(
+  arg: string,
+  next: string | undefined,
+  seen: Set<string>,
+  target: MutableRecordOptions,
+): number {
+  const eqIndex = arg.indexOf('=')
+  const flag = eqIndex === -1 ? arg : arg.slice(0, eqIndex)
+  if (!RECORD_VALUE_FLAGS.has(flag)) {
+    throw new GateError(`rejected argument ${arg}: ${RECORD_USAGE}.`)
+  }
+  markFlagSeen(seen, flag)
+  const value = eqIndex === -1 ? next : arg.slice(eqIndex + 1)
+  if (value === undefined || value === '') throw new GateError(`${flag} needs a value.`)
+  assignRecordFlag(flag, value, target)
+  return eqIndex === -1 ? 1 : 0
+}
+
+function assignRecordFlag(flag: string, value: string, target: MutableRecordOptions): void {
+  if (flag === '--gate') {
+    if (value.trim() === '') throw new GateError('--gate must not be blank.')
+    target.gate = value.trim()
+    return
+  }
+  if (flag === '--status') {
+    target.status = parseGateStatusArg(value)
+    return
+  }
+  if (flag === '--summary') {
+    target.summary = value
+    return
+  }
+  if (flag === '--duration-ms') {
+    target.durationMs = parseNonNegativeInt(value, '--duration-ms')
+    return
+  }
+  if (flag === '--exit-code') {
+    target.exitCode = parseNonNegativeInt(value, '--exit-code')
+    return
+  }
+  assignRecordTextFlag(flag, value, target)
+}
+
+function assignRecordTextFlag(flag: string, value: string, target: MutableRecordOptions): void {
+  if (flag === '--details') {
+    target.details = value
+    return
+  }
+  if (flag === '--details-file') {
+    target.detailsFile = value
+    return
+  }
+  if (flag === '--excerpt') {
+    target.excerpt = value
+    return
+  }
+  if (flag === '--excerpt-file') {
+    target.excerptFile = value
+    return
+  }
+  if (flag === '--dir') target.dir = value
+}
+
+function parseGateStatusArg(raw: string): GateStatus {
+  if (raw === 'pass' || raw === 'findings' || raw === 'failed') return raw
+  throw new GateError(`invalid --status "${raw}": expected pass, findings, or failed.`)
+}
+
+function parseNonNegativeInt(raw: string, flag: string): number {
+  const parsed = /^\d+$/.test(raw) ? Number(raw) : Number.NaN
+  if (Number.isSafeInteger(parsed)) return parsed
+  throw new GateError(`invalid ${flag} "${raw}": expected a non-negative integer.`)
+}
+
+function defaultExitForStatus(status: GateStatus): number {
+  if (status === 'pass') return 0
+  if (status === 'findings') return 1
+  return 2
+}
+
+function readTextArgFile(cwd: string, filePath: string, flag: string): string {
+  const fullPath = resolve(cwd, filePath)
+  try {
+    return readFileSync(fullPath, 'utf8')
+  } catch (error) {
+    throw new GateError(
+      `cannot read ${flag} ${fullPath}: ${error instanceof Error ? error.message : String(error)}.`,
+    )
+  }
 }
 
 interface MutableOptions {

@@ -112,28 +112,12 @@ jobs:
           fi
           standards_bin="node_modules/.bin/standards"
           if [ -x "$standards_bin" ]; then
-            "$standards_bin" "${args[@]}" > "$RUNNER_TEMP/codequality-summary.md"
+            "$standards_bin" "${args[@]}" > /dev/null
           elif [ -f dist/cli.js ] && [ -f package.json ] && [ "$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name" 2>/dev/null || true)" = "@shaulavo/standards" ]; then
-            node dist/cli.js "${args[@]}" > "$RUNNER_TEMP/codequality-summary.md"
+            node dist/cli.js "${args[@]}" > /dev/null
           else
             echo "::error::standards CLI not installed; cannot run codequality."
             exit 1
-          fi
-
-      - name: Append code quality summary
-        if: always() && inputs.codequality && steps.codequality.outcome != 'skipped'
-        shell: bash
-        run: |
-          set -euo pipefail
-          report="$RUNNER_TEMP/codequality-summary.md"
-          if [ -s "$report" ]; then
-            cat "$report" >> "$GITHUB_STEP_SUMMARY"
-          else
-            printf '%s\n' \
-              '## Code quality report unavailable' \
-              '' \
-              'The analyzer or its setup did not produce a complete report. Check the failed step above.' \
-              >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Upload code quality report

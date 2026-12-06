@@ -9,7 +9,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 
-type GateStatus = 'pass' | 'findings' | 'failed'
+export type GateStatus = 'pass' | 'findings' | 'failed'
 export type ReportStatus = 'success' | 'failure' | 'cancelled'
 
 export interface GateRecord {
@@ -21,6 +21,7 @@ export interface GateRecord {
   readonly timestamp: number
   readonly summary?: string
   readonly excerpt?: string
+  readonly details?: string
 }
 
 interface InvalidRecord {
@@ -36,6 +37,7 @@ interface LoadedReportRecords {
 interface GateNote {
   readonly summary: string
   readonly excerpt?: string
+  readonly details?: string
 }
 
 interface RenderReportInput {
@@ -47,10 +49,14 @@ interface RenderReportInput {
   readonly repo?: string
   readonly serverUrl?: string
   readonly runUrl?: string
+  readonly maxChars?: number
 }
 
 const MAX_EXCERPT_LINES = 30
 const MAX_EXCERPT_CHARS = 2000
+const MAX_DETAILS_LINES = 200
+const MAX_DETAILS_CHARS = 16_000
+export const MAX_COMMENT_CHARS = 60_000
 const TRUNCATION_SUFFIX = '\n... (truncated)'
 const GATE_STATUSES = new Set<string>(['pass', 'findings', 'failed'])
 
@@ -104,16 +110,32 @@ export function gateStatusFromExit(exitCode: number): GateStatus {
 
 /** Caps an excerpt to at most 30 lines and 2000 characters, trimming surrounding blank lines. */
 export function capExcerpt(raw: string | undefined): string | undefined {
+  return capText(raw, MAX_EXCERPT_LINES, MAX_EXCERPT_CHARS)
+}
+
+/**
+ * Caps and sanitizes a collapsible gate details Markdown block so embedded HTML tags or report
+ * markers cannot break out of `<details>` or spoof sticky comment ownership.
+ */
+export function capDetails(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined
+  const sanitized = raw
+    .replace(/<!--\s*standards:ci-report:/gi, '&lt;!-- standards:ci-report:')
+    .replace(/<\/?(?:details|summary|script|style)\b[^>]*>/gi, (tag) => escapeHtml(tag))
+  return capText(sanitized, MAX_DETAILS_LINES, MAX_DETAILS_CHARS)
+}
+
+function capText(raw: string | undefined, maxLines: number, maxChars: number): string | undefined {
   if (raw === undefined) return undefined
   const trimmed = raw.trim()
   if (trimmed === '') return undefined
   const lines = trimmed.split(/\r?\n/)
   const clippedLines =
-    lines.length > MAX_EXCERPT_LINES
-      ? `${lines.slice(0, MAX_EXCERPT_LINES).join('\n')}${TRUNCATION_SUFFIX}`
+    lines.length > maxLines
+      ? `${lines.slice(0, maxLines).join('\n')}${TRUNCATION_SUFFIX}`
       : lines.join('\n')
-  if (clippedLines.length <= MAX_EXCERPT_CHARS) return clippedLines
-  const head = clippedLines.slice(0, MAX_EXCERPT_CHARS - TRUNCATION_SUFFIX.length).trimEnd()
+  if (clippedLines.length <= maxChars) return clippedLines
+  const head = clippedLines.slice(0, maxChars - TRUNCATION_SUFFIX.length).trimEnd()
   return `${head}${TRUNCATION_SUFFIX}`
 }
 
@@ -126,6 +148,7 @@ export function writeGateRecord(
   if (!targetDir) return undefined
   mkdirSync(targetDir, { recursive: true })
   const excerpt = capExcerpt(input.excerpt)
+  const details = capDetails(input.details)
   const record: GateRecord = {
     kind: 'gate',
     gate: input.gate,
@@ -135,6 +158,7 @@ export function writeGateRecord(
     timestamp: input.timestamp,
     ...(input.summary !== undefined ? { summary: input.summary } : {}),
     ...(excerpt !== undefined ? { excerpt } : {}),
+    ...(details !== undefined ? { details } : {}),
   }
   const safeGate = input.gate.replace(/[^a-z0-9._-]/gi, '_')
   const id = randomBytes(4).toString('hex')
@@ -177,16 +201,19 @@ export function markerComment(marker: string): string {
 
 /** Renders a complete CI summary comment/step summary in Markdown. */
 export function renderReport(input: RenderReportInput): string {
-  const blocks: string[] = [markerComment(input.marker), renderHeading(input.status, input.gates)]
+  const core: string[] = [markerComment(input.marker), renderHeading(input.status, input.gates)]
   const meta = renderMetadata(input)
-  if (meta !== undefined) blocks.push(meta)
-  if (input.gates.length > 0) blocks.push(renderGateTable(input.gates))
+  if (meta !== undefined) core.push(meta)
+  if (input.gates.length > 0) core.push(renderGateTable(input.gates))
   const statusNote = renderStatusNote(input.status, input.gates, input.runUrl)
-  if (statusNote !== undefined) blocks.push(statusNote)
+  if (statusNote !== undefined) core.push(statusNote)
   const excerpts = renderFailureExcerpts(input.gates)
-  if (excerpts.length > 0) blocks.push(excerpts.join('\n\n'))
-  if (input.invalid.length > 0) blocks.push(renderInvalidRecords(input.invalid))
-  return `${blocks.join('\n\n')}\n`
+  if (excerpts.length > 0) core.push(excerpts.join('\n\n'))
+  if (input.invalid.length > 0) core.push(renderInvalidRecords(input.invalid))
+
+  const detailBlocks = renderGateDetails(input.gates)
+  const finalBlocks = appendFittingDetails(core, detailBlocks, input.maxChars, input.runUrl)
+  return `${finalBlocks.join('\n\n')}\n`
 }
 
 function renderHeading(status: ReportStatus, gates: readonly GateRecord[]): string {
@@ -271,7 +298,11 @@ function validateGateRecord(
   if (raw.excerpt !== undefined && typeof raw.excerpt !== 'string') {
     return { ok: false, reason: 'excerpt must be a string when present' }
   }
+  if (raw.details !== undefined && typeof raw.details !== 'string') {
+    return { ok: false, reason: 'details must be a string when present' }
+  }
   const excerpt = capExcerpt(raw.excerpt)
+  const details = capDetails(raw.details)
   return {
     ok: true,
     record: {
@@ -283,6 +314,7 @@ function validateGateRecord(
       timestamp: raw.timestamp,
       ...(raw.summary !== undefined ? { summary: raw.summary } : {}),
       ...(excerpt !== undefined ? { excerpt } : {}),
+      ...(details !== undefined ? { details } : {}),
     },
   }
 }
@@ -368,6 +400,48 @@ function renderFailureExcerpts(gates: readonly GateRecord[]): string[] {
     )
   }
   return blocks
+}
+
+function renderGateDetails(gates: readonly GateRecord[]): string[] {
+  const blocks: string[] = []
+  for (const gate of gates) {
+    const details = capDetails(gate.details)
+    if (details === undefined) continue
+    const summaryText = escapeHtml(`Details: ${gate.gate}`)
+    blocks.push(
+      ['<details>', `<summary>${summaryText}</summary>`, '', details, '', '</details>'].join('\n'),
+    )
+  }
+  return blocks
+}
+
+function appendFittingDetails(
+  core: readonly string[],
+  detailBlocks: readonly string[],
+  maxChars: number | undefined,
+  runUrl: string | undefined,
+): string[] {
+  if (detailBlocks.length === 0) return Array.from(core)
+  if (maxChars === undefined) return core.concat(detailBlocks)
+  const out = Array.from(core)
+  const runSuffix =
+    runUrl !== undefined && runUrl !== ''
+      ? ` See the [workflow run](${runUrl}) for full output.`
+      : ''
+  const omittedNote = `> **Note:** Additional gate details were omitted to stay within the comment size limit.${runSuffix}`
+  let length = out.join('\n\n').length + 1
+  for (let index = 0; index < detailBlocks.length; index += 1) {
+    const block = detailBlocks[index] ?? ''
+    const remaining = detailBlocks.length - index - 1
+    const reserve = remaining > 0 ? omittedNote.length + 2 : 0
+    if (length + block.length + 2 + reserve > maxChars) {
+      out.push(omittedNote)
+      return out
+    }
+    out.push(block)
+    length += block.length + 2
+  }
+  return out
 }
 
 function renderInvalidRecords(invalid: readonly InvalidRecord[]): string {
