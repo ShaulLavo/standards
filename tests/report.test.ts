@@ -2424,6 +2424,7 @@ describe('standards report run and report record --log-file', () => {
     const dir = join(scratch, 'report-run-backpressure')
     const markerFile = join(scratch, 'bp-marker.txt')
     const backpressureFile = join(scratch, 'bp-hit.txt')
+    const descendantStartedFile = join(scratch, 'bp-descendant-started.txt')
     const parentExitedFile = join(scratch, 'bp-parent-exited.txt')
     const pidFile = join(scratch, 'bp-descendant.pid')
     const preloadFile = join(scratch, 'bp-preload.mjs')
@@ -2446,6 +2447,7 @@ describe('standards report run and report record --log-file', () => {
     const descendantCode = `
       const fs = require('node:fs');
       setTimeout(() => {
+        fs.writeFileSync(${JSON.stringify(descendantStartedFile)}, '1');
         const chunk = Buffer.from(('a'.repeat(4095) + '\\n').repeat(16));
         for (let i = 0; i < 128; i += 1) {
           try {
@@ -2522,10 +2524,12 @@ describe('standards report run and report record --log-file', () => {
       wrapper.once('exit', (code) => resolveExit(code))
     })
     try {
-      // Wait for wrapper backpressure signal, direct child exit, and past the descendant's 200ms start delay.
+      // Wait for pre-exit backpressure, direct child exit, and the descendant entering its 8 MiB
+      // write loop before asserting the descendant stays blocked while stdout is unread.
       await waitForFile(backpressureFile, 3_000)
       await waitForFile(parentExitedFile, 3_000)
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 500))
+      await waitForFile(descendantStartedFile, 3_000)
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 250))
       expect(existsSync(markerFile)).toBe(false)
 
       // Once the reader consumes stdout, backpressure releases and the wrapper exits cleanly.
