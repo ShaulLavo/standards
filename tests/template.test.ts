@@ -694,6 +694,9 @@ describe('Copier template rendering (no Git history)', () => {
         mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
         const check = runCmd(['./scripts/check.sh'], dir, copierEnv())
         expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+        expect(check.output).toContain(
+          'checkgate structure: structure-lint 0.1.3 checked 1 file, no findings.',
+        )
       }
     },
     CAP_MS,
