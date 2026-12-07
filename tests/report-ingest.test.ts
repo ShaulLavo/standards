@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { parse as parseYaml } from 'yaml'
 import { readReportDir, type GateRecord } from '../src/report.ts'
 import { buildIngestPayload, ingestReport, type IngestReportPayload } from '../src/report-ingest.ts'
 import {
@@ -89,6 +90,33 @@ async function handleCapturedRequest(
   handler(req, res, captured)
 }
 
+function startMockGitHubCommentServer(commentId: number): Promise<HttpServerHandle> {
+  return startMockServer((req, res) => {
+    if (req.method === 'GET' && req.url?.includes('/comments')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('[]')
+      return
+    }
+    if (req.method === 'GET' && req.url?.includes('/pulls/42')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ head: { sha: HEAD_SHA } }))
+      return
+    }
+    if (req.method === 'POST' && req.url?.includes('/comments')) {
+      res.writeHead(201, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          id: commentId,
+          html_url: `https://github.com/example/widget/pull/42#issuecomment-${commentId}`,
+        }),
+      )
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+}
+
 function writeGateFile(dir: string, file: string, record: unknown): void {
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, file), `${JSON.stringify(record)}\n`)
@@ -132,56 +160,6 @@ describe('structured gate metrics and provenance', () => {
     expect(sourceGate?.producerJob).toBe('source-job')
     expect(sourceGate?.producerAttempt).toBeUndefined()
     expect(sourceGate?.metrics).toEqual({ inputs: 1, unit: 'files', findings: 1 })
-  })
-
-  test('populates overall, area, language, and module complexity snapshots in codequality', async () => {
-    const reportDir = join(scratch, 'cq-metrics-report')
-    const projectDir = join(scratch, 'cq-metrics-src')
-    mkdirSync(join(projectDir, 'src'), { recursive: true })
-    mkdirSync(join(projectDir, 'tests'), { recursive: true })
-    writeFileSync(
-      join(projectDir, 'src/math.ts'),
-      'export function clamp(x: number): number {\n  if (x < 0) return 0\n  if (x > 10) return 10\n  return x\n}\n',
-    )
-    writeFileSync(
-      join(projectDir, 'tests/math.test.ts'),
-      'export function runTest(): number {\n  return 1\n}\n',
-    )
-
-    const cq = await runCliAsync(['codequality', '--root', projectDir], REPO_ROOT, {
-      STANDARDS_REPORT_DIR: reportDir,
-      GITHUB_JOB: 'check',
-      GITHUB_RUN_ATTEMPT: '1',
-    })
-    expect(cq.exitCode).toBe(0)
-
-    const loaded = readReportDir(reportDir)
-    expect(loaded.invalid).toEqual([])
-    expect(loaded.gates).toHaveLength(1)
-    const gate = loaded.gates[0]
-    expect(gate?.producerJob).toBe('check')
-    expect(gate?.producerAttempt).toBe(1)
-    expect(gate?.metrics?.inputs).toBe(2)
-    expect(gate?.metrics?.unit).toBe('files')
-
-    const snapshots = gate?.metrics?.complexity ?? []
-    expect(snapshots).toContainEqual({
-      scopeKind: 'overall',
-      scopeName: 'all',
-      files: 2,
-      functions: 2,
-      cognitiveMax: expect.any(Number),
-      cognitiveP95: expect.any(Number),
-      cyclomaticMax: expect.any(Number),
-      cyclomaticP95: expect.any(Number),
-    })
-    expect(snapshots.some((s) => s.scopeKind === 'area' && s.scopeName === 'production')).toBe(true)
-    expect(snapshots.some((s) => s.scopeKind === 'area' && s.scopeName === 'tests')).toBe(true)
-    expect(snapshots.some((s) => s.scopeKind === 'language' && s.scopeName === 'TypeScript')).toBe(
-      true,
-    )
-    expect(snapshots.some((s) => s.scopeKind === 'module' && s.scopeName === 'src')).toBe(true)
-    expect(snapshots.some((s) => s.scopeKind === 'module' && s.scopeName === 'tests')).toBe(true)
   })
 
   test('standards report record supports --metrics-json, --metrics-file, --producer-job, and --producer-attempt', async () => {
@@ -475,7 +453,6 @@ describe('standards report OIDC metrics ingest', () => {
       expect(payload).toEqual({
         schemaVersion: 1,
         reportSource: 'workflow-rollup',
-        marker: 'pr-marker',
         status: 'failure',
         createdAt: 1_700_000_000_000,
         gates: [
@@ -491,17 +468,41 @@ describe('standards report OIDC metrics ingest', () => {
           },
         ],
       })
+      expect('marker' in (payload as unknown as Record<string, unknown>)).toBe(false)
       const firstGate = payload.gates[0] as unknown as Record<string, unknown>
       expect('summary' in firstGate).toBe(false)
       expect('excerpt' in firstGate).toBe(false)
       expect('details' in firstGate).toBe(false)
+
+      // Setting a different --marker changes comment identity only and does not alter the wire payload.
+      const altMarkerRun = await runCliAsync(
+        [
+          'report',
+          '--status',
+          'failure',
+          '--dir',
+          dir,
+          '--marker',
+          'other-marker',
+          '--report-source',
+          'workflow-rollup',
+        ],
+        REPO_ROOT,
+        {
+          STANDARDS_INGEST_URL: `${ingestServer.baseUrl}/v1/reports`,
+          ACTIONS_ID_TOKEN_REQUEST_URL: `${oidcServer.baseUrl}/oidc?api-version=2.0`,
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: oidcRequestToken,
+        },
+      )
+      expect(altMarkerRun.exitCode).toBe(0)
+      expect(ingestServer.requests[1]?.body).toEqual(payload)
     } finally {
       await oidcServer.close()
       await ingestServer.close()
     }
   })
 
-  test('supports custom --ingest-audience and defaults reportSource to GITHUB_JOB or default', async () => {
+  test('supports custom --ingest-audience, honors STANDARDS_REPORT_SOURCE, and falls back to GITHUB_JOB or default', async () => {
     const oidcServer = await startMockServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ value: 'jwt_custom_aud' }))
@@ -511,6 +512,20 @@ describe('standards report OIDC metrics ingest', () => {
       res.end()
     })
     try {
+      const envSourceRun = await runCliAsync(
+        ['report', '--status', 'success', '--ingest-url', `${ingestServer.baseUrl}/v1/reports`],
+        REPO_ROOT,
+        {
+          ACTIONS_ID_TOKEN_REQUEST_URL: `${oidcServer.baseUrl}/token`,
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req_tok',
+          STANDARDS_REPORT_SOURCE: 'caller-var-source',
+          GITHUB_JOB: 'matrix-linux',
+        },
+      )
+      expect(envSourceRun.exitCode).toBe(0)
+      const envSourceBody = ingestServer.requests[0]?.body as IngestReportPayload
+      expect(envSourceBody.reportSource).toBe('caller-var-source')
+
       const run = await runCliAsync(
         [
           'report',
@@ -529,9 +544,9 @@ describe('standards report OIDC metrics ingest', () => {
         },
       )
       expect(run.exitCode).toBe(0)
-      const oidcUrl = new URL(oidcServer.requests[0]?.url ?? '/', oidcServer.baseUrl)
+      const oidcUrl = new URL(oidcServer.requests[1]?.url ?? '/', oidcServer.baseUrl)
       expect(oidcUrl.searchParams.get('audience')).toBe('https://custom.audience.example')
-      const body = ingestServer.requests[0]?.body as IngestReportPayload
+      const body = ingestServer.requests[1]?.body as IngestReportPayload
       expect(body.reportSource).toBe('matrix-linux')
 
       // Falls back to "default" when neither --report-source, STANDARDS_REPORT_SOURCE, nor GITHUB_JOB is set.
@@ -548,7 +563,7 @@ describe('standards report OIDC metrics ingest', () => {
         REPO_ROOT,
       )
       expect(defaultSourceRun.exitCode).toBe(0)
-      const defaultBody = ingestServer.requests[1]?.body as IngestReportPayload
+      const defaultBody = ingestServer.requests[2]?.body as IngestReportPayload
       expect(defaultBody.reportSource).toBe('default')
     } finally {
       await oidcServer.close()
@@ -556,7 +571,7 @@ describe('standards report OIDC metrics ingest', () => {
     }
   })
 
-  test('skips cleanly when OIDC env vars are absent or ingest URL scheme is rejected', async () => {
+  test('skips cleanly when OIDC env vars are absent, URL scheme is rejected, or URL contains userinfo', async () => {
     const ingestServer = await startMockServer((_req, res) => {
       res.writeHead(200)
       res.end()
@@ -594,19 +609,106 @@ describe('standards report OIDC metrics ingest', () => {
       expect(badScheme.stderr).not.toContain('explicit_secret_tok')
       expect(readFileSync(badSchemeSummary, 'utf8')).toContain('### ✅ CI Passed')
 
+      const userinfoUrl = ingestServer.baseUrl.replace('http://', 'http://user:super_secret_pass@')
+      const userinfoRun = await runCliAsync(
+        [
+          'report',
+          '--status',
+          'success',
+          '--ingest-url',
+          `${userinfoUrl}/v1/reports`,
+          '--ingest-token',
+          'tok_userinfo',
+        ],
+        REPO_ROOT,
+      )
+      expect(userinfoRun.exitCode).toBe(0)
+      expect(userinfoRun.stderr).toContain('warning: skipping metrics ingest')
+      expect(userinfoRun.stderr).toContain('must not contain credentials')
+      expect(userinfoRun.stderr).not.toContain('super_secret_pass')
+
+      const oidcUserinfoRun = await runCliAsync(
+        ['report', '--status', 'success', '--ingest-url', `${ingestServer.baseUrl}/v1/reports`],
+        REPO_ROOT,
+        {
+          ACTIONS_ID_TOKEN_REQUEST_URL: `${userinfoUrl}/oidc`,
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'oidc_tok',
+        },
+      )
+      expect(oidcUserinfoRun.exitCode).toBe(0)
+      expect(oidcUserinfoRun.stderr).toContain(
+        'ACTIONS_ID_TOKEN_REQUEST_URL must not contain credentials',
+      )
+      expect(oidcUserinfoRun.stderr).not.toContain('super_secret_pass')
+
       expect(ingestServer.requests).toHaveLength(0)
     } finally {
       await ingestServer.close()
     }
   })
 
-  test('retries once on 5xx and succeeds on attempt 2, and does not retry on 4xx while redacting tokens', async () => {
+  test('refuses 3xx redirects on both OIDC and ingest POST without retrying or following to target', async () => {
+    const redirectTarget = await startMockServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ value: 'should_never_be_reached' }))
+    })
+    const oidcRedirect = await startMockServer((_req, res) => {
+      res.writeHead(307, { location: `${redirectTarget.baseUrl}/stolen-oidc` })
+      res.end('redirect body SECRET_REDIRECT_DETAIL')
+    })
+    const ingestRedirect = await startMockServer((_req, res) => {
+      res.writeHead(308, { location: `${redirectTarget.baseUrl}/stolen-ingest` })
+      res.end('redirect body SECRET_REDIRECT_DETAIL')
+    })
+    try {
+      const oidcRun = await runCliAsync(
+        ['report', '--status', 'success', '--ingest-url', `${redirectTarget.baseUrl}/v1/reports`],
+        REPO_ROOT,
+        {
+          ACTIONS_ID_TOKEN_REQUEST_URL: `${oidcRedirect.baseUrl}/oidc`,
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'oidc_redirect_secret',
+        },
+      )
+      expect(oidcRun.exitCode).toBe(0)
+      expect(oidcRedirect.requests).toHaveLength(1)
+      expect(redirectTarget.requests).toHaveLength(0)
+      expect(oidcRun.stderr).toContain('OIDC token request redirect refused (HTTP 307)')
+      expect(oidcRun.stderr).not.toContain('SECRET_REDIRECT_DETAIL')
+      expect(oidcRun.stderr).not.toContain('oidc_redirect_secret')
+
+      const postRun = await runCliAsync(
+        [
+          'report',
+          '--status',
+          'success',
+          '--ingest-url',
+          `${ingestRedirect.baseUrl}/v1/reports`,
+          '--ingest-token',
+          'ingest_redirect_secret',
+        ],
+        REPO_ROOT,
+      )
+      expect(postRun.exitCode).toBe(0)
+      expect(ingestRedirect.requests).toHaveLength(1)
+      expect(redirectTarget.requests).toHaveLength(0)
+      expect(postRun.stderr).toContain('ingest POST redirect refused (HTTP 308)')
+      expect(postRun.stderr).not.toContain('SECRET_REDIRECT_DETAIL')
+      expect(postRun.stderr).not.toContain('ingest_redirect_secret')
+    } finally {
+      await redirectTarget.close()
+      await oidcRedirect.close()
+      await ingestRedirect.close()
+    }
+  })
+
+  test('keeps remote response text and malformed OIDC JSON snippets out of warnings, and retries a stalled 5xx body', async () => {
     let server5xxCalls = 0
-    const retryServer = await startMockServer((_req, res) => {
+    const stalled5xxServer = await startMockServer((_req, res) => {
       server5xxCalls += 1
       if (server5xxCalls === 1) {
+        // Flush 503 headers and intentionally leave the body open so the client must cancel it instead of waiting.
         res.writeHead(503, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ message: 'temporarily unavailable' }))
+        res.flushHeaders()
         return
       }
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -614,9 +716,19 @@ describe('standards report OIDC metrics ingest', () => {
     })
 
     const secretBearer = 'tok_super_secret_401_value'
+    const transformedSecret = Buffer.from(secretBearer).toString('base64')
     const rejectServer = await startMockServer((_req, res) => {
       res.writeHead(401, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ message: `invalid token ${secretBearer}` }))
+      res.end(
+        JSON.stringify({
+          message: `REMOTE_ERROR_DETAIL ${secretBearer} ${transformedSecret}`,
+        }),
+      )
+    })
+
+    const malformedOidc = await startMockServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"value":"eyJ_unparsed_issued_jwt_secret')
     })
 
     try {
@@ -626,7 +738,7 @@ describe('standards report OIDC metrics ingest', () => {
           '--status',
           'success',
           '--ingest-url',
-          `${retryServer.baseUrl}/v1/reports`,
+          `${stalled5xxServer.baseUrl}/v1/reports`,
           '--ingest-token',
           'retry_ok_token',
         ],
@@ -634,7 +746,7 @@ describe('standards report OIDC metrics ingest', () => {
       )
       expect(retryRun.exitCode).toBe(0)
       expect(retryRun.stderr).toBe('')
-      expect(retryServer.requests).toHaveLength(2)
+      expect(stalled5xxServer.requests).toHaveLength(2)
 
       const rejectRun = await runCliAsync(
         [
@@ -651,13 +763,168 @@ describe('standards report OIDC metrics ingest', () => {
       expect(rejectRun.exitCode).toBe(0)
       expect(rejectServer.requests).toHaveLength(1)
       expect(rejectRun.stderr).toContain('warning: metrics ingest failed')
-      expect(rejectRun.stderr).toContain('HTTP 401')
-      expect(rejectRun.stderr).toContain('[REDACTED]')
+      expect(rejectRun.stderr).toContain('ingest POST failed (HTTP 401)')
+      expect(rejectRun.stderr).not.toContain('REMOTE_ERROR_DETAIL')
       expect(rejectRun.stderr).not.toContain(secretBearer)
+      expect(rejectRun.stderr).not.toContain(transformedSecret)
       expect(rejectRun.stdout).not.toContain(secretBearer)
+
+      const badOidcRun = await runCliAsync(
+        ['report', '--status', 'success', '--ingest-url', `${stalled5xxServer.baseUrl}/v1/reports`],
+        REPO_ROOT,
+        {
+          ACTIONS_ID_TOKEN_REQUEST_URL: `${malformedOidc.baseUrl}/oidc`,
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'oidc_req_tok_bad_json',
+        },
+      )
+      expect(badOidcRun.exitCode).toBe(0)
+      expect(malformedOidc.requests).toHaveLength(1)
+      expect(badOidcRun.stderr).toContain('OIDC token response is not valid JSON')
+      expect(badOidcRun.stderr).not.toContain('eyJ_unparsed_issued_jwt_secret')
+      expect(badOidcRun.stderr).not.toContain('oidc_req_tok_bad_json')
     } finally {
-      await retryServer.close()
+      await stalled5xxServer.close()
       await rejectServer.close()
+      await malformedOidc.close()
+    }
+  })
+
+  test('shares a single retry allowance across OIDC and ingest POST stages', async () => {
+    let oidcCalls = 0
+    const flakyOidc = await startMockServer((_req, res) => {
+      oidcCalls += 1
+      if (oidcCalls === 1) {
+        res.writeHead(503)
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ value: 'jwt_after_oidc_retry' }))
+    })
+    let postCalls = 0
+    const flakyPost = await startMockServer((_req, res) => {
+      postCalls += 1
+      if (postCalls === 1) {
+        res.writeHead(503)
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
+    try {
+      const outcome = await ingestReport({
+        ingestUrl: `${flakyPost.baseUrl}/v1/reports`,
+        reportSource: 'check',
+        status: 'success',
+        gates: [],
+        env: {
+          ACTIONS_ID_TOKEN_REQUEST_URL: `${flakyOidc.baseUrl}/oidc`,
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'oidc_req_shared_retry',
+        },
+        timeoutMs: 5000,
+        retryDelayMs: 10,
+        writeStdout: () => {},
+        writeStderr: () => {},
+      })
+      expect(outcome).toEqual({
+        ok: false,
+        skipped: false,
+        reason: 'ingest POST failed (HTTP 503)',
+      })
+      // OIDC consumed the single retry (2 calls), so ingest POST must not retry (1 call).
+      expect(flakyOidc.requests).toHaveLength(2)
+      expect(flakyPost.requests).toHaveLength(1)
+    } finally {
+      await flakyOidc.close()
+      await flakyPost.close()
+    }
+  })
+
+  test('preserves step summary and PR comment on blank optional ingest flags and env vars', async () => {
+    const ingestServer = await startMockServer((_req, res) => {
+      res.writeHead(200)
+      res.end()
+    })
+    const mockGitHub = await startMockGitHubCommentServer(501)
+    try {
+      const blankCases: readonly (readonly [
+        string,
+        readonly string[],
+        Record<string, string>,
+        RegExp,
+      ])[] = [
+        ['ws-url', ['--ingest-url', '   '], {}, /skipping metrics ingest \(blank --ingest-url\)/],
+        ['empty-eq-url', ['--ingest-url='], {}, /skipping metrics ingest \(blank --ingest-url\)/],
+        [
+          'ws-audience',
+          ['--ingest-url', `${ingestServer.baseUrl}/v1/reports`, '--ingest-audience', '   '],
+          {},
+          /skipping metrics ingest \(blank --ingest-audience\)/,
+        ],
+        [
+          'ws-source',
+          ['--ingest-url', `${ingestServer.baseUrl}/v1/reports`, '--report-source', '  '],
+          {},
+          /skipping metrics ingest \(blank --report-source\)/,
+        ],
+        [
+          'ws-token',
+          ['--ingest-url', `${ingestServer.baseUrl}/v1/reports`, '--ingest-token', '   '],
+          {},
+          /skipping metrics ingest \(blank --ingest-token\)/,
+        ],
+        ['ws-env-url', [], { STANDARDS_INGEST_URL: '   ' }, /^$/],
+      ]
+
+      for (const [label, extraArgs, extraEnv, expectedWarn] of blankCases) {
+        const summaryFile = join(scratch, `blank-${label}-summary.md`)
+        const run = await runCliAsync(
+          [
+            'report',
+            '--status',
+            'success',
+            '--comment',
+            '--repo',
+            'example/widget',
+            '--pr',
+            '42',
+            '--sha',
+            HEAD_SHA,
+            '--summary-file',
+            summaryFile,
+          ].concat(extraArgs),
+          REPO_ROOT,
+          {
+            GITHUB_API_URL: mockGitHub.baseUrl,
+            GITHUB_TOKEN: 'ghs_blank_test_token',
+            ...extraEnv,
+          },
+        )
+        expect(run.exitCode).toBe(0)
+        expect(readFileSync(summaryFile, 'utf8')).toContain('### ✅ CI Passed')
+        expect(run.stdout).toContain('created PR #42 comment')
+        expect(run.stderr).toMatch(expectedWarn)
+      }
+
+      expect(ingestServer.requests).toHaveLength(0)
+
+      // Core report flag syntax validation still fails closed.
+      const missingValue = await runCliAsync(
+        ['report', '--status', 'success', '--ingest-url'],
+        REPO_ROOT,
+      )
+      expect(missingValue.exitCode).toBe(2)
+      expect(missingValue.stderr).toContain('--ingest-url needs a value')
+      const blankDir = await runCliAsync(
+        ['report', '--status', 'success', '--dir', '   '],
+        REPO_ROOT,
+      )
+      expect(blankDir.exitCode).toBe(2)
+      expect(blankDir.stderr).toContain('--dir must not be blank')
+    } finally {
+      await ingestServer.close()
+      await mockGitHub.close()
     }
   })
 
@@ -674,30 +941,7 @@ describe('standards report OIDC metrics ingest', () => {
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: `rejected ${issuedJwt} and ${oidcReqSecret}` }))
     })
-    const mockGitHub = await startMockServer((req, res) => {
-      if (req.method === 'GET' && req.url?.includes('/comments')) {
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end('[]')
-        return
-      }
-      if (req.method === 'GET' && req.url?.includes('/pulls/42')) {
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ head: { sha: HEAD_SHA } }))
-        return
-      }
-      if (req.method === 'POST' && req.url?.includes('/comments')) {
-        res.writeHead(201, { 'content-type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            id: 500,
-            html_url: 'https://github.com/example/widget/pull/42#issuecomment-500',
-          }),
-        )
-        return
-      }
-      res.writeHead(404)
-      res.end()
-    })
+    const mockGitHub = await startMockGitHubCommentServer(500)
 
     try {
       const summaryFile = join(scratch, 'preserved-summary.md')
@@ -731,10 +975,10 @@ describe('standards report OIDC metrics ingest', () => {
       expect(run.stdout).toContain('created PR #42 comment')
       expect(mockGitHub.requests.some((req) => req.method === 'POST')).toBe(true)
 
-      // 500 is retried once (2 attempts total), then fails open with redacted warning.
+      // 500 is retried once (2 attempts total), then fails open without leaking tokens or remote body.
       expect(failingIngest.requests).toHaveLength(2)
       expect(run.stderr).toContain('warning: metrics ingest failed')
-      expect(run.stderr).toContain('HTTP 500')
+      expect(run.stderr).toContain('ingest POST failed (HTTP 500)')
       expect(run.stderr).not.toContain(issuedJwt)
       expect(run.stderr).not.toContain(oidcReqSecret)
       expect(run.stderr).not.toContain(githubToken)
@@ -745,14 +989,26 @@ describe('standards report OIDC metrics ingest', () => {
     }
   })
 
-  test('fails open cleanly on timeout without retrying past the deadline', async () => {
-    const hangingServer = await startMockServer((_req, _res) => {
-      // Intentionally never respond to trigger AbortSignal.timeout.
+  test('enforces one shared timeout deadline across OIDC, retry, and ingest POST', async () => {
+    let oidcAttempts = 0
+    const oidcServer = await startMockServer((_req, res) => {
+      oidcAttempts += 1
+      if (oidcAttempts === 1) {
+        res.writeHead(503)
+        res.end()
+        return
+      }
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ value: 'jwt_combined_deadline_secret' }))
+      }, 25)
+    })
+    const hangingPost = await startMockServer((_req, _res) => {
+      // Intentionally never respond so the shared deadline aborts the POST stage.
     })
     try {
       const stderrLines: string[] = []
       const stdoutLines: string[] = []
-      const secretToken = 'timeout_secret_token_999'
       const sampleGates: GateRecord[] = [
         {
           kind: 'gate',
@@ -766,33 +1022,62 @@ describe('standards report OIDC metrics ingest', () => {
       ]
       const payload = buildIngestPayload({
         reportSource: 'check',
-        marker: 'check',
         status: 'success',
         gates: sampleGates,
       })
       expect(payload.createdAt).toBe(1000)
+      expect('marker' in (payload as unknown as Record<string, unknown>)).toBe(false)
 
       const outcome = await ingestReport({
-        ingestUrl: `${hangingServer.baseUrl}/v1/reports`,
-        token: secretToken,
+        ingestUrl: `${hangingPost.baseUrl}/v1/reports`,
         reportSource: 'check',
-        marker: 'check',
         status: 'success',
         gates: sampleGates,
-        timeoutMs: 150,
-        retryDelayMs: 25,
+        env: {
+          ACTIONS_ID_TOKEN_REQUEST_URL: `${oidcServer.baseUrl}/oidc`,
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'timeout_oidc_secret_999',
+        },
+        timeoutMs: 250,
+        retryDelayMs: 20,
         writeStdout: (text) => stdoutLines.push(text),
         writeStderr: (text) => stderrLines.push(text),
       })
 
       expect(outcome.ok).toBe(false)
-      expect(hangingServer.requests).toHaveLength(1)
+      expect(oidcServer.requests).toHaveLength(2)
+      expect(hangingPost.requests).toHaveLength(1)
       expect(stdoutLines).toEqual([])
       expect(stderrLines).toHaveLength(1)
-      expect(stderrLines[0]).toContain('timed out after 150ms')
-      expect(stderrLines[0]).not.toContain(secretToken)
+      expect(stderrLines[0]).toContain('ingest POST timed out after 250ms')
+      expect(stderrLines[0]).not.toContain('timeout_oidc_secret_999')
+      expect(stderrLines[0]).not.toContain('jwt_combined_deadline_secret')
     } finally {
-      await hangingServer.close()
+      await oidcServer.close()
+      await hangingPost.close()
     }
+  })
+
+  test('reusable check.yml forwards caller vars for ingest URL, audience, and report source without adding permissions', () => {
+    const workflow = parseYaml(
+      readFileSync(join(REPO_ROOT, '.github/workflows/check.yml'), 'utf8'),
+    ) as {
+      jobs: {
+        check: {
+          permissions?: unknown
+          steps: readonly { name?: string; env?: Record<string, string> }[]
+        }
+      }
+    }
+    expect(workflow.jobs.check.permissions).toBeUndefined()
+    const reportStep = workflow.jobs.check.steps.find((step) => step.name === 'Report')
+    expect(reportStep?.env?.STANDARDS_INGEST_URL).toBe(
+      '${{ inputs.ingest-url || vars.STANDARDS_INGEST_URL }}',
+    )
+    expect(reportStep?.env?.STANDARDS_INGEST_AUDIENCE).toBe(
+      '${{ inputs.ingest-audience || vars.STANDARDS_INGEST_AUDIENCE }}',
+    )
+    expect(reportStep?.env?.STANDARDS_REPORT_SOURCE).toBe(
+      '${{ inputs.report-source || vars.STANDARDS_REPORT_SOURCE }}',
+    )
   })
 })

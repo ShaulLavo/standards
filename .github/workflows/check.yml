@@ -40,7 +40,7 @@ on:
         type: string
         default: ''
       report-source:
-        description: Optional publisher identifier for metrics ingest. Defaults to the GitHub Actions job ID.
+        description: Optional publisher identifier for metrics ingest. Defaults to caller vars.STANDARDS_REPORT_SOURCE or the GitHub Actions job ID.
         required: false
         type: string
         default: ''
@@ -210,7 +210,7 @@ jobs:
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
           STANDARDS_INGEST_URL: ${{ inputs.ingest-url || vars.STANDARDS_INGEST_URL }}
           STANDARDS_INGEST_AUDIENCE: ${{ inputs.ingest-audience || vars.STANDARDS_INGEST_AUDIENCE }}
-          STANDARDS_REPORT_SOURCE: ${{ inputs.report-source }}
+          STANDARDS_REPORT_SOURCE: ${{ inputs.report-source || vars.STANDARDS_REPORT_SOURCE }}
         run: |
           set -euo pipefail
           args=(report --status "$JOB_STATUS")

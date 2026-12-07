@@ -19,7 +19,7 @@ jobs:
 
 `comment` defaults to `false`. Existing callers with read-only `contents: read` permissions keep working without changes and still receive a GitHub Actions step summary.
 
-Optional workflow inputs `ingest-url`, `ingest-audience`, and `report-source` forward to `standards report` (`STANDARDS_INGEST_URL`, `STANDARDS_INGEST_AUDIENCE`, and `STANDARDS_REPORT_SOURCE`). When omitted, `ingest-url` and `ingest-audience` fall back to the caller repository's `vars.STANDARDS_INGEST_URL` and `vars.STANDARDS_INGEST_AUDIENCE`. `check.yml` declares no `permissions:` block so callers without `id-token: write` continue passing unchanged; callers that opt into OIDC metrics ingest grant `id-token: write` on the calling workflow or job.
+Optional workflow inputs `ingest-url`, `ingest-audience`, and `report-source` forward to `standards report` (`STANDARDS_INGEST_URL`, `STANDARDS_INGEST_AUDIENCE`, and `STANDARDS_REPORT_SOURCE`). When omitted, they fall back to the caller repository's `vars.STANDARDS_INGEST_URL`, `vars.STANDARDS_INGEST_AUDIENCE`, and `vars.STANDARDS_REPORT_SOURCE`. `check.yml` declares no `permissions:` block so callers without `id-token: write` continue passing unchanged; callers that opt into OIDC metrics ingest grant `id-token: write` on the calling workflow or job.
 
 ## Sticky PR comments and `standards report`
 

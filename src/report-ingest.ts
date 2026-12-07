@@ -14,7 +14,6 @@ interface IngestGatePayload {
 export interface IngestReportPayload {
   readonly schemaVersion: 1
   readonly reportSource: string
-  readonly marker: string
   readonly status: ReportStatus
   readonly createdAt: number
   readonly gates: readonly IngestGatePayload[]
@@ -22,7 +21,6 @@ export interface IngestReportPayload {
 
 interface BuildIngestPayloadInput {
   readonly reportSource: string
-  readonly marker: string
   readonly status: ReportStatus
   readonly gates: readonly GateRecord[]
 }
@@ -32,7 +30,6 @@ interface IngestReportInput {
   readonly audience?: string
   readonly token?: string
   readonly reportSource: string
-  readonly marker: string
   readonly status: ReportStatus
   readonly gates: readonly GateRecord[]
   readonly env?: NodeJS.ProcessEnv
@@ -46,6 +43,8 @@ type IngestOutcome =
   | { readonly ok: true }
   | { readonly ok: false; readonly skipped: boolean; readonly reason: string }
 
+type RequestStage = 'OIDC token request' | 'ingest POST'
+
 const DEFAULT_TIMEOUT_MS = 10_000
 const DEFAULT_RETRY_DELAY_MS = 250
 const MAX_WARNING_DETAIL_CHARS = 240
@@ -57,7 +56,6 @@ export function buildIngestPayload(input: BuildIngestPayloadInput): IngestReport
   return {
     schemaVersion: 1,
     reportSource: input.reportSource,
-    marker: input.marker,
     status: input.status,
     createdAt: earliestTimestamp(input.gates),
     gates: input.gates.map(toIngestGate),
@@ -92,8 +90,8 @@ export async function ingestReport(input: IngestReportInput): Promise<IngestOutc
       writeStdout,
       writeStderr,
     })
-  } catch (error) {
-    return failWarn(writeStderr, false, describeError(error), secrets)
+  } catch {
+    return failWarn(writeStderr, false, 'unexpected internal error', secrets)
   }
 }
 
@@ -115,20 +113,25 @@ async function executeIngest(ctx: ExecuteIngestContext): Promise<IngestOutcome> 
     return failWarn(ctx.writeStderr, true, parsedUrl.reason, ctx.secrets)
   }
   const audience = nonEmpty(ctx.input.audience) ?? parsedUrl.url.origin
-  const signal = AbortSignal.timeout(ctx.timeoutMs)
+  const budget: RequestBudget = {
+    signal: AbortSignal.timeout(ctx.timeoutMs),
+    timeoutMs: ctx.timeoutMs,
+    retryDelayMs: ctx.retryDelayMs,
+    retriesRemaining: 1,
+  }
 
-  const tokenResult = await resolveBearerToken(ctx, audience, signal)
+  const tokenResult = await resolveBearerToken(ctx, audience, budget)
   if (!tokenResult.ok) {
     return failWarn(ctx.writeStderr, tokenResult.skipped, tokenResult.reason, ctx.secrets)
   }
 
   const payload = buildIngestPayload({
     reportSource: ctx.input.reportSource,
-    marker: ctx.input.marker,
     status: ctx.input.status,
     gates: ctx.input.gates,
   })
   const posted = await fetchWithRetry(
+    'ingest POST',
     parsedUrl.url.href,
     {
       method: 'POST',
@@ -140,7 +143,7 @@ async function executeIngest(ctx: ExecuteIngestContext): Promise<IngestOutcome> 
       },
       body: JSON.stringify(payload),
     },
-    { signal, timeoutMs: ctx.timeoutMs, retryDelayMs: ctx.retryDelayMs },
+    budget,
   )
   if (!posted.ok) {
     return failWarn(ctx.writeStderr, false, posted.detail, ctx.secrets)
@@ -160,7 +163,7 @@ type TokenResult =
 async function resolveBearerToken(
   ctx: ExecuteIngestContext,
   audience: string,
-  signal: AbortSignal,
+  budget: RequestBudget,
 ): Promise<TokenResult> {
   if (ctx.explicitToken !== undefined) {
     return { ok: true, token: ctx.explicitToken }
@@ -181,6 +184,7 @@ async function resolveBearerToken(
   const tokenUrl = new URL(parsedOidc.url.href)
   tokenUrl.searchParams.set('audience', audience)
   const fetched = await fetchWithRetry(
+    'OIDC token request',
     tokenUrl.href,
     {
       method: 'GET',
@@ -190,15 +194,20 @@ async function resolveBearerToken(
         'user-agent': USER_AGENT,
       },
     },
-    { signal, timeoutMs: ctx.timeoutMs, retryDelayMs: ctx.retryDelayMs },
+    budget,
   )
   if (!fetched.ok) {
-    return { ok: false, skipped: false, reason: `OIDC token request failed: ${fetched.detail}` }
+    return { ok: false, skipped: false, reason: fetched.detail }
   }
-  return parseOidcTokenResponse(fetched.response, ctx.secrets)
+  return parseOidcTokenResponse(fetched.response, ctx.secrets, budget.signal, budget.timeoutMs)
 }
 
-async function parseOidcTokenResponse(response: Response, secrets: string[]): Promise<TokenResult> {
+async function parseOidcTokenResponse(
+  response: Response,
+  secrets: string[],
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<TokenResult> {
   try {
     const body: unknown = await response.json()
     if (!isObjectRecord(body) || typeof body.value !== 'string' || body.value.trim() === '') {
@@ -211,19 +220,27 @@ async function parseOidcTokenResponse(response: Response, secrets: string[]): Pr
     const token = body.value.trim()
     secrets.push(token)
     return { ok: true, token }
-  } catch (error) {
+  } catch {
+    if (signal.aborted) {
+      return {
+        ok: false,
+        skipped: false,
+        reason: `OIDC token request timed out after ${timeoutMs}ms`,
+      }
+    }
     return {
       ok: false,
       skipped: false,
-      reason: `invalid OIDC token JSON response: ${describeError(error)}`,
+      reason: 'OIDC token response is not valid JSON',
     }
   }
 }
 
-interface RetryConfig {
+interface RequestBudget {
   readonly signal: AbortSignal
   readonly timeoutMs: number
   readonly retryDelayMs: number
+  retriesRemaining: number
 }
 
 type FetchResult =
@@ -231,18 +248,22 @@ type FetchResult =
   | { readonly ok: false; readonly detail: string }
 
 async function fetchWithRetry(
+  stage: RequestStage,
   url: string,
-  init: Omit<RequestInit, 'signal'>,
-  config: RetryConfig,
+  init: Omit<RequestInit, 'signal' | 'redirect'>,
+  budget: RequestBudget,
 ): Promise<FetchResult> {
-  const first = await attemptFetch(url, init, config.signal, config.timeoutMs)
+  const first = await attemptFetch(stage, url, init, budget.signal, budget.timeoutMs)
   if (first.kind === 'ok') return { ok: true, response: first.response }
-  if (!first.retryable || config.signal.aborted) return { ok: false, detail: first.detail }
+  if (!first.retryable || budget.retriesRemaining <= 0 || budget.signal.aborted) {
+    return { ok: false, detail: first.detail }
+  }
 
-  const waited = await sleepWithAbort(config.retryDelayMs, config.signal)
-  if (!waited) return { ok: false, detail: `timed out after ${config.timeoutMs}ms` }
+  budget.retriesRemaining -= 1
+  const waited = await sleepWithAbort(budget.retryDelayMs, budget.signal)
+  if (!waited) return { ok: false, detail: `${stage} timed out after ${budget.timeoutMs}ms` }
 
-  const second = await attemptFetch(url, init, config.signal, config.timeoutMs)
+  const second = await attemptFetch(stage, url, init, budget.signal, budget.timeoutMs)
   if (second.kind === 'ok') return { ok: true, response: second.response }
   return { ok: false, detail: second.detail }
 }
@@ -252,22 +273,27 @@ type AttemptResult =
   | { readonly kind: 'error'; readonly detail: string; readonly retryable: boolean }
 
 async function attemptFetch(
+  stage: RequestStage,
   url: string,
-  init: Omit<RequestInit, 'signal'>,
+  init: Omit<RequestInit, 'signal' | 'redirect'>,
   signal: AbortSignal,
   timeoutMs: number,
 ): Promise<AttemptResult> {
   try {
-    const response = await fetch(url, { ...init, signal })
+    const response = await fetch(url, { ...init, redirect: 'manual', signal })
     if (response.ok) return { kind: 'ok', response }
-    const detail = await describeHttpError(response)
-    const retryable = response.status >= 500 && response.status < 600
-    return { kind: 'error', detail, retryable }
-  } catch (error) {
-    if (signal.aborted) {
-      return { kind: 'error', detail: `timed out after ${timeoutMs}ms`, retryable: false }
+    await drainBodyQuietly(response)
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      const statusSuffix = response.status > 0 ? ` (HTTP ${response.status})` : ''
+      return { kind: 'error', detail: `${stage} redirect refused${statusSuffix}`, retryable: false }
     }
-    return { kind: 'error', detail: describeError(error), retryable: true }
+    const retryable = response.status >= 500 && response.status < 600
+    return { kind: 'error', detail: `${stage} failed (HTTP ${response.status})`, retryable }
+  } catch {
+    if (signal.aborted) {
+      return { kind: 'error', detail: `${stage} timed out after ${timeoutMs}ms`, retryable: false }
+    }
+    return { kind: 'error', detail: `${stage} failed (network error)`, retryable: true }
   }
 }
 
@@ -296,6 +322,9 @@ function validateHttpEndpoint(
     parsed = new URL(raw)
   } catch {
     return { ok: false, reason: `invalid ${label}` }
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    return { ok: false, reason: `${label} must not contain credentials` }
   }
   if (parsed.protocol === 'https:') {
     return { ok: true, url: parsed }
@@ -335,29 +364,6 @@ function toIngestGate(record: GateRecord): IngestGatePayload {
   }
 }
 
-async function describeHttpError(response: Response): Promise<string> {
-  const status = `HTTP ${response.status}`
-  try {
-    const payload: unknown = await response.json()
-    const message = readErrorMessage(payload)
-    if (message !== undefined) return `${status}: ${message}`
-  } catch {
-    await drainBodyQuietly(response)
-  }
-  return status
-}
-
-function readErrorMessage(payload: unknown): string | undefined {
-  if (!isObjectRecord(payload)) return undefined
-  if (typeof payload.message === 'string' && payload.message.trim() !== '') {
-    return payload.message.trim()
-  }
-  if (typeof payload.error === 'string' && payload.error.trim() !== '') {
-    return payload.error.trim()
-  }
-  return undefined
-}
-
 async function drainBodyQuietly(response: Response): Promise<void> {
   try {
     await response.body?.cancel()
@@ -386,10 +392,6 @@ function sanitizeWarningDetail(detail: string, secrets: readonly string[]): stri
   text = text.replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
   if (text.length <= MAX_WARNING_DETAIL_CHARS) return text
   return `${text.slice(0, MAX_WARNING_DETAIL_CHARS - 3).trimEnd()}...`
-}
-
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 function nonEmpty(value: string | undefined): string | undefined {

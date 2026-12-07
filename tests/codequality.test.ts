@@ -18,6 +18,7 @@ import type { ChangeSummary } from '../src/codequality/changes.ts'
 import type { Report } from '../src/codequality/report.ts'
 
 import { extractBinary, platformTool, verifiedArchive } from '../src/native-tool.ts'
+import { readReportDir } from '../src/report.ts'
 
 const cli = join(import.meta.dirname, '..', 'dist', 'cli.js')
 const ccccDir = mkdtempSync(join(tmpdir(), 'standards-cccc-bin-'))
@@ -79,11 +80,12 @@ function runCli(
   args: string[] = [],
   binary = analyzer,
   temporary = join(root, 'temporary'),
+  extraEnv: Readonly<Record<string, string>> = {},
 ) {
   const result = Bun.spawnSync({
     cmd: ['node', cli, 'codequality', '--root', root].concat(args),
     cwd: root,
-    env: fixtureEnv({ CCCC: binary, TMPDIR: temporary }),
+    env: fixtureEnv({ CCCC: binary, TMPDIR: temporary, ...extraEnv }),
     stdout: 'pipe',
     stderr: 'pipe',
     timeout: 60_000,
@@ -1169,6 +1171,146 @@ test('CLI matches both an unchanged arrow and a multiline numeric method after a
     expect(matched).toEqual([
       ['multiline.ts', '<anonymous>', 1, 1],
       ['multiline.ts', '<anonymous>', 3, 3],
+    ])
+  })
+})
+
+test('CLI records exact overall, area, language, and module complexity snapshots in gate report metrics', () => {
+  fixture((root) => {
+    mkdirSync(join(root, 'src'), { recursive: true })
+    mkdirSync(join(root, 'tests'), { recursive: true })
+    mkdirSync(join(root, 'pkg'), { recursive: true })
+    // Nested branches yield cognitive (6) > cyclomatic (4); flat branches yield cyclomatic (3) > cognitive (2).
+    writeFileSync(
+      join(root, 'src', 'nested.ts'),
+      [
+        'export function nested(a: number, b: number, c: number): number {',
+        '  if (a > 0) {',
+        '    if (b > 0) {',
+        '      if (c > 0) return 1',
+        '    }',
+        '  }',
+        '  return 0',
+        '}',
+        '',
+      ].join('\n'),
+    )
+    // 20 simple functions + 1 nested function make files, functions, max, p95, cognitive, and cyclomatic all distinct.
+    writeFileSync(
+      join(root, 'src', 'flat.ts'),
+      Array.from(
+        { length: 20 },
+        (_, index) => `export function helper${index}(x: number): number { return x + ${index} }`,
+      ).join('\n') + '\n',
+    )
+    writeFileSync(
+      join(root, 'tests', 'nested.test.ts'),
+      'export function checkNested(): number {\n  return 1\n}\n',
+    )
+    writeFileSync(
+      join(root, 'pkg', 'util.go'),
+      'package pkg\n\nfunc Clamp(x int) int {\n\tif x < 0 {\n\t\treturn 0\n\t}\n\treturn x\n}\n',
+    )
+
+    const reportDir = join(root, 'temporary', 'standards-report')
+    const result = runCli(root, [], analyzer, join(root, 'temporary'), {
+      STANDARDS_REPORT_DIR: reportDir,
+      GITHUB_JOB: 'quality-check',
+      GITHUB_RUN_ATTEMPT: '2',
+    })
+    expect(result.exitCode).toBe(0)
+    expect(result.stderr).toBe('')
+
+    const loaded = readReportDir(reportDir)
+    expect(loaded.invalid).toEqual([])
+    expect(loaded.gates).toHaveLength(1)
+    const gate = loaded.gates[0]
+    expect(gate?.gate).toBe('codequality')
+    expect(gate?.producerJob).toBe('quality-check')
+    expect(gate?.producerAttempt).toBe(2)
+    expect(gate?.metrics?.inputs).toBe(4)
+    expect(gate?.metrics?.unit).toBe('files')
+    expect(gate?.metrics?.complexity).toEqual([
+      {
+        scopeKind: 'overall',
+        scopeName: 'all',
+        files: 4,
+        functions: 23,
+        cognitiveMax: 6,
+        cognitiveP95: 1,
+        cyclomaticMax: 4,
+        cyclomaticP95: 2,
+      },
+      {
+        scopeKind: 'area',
+        scopeName: 'production',
+        files: 3,
+        functions: 22,
+        cognitiveMax: 6,
+        cognitiveP95: 1,
+        cyclomaticMax: 4,
+        cyclomaticP95: 2,
+      },
+      {
+        scopeKind: 'area',
+        scopeName: 'tests',
+        files: 1,
+        functions: 1,
+        cognitiveMax: 0,
+        cognitiveP95: 0,
+        cyclomaticMax: 1,
+        cyclomaticP95: 1,
+      },
+      {
+        scopeKind: 'language',
+        scopeName: 'Go',
+        files: 1,
+        functions: 1,
+        cognitiveMax: 1,
+        cognitiveP95: 1,
+        cyclomaticMax: 2,
+        cyclomaticP95: 2,
+      },
+      {
+        scopeKind: 'language',
+        scopeName: 'TypeScript',
+        files: 3,
+        functions: 22,
+        cognitiveMax: 6,
+        cognitiveP95: 0,
+        cyclomaticMax: 4,
+        cyclomaticP95: 1,
+      },
+      {
+        scopeKind: 'module',
+        scopeName: 'pkg',
+        files: 1,
+        functions: 1,
+        cognitiveMax: 1,
+        cognitiveP95: 1,
+        cyclomaticMax: 2,
+        cyclomaticP95: 2,
+      },
+      {
+        scopeKind: 'module',
+        scopeName: 'src',
+        files: 2,
+        functions: 21,
+        cognitiveMax: 6,
+        cognitiveP95: 0,
+        cyclomaticMax: 4,
+        cyclomaticP95: 1,
+      },
+      {
+        scopeKind: 'module',
+        scopeName: 'tests',
+        files: 1,
+        functions: 1,
+        cognitiveMax: 0,
+        cognitiveP95: 0,
+        cyclomaticMax: 1,
+        cyclomaticP95: 1,
+      },
     ])
   })
 })

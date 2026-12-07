@@ -124,27 +124,79 @@ export async function report(cwd: string, args: readonly string[]): Promise<numb
     })
   }
 
-  const ingestUrl = options.ingestUrl ?? nonEmpty(env.STANDARDS_INGEST_URL)
-  if (ingestUrl !== undefined) {
-    const audience = options.ingestAudience ?? nonEmpty(env.STANDARDS_INGEST_AUDIENCE)
-    const reportSource =
-      options.reportSource ??
-      nonEmpty(env.STANDARDS_REPORT_SOURCE) ??
-      envProducerJob(env) ??
-      'default'
-    await ingestReport({
-      ingestUrl,
-      audience,
-      token: options.ingestToken,
-      reportSource,
-      marker: options.marker,
-      status: options.status,
-      gates: loaded.gates,
-      env,
-    })
-  }
+  await maybeIngestReport(options, loaded.gates, env)
 
   return EXIT.pass
+}
+
+type ResolvedIngestOption =
+  | { readonly kind: 'ok'; readonly value: string | undefined }
+  | { readonly kind: 'blank'; readonly reason: string }
+
+async function maybeIngestReport(
+  options: ReportOptions,
+  gates: readonly GateRecord[],
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  const ingestUrl = resolveIngestFlag(options.ingestUrl, env.STANDARDS_INGEST_URL, '--ingest-url')
+  if (ingestUrl.kind === 'blank') {
+    warnSkipIngest(ingestUrl.reason)
+    return
+  }
+  if (ingestUrl.value === undefined) return
+
+  const audience = resolveIngestFlag(
+    options.ingestAudience,
+    env.STANDARDS_INGEST_AUDIENCE,
+    '--ingest-audience',
+  )
+  if (audience.kind === 'blank') {
+    warnSkipIngest(audience.reason)
+    return
+  }
+  const reportSource = resolveIngestFlag(
+    options.reportSource,
+    env.STANDARDS_REPORT_SOURCE,
+    '--report-source',
+  )
+  if (reportSource.kind === 'blank') {
+    warnSkipIngest(reportSource.reason)
+    return
+  }
+  const token = resolveIngestFlag(options.ingestToken, undefined, '--ingest-token')
+  if (token.kind === 'blank') {
+    warnSkipIngest(token.reason)
+    return
+  }
+
+  await ingestReport({
+    ingestUrl: ingestUrl.value,
+    audience: audience.value,
+    token: token.value,
+    reportSource: reportSource.value ?? envProducerJob(env) ?? 'default',
+    status: options.status,
+    gates,
+    env,
+  })
+}
+
+function resolveIngestFlag(
+  flagValue: string | undefined,
+  envValue: string | undefined,
+  flag: string,
+): ResolvedIngestOption {
+  if (flagValue !== undefined) {
+    const trimmed = nonEmpty(flagValue)
+    if (trimmed === undefined) return { kind: 'blank', reason: `blank ${flag}` }
+    return { kind: 'ok', value: trimmed }
+  }
+  return { kind: 'ok', value: nonEmpty(envValue) }
+}
+
+function warnSkipIngest(reason: string): void {
+  process.stderr.write(
+    `standards report: warning: skipping metrics ingest (${reason}); continuing.\n`,
+  )
 }
 
 interface MaybeCommentInput {
@@ -454,6 +506,13 @@ const VALUE_FLAGS = new Set([
   '--ingest-token',
 ])
 
+const INGEST_VALUE_FLAGS = new Set([
+  '--ingest-url',
+  '--ingest-audience',
+  '--report-source',
+  '--ingest-token',
+])
+
 function parseArgs(args: readonly string[]): ReportOptions {
   const parsed: MutableOptions = { comment: false }
   const seen = new Set<string>()
@@ -504,7 +563,7 @@ function parseValueFlag(
   }
   markFlagSeen(seen, flag)
   const value = eqIndex === -1 ? next : arg.slice(eqIndex + 1)
-  if (value === undefined || value === '') {
+  if (value === undefined || (value === '' && !INGEST_VALUE_FLAGS.has(flag))) {
     throw new GateError(`${flag} needs a value.`)
   }
   assignFlag(flag, value, target)
@@ -545,19 +604,19 @@ function assignFlag(flag: string, value: string, target: MutableOptions): void {
     return
   }
   if (flag === '--ingest-url') {
-    target.ingestUrl = requireNonBlank(value, '--ingest-url')
+    target.ingestUrl = value
     return
   }
   if (flag === '--ingest-audience') {
-    target.ingestAudience = requireNonBlank(value, '--ingest-audience')
+    target.ingestAudience = value
     return
   }
   if (flag === '--report-source') {
-    target.reportSource = requireNonBlank(value, '--report-source')
+    target.reportSource = value
     return
   }
   if (flag === '--ingest-token') {
-    target.ingestToken = requireNonBlank(value, '--ingest-token')
+    target.ingestToken = value
   }
 }
 

@@ -34,7 +34,7 @@ export async function size(cwd: string, args: readonly string[]): Promise<number
 
 async function runMeasure(cwd: string, args: readonly string[]): Promise<number> {
   const parsed = parseMeasureArgs(args)
-  const sizes = await measureArtifacts(cwd, parsed.specs, { gzip: parsed.gzip })
+  const { sizes, artifacts } = await measureArtifacts(cwd, parsed.specs, { gzip: parsed.gzip })
   const record = Object.fromEntries(sizes)
   const json = `${JSON.stringify(record, null, 2)}\n`
   if (parsed.out !== undefined) {
@@ -47,7 +47,7 @@ async function runMeasure(cwd: string, args: readonly string[]): Promise<number>
   recordGateNote({
     summary: summarizeSizes(sizes),
     details: table,
-    metrics: { artifacts: extractArtifactSizes(sizes, 'measure') },
+    metrics: { artifacts },
   })
   if (parsed.json) {
     process.stdout.write(json)
