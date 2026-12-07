@@ -339,7 +339,8 @@ export function renderReport(input: RenderReportInput): string {
   if (input.invalid.length > 0) core.push(renderInvalidRecords(input.invalid))
 
   const warningBlocks = renderWarningBlocks(input.gates)
-  const detailBlocks = warningBlocks.concat(renderGateDetails(input.gates))
+  const slowestTestBlocks = renderSlowestTestBlocks(input.gates)
+  const detailBlocks = warningBlocks.concat(slowestTestBlocks, renderGateDetails(input.gates))
   return fitReportText(header, core, detailBlocks, input.maxChars, input.runUrl)
 }
 
@@ -508,16 +509,25 @@ function renderGateTable(gates: readonly GateRecord[]): string {
 }
 
 function renderGateResultCell(gate: GateRecord): string {
+  const parts: string[] = []
   const summary = capSummary(gate.summary)
+  if (summary !== undefined) parts.push(escapeTableCell(summary))
+  const testBadge = formatTestAnnotations(gate.metrics?.tests)
+  if (testBadge !== undefined) parts.push(testBadge)
   const warnings = gate.metrics?.warnings
-  const warningBadge =
-    warnings !== undefined && warnings > 0 ? `⚠️ ${formatWarningCount(warnings)}` : undefined
-  if (summary !== undefined && warningBadge !== undefined) {
-    return `${escapeTableCell(summary)} · ${warningBadge}`
+  if (warnings !== undefined && warnings > 0) {
+    parts.push(`⚠️ ${formatWarningCount(warnings)}`)
   }
-  if (summary !== undefined) return escapeTableCell(summary)
-  if (warningBadge !== undefined) return warningBadge
-  return '—'
+  return parts.length > 0 ? parts.join(' · ') : '—'
+}
+
+function formatTestAnnotations(tests: GateMetrics['tests']): string | undefined {
+  if (tests === undefined) return undefined
+  const items: string[] = []
+  if (tests.skipped !== undefined && tests.skipped > 0) items.push(`${tests.skipped} skipped`)
+  if (tests.todo !== undefined && tests.todo > 0) items.push(`${tests.todo} todo`)
+  if (tests.retried !== undefined && tests.retried > 0) items.push(`${tests.retried} retried`)
+  return items.length > 0 ? items.join(', ') : undefined
 }
 
 function formatWarningCount(count: number): string {
@@ -587,6 +597,23 @@ function renderWarningBlocks(gates: readonly GateRecord[]): string[] {
         '',
         '</details>',
       ].join('\n'),
+    )
+  }
+  return blocks
+}
+
+function renderSlowestTestBlocks(gates: readonly GateRecord[]): string[] {
+  const blocks: string[] = []
+  for (const gate of gates) {
+    const slowest = gate.metrics?.tests?.slowest
+    if (slowest === undefined || slowest.length === 0) continue
+    const summaryText = escapeHtml(flattenLine(`Slowest tests: ${gate.gate}`))
+    const rows = slowest.map(
+      (entry) => `| ${escapeTableCell(entry.path)} | ${formatDuration(entry.durationMs)} |`,
+    )
+    const table = ['| File | Duration |', '| :--- | ---: |'].concat(rows).join('\n')
+    blocks.push(
+      ['<details>', `<summary>${summaryText}</summary>`, '', table, '', '</details>'].join('\n'),
     )
   }
   return blocks

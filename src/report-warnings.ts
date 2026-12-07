@@ -18,7 +18,7 @@ const URL_CREDENTIALS_PATTERN = /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s@:]+:[^/\s@]*|[
 const KNOWN_TOKEN_PATTERN = /\b(?:ghp|gho|ghs|ghu|github_pat|npm)_[A-Za-z0-9_]{8,}\b/g
 const LEADING_TIMESTAMP_PATTERN =
   /^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})|\d{2}:\d{2}:\d{2})\s+/
-const TASK_PREFIX_PATTERN = /^((?:@[a-z0-9._-]+\/)?[a-z0-9._-]+:[a-z0-9._-]+:)\s+/
+const TASK_PREFIX_PATTERN = /^((?:@[a-z0-9._-]+\/)?[a-z0-9._-]+:[a-z0-9._-]+:) /
 
 const SHELL_ECHO_PATTERN = /^(?:\$|\+|echo)\s/
 const CARGO_SUMMARY_PATTERNS: readonly RegExp[] = [
@@ -84,16 +84,16 @@ const ROLLUP_WARNING_ONLY_CODES = new Set<string>([
   'UNUSED_EXTERNAL_IMPORT',
 ])
 
-type LogStreamName = 'stdout' | 'stderr' | 'combined'
+export type LogStreamName = 'stdout' | 'stderr' | 'combined'
 
-interface CleanedLogLine {
+export interface CleanedLogLine {
   readonly stream: LogStreamName
   readonly taskPrefix: string
   readonly displayLine: string
   readonly matchLine: string
 }
 
-interface LogLineSubscriber {
+export interface LogLineSubscriber {
   onLine(line: CleanedLogLine): void
   onStreamEnd?(stream: LogStreamName): void
 }
@@ -269,14 +269,14 @@ class WarningStreamParser {
 
   feed(line: CleanedLogLine): void {
     const { matchLine, displayLine } = line
-    const trimmedMatch = matchLine.trim()
-    if (trimmedMatch === '') {
+    const startLine = line.taskPrefix !== '' ? matchLine.trimStart() : matchLine
+    if (startLine.trim() === '') {
       this.handleBlankLine()
       return
     }
-    if (this.isExcludedLine(matchLine)) {
+    if (this.isExcludedLine(startLine)) {
       this.pendingPluginHeader = undefined
-      if (!NODE_TRACE_HINT_PATTERN.test(matchLine)) {
+      if (!NODE_TRACE_HINT_PATTERN.test(startLine)) {
         this.commitActive()
       }
       return
@@ -285,7 +285,7 @@ class WarningStreamParser {
     if (this.pendingPluginHeader !== undefined) {
       const header = this.pendingPluginHeader
       this.pendingPluginHeader = undefined
-      if (VITE_BANG_PATTERN.test(matchLine)) {
+      if (VITE_BANG_PATTERN.test(startLine)) {
         this.commitActive()
         this.active = {
           kind: 'vite-plugin',
@@ -298,7 +298,7 @@ class WarningStreamParser {
       }
     }
 
-    if (BARE_PLUGIN_HEADER_PATTERN.test(matchLine)) {
+    if (BARE_PLUGIN_HEADER_PATTERN.test(startLine)) {
       this.commitActive()
       this.pendingPluginHeader = {
         text: truncateDisplayLine(displayLine),
@@ -307,7 +307,7 @@ class WarningStreamParser {
       return
     }
 
-    const started = this.matchStart(matchLine, displayLine)
+    const started = this.matchStart(startLine, displayLine)
     if (started !== undefined) {
       this.commitActive()
       if (started.kind === 'single') {

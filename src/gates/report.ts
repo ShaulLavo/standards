@@ -22,6 +22,7 @@ import {
 } from '../report.ts'
 import { ingestReport } from '../report-ingest.ts'
 import { envProducerAttempt, envProducerJob, validateGateMetrics } from '../report-metrics.ts'
+import { createTestTelemetryCollector, type TestTelemetryResult } from '../report-tests.ts'
 import {
   collectEnvSecrets,
   createLogScanner,
@@ -296,6 +297,7 @@ interface SpawnOutcome {
   readonly signal?: NodeJS.Signals
   readonly errorDetail?: string
   readonly scan?: LogScanResult
+  readonly tests?: TestTelemetryResult
 }
 
 interface ResolvedRunOutcome {
@@ -410,7 +412,8 @@ function executeWrappedCommand(
   drainGraceMs: number,
 ): Promise<SpawnOutcome> {
   return new Promise((resolveRun) => {
-    const scanner = createLogScanner()
+    const testCollector = createTestTelemetryCollector()
+    const scanner = createLogScanner({ subscribers: [testCollector] })
     let child: ChildProcess
     try {
       child = spawn(command, commandArgs, {
@@ -469,7 +472,15 @@ function executeWrappedCommand(
         scanner.markIncomplete('pipe drain timed out after child exit')
         child.stdout?.destroy()
         child.stderr?.destroy()
-        finish(finalizeExitOutcome(exitCode, exitSignal, scanner.finalize()))
+        const scan = scanner.finalize()
+        finish(
+          finalizeExitOutcome(
+            exitCode,
+            exitSignal,
+            scan,
+            testCollector.finalize(scan.scanIncompleteReason !== undefined),
+          ),
+        )
       }, drainGraceMs)
       drainTimer.unref()
     })
@@ -477,7 +488,15 @@ function executeWrappedCommand(
     child.once('close', (code, signal) => {
       const finalCode = code ?? exitCode
       const finalSignal = signal ?? exitSignal
-      finish(finalizeExitOutcome(finalCode, finalSignal, scanner.finalize()))
+      const scan = scanner.finalize()
+      finish(
+        finalizeExitOutcome(
+          finalCode,
+          finalSignal,
+          scan,
+          testCollector.finalize(scan.scanIncompleteReason !== undefined),
+        ),
+      )
     })
   })
 }
@@ -580,11 +599,12 @@ function finalizeExitOutcome(
   code: number | null,
   signal: NodeJS.Signals | null,
   scan: LogScanResult,
+  tests: TestTelemetryResult,
 ): SpawnOutcome {
   if (code !== null) {
-    return { kind: 'exited', exitCode: code, scan }
+    return { kind: 'exited', exitCode: code, scan, tests }
   }
-  return { kind: 'signaled', signal: signal ?? 'SIGTERM', scan }
+  return { kind: 'signaled', signal: signal ?? 'SIGTERM', scan, tests }
 }
 
 function signalExitCode(signal: NodeJS.Signals): number {
@@ -622,13 +642,20 @@ function resolveRunOutcome(
   }
 
   const scan = spawnResult.scan ?? { totalWarnings: 0, droppedOversizedLines: 0 }
+  const testResult = spawnResult.tests
   const incomplete = scan.scanIncompleteReason
   const includeWarningsMetric = incomplete === undefined || scan.totalWarnings > 0
+  const metrics = buildScannedMetrics(undefined, scan, testResult, includeWarningsMetric)
+  if (testResult?.slowestOmittedDueToCap === true) {
+    safeWriteStderr(
+      `standards report run: note: omitted slowest test files for ${options.gate} (exceeded 2000 tracked files).\n`,
+    )
+  }
   const warningsFields = {
     ...(scan.totalWarnings > 0 && scan.warningsText !== undefined
       ? { warnings: scan.warningsText }
       : {}),
-    ...(includeWarningsMetric ? { metrics: { warnings: scan.totalWarnings } } : {}),
+    ...(metrics !== undefined ? { metrics } : {}),
   }
 
   if (spawnResult.kind === 'signaled') {
@@ -777,15 +804,19 @@ async function recordCustomGate(cwd: string, args: readonly string[]): Promise<n
     if (metrics?.warnings !== undefined) {
       throw new GateError('pass either --log-file or metrics.warnings, not both.')
     }
-    const scan = await scanRecordLogFile(cwd, options.logFile)
+    const { scan, tests } = await scanRecordLogFile(cwd, options.logFile)
     if (scan.scanIncompleteReason !== undefined) {
-      process.stderr.write(
+      safeWriteStderr(
         `standards report record: warning: incomplete log scan (${scan.scanIncompleteReason}).\n`,
       )
     }
-    if (scan.scanIncompleteReason === undefined || scan.totalWarnings > 0) {
-      metrics = { ...metrics, warnings: scan.totalWarnings }
+    if (tests.slowestOmittedDueToCap) {
+      safeWriteStderr(
+        `standards report record: note: omitted slowest test files for ${options.gate} (exceeded 2000 tracked files).\n`,
+      )
     }
+    const includeWarningsMetric = scan.scanIncompleteReason === undefined || scan.totalWarnings > 0
+    metrics = buildScannedMetrics(metrics, scan, tests, includeWarningsMetric)
     if (scan.totalWarnings > 0) {
       warnings = scan.warningsText
     }
@@ -816,10 +847,36 @@ async function recordCustomGate(cwd: string, args: readonly string[]): Promise<n
   return EXIT.pass
 }
 
-async function scanRecordLogFile(cwd: string, filePath: string): Promise<LogScanResult> {
+function buildScannedMetrics(
+  existing: GateMetrics | undefined,
+  scan: LogScanResult,
+  testResult: TestTelemetryResult | undefined,
+  includeWarnings: boolean,
+): GateMetrics | undefined {
+  const canDeriveInputs =
+    existing?.inputs === undefined &&
+    existing?.unit === undefined &&
+    testResult?.derivedInputsCount !== undefined
+  const merged: GateMetrics = {
+    ...existing,
+    ...(includeWarnings ? { warnings: scan.totalWarnings } : {}),
+    ...(existing?.tests === undefined && testResult?.tests !== undefined
+      ? { tests: testResult.tests }
+      : {}),
+    ...(canDeriveInputs ? { inputs: testResult.derivedInputsCount, unit: 'tests' } : {}),
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined
+}
+
+async function scanRecordLogFile(
+  cwd: string,
+  filePath: string,
+): Promise<{ readonly scan: LogScanResult; readonly tests: TestTelemetryResult }> {
   const fullPath = resolve(cwd, filePath)
+  const testCollector = createTestTelemetryCollector()
   try {
-    return await scanLogFile(fullPath)
+    const scan = await scanLogFile(fullPath, { subscribers: [testCollector] })
+    return { scan, tests: testCollector.finalize(scan.scanIncompleteReason !== undefined) }
   } catch (error) {
     throw new GateError(
       `cannot read --log-file ${fullPath}: ${error instanceof Error ? error.message : String(error)}.`,
