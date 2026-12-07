@@ -26,7 +26,7 @@ fn run_ts(root: &Path) -> Result<(Model, structure_lint_core::engine::ScanOutcom
     TsFrontend
         .collect(&canon, &config, &mut model, CollectMode::Full)
         .map_err(|e| e.to_string())?;
-    let outcome = evaluate(&model, &config, &[]);
+    let outcome = evaluate(&model, &config, &[], &[]);
     Ok((model, outcome))
 }
 

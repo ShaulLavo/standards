@@ -141,7 +141,7 @@ fn missing_relative_escaping_empty_and_syntax_error_fail_closed() {
     .unwrap();
     assert_eq!(model.unresolved_imports.len(), 1);
     assert_eq!(model.unresolved_imports[0].specifier, "missing.zig");
-    let outcome = evaluate(&model, &Config::default(), &[]);
+    let outcome = evaluate(&model, &Config::default(), &[], &[]);
     assert_eq!(outcome.exit_code, 2);
 
     // 2. Empty @import("") fails closed
@@ -242,7 +242,7 @@ fn module_cycle_and_import_cycle_are_detected() {
         "const a = @import(\"../a/a.zig\");\npub fn b() u32 { return a.a(); }\n",
     );
     let model = scan_zig(dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let outcome = evaluate(&model, &Config::default(), &[]);
+    let outcome = evaluate(&model, &Config::default(), &[], &[]);
     let mod_cycles: Vec<_> = outcome
         .report
         .findings
@@ -266,7 +266,7 @@ fn module_cycle_and_import_cycle_are_detected() {
         "const x = @import(\"x.zig\");\npub fn y() u32 { return x.x(); }\n",
     );
     let model2 = scan_zig(dir2.path(), &Config::default(), CollectMode::Full).unwrap();
-    let outcome2 = evaluate(&model2, &Config::default(), &[]);
+    let outcome2 = evaluate(&model2, &Config::default(), &[], &[]);
     let imp_cycles: Vec<_> = outcome2
         .report
         .findings
@@ -309,7 +309,7 @@ pub const Beta = struct {
 "#,
     );
     let model = scan_zig(dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let outcome = evaluate(&model, &Config::default(), &["tangle".to_string()]);
+    let outcome = evaluate(&model, &Config::default(), &["tangle".to_string()], &[]);
     assert_eq!(outcome.report.findings.len(), 1);
     assert_eq!(outcome.report.findings[0].rule, "tangle");
     assert_eq!(
@@ -340,7 +340,7 @@ pub fn run(self: *Self) void { _ = self; }
 "#,
     );
     let model2 = scan_zig(dir2.path(), &Config::default(), CollectMode::Full).unwrap();
-    let outcome2 = evaluate(&model2, &Config::default(), &["tangle".to_string()]);
+    let outcome2 = evaluate(&model2, &Config::default(), &["tangle".to_string()], &[]);
     assert_eq!(outcome2.report.findings.len(), 1);
     assert_eq!(
         outcome2.report.findings[0].key,
@@ -445,6 +445,7 @@ pub fn shadowedNoLeak() void {
         &model,
         &Config::default(),
         &["field-leak".to_string(), "shared-state".to_string()],
+        &[],
     );
 
     let field_leaks: Vec<&str> = outcome
@@ -572,6 +573,7 @@ pub const Status = enum { idle, running, paused, done };
             "wide-injection".to_string(),
             "duplicate-type".to_string(),
         ],
+        &[],
     );
 
     let shallow: Vec<&str> = outcome
@@ -641,8 +643,8 @@ fn deeply_nested_blocks_and_deterministic_json() {
     let model1 = scan_zig(dir.path(), &Config::default(), CollectMode::Full).unwrap();
     let model2 = scan_zig(dir.path(), &Config::default(), CollectMode::Full).unwrap();
     assert_eq!(model1.files.len(), 3);
-    let json1 = render_json(&evaluate(&model1, &Config::default(), &[]).report);
-    let json2 = render_json(&evaluate(&model2, &Config::default(), &[]).report);
+    let json1 = render_json(&evaluate(&model1, &Config::default(), &[], &[]).report);
+    let json2 = render_json(&evaluate(&model2, &Config::default(), &[], &[]).report);
     assert_eq!(json1, json2);
 }
 
@@ -785,6 +787,7 @@ pub fn badWrite(s: *svc.Svc) void { s.count = 9; }
         &ffi_model,
         &Config::default(),
         &["field-leak".to_string(), "shallow-module".to_string()],
+        &[],
     );
     let ffi_leaks: Vec<&str> = ffi_outcome
         .report
@@ -834,7 +837,7 @@ pub const B = struct {
 "#,
     );
     let st_model = scan_zig(st_dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let st_outcome = evaluate(&st_model, &Config::default(), &["tangle".to_string()]);
+    let st_outcome = evaluate(&st_model, &Config::default(), &["tangle".to_string()], &[]);
     assert_eq!(st_outcome.report.findings.len(), 1);
     assert_eq!(st_outcome.report.findings[0].key, "[zig] a.zig#A ~ b.zig#B");
 
@@ -860,6 +863,7 @@ pub const B = struct {
         &mem_model,
         &Config::default(),
         &["shared-state".to_string()],
+        &[],
     );
     assert_eq!(mem_outcome.report.findings.len(), 1);
     assert_eq!(
@@ -896,7 +900,7 @@ pub const Widget = struct {
     );
     let cfg_wide = Config::load(self_dir.path()).unwrap();
     let self_model = scan_zig(self_dir.path(), &cfg_wide, CollectMode::Full).unwrap();
-    let self_outcome = evaluate(&self_model, &cfg_wide, &["wide-injection".to_string()]);
+    let self_outcome = evaluate(&self_model, &cfg_wide, &["wide-injection".to_string()], &[]);
     assert_eq!(self_outcome.report.findings.len(), 1);
     assert_eq!(self_outcome.report.findings[0].measure, 2);
 
@@ -917,6 +921,7 @@ pub const Widget = struct {
         &enum_model,
         &Config::default(),
         &["duplicate-type".to_string()],
+        &[],
     );
     assert!(
         enum_outcome.report.findings.is_empty(),
@@ -993,7 +998,7 @@ pub const B = struct {
 "#,
     );
     let ic_model = scan_zig(ic_dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let ic_outcome = evaluate(&ic_model, &Config::default(), &["tangle".to_string()]);
+    let ic_outcome = evaluate(&ic_model, &Config::default(), &["tangle".to_string()], &[]);
     assert_eq!(ic_outcome.report.findings.len(), 1);
     assert_eq!(ic_outcome.report.findings[0].key, "[zig] a.zig#A ~ b.zig#B");
 
@@ -1022,7 +1027,12 @@ pub const B = struct {
 "#,
     );
     let ctor_model = scan_zig(ctor_dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let ctor_outcome = evaluate(&ctor_model, &Config::default(), &["tangle".to_string()]);
+    let ctor_outcome = evaluate(
+        &ctor_model,
+        &Config::default(),
+        &["tangle".to_string()],
+        &[],
+    );
     assert!(
         ctor_outcome.report.findings.is_empty(),
         "pure constructor wiring must not trigger tangle: {:?}",
@@ -1052,7 +1062,7 @@ pub fn value() u32 { return 2; }
 "#,
     );
     let fs_model = scan_zig(fs_dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let fs_outcome = evaluate(&fs_model, &Config::default(), &["tangle".to_string()]);
+    let fs_outcome = evaluate(&fs_model, &Config::default(), &["tangle".to_string()], &[]);
     assert_eq!(fs_outcome.report.findings.len(), 1);
     assert_eq!(
         fs_outcome.report.findings[0].key,
@@ -1076,6 +1086,7 @@ pub fn value() u32 { return 2; }
         &union_model,
         &Config::default(),
         &["duplicate-type".to_string()],
+        &[],
     );
     assert!(
         union_outcome.report.findings.is_empty(),
@@ -1119,6 +1130,7 @@ pub const Val = union(enum(u8)) { a: u32, b: u64, c: bool, d: f32 };
         &comment_model,
         &Config::default(),
         &["duplicate-type".to_string()],
+        &[],
     );
     assert_eq!(
         comment_outcome.report.findings.len(),
@@ -1159,7 +1171,12 @@ pub const B = struct {
 "#,
     );
     let qual_model = scan_zig(qual_dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let qual_outcome = evaluate(&qual_model, &Config::default(), &["tangle".to_string()]);
+    let qual_outcome = evaluate(
+        &qual_model,
+        &Config::default(),
+        &["tangle".to_string()],
+        &[],
+    );
     assert_eq!(
         qual_outcome.report.findings.len(),
         1,
@@ -1242,7 +1259,12 @@ pub const B = struct {
 "#,
     );
     let inline_model = scan_zig(inline_dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let inline_outcome = evaluate(&inline_model, &Config::default(), &["tangle".to_string()]);
+    let inline_outcome = evaluate(
+        &inline_model,
+        &Config::default(),
+        &["tangle".to_string()],
+        &[],
+    );
     assert_eq!(inline_outcome.report.findings.len(), 1);
     assert_eq!(
         inline_outcome.report.findings[0].key,
@@ -1281,7 +1303,12 @@ pub const B = struct {
 "#,
     );
     let paren_model = scan_zig(paren_dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let paren_outcome = evaluate(&paren_model, &Config::default(), &["tangle".to_string()]);
+    let paren_outcome = evaluate(
+        &paren_model,
+        &Config::default(),
+        &["tangle".to_string()],
+        &[],
+    );
     assert_eq!(paren_outcome.report.findings.len(), 1);
     assert_eq!(
         paren_outcome.report.findings[0].key,

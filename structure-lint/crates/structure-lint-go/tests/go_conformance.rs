@@ -242,7 +242,7 @@ func main() {
     let files: Vec<&str> = model.files.iter().map(|f| f.rel_path.as_str()).collect();
     assert_eq!(files, vec!["cmd/app/main.go", "internal/target/target.go"]);
     assert_eq!(model.edges.len(), 1);
-    let outcome = evaluate(&model, &Config::default(), &[]);
+    let outcome = evaluate(&model, &Config::default(), &[], &[]);
     assert_eq!(outcome.exit_code, EXIT_CLEAN);
     assert!(outcome.report.complete);
     assert_eq!(outcome.report.unresolved_internal, 0);
@@ -295,7 +295,7 @@ fn missing_internal_package_relative_import_and_syntax_errors_fail_closed() {
         "package main\n\nimport \"example.com/broken/doesnotexist\"\n\nfunc main() { _ = doesnotexist.X }\n",
     );
     let model = scan_go(dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let outcome = evaluate(&model, &Config::default(), &[]);
+    let outcome = evaluate(&model, &Config::default(), &[], &[]);
     assert_eq!(outcome.exit_code, EXIT_ERROR);
     assert!(!outcome.report.complete);
     assert_eq!(outcome.report.unresolved_internal, 1);
@@ -307,7 +307,7 @@ fn missing_internal_package_relative_import_and_syntax_errors_fail_closed() {
         "package main\n\nimport \"./sub\"\n\nfunc main() { _ = sub.X }\n",
     );
     let rel_model = scan_go(dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let rel_outcome = evaluate(&rel_model, &Config::default(), &[]);
+    let rel_outcome = evaluate(&rel_model, &Config::default(), &[], &[]);
     assert_eq!(rel_outcome.exit_code, EXIT_ERROR);
     assert_eq!(rel_outcome.report.unresolved_internal, 1);
 
@@ -535,7 +535,7 @@ type SharedRow struct {
     )
     .unwrap();
     let model = scan_go(dir.path(), &config, CollectMode::Full).unwrap();
-    let outcome = evaluate(&model, &config, &[]);
+    let outcome = evaluate(&model, &config, &[], &[]);
     assert_eq!(outcome.exit_code, EXIT_FINDINGS);
     assert!(outcome.report.complete);
 
@@ -983,7 +983,7 @@ func H3(w h.ResponseWriter, r *h.Request) { real.C() }
         raw_file.code_lines
     );
 
-    let outcome = evaluate(&r_model, &Config::default(), &[]);
+    let outcome = evaluate(&r_model, &Config::default(), &[], &[]);
     let shared: Vec<&str> = outcome
         .report
         .findings
@@ -1287,7 +1287,7 @@ func P3() { scope.DirectWrite() }
     );
 
     let rule_model = scan_go(rule_dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let outcome = evaluate(&rule_model, &Config::default(), &[]);
+    let outcome = evaluate(&rule_model, &Config::default(), &[], &[]);
 
     let mut shared: Vec<&str> = outcome
         .report
@@ -1508,7 +1508,7 @@ func TypeSwitch(v any) {
 "#,
     );
     let bind_model = scan_go(bind_dir.path(), &Config::default(), CollectMode::Full).unwrap();
-    let bind_outcome = evaluate(&bind_model, &Config::default(), &[]);
+    let bind_outcome = evaluate(&bind_model, &Config::default(), &[], &[]);
     assert!(
         !bind_outcome
             .report
@@ -1983,5 +1983,132 @@ fn round5_versioned_go_work_override_and_conflicting_ignored_packages() {
         rep_conflict_model.unresolved_imports.len(),
         1,
         "replaced ignored dir with conflicting package names must fail closed"
+    );
+}
+
+#[test]
+fn scattered_string_domain_catches_cross_file_clusters_and_skips_noise() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "go.mod",
+        "module example.com/domains\n\ngo 1.26.0\n",
+    );
+
+    // Package `apply`: cross-file scattered domain tags (`completed`, `intent`, `retry`, `abort`)
+    // plus non-findings (single-file switch tag `pending`, single-sentinel `brine`, mismatched
+    // boolean-chain targets `a == "left" || b == "right"`, prose, flags, paths, const, struct tag,
+    // and _test.go).
+    write_file(
+        dir.path(),
+        "apply/a.go",
+        r#"package apply
+
+const Saved = "completed"
+
+type Record struct {
+	Code string `json:"completed"`
+}
+
+func Route(step string, a, b, user string) int {
+	switch step {
+	case "completed", "intent":
+		return 1
+	case "pending":
+		return 2
+	case "--json", "/tmp/x", "human prose with spaces":
+		return 3
+	}
+	if (step) == "retry" || step == "abort" {
+		return 4
+	}
+	if a == "left" || b == "right" {
+		return 5
+	}
+	if user == "brine" {
+		return 6
+	}
+	return 0
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "apply/b.go",
+        r#"package apply
+
+func Check(step string, a, b, user string) bool {
+	if step == "completed" {
+		return true
+	} else if step == "intent" {
+		return true
+	}
+	if step != "retry" && step != "abort" {
+		return false
+	}
+	if a == "left" || b == "right" {
+		return false
+	}
+	if user == "brine" {
+		return true
+	}
+	return step == "completed"
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "apply/a_test.go",
+        r#"package apply
+
+func helper(step string) bool {
+	return step == "pending"
+}
+"#,
+    );
+
+    // Package `other`: uses `"completed"` in only 1 file -> must not pool with `apply`.
+    write_file(
+        dir.path(),
+        "other/one.go",
+        r#"package other
+
+func Parse(s string) int {
+	switch s {
+	case "completed", "failed":
+		return 1
+	}
+	return 0
+}
+"#,
+    );
+
+    let model = scan_go(dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let outcome = evaluate(
+        &model,
+        &Config::default(),
+        &["scattered-string-domain".to_string()],
+        &[Language::Go],
+    );
+    assert!(outcome.report.complete);
+    let mut got: Vec<(String, u32)> = outcome
+        .report
+        .findings
+        .iter()
+        .map(|f| {
+            assert_eq!(f.rule, "scattered-string-domain");
+            assert_eq!(f.unit, "sites");
+            (f.key.clone(), f.measure)
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("[go] apply::abort".to_string(), 2),
+            ("[go] apply::completed".to_string(), 3),
+            ("[go] apply::intent".to_string(), 2),
+            ("[go] apply::retry".to_string(), 2),
+        ]
     );
 }

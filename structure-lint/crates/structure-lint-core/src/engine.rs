@@ -47,7 +47,14 @@ pub struct ScanOutcome {
 }
 
 /// Evaluates all enabled rules on `model` and builds a deterministic report + exit code.
-pub fn evaluate(model: &Model, config: &Config, rule_filter: &[String]) -> ScanOutcome {
+/// When `required_languages` is non-empty, every requested language must have at least one
+/// scanned file or the scan fails closed (`complete = false`, exit 2).
+pub fn evaluate(
+    model: &Model,
+    config: &Config,
+    rule_filter: &[String],
+    required_languages: &[Language],
+) -> ScanOutcome {
     let filter_set: BTreeSet<&str> = rule_filter.iter().map(String::as_str).collect();
     let active = |rule_id: &str| {
         if !filter_set.is_empty() {
@@ -106,7 +113,10 @@ pub fn evaluate(model: &Model, config: &Config, rule_filter: &[String]) -> ScanO
 
     let languages = model.language_counts();
     let files = model.files.len();
-    let complete = files > 0 && model.unresolved_imports.is_empty();
+    let all_required_present = required_languages
+        .iter()
+        .all(|lang| languages.get(lang).copied().unwrap_or(0) > 0);
+    let complete = files > 0 && model.unresolved_imports.is_empty() && all_required_present;
     let report = JsonReport::from_outcome(
         complete,
         files,
@@ -146,7 +156,7 @@ mod tests {
             reason: "alias did not resolve".to_string(),
         });
 
-        let outcome = evaluate(&model, &Config::default(), &[]);
+        let outcome = evaluate(&model, &Config::default(), &[], &[]);
         assert_eq!(outcome.exit_code, EXIT_ERROR);
         assert!(!outcome.report.complete);
         assert_eq!(outcome.report.unresolved_internal, 1);
@@ -156,10 +166,25 @@ mod tests {
     #[test]
     fn zero_files_exits_2_fail_closed() {
         let model = Model::new(PathBuf::from("/repo"));
-        let outcome = evaluate(&model, &Config::default(), &[]);
+        let outcome = evaluate(&model, &Config::default(), &[], &[]);
         assert_eq!(outcome.exit_code, EXIT_ERROR);
         assert!(!outcome.report.complete);
         assert_eq!(outcome.report.files, 0);
+    }
+
+    #[test]
+    fn missing_required_language_exits_2_fail_closed() {
+        let mut model = Model::new(PathBuf::from("/repo"));
+        model.add_file("main.go", Language::Go, PackageId(0), 10);
+        let outcome = evaluate(
+            &model,
+            &Config::default(),
+            &[],
+            &[Language::Go, Language::Rust],
+        );
+        assert_eq!(outcome.exit_code, EXIT_ERROR);
+        assert!(!outcome.report.complete);
+        assert_eq!(outcome.report.files, 1);
     }
 
     #[test]
@@ -208,8 +233,8 @@ mod tests {
             line: 1,
         });
 
-        let j1 = render_json(&evaluate(&m1, &Config::default(), &[]).report);
-        let j2 = render_json(&evaluate(&m2, &Config::default(), &[]).report);
+        let j1 = render_json(&evaluate(&m1, &Config::default(), &[], &[]).report);
+        let j2 = render_json(&evaluate(&m2, &Config::default(), &[], &[]).report);
         assert_eq!(j1, j2);
     }
 }

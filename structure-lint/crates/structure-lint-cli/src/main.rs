@@ -64,6 +64,10 @@ struct Cli {
     #[arg(long, value_name = "GOOS/GOARCH")]
     go_target: Option<String>,
 
+    /// Enforce managed gate policy (scope-only config, no exemptions, explicit --lang, default rules).
+    #[arg(long)]
+    managed: bool,
+
     /// Comma-separated rule IDs to run.
     #[arg(long, value_delimiter = ',')]
     rule: Vec<String>,
@@ -112,6 +116,10 @@ fn run(cli: Cli) -> Result<i32, String> {
         return Ok(EXIT_CLEAN);
     }
 
+    if cli.managed {
+        validate_managed_cli(&cli)?;
+    }
+
     for rule_id in &cli.rule {
         if find_rule(rule_id).is_none() {
             return Err(format!("unknown rule \"{rule_id}\": see --list-rules"));
@@ -127,7 +135,11 @@ fn run(cli: Cli) -> Result<i32, String> {
         return Err(format!("{}: not a directory", root.display()));
     }
 
-    let mut config = Config::load(&root).map_err(|err| err.to_string())?;
+    let mut config = if cli.managed {
+        Config::load_managed(&root).map_err(|err| err.to_string())?
+    } else {
+        Config::load(&root).map_err(|err| err.to_string())?
+    };
     if let Some(target) = cli.rust_target {
         if target.trim().is_empty() {
             return Err("--rust-target must not be empty".to_string());
@@ -142,6 +154,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         config.go_target = Some(target);
     }
     let effective_langs = requested_langs
+        .clone()
         .or_else(|| config.languages.clone())
         .unwrap_or_else(|| Language::ALL.to_vec());
 
@@ -207,7 +220,11 @@ fn run(cli: Cli) -> Result<i32, String> {
         println!("{}", render_graph_json(&graph));
         return Ok(EXIT_CLEAN);
     }
-    let outcome = evaluate(&model, &config, &cli.rule);
+    let required_langs: Vec<Language> = requested_langs
+        .clone()
+        .or_else(|| config.languages.clone())
+        .unwrap_or_default();
+    let outcome = evaluate(&model, &config, &cli.rule, &required_langs);
     let format = if cli.json {
         OutputFormat::Json
     } else {
@@ -253,6 +270,28 @@ fn frontend_config(
     Some(cloned)
 }
 
+fn validate_managed_cli(cli: &Cli) -> Result<(), String> {
+    if cli.lang.is_empty() {
+        return Err("--managed requires an explicit --lang selection".to_string());
+    }
+    if !cli.rule.is_empty() {
+        return Err("--rule is not allowed with --managed".to_string());
+    }
+    if cli.rust_target.is_some() {
+        return Err("--rust-target is not allowed with --managed".to_string());
+    }
+    if !cli.rust_cfg.is_empty() {
+        return Err("--rust-cfg is not allowed with --managed".to_string());
+    }
+    if cli.go_target.is_some() {
+        return Err("--go-target is not allowed with --managed".to_string());
+    }
+    if cli.graph.is_some() {
+        return Err("--graph is not allowed with --managed".to_string());
+    }
+    Ok(())
+}
+
 fn route_explicit_projects(
     root: &Path,
     entries: &[String],
@@ -278,6 +317,15 @@ fn route_explicit_projects(
             routed.entry(lang).or_default().push(entry.clone());
         }
     }
+    if explicit_lang_selected {
+        for lang in &selected_langs {
+            if !routed.contains_key(lang) {
+                return Err(format!(
+                    "explicit projects list has no entries owned by requested language \"{lang}\""
+                ));
+            }
+        }
+    }
     Ok(routed)
 }
 
@@ -294,9 +342,6 @@ fn resolve_entry_owners(
         .map(|fe| fe.language())
         .collect();
     if owners.is_empty() {
-        if explicit_lang_selected && selected_langs.len() == 1 {
-            return Ok(selected_langs.to_vec());
-        }
         return Err(format!(
             "explicit project \"{entry}\" is not owned by any selected language frontend"
         ));
@@ -306,6 +351,9 @@ fn resolve_entry_owners(
         .filter(|lang| selected_langs.contains(lang))
         .collect();
     if matched.is_empty() {
+        if explicit_lang_selected {
+            return Ok(Vec::new());
+        }
         return Err(format!(
             "explicit project \"{entry}\" is not owned by any selected language frontend"
         ));

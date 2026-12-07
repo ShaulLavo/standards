@@ -7,6 +7,8 @@ use thiserror::Error;
 use toml::Value;
 
 pub const CONFIG_FILE: &str = "structure-lint.toml";
+pub const LEGACY_CONFIG_FILE: &str = ".unknot.json";
+pub const EXEMPTION_FILE: &str = ".unknot.allow";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -47,22 +49,59 @@ pub struct Config {
 
 impl Config {
     pub fn load(root: &Path) -> Result<Self, ConfigError> {
+        let Some(raw) = read_optional_config(root)? else {
+            return Ok(Self::default());
+        };
         let path = root.join(CONFIG_FILE);
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-            Err(source) => {
-                return Err(ConfigError::Read {
-                    path: path.display().to_string(),
-                    source,
-                });
-            }
-        }
-        let raw = fs::read_to_string(&path).map_err(|source| ConfigError::Read {
-            path: path.display().to_string(),
+        Self::parse_toml(&raw, &path.display().to_string())
+    }
+
+    /// Loads `structure-lint.toml` under managed gate policy: rejects `.unknot.allow` and
+    /// `.unknot.json`, and allows only scope keys (`projects` non-empty, `ignore`).
+    pub fn load_managed(root: &Path) -> Result<Self, ConfigError> {
+        reject_managed_disallowed_file(
+            root,
+            EXEMPTION_FILE,
+            ".unknot.allow is an exemption file. Managed mode requires zero findings or a shrink-only baseline; fix them instead.",
+        )?;
+        reject_managed_disallowed_file(
+            root,
+            LEGACY_CONFIG_FILE,
+            ".unknot.json is no longer read by structure-lint. Migrate scope settings (\"projects\", \"ignore\") to structure-lint.toml and remove .unknot.json.",
+        )?;
+        let Some(raw) = read_optional_config(root)? else {
+            return Ok(Self::default());
+        };
+        let path = root.join(CONFIG_FILE);
+        Self::parse_managed_toml(&raw, &path.display().to_string())
+    }
+
+    pub fn parse_managed_toml(raw: &str, path_label: &str) -> Result<Self, ConfigError> {
+        let table: toml::Table = toml::from_str(raw).map_err(|source| ConfigError::Parse {
+            path: path_label.to_string(),
             source,
         })?;
-        Self::parse_toml(&raw, &path.display().to_string())
+        let mut cfg = Self::default();
+        for (key, val) in table {
+            match key.as_str() {
+                "projects" => {
+                    let list = parse_string_list(&key, &val)?;
+                    if list.is_empty() {
+                        return Err(ConfigError::Invalid(format!(
+                            "{CONFIG_FILE} \"projects\" must not be empty"
+                        )));
+                    }
+                    cfg.projects = Some(list);
+                }
+                "ignore" => cfg.ignore = parse_string_list(&key, &val)?,
+                other => {
+                    return Err(ConfigError::Invalid(format!(
+                        "{CONFIG_FILE} sets \"{other}\". It may only select scope (\"projects\", \"ignore\")."
+                    )));
+                }
+            }
+        }
+        Ok(cfg)
     }
 
     /// Parses `structure-lint.toml` strictly; TOML rejects duplicate keys natively.
@@ -106,6 +145,42 @@ impl Config {
         find_rule(rule_id)
             .and_then(|spec| spec.default_option(option_name))
             .unwrap_or_else(|| panic!("missing default option {option_name} for rule {rule_id}"))
+    }
+}
+
+fn read_optional_config(root: &Path) -> Result<Option<String>, ConfigError> {
+    let path = root.join(CONFIG_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ConfigError::Read {
+                path: path.display().to_string(),
+                source,
+            });
+        }
+    }
+    fs::read_to_string(&path)
+        .map(Some)
+        .map_err(|source| ConfigError::Read {
+            path: path.display().to_string(),
+            source,
+        })
+}
+
+fn reject_managed_disallowed_file(
+    root: &Path,
+    name: &str,
+    message: &str,
+) -> Result<(), ConfigError> {
+    let path = root.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Err(ConfigError::Invalid(message.to_string())),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ConfigError::Read {
+            path: path.display().to_string(),
+            source,
+        }),
     }
 }
 

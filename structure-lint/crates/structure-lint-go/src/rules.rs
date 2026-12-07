@@ -3,7 +3,7 @@ use crate::loader::{LoadedGoFile, LoadedGoWorkspace};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use structure_lint_core::config::Config;
-use structure_lint_core::model::{Finding, plural, scoped_key};
+use structure_lint_core::model::{Finding, escape_key_atom, plural, scoped_key};
 use structure_lint_core::rules::Language;
 
 struct StructIndex<'a> {
@@ -30,6 +30,7 @@ pub fn run_go_rules(ws: &LoadedGoWorkspace, config: &Config) -> Vec<Finding> {
     run_shallow_module(ws, &index, config, &mut findings);
     run_wide_injection(ws, &index, config, &mut findings);
     run_duplicate_type(ws, config, &mut findings);
+    run_scattered_string_domain(ws, &mut findings);
     findings
 }
 
@@ -749,6 +750,70 @@ fn run_duplicate_type(ws: &LoadedGoWorkspace, config: &Config, out: &mut Vec<Fin
             title: format!(
                 "`{type_name}` is declared identically in {}",
                 plural(copies.len(), "file", "files")
+            ),
+            at: format!("{first_file}:{first_line}"),
+            notes,
+            body: Vec::new(),
+        });
+    }
+}
+
+fn run_scattered_string_domain(ws: &LoadedGoWorkspace, out: &mut Vec<Finding>) {
+    for pkg in &ws.packages {
+        let mut evidenced: FxHashSet<&str> = FxHashSet::default();
+        let mut sites_by_literal: BTreeMap<&str, Vec<(&str, u32)>> = BTreeMap::new();
+        for &fidx in &pkg.file_indices {
+            let file = &ws.files[fidx];
+            for token in &file.facts.string_domains.cluster_evidenced {
+                evidenced.insert(token.as_str());
+            }
+            for disc in &file.facts.string_domains.discriminators {
+                sites_by_literal
+                    .entry(disc.value.as_str())
+                    .or_default()
+                    .push((file.rel_path.as_str(), disc.line));
+            }
+        }
+        emit_package_string_domains(&pkg.rel_dir, &evidenced, sites_by_literal, out);
+    }
+}
+
+fn emit_package_string_domains(
+    pkg_dir: &str,
+    evidenced: &FxHashSet<&str>,
+    sites_by_literal: BTreeMap<&str, Vec<(&str, u32)>>,
+    out: &mut Vec<Finding>,
+) {
+    for (literal, mut sites) in sites_by_literal {
+        if !evidenced.contains(literal) {
+            continue;
+        }
+        sites.sort_unstable();
+        let distinct_files: BTreeSet<&str> = sites.iter().map(|(path, _)| *path).collect();
+        if distinct_files.len() < 2 {
+            continue;
+        }
+        let (first_file, first_line) = sites[0];
+        let key = scoped_key(
+            Language::Go,
+            "",
+            format!("{}::{}", escape_key_atom(pkg_dir), escape_key_atom(literal)),
+        );
+        let notes: Vec<String> = sites
+            .iter()
+            .take(8)
+            .map(|(path, line)| format!("{path}:{line}"))
+            .collect();
+        out.push(Finding {
+            rule: "scattered-string-domain".to_string(),
+            language: Language::Go,
+            key,
+            measure: u32::try_from(sites.len()).expect("fits in u32"),
+            unit: "sites".to_string(),
+            title: format!(
+                "string literal \"{literal}\" is compared in {} across {} in package {pkg_dir}; define a typed Go const enum",
+                plural(sites.len(), "place", "places"),
+                plural(distinct_files.len(), "file", "files"),
             ),
             at: format!("{first_file}:{first_line}"),
             notes,
