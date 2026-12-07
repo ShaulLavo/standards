@@ -221,7 +221,8 @@ function runBoundedProcess(
       }
       stderrChunks.push(chunk)
     })
-    child.once('error', (error: Error) => {
+    child.on('error', (error: Error) => {
+      if (abortReason !== undefined && child.pid !== undefined) return
       rejectOnce(`cannot run ${tool}: ${error.message}.`)
     })
     child.once('exit', () => {

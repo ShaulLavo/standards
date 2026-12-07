@@ -512,8 +512,9 @@ function isValidGoOsvSeverityFields(osv: Record<string, unknown>): boolean {
 
 function isValidGoOsvSeverityEntry(entry: unknown): boolean {
   if (!isRecord(entry)) return false
-  const score = entry.score
-  return score === undefined || typeof score === 'string' || typeof score === 'number'
+  const hasType = typeof entry.type === 'string' && entry.type.trim() !== ''
+  const hasScore = typeof entry.score === 'string' && entry.score.trim() !== ''
+  return hasType && hasScore
 }
 
 function parseGoFindingFrame(
@@ -533,9 +534,6 @@ function parseGoFindingFrame(
     }
   }
   const topFrame = raw.trace[0] as Record<string, unknown>
-  if (!hasGoTraceIdentity(topFrame)) {
-    return { ok: false, reason: 'malformed govulncheck JSON: finding trace missing module/package' }
-  }
   // Symbol-level reachability requires non-empty trace[0].function; module-only and import-only findings omit it.
   if (typeof topFrame.function !== 'string' || topFrame.function.trim() === '') {
     return { ok: true }
@@ -543,20 +541,22 @@ function parseGoFindingFrame(
   return { ok: true, reachable: { osvId: raw.osv.trim(), pkg: resolveGoTracePackage(topFrame) } }
 }
 
-function hasGoTraceIdentity(frame: Record<string, unknown>): boolean {
-  const hasModule = typeof frame.module === 'string' && frame.module.trim() !== ''
-  const hasPackage = typeof frame.package === 'string' && frame.package.trim() !== ''
-  return hasModule || hasPackage
-}
-
 function isValidGoTraceEntry(entry: unknown): boolean {
   if (!isRecord(entry)) return false
-  return (
-    isOptionalString(entry.function) &&
-    isOptionalString(entry.module) &&
-    isOptionalString(entry.package) &&
-    isOptionalString(entry.receiver)
-  )
+  if (
+    !isOptionalString(entry.function) ||
+    !isOptionalString(entry.module) ||
+    !isOptionalString(entry.package) ||
+    !isOptionalString(entry.receiver)
+  ) {
+    return false
+  }
+  const hasModule = typeof entry.module === 'string' && entry.module.trim() !== ''
+  const hasPackage = typeof entry.package === 'string' && entry.package.trim() !== ''
+  const hasFunction = typeof entry.function === 'string' && entry.function.trim() !== ''
+  if (!hasModule && !hasPackage) return false
+  if (hasFunction && !hasPackage) return false
+  return true
 }
 
 function isOptionalString(value: unknown): boolean {
@@ -664,16 +664,67 @@ function severityFromCvss(raw: unknown): AuditSeverity {
   return vectorScore !== undefined ? severityFromScore(vectorScore) : 'unknown'
 }
 
+const CVSS3_BASE_METRICS = ['AV', 'AC', 'PR', 'UI', 'S', 'C', 'I', 'A'] as const
+const CVSS4_BASE_METRICS = [
+  'AV',
+  'AC',
+  'AT',
+  'PR',
+  'UI',
+  'VC',
+  'VI',
+  'VA',
+  'SC',
+  'SI',
+  'SA',
+] as const
+const CVSS2_BASE_METRICS = ['AV', 'AC', 'Au', 'C', 'I', 'A'] as const
+
+function hasAllVectorMetrics(
+  vector: string,
+  required: readonly string[],
+  skipFirstSegment: boolean,
+): boolean {
+  const parts = skipFirstSegment ? vector.split('/').slice(1) : vector.split('/')
+  const present = new Set<string>()
+  for (const part of parts) {
+    const colon = part.indexOf(':')
+    if (colon <= 0) return false
+    present.add(part.slice(0, colon))
+  }
+  return required.every((metric) => present.has(metric))
+}
+
 function scoreFromCvssVector(vector: string): number | undefined {
   try {
-    if (vector.startsWith('CVSS:3.1/')) return new CVSS31(vector).BaseScore()
-    if (vector.startsWith('CVSS:3.0/')) return new CVSS30(vector).BaseScore()
-    if (vector.startsWith('CVSS:4.0/')) return new CVSS40(vector).Score()
-    if (vector.startsWith('AV:')) return new CVSS20(vector).BaseScore()
-    return undefined
+    return scoreValidatedCvssVector(vector)
   } catch {
     return undefined
   }
+}
+
+function scoreValidatedCvssVector(vector: string): number | undefined {
+  if (vector.startsWith('CVSS:3.1/')) {
+    return hasAllVectorMetrics(vector, CVSS3_BASE_METRICS, true)
+      ? new CVSS31(vector).BaseScore()
+      : undefined
+  }
+  if (vector.startsWith('CVSS:3.0/')) {
+    return hasAllVectorMetrics(vector, CVSS3_BASE_METRICS, true)
+      ? new CVSS30(vector).BaseScore()
+      : undefined
+  }
+  if (vector.startsWith('CVSS:4.0/')) {
+    return hasAllVectorMetrics(vector, CVSS4_BASE_METRICS, true)
+      ? new CVSS40(vector).Score()
+      : undefined
+  }
+  if (vector.startsWith('AV:')) {
+    return hasAllVectorMetrics(vector, CVSS2_BASE_METRICS, false)
+      ? new CVSS20(vector).BaseScore()
+      : undefined
+  }
+  return undefined
 }
 
 function severityFromScore(score: number): AuditSeverity {

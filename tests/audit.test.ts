@@ -135,6 +135,22 @@ describe('standards audit parsers (captured native output shapes)', () => {
               cvss: 'CVSS:3.0/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H',
             },
           },
+          {
+            advisory: {
+              id: 'RUSTSEC-2026-0008',
+              package: 'incomplete-zero-v31',
+              title: 'Incomplete zero-impact CVSS 3.1 vector',
+              cvss: 'CVSS:3.1/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N',
+            },
+          },
+          {
+            advisory: {
+              id: 'RUSTSEC-2026-0009',
+              package: 'valid-zero-v31',
+              title: 'Valid zero-score CVSS 3.1 vector',
+              cvss: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N',
+            },
+          },
         ],
       },
     })
@@ -190,6 +206,20 @@ describe('standards audit parsers (captured native output shapes)', () => {
           pkg: 'incomplete-v30',
           severity: 'unknown',
           title: 'Incomplete CVSS 3.0 vector',
+        },
+        {
+          ecosystem: 'cargo',
+          id: 'RUSTSEC-2026-0008',
+          pkg: 'incomplete-zero-v31',
+          severity: 'unknown',
+          title: 'Incomplete zero-impact CVSS 3.1 vector',
+        },
+        {
+          ecosystem: 'cargo',
+          id: 'RUSTSEC-2026-0009',
+          pkg: 'valid-zero-v31',
+          severity: 'low',
+          title: 'Valid zero-score CVSS 3.1 vector',
         },
       ],
     })
@@ -325,7 +355,7 @@ describe('standards audit CLI behavior', () => {
     expect(crit.exitCode).toBe(1)
     expect(crit.stderr).toContain('1 critical (cargo)')
 
-    // Incomplete CVSS v3 vector must map to unknown (failing --fail-on high), never low.
+    // Incomplete zero-impact CVSS v3 vector (missing mandatory AV) must map to unknown, never low.
     writeFakeBin(
       binDir,
       'cargo',
@@ -338,7 +368,7 @@ describe('standards audit CLI behavior', () => {
               id: 'RUSTSEC-2026-9998',
               package: 'openssl',
               title: 'Incomplete CVSS vector',
-              cvss: 'CVSS:3.1/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H'
+              cvss: 'CVSS:3.1/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N'
             }
           }]
         }
@@ -378,8 +408,8 @@ describe('standards audit CLI behavior', () => {
       'govulncheck',
       `console.log(JSON.stringify({ config: { protocol_version: 'v1.0.0' } }));
        console.log(JSON.stringify({ osv: { id: 'GO-2026-0009', summary: 'Called vuln' } }));
-       console.log(JSON.stringify({ finding: { osv: 'GO-2026-0009', trace: [{ module: 'example.com/a', function: 'Fn1' }] } }));
-       console.log(JSON.stringify({ finding: { osv: 'GO-2026-0009', trace: [{ module: 'example.com/b', function: 'Fn2' }] } }));
+       console.log(JSON.stringify({ finding: { osv: 'GO-2026-0009', trace: [{ module: 'example.com/a', package: 'example.com/a/p', function: 'Fn1' }] } }));
+       console.log(JSON.stringify({ finding: { osv: 'GO-2026-0009', trace: [{ module: 'example.com/b', package: 'example.com/b/p', function: 'Fn2' }] } }));
        process.exit(0);`,
     )
     const highFail = await runAuditCli(['--fail-on', 'high'], project, binDir)
@@ -440,6 +470,36 @@ describe('standards audit CLI behavior', () => {
     const badSummary = await runAuditCli(['--eco', 'go', '--fail-on', 'high'], project, binDir)
     expect(badSummary.exitCode).toBe(2)
     expect(badSummary.stderr).toContain('invalid osv summary')
+
+    // Malformed second trace frame (function without package/module) fails closed with exit 2.
+    writeFakeBin(
+      binDir,
+      'govulncheck',
+      `console.log(JSON.stringify({ config: { protocol_version: 'v1.0.0' } }));
+       console.log(JSON.stringify({ osv: { id: 'GO-FIXTURE', summary: 'Low issue', database_specific: { severity: 'LOW' } } }));
+       console.log(JSON.stringify({ finding: { osv: 'GO-FIXTURE', trace: [{ module: 'example.com/m', package: 'example.com/m/p', function: 'Leaf' }, { function: 'Caller' }] } }));
+       process.exit(0);`,
+    )
+    const badSecondFrame = await runAuditCli(['--eco', 'go', '--fail-on', 'high'], project, binDir)
+    expect(badSecondFrame.exitCode).toBe(2)
+    expect(badSecondFrame.stderr).toContain('invalid finding trace entry')
+
+    // OSV severity item missing score fails closed with exit 2 under --fail-on critical.
+    writeFakeBin(
+      binDir,
+      'govulncheck',
+      `console.log(JSON.stringify({ config: { protocol_version: 'v1.0.0' } }));
+       console.log(JSON.stringify({ osv: { id: 'GO-FIXTURE', summary: 'Missing score', severity: [{ type: 'CVSS_V3' }] } }));
+       console.log(JSON.stringify({ finding: { osv: 'GO-FIXTURE', trace: [{ module: 'example.com/m', package: 'example.com/m/p', function: 'Leaf' }] } }));
+       process.exit(0);`,
+    )
+    const missingSevScore = await runAuditCli(
+      ['--eco', 'go', '--fail-on', 'critical'],
+      project,
+      binDir,
+    )
+    expect(missingSevScore.exitCode).toBe(2)
+    expect(missingSevScore.stderr).toContain('invalid osv severity metadata')
   })
 
   test('redacts credentials in scanner diagnostics across advisory details, blocking stderr, and failure excerpts', async () => {
