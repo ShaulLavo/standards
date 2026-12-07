@@ -76,17 +76,31 @@ impl Config {
         Self::parse_managed_toml(&raw, &path.display().to_string())
     }
 
+    /// Parses `structure-lint.toml` strictly; TOML rejects duplicate keys natively.
+    pub fn parse_toml(raw: &str, path_label: &str) -> Result<Self, ConfigError> {
+        Self::parse_toml_with_policy(raw, path_label, false)
+    }
+
     pub fn parse_managed_toml(raw: &str, path_label: &str) -> Result<Self, ConfigError> {
+        Self::parse_toml_with_policy(raw, path_label, true)
+    }
+
+    fn parse_toml_with_policy(
+        raw: &str,
+        path_label: &str,
+        managed: bool,
+    ) -> Result<Self, ConfigError> {
         let table: toml::Table = toml::from_str(raw).map_err(|source| ConfigError::Parse {
             path: path_label.to_string(),
             source,
         })?;
+
         let mut cfg = Self::default();
         for (key, val) in table {
             match key.as_str() {
                 "projects" => {
                     let list = parse_string_list(&key, &val)?;
-                    if list.is_empty() {
+                    if managed && list.is_empty() {
                         return Err(ConfigError::Invalid(format!(
                             "{CONFIG_FILE} \"projects\" must not be empty"
                         )));
@@ -94,28 +108,11 @@ impl Config {
                     cfg.projects = Some(list);
                 }
                 "ignore" => cfg.ignore = parse_string_list(&key, &val)?,
-                other => {
+                other if managed => {
                     return Err(ConfigError::Invalid(format!(
                         "{CONFIG_FILE} sets \"{other}\". It may only select scope (\"projects\", \"ignore\")."
                     )));
                 }
-            }
-        }
-        Ok(cfg)
-    }
-
-    /// Parses `structure-lint.toml` strictly; TOML rejects duplicate keys natively.
-    pub fn parse_toml(raw: &str, path_label: &str) -> Result<Self, ConfigError> {
-        let table: toml::Table = toml::from_str(raw).map_err(|source| ConfigError::Parse {
-            path: path_label.to_string(),
-            source,
-        })?;
-
-        let mut cfg = Self::default();
-        for (key, val) in table {
-            match key.as_str() {
-                "projects" => cfg.projects = Some(parse_string_list(&key, &val)?),
-                "ignore" => cfg.ignore = parse_string_list(&key, &val)?,
                 "languages" => cfg.languages = Some(parse_languages(&val)?),
                 "rust_target" => cfg.rust_target = Some(parse_non_empty_string(&key, &val)?),
                 "rust_features" => cfg.rust_features = parse_string_list(&key, &val)?,

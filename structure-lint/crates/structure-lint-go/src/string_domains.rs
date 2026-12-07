@@ -94,18 +94,24 @@ impl<'a> Extractor<'a> {
         if !self.visited_ifs.insert(start.id()) {
             return;
         }
-        let mut by_target: FxHashMap<String, BTreeSet<String>> = FxHashMap::default();
+        let mut segment: Vec<(Node<'_>, String)> = Vec::new();
         let mut cur = Some(start);
         while let Some(if_node) = cur {
             self.visited_ifs.insert(if_node.id());
-            if let Some(cond) = if_node.child_by_field_name("condition") {
-                self.record_eq_cmp(cond, &mut by_target);
+            if !segment.is_empty() && if_node.child_by_field_name("initializer").is_some() {
+                self.record_target_clusters(&segment);
+                segment.clear();
+            }
+            if let Some(cond) = if_node.child_by_field_name("condition")
+                && let Some(pair) = self.extract_eq_cmp_target(cond)
+            {
+                segment.push(pair);
             }
             cur = if_node
                 .child_by_field_name("alternative")
                 .filter(|alt| alt.kind() == "if_statement");
         }
-        self.record_clusters(by_target);
+        self.record_target_clusters(&segment);
     }
 
     fn inspect_binary(&mut self, bin: Node<'_>) {
@@ -113,7 +119,7 @@ impl<'a> Extractor<'a> {
             return;
         };
         if op == "==" || op == "!=" {
-            if let Some((_, val, line)) = self.extract_str_cmp(bin) {
+            if let Some((_, val, line)) = self.extract_str_cmp_nodes(bin) {
                 self.facts
                     .discriminators
                     .push(GoStringDisc { value: val, line });
@@ -121,20 +127,20 @@ impl<'a> Extractor<'a> {
             return;
         }
         if (op == "||" || op == "&&") && self.visited_bools.insert(bin.id()) {
-            let mut by_target: FxHashMap<String, BTreeSet<String>> = FxHashMap::default();
-            self.collect_bool_chain(bin, op, &mut by_target);
-            self.record_clusters(by_target);
+            let mut candidates: Vec<(Node<'_>, String)> = Vec::new();
+            self.collect_bool_chain(bin, op, &mut candidates);
+            self.record_target_clusters(&candidates);
         }
     }
 
-    fn collect_bool_chain(
+    fn collect_bool_chain<'tree>(
         &mut self,
-        root: Node<'_>,
+        root: Node<'tree>,
         chain_op: &str,
-        by_target: &mut FxHashMap<String, BTreeSet<String>>,
+        candidates: &mut Vec<(Node<'tree>, String)>,
     ) {
         let want_cmp = if chain_op == "||" { "==" } else { "!=" };
-        let mut stack: Vec<Node<'_>> = vec![root];
+        let mut stack: Vec<Node<'tree>> = vec![root];
         while let Some(node) = stack.pop() {
             let inner = unwrap_parens(node);
             if inner.kind() != "binary_expression" {
@@ -154,38 +160,47 @@ impl<'a> Extractor<'a> {
                 continue;
             }
             if op == want_cmp
-                && let Some((target, val, _)) = self.extract_str_cmp(inner)
+                && let Some((target, val, _)) = self.extract_str_cmp_nodes(inner)
             {
-                by_target.entry(target).or_default().insert(val);
+                candidates.push((target, val));
             }
         }
     }
 
-    fn record_eq_cmp(&self, cond: Node<'_>, by_target: &mut FxHashMap<String, BTreeSet<String>>) {
+    fn extract_eq_cmp_target<'tree>(&self, cond: Node<'tree>) -> Option<(Node<'tree>, String)> {
         let inner = unwrap_parens(cond);
         if inner.kind() != "binary_expression" {
-            return;
+            return None;
         }
-        let Some(op) = binary_op(inner, self.src) else {
-            return;
-        };
+        let op = binary_op(inner, self.src)?;
         if op != "==" && op != "!=" {
-            return;
+            return None;
         }
-        if let Some((target, val, _)) = self.extract_str_cmp(inner) {
-            by_target.entry(target).or_default().insert(val);
-        }
+        let (target, val, _) = self.extract_str_cmp_nodes(inner)?;
+        Some((target, val))
     }
 
-    fn record_clusters(&mut self, by_target: FxHashMap<String, BTreeSet<String>>) {
+    fn record_target_clusters(&mut self, candidates: &[(Node<'_>, String)]) {
+        if candidates.len() < 2 {
+            return;
+        }
+        let mut by_target: FxHashMap<String, BTreeSet<&str>> = FxHashMap::default();
+        for (target_node, val) in candidates {
+            let Some(key) = normalize_target(*target_node, self.src) else {
+                continue;
+            };
+            by_target.entry(key).or_default().insert(val.as_str());
+        }
         for vals in by_target.into_values() {
             if vals.len() >= 2 {
-                self.facts.cluster_evidenced.extend(vals);
+                self.facts
+                    .cluster_evidenced
+                    .extend(vals.into_iter().map(str::to_string));
             }
         }
     }
 
-    fn extract_str_cmp(&self, bin: Node<'_>) -> Option<(String, String, u32)> {
+    fn extract_str_cmp_nodes<'tree>(&self, bin: Node<'tree>) -> Option<(Node<'tree>, String, u32)> {
         let left = bin.child_by_field_name("left")?;
         let right = bin.child_by_field_name("right")?;
         let left_is_str = is_string_literal(unwrap_parens(left));
@@ -199,8 +214,7 @@ impl<'a> Extractor<'a> {
             (left, right)
         };
         let (val, line) = self.decode_eligible_string(lit_node)?;
-        let target = normalize_target(target_node, self.src)?;
-        Some((target, val, line))
+        Some((target_node, val, line))
     }
 
     fn decode_eligible_string(&self, node: Node<'_>) -> Option<(String, u32)> {
@@ -227,10 +241,14 @@ fn is_string_literal(node: Node<'_>) -> bool {
 
 fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
     while node.kind() == "parenthesized_expression" {
-        let Some(inner) = node.named_child(0) else {
+        let mut cursor = node.walk();
+        let inner = node
+            .named_children(&mut cursor)
+            .find(|child| !child.is_extra());
+        let Some(next) = inner else {
             break;
         };
-        node = inner;
+        node = next;
     }
     node
 }
@@ -239,14 +257,46 @@ fn binary_op<'a>(bin: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
     bin.child_by_field_name("operator")?.utf8_text(src).ok()
 }
 
+/// Normalizes a target expression by emitting non-extra AST tokens in order while preserving
+/// verbatim literal contents (e.g., `m["a b"]` stays distinct from `m["a  b"]`).
 fn normalize_target(node: Node<'_>, src: &[u8]) -> Option<String> {
-    let inner = unwrap_parens(node);
-    let raw = inner.utf8_text(src).ok()?;
-    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
+    let root = unwrap_parens(node);
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut stack: Vec<Node<'_>> = vec![root];
+    while let Some(cur) = stack.pop() {
+        if cur.is_extra() {
+            continue;
+        }
+        if cur.kind() == "parenthesized_expression" {
+            stack.push(unwrap_parens(cur));
+            continue;
+        }
+        if is_atomic_literal(cur.kind()) || cur.child_count() == 0 {
+            if let Ok(text) = cur.utf8_text(src)
+                && !text.is_empty()
+            {
+                tokens.push(text);
+            }
+            continue;
+        }
+        let start = stack.len();
+        let mut cursor = cur.walk();
+        for child in cur.children(&mut cursor) {
+            stack.push(child);
+        }
+        stack[start..].reverse();
+    }
+    if tokens.is_empty() {
         return None;
     }
-    Some(normalized)
+    Some(tokens.join(" "))
+}
+
+fn is_atomic_literal(kind: &str) -> bool {
+    matches!(
+        kind,
+        "interpreted_string_literal" | "raw_string_literal" | "rune_literal"
+    )
 }
 
 fn is_ident_token(s: &str) -> bool {

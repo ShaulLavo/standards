@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use structure_lint_core::config::Config;
 use structure_lint_core::engine::{
-    CollectMode, EXIT_CLEAN, EXIT_ERROR, LanguageFrontend, evaluate,
+    CollectMode, EXIT_CLEAN, EXIT_ERROR, LanguageFrontend, evaluate, missing_required_languages,
 };
 use structure_lint_core::model::Model;
 use structure_lint_core::report::{
@@ -105,6 +105,9 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<i32, String> {
+    if cli.managed {
+        validate_managed_cli(&cli)?;
+    }
     if cli.list_rules {
         println!("{}", format_rule_list());
         return Ok(EXIT_CLEAN);
@@ -114,10 +117,6 @@ fn run(cli: Cli) -> Result<i32, String> {
             .ok_or_else(|| format!("unknown rule \"{rule_id}\": see --list-rules"))?;
         println!("{}", format_rule_explanation(spec));
         return Ok(EXIT_CLEAN);
-    }
-
-    if cli.managed {
-        validate_managed_cli(&cli)?;
     }
 
     for rule_id in &cli.rule {
@@ -208,22 +207,28 @@ fn run(cli: Cli) -> Result<i32, String> {
             .map_err(|err| err.to_string())?;
     }
 
+    let required_langs: Vec<Language> = requested_langs
+        .clone()
+        .or_else(|| config.languages.clone())
+        .unwrap_or_default();
+    let missing_langs = missing_required_languages(&model.language_counts(), &required_langs);
+
     if let Some(GraphFormat::Json) = cli.graph {
-        let graph = build_graph_report(&model);
+        let graph = build_graph_report(&model, &required_langs);
         if !graph.complete {
             eprintln!(
                 "{}",
-                format_incomplete_diagnostics(graph.files.len(), &graph.unresolved_imports)
+                format_incomplete_diagnostics(
+                    graph.files.len(),
+                    &graph.unresolved_imports,
+                    &missing_langs,
+                )
             );
             return Ok(EXIT_ERROR);
         }
         println!("{}", render_graph_json(&graph));
         return Ok(EXIT_CLEAN);
     }
-    let required_langs: Vec<Language> = requested_langs
-        .clone()
-        .or_else(|| config.languages.clone())
-        .unwrap_or_default();
     let outcome = evaluate(&model, &config, &cli.rule, &required_langs);
     let format = if cli.json {
         OutputFormat::Json
@@ -234,7 +239,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         }
     };
     let rendered = match format {
-        OutputFormat::Text => render_text(&outcome.report),
+        OutputFormat::Text => render_text(&outcome.report, &missing_langs),
         OutputFormat::Json => render_json(&outcome.report),
     };
     println!("{rendered}");
@@ -271,6 +276,12 @@ fn frontend_config(
 }
 
 fn validate_managed_cli(cli: &Cli) -> Result<(), String> {
+    if cli.list_rules {
+        return Err("--list-rules is not allowed with --managed".to_string());
+    }
+    if cli.explain.is_some() {
+        return Err("--explain is not allowed with --managed".to_string());
+    }
     if cli.lang.is_empty() {
         return Err("--managed requires an explicit --lang selection".to_string());
     }
@@ -346,6 +357,7 @@ fn resolve_entry_owners(
             "explicit project \"{entry}\" is not owned by any selected language frontend"
         ));
     }
+    verify_project_entry_exists_in_root(root, entry)?;
     let matched: Vec<Language> = owners
         .into_iter()
         .filter(|lang| selected_langs.contains(lang))
@@ -359,6 +371,29 @@ fn resolve_entry_owners(
         ));
     }
     Ok(matched)
+}
+
+fn verify_project_entry_exists_in_root(root: &Path, entry: &str) -> Result<(), String> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return Err("explicit project entry must not be empty".to_string());
+    }
+    let raw = Path::new(trimmed);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
+    let resolved = candidate
+        .canonicalize()
+        .map_err(|err| format!("explicit project \"{entry}\" cannot be resolved: {err}"))?;
+    if !resolved.starts_with(root) {
+        return Err(format!(
+            "explicit project \"{entry}\" escapes scan root {}",
+            root.display()
+        ));
+    }
+    Ok(())
 }
 
 fn registered_frontends() -> Vec<Box<dyn LanguageFrontend>> {

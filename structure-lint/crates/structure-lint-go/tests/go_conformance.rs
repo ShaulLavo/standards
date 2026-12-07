@@ -2019,7 +2019,7 @@ func Route(step string, a, b, user string) int {
 	case "--json", "/tmp/x", "human prose with spaces":
 		return 3
 	}
-	if (step) == "retry" || step == "abort" {
+	if (/* route */ step) == "retry" || step == (/* tag */ "abort") {
 		return 4
 	}
 	if a == "left" || b == "right" {
@@ -2027,6 +2027,18 @@ func Route(step string, a, b, user string) int {
 	}
 	if user == "brine" {
 		return 6
+	}
+	return 0
+}
+
+func DistinctTargets(m map[string]string, x, y string) int {
+	if m["a b"] == "space_one" || m["a  b"] == "space_two" {
+		return 1
+	}
+	if state := x; state == "shadow_one" {
+		return 2
+	} else if state := y; state == "shadow_two" {
+		return 3
 	}
 	return 0
 }
@@ -2050,6 +2062,9 @@ func Check(step string, a, b, user string) bool {
 		return false
 	}
 	if user == "brine" {
+		return true
+	}
+	if step == "space_one" || user == "shadow_one" {
 		return true
 	}
 	return step == "completed"

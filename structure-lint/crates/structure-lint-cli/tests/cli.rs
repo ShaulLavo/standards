@@ -449,7 +449,7 @@ fn managed_mode_enforces_scope_only_config_mixed_projects_and_per_lang_completen
             .contains("no entries owned by requested language \"rust\"")
     );
 
-    // 3. Per-language completeness fails closed when any requested language scans zero files.
+    // 3. Per-language completeness fails closed in `--json`, `--graph json`, and text output, naming the missing language.
     let partial_lang = bin()
         .args([
             dir.path().join("api").to_str().unwrap(),
@@ -463,9 +463,44 @@ fn managed_mode_enforces_scope_only_config_mixed_projects_and_per_lang_completen
     let partial_json: serde_json::Value = serde_json::from_slice(&partial_lang.stdout).unwrap();
     assert_eq!(partial_json["complete"], false);
 
-    // 4. Managed CLI rejects missing --lang and overriding flags.
+    let partial_graph = bin()
+        .args([
+            dir.path().join("api").to_str().unwrap(),
+            "--lang",
+            "go,rust",
+            "--graph",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(partial_graph.status.code(), Some(2));
+    assert!(partial_graph.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&partial_graph.stderr).contains("rust"));
+
+    let partial_text = bin()
+        .args([
+            dir.path().join("api").to_str().unwrap(),
+            "--lang",
+            "go,rust",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(partial_text.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&partial_text.stdout).contains("rust"));
+
+    // 4. Managed CLI rejects missing --lang, metadata flags, and overriding flags.
     for bad_args in [
         vec!["--managed", "--json"],
+        vec!["--managed", "--list-rules"],
+        vec![
+            "--managed",
+            "--lang",
+            "go",
+            "--rule",
+            "long-file",
+            "--explain",
+            "long-file",
+        ],
         vec!["--managed", "--lang", "go", "--rule", "long-file", "--json"],
         vec![
             "--managed",
@@ -483,23 +518,28 @@ fn managed_mode_enforces_scope_only_config_mixed_projects_and_per_lang_completen
         assert_eq!(out.status.code(), Some(2));
     }
 
-    // 5. Managed mode rejects unowned entries in `projects`.
-    std::fs::write(
-        dir.path().join("structure-lint.toml"),
+    // 5. Managed mode rejects missing sibling-looking entries and unowned entries in `projects`.
+    for bad_projects in [
+        "projects = [\"api/go.mod\", \"web/typo.json\"]\n",
         "projects = [\"web/tsconfig.json\", \"api/go.mod\", \"bogus.py\"]\n",
-    )
-    .unwrap();
-    let unowned = bin()
-        .args([
-            dir.path().to_str().unwrap(),
-            "--managed",
-            "--lang",
-            "go",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(unowned.status.code(), Some(2));
+    ] {
+        std::fs::write(dir.path().join("structure-lint.toml"), bad_projects).unwrap();
+        let out = bin()
+            .args([
+                dir.path().to_str().unwrap(),
+                "--managed",
+                "--lang",
+                "go",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_projects:?}"
+        );
+    }
 
     // 6. Managed mode rejects non-scope config keys and empty `projects`.
     for bad_toml in [

@@ -46,6 +46,18 @@ pub struct ScanOutcome {
     pub exit_code: i32,
 }
 
+/// Returns requested languages that had zero scanned files in `languages`.
+pub fn missing_required_languages(
+    languages: &std::collections::BTreeMap<Language, usize>,
+    required_languages: &[Language],
+) -> Vec<Language> {
+    required_languages
+        .iter()
+        .copied()
+        .filter(|lang| languages.get(lang).copied().unwrap_or(0) == 0)
+        .collect()
+}
+
 /// Evaluates all enabled rules on `model` and builds a deterministic report + exit code.
 /// When `required_languages` is non-empty, every requested language must have at least one
 /// scanned file or the scan fails closed (`complete = false`, exit 2).
@@ -113,10 +125,8 @@ pub fn evaluate(
 
     let languages = model.language_counts();
     let files = model.files.len();
-    let all_required_present = required_languages
-        .iter()
-        .all(|lang| languages.get(lang).copied().unwrap_or(0) > 0);
-    let complete = files > 0 && model.unresolved_imports.is_empty() && all_required_present;
+    let missing_langs = missing_required_languages(&languages, required_languages);
+    let complete = files > 0 && model.unresolved_imports.is_empty() && missing_langs.is_empty();
     let report = JsonReport::from_outcome(
         complete,
         files,

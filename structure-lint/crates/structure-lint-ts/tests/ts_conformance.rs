@@ -157,7 +157,7 @@ fn nuxt4_parent_relative_include_and_sfc_resolution() {
     assert!(outcome.report.complete);
     assert_eq!(outcome.report.files, 2);
     assert_eq!(outcome.report.unresolved_internal, 0);
-    let graph_json = render_graph_json(&build_graph_report(&model));
+    let graph_json = render_graph_json(&build_graph_report(&model, &[]));
     assert!(graph_json.contains("app/pages/index.vue"));
     assert!(graph_json.contains("app/composables/c.ts"));
 }
@@ -734,7 +734,7 @@ fn built_dist_matches_clean_checkout_and_exports_and_missing_local_deps_fail_clo
     let (model, out) = run_ts(built_dir.path()).unwrap();
     assert_eq!(out.exit_code, EXIT_CLEAN);
     assert_eq!(model.edges.len(), 1);
-    let graph_json = render_graph_json(&build_graph_report(&model));
+    let graph_json = render_graph_json(&build_graph_report(&model, &[]));
     assert!(
         graph_json.contains("\"to\": \"src/index.ts\""),
         "built dist import must redirect to src/index.ts: {graph_json}"
@@ -828,7 +828,7 @@ fn type_only_unresolved_fails_closed_and_graph_emits_exact_edge_kinds() {
         "type-only back-edge must not form cycle"
     );
     assert!(out.report.complete);
-    let graph_json = render_graph_json(&build_graph_report(&model));
+    let graph_json = render_graph_json(&build_graph_report(&model, &[]));
     assert!(
         graph_json.contains("\"kind\": \"type-only\""),
         "{graph_json}"
@@ -1156,7 +1156,7 @@ fn workspace_exports_respects_conditions_root_dot_and_custom_source_entry() {
     let (m_clean, out_clean) = run_ts(custom_src.path()).unwrap();
     assert_eq!(out_clean.exit_code, EXIT_CLEAN);
     assert_eq!(m_clean.edges.len(), 1);
-    let g_clean = render_graph_json(&build_graph_report(&m_clean));
+    let g_clean = render_graph_json(&build_graph_report(&m_clean, &[]));
     assert!(g_clean.contains("\"to\": \"packages/p/src/main.ts\""));
 
     write_files(
@@ -1166,7 +1166,10 @@ fn workspace_exports_respects_conditions_root_dot_and_custom_source_entry() {
     let (m_built, out_built) = run_ts(custom_src.path()).unwrap();
     assert_eq!(out_built.exit_code, EXIT_CLEAN);
     assert_eq!(m_built.edges.len(), 1);
-    assert_eq!(g_clean, render_graph_json(&build_graph_report(&m_built)));
+    assert_eq!(
+        g_clean,
+        render_graph_json(&build_graph_report(&m_built, &[]))
+    );
 }
 
 #[test]
@@ -1388,7 +1391,7 @@ fn real_lib_source_root_export_custom_source_condition_order_vue_dotted_tag_and_
     let (m_lib, out_lib) = run_ts(lib_dir.path()).unwrap();
     assert_eq!(out_lib.exit_code, EXIT_CLEAN);
     assert_eq!(m_lib.edges.len(), 1);
-    let g_lib = render_graph_json(&build_graph_report(&m_lib));
+    let g_lib = render_graph_json(&build_graph_report(&m_lib, &[]));
     assert!(g_lib.contains("\"to\": \"lib/a.ts\""));
 
     // 2. Authorized root `exports: "./dist/index.js"` with `source: "./src/main.ts"` redirects
@@ -1415,7 +1418,7 @@ fn real_lib_source_root_export_custom_source_condition_order_vue_dotted_tag_and_
     );
     let (m_clean, out_clean) = run_ts(exp_src.path()).unwrap();
     assert_eq!(out_clean.exit_code, EXIT_CLEAN);
-    let g_clean = render_graph_json(&build_graph_report(&m_clean));
+    let g_clean = render_graph_json(&build_graph_report(&m_clean, &[]));
     assert!(g_clean.contains("\"to\": \"packages/p/src/main.ts\""));
 
     write_files(
@@ -1433,7 +1436,10 @@ fn real_lib_source_root_export_custom_source_condition_order_vue_dotted_tag_and_
     }
     let (m_built, out_built) = run_ts(exp_src.path()).unwrap();
     assert_eq!(out_built.exit_code, EXIT_CLEAN);
-    assert_eq!(g_clean, render_graph_json(&build_graph_report(&m_built)));
+    assert_eq!(
+        g_clean,
+        render_graph_json(&build_graph_report(&m_built, &[]))
+    );
 
     // 3. Export condition selection follows manifest key order (`import` before `default`/`development`).
     let order_dir = tempdir().unwrap();
@@ -1460,7 +1466,7 @@ fn real_lib_source_root_export_custom_source_condition_order_vue_dotted_tag_and_
     );
     let (m_ord, out_ord) = run_ts(order_dir.path()).unwrap();
     assert_eq!(out_ord.exit_code, EXIT_CLEAN);
-    let g_ord = render_graph_json(&build_graph_report(&m_ord));
+    let g_ord = render_graph_json(&build_graph_report(&m_ord, &[]));
     assert!(
         g_ord.contains("\"to\": \"packages/p/src/import.js\""),
         "must pick manifest-first active condition `import`: {g_ord}"
@@ -1576,7 +1582,7 @@ fn active_null_export_blocks_conditional_redirect_stays_stable_and_native_js_lib
     }
     let (m_before, out_before) = run_ts(cond_dir.path()).unwrap();
     assert_eq!(out_before.exit_code, EXIT_CLEAN);
-    let g_before = render_graph_json(&build_graph_report(&m_before));
+    let g_before = render_graph_json(&build_graph_report(&m_before, &[]));
     assert!(
         g_before.contains("\"to\": \"packages/p/src/main.ts\""),
         "must redirect selected `import` condition to `source`, not fall back to `default`: {g_before}"
@@ -1587,7 +1593,10 @@ fn active_null_export_blocks_conditional_redirect_stays_stable_and_native_js_lib
     );
     let (m_after, out_after) = run_ts(cond_dir.path()).unwrap();
     assert_eq!(out_after.exit_code, EXIT_CLEAN);
-    assert_eq!(g_before, render_graph_json(&build_graph_report(&m_after)));
+    assert_eq!(
+        g_before,
+        render_graph_json(&build_graph_report(&m_after, &[]))
+    );
 
     // 3. Native JS package with `exports: "./lib/index.js"` resolves without workspace symlink.
     let js_lib = tempdir().unwrap();
@@ -1612,7 +1621,7 @@ fn active_null_export_blocks_conditional_redirect_stays_stable_and_native_js_lib
     );
     let (m_js, out_js) = run_ts(js_lib.path()).unwrap();
     assert_eq!(out_js.exit_code, EXIT_CLEAN);
-    let g_js = render_graph_json(&build_graph_report(&m_js));
+    let g_js = render_graph_json(&build_graph_report(&m_js, &[]));
     assert!(
         g_js.contains("\"to\": \"packages/p/lib/index.js\""),
         "native JS `exports: ./lib/index.js` must resolve without node_modules symlink: {g_js}"
@@ -1641,7 +1650,7 @@ fn active_null_export_blocks_conditional_redirect_stays_stable_and_native_js_lib
     );
     let (m_tf, out_tf) = run_ts(types_first.path()).unwrap();
     assert_eq!(out_tf.exit_code, EXIT_CLEAN);
-    let g_tf = render_graph_json(&build_graph_report(&m_tf));
+    let g_tf = render_graph_json(&build_graph_report(&m_tf, &[]));
     assert!(
         g_tf.contains("\"to\": \"packages/p/src/index.ts\""),
         "runtime `import` must take precedence over separate legacy `types` condition: {g_tf}"
@@ -1676,7 +1685,7 @@ fn active_null_export_blocks_conditional_redirect_stays_stable_and_native_js_lib
         );
         let (m_override, out_override) = run_ts(null_dir.path()).unwrap();
         assert_eq!(out_override.exit_code, EXIT_CLEAN);
-        let g_override = render_graph_json(&build_graph_report(&m_override));
+        let g_override = render_graph_json(&build_graph_report(&m_override, &[]));
         assert!(
             g_override.contains("\"to\": \"packages/app/src/override.ts\""),
             "explicit tsconfig `paths` alias must not be blocked by workspace package `exports`: {g_override}"
@@ -1706,7 +1715,7 @@ fn active_null_export_blocks_conditional_redirect_stays_stable_and_native_js_lib
     );
     let (m_arr, out_arr) = run_ts(arr_dir.path()).unwrap();
     assert_eq!(out_arr.exit_code, EXIT_CLEAN);
-    let g_arr = render_graph_json(&build_graph_report(&m_arr));
+    let g_arr = render_graph_json(&build_graph_report(&m_arr, &[]));
     assert!(
         g_arr.contains("\"to\": \"packages/p/src/index.js\""),
         "export array must continue past `null` to `./src/index.js`: {g_arr}"
