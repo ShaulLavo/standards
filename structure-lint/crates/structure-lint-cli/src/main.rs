@@ -60,6 +60,10 @@ struct Cli {
     #[arg(long, value_name = "KEY[=VAL]")]
     rust_cfg: Vec<String>,
 
+    /// Go production build profile (`goos/goarch`, default: linux/amd64).
+    #[arg(long, value_name = "GOOS/GOARCH")]
+    go_target: Option<String>,
+
     /// Comma-separated rule IDs to run.
     #[arg(long, value_delimiter = ',')]
     rule: Vec<String>,
@@ -131,6 +135,12 @@ fn run(cli: Cli) -> Result<i32, String> {
         config.rust_target = Some(target);
     }
     config.rust_cfgs.extend(cli.rust_cfg);
+    if let Some(target) = cli.go_target {
+        if target.trim().is_empty() {
+            return Err("--go-target must not be empty".to_string());
+        }
+        config.go_target = Some(target);
+    }
     let effective_langs = requested_langs
         .or_else(|| config.languages.clone())
         .unwrap_or_else(|| Language::ALL.to_vec());
@@ -307,5 +317,6 @@ fn registered_frontends() -> Vec<Box<dyn LanguageFrontend>> {
     vec![
         Box::new(structure_lint_ts::TsFrontend),
         Box::new(structure_lint_rust::RustFrontend),
+        Box::new(structure_lint_go::GoFrontend),
     ]
 }

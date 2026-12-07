@@ -33,7 +33,7 @@ fn invalid_args_and_config_fail_closed_with_exit_2() {
     assert!(String::from_utf8_lossy(&bad_cfg.stderr).contains("unknown config key"));
 
     let unimplemented_rule = bin()
-        .args([dir.path().to_str().unwrap(), "--rule", "go/wide-package"])
+        .args([dir.path().to_str().unwrap(), "--rule", "not-a-real-rule"])
         .output()
         .unwrap();
     assert_eq!(unimplemented_rule.status.code(), Some(2));
@@ -44,7 +44,7 @@ fn invalid_args_and_config_fail_closed_with_exit_2() {
 fn requesting_unshipped_language_fails_closed_with_exit_2() {
     let dir = tempdir().unwrap();
     let out = bin()
-        .args([dir.path().to_str().unwrap(), "--lang", "go"])
+        .args([dir.path().to_str().unwrap(), "--lang", "zig"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -263,7 +263,33 @@ fn explicit_projects_route_by_language_and_reject_unowned_entries() {
     assert_eq!(custom_json["complete"], true);
     assert_eq!(custom_json["languages"]["ts"], 2);
 
-    // 5. Unowned explicit project entry fails closed with exit 2.
+    // 5. Go-only explicit `projects = ["go.mod"]` passes without `--lang`.
+    let go_dir = tempdir().unwrap();
+    std::fs::write(
+        go_dir.path().join("structure-lint.toml"),
+        "projects = [\"go.mod\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        go_dir.path().join("go.mod"),
+        "module example.com/solo\n\ngo 1.26.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        go_dir.path().join("main.go"),
+        "package main\n\nfunc main() {}\n",
+    )
+    .unwrap();
+    let go_out = bin()
+        .args([go_dir.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(go_out.status.code(), Some(0));
+    let go_json: serde_json::Value = serde_json::from_slice(&go_out.stdout).unwrap();
+    assert_eq!(go_json["complete"], true);
+    assert_eq!(go_json["languages"]["go"], 1);
+
+    // 6. Unowned explicit project entry fails closed with exit 2.
     std::fs::write(
         ts_dir.path().join("structure-lint.toml"),
         "projects = [\"tsconfig.json\", \"unknown.py\"]\n",
