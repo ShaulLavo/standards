@@ -248,6 +248,17 @@ describe('report warning and runtime-error extraction', () => {
     expect(multiResult.warningsText).not.toContain(`go: warning: stderr-${MAX_UNIQUE_WARNINGS - 1}`)
     expect(multiResult.warningsText).toContain('... (additional warnings omitted)')
 
+    // Same warning started early on stdout and repeated on stderr after the 50-entry cap marks its count partial (×1+).
+    const crossCap = createLogScanner()
+    crossCap.pushChunk('stdout', '(!) repeat diagnostic\n')
+    for (let i = 0; i < MAX_UNIQUE_WARNINGS; i += 1) {
+      crossCap.pushChunk('stderr', `go: warning: cap-${i}\n`)
+    }
+    crossCap.pushChunk('stderr', '(!) repeat diagnostic\nordinary line\n')
+    const crossCapResult = crossCap.finalize()
+    expect(crossCapResult.totalWarnings).toBe(MAX_UNIQUE_WARNINGS + 2)
+    expect(crossCapResult.warningsText).toContain('(×1+) (!) repeat diagnostic')
+
     // Forced incomplete close discards unterminated fragments so split credentials cannot leak.
     const forced = createLogScanner()
     forced.pushChunk('stderr', 'go: warning: completed line\n')

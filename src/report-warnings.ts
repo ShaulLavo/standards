@@ -167,6 +167,7 @@ interface StoredWarning {
   readonly text: string
   startSeq: number
   count: number
+  countUncertain: boolean
 }
 
 class WarningAccumulator {
@@ -194,15 +195,21 @@ class WarningAccumulator {
     }
     if (this.entries.length < MAX_UNIQUE_WARNINGS) {
       this.indexByKey.set(text, this.entries.length)
-      this.entries.push({ text, startSeq, count: 1 })
+      this.entries.push({ text, startSeq, count: 1, countUncertain: false })
       return
     }
+    const hadPriorOmission = this.omittedAdditional
     this.omittedAdditional = true
     const latestIndex = this.findLatestEntryIndex()
     const latest = latestIndex === -1 ? undefined : this.entries[latestIndex]
     if (latest === undefined || startSeq >= latest.startSeq) return
     this.indexByKey.delete(latest.text)
-    this.entries[latestIndex] = { text, startSeq, count: 1 }
+    this.entries[latestIndex] = {
+      text,
+      startSeq,
+      count: 1,
+      countUncertain: hadPriorOmission,
+    }
     this.indexByKey.set(text, latestIndex)
   }
 
@@ -214,7 +221,7 @@ class WarningAccumulator {
       blocks.push(`[scan incomplete: ${incompleteReason}]`)
     }
     for (const entry of ordered) {
-      blocks.push(entry.count > 1 ? `(×${entry.count}) ${entry.text}` : entry.text)
+      blocks.push(formatStoredWarning(entry))
     }
     if (this.omittedAdditional) {
       blocks.push('... (additional warnings omitted)')
@@ -242,6 +249,11 @@ class WarningAccumulator {
     }
     return latestIndex
   }
+}
+
+function formatStoredWarning(entry: StoredWarning): string {
+  if (entry.countUncertain) return `(×${entry.count}+) ${entry.text}`
+  return entry.count > 1 ? `(×${entry.count}) ${entry.text}` : entry.text
 }
 
 interface PendingPluginHeader {
