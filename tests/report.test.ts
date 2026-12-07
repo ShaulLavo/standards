@@ -2423,8 +2423,26 @@ describe('standards report run and report record --log-file', () => {
   test('report run maintains stdout backpressure across direct child exit with an unread reader', async () => {
     const dir = join(scratch, 'report-run-backpressure')
     const markerFile = join(scratch, 'bp-marker.txt')
+    const backpressureFile = join(scratch, 'bp-hit.txt')
     const parentExitedFile = join(scratch, 'bp-parent-exited.txt')
     const pidFile = join(scratch, 'bp-descendant.pid')
+    const preloadFile = join(scratch, 'bp-preload.mjs')
+    writeFileSync(
+      preloadFile,
+      [
+        "import { writeFileSync } from 'node:fs'",
+        'const origWrite = process.stdout.write.bind(process.stdout)',
+        'let signaled = false',
+        'process.stdout.write = (...args) => {',
+        '  const ok = origWrite(...args)',
+        '  if (!ok && !signaled) {',
+        '    signaled = true',
+        `    writeFileSync(${JSON.stringify(backpressureFile)}, '1')`,
+        '  }',
+        '  return ok',
+        '}',
+      ].join('\n'),
+    )
     const descendantCode = `
       const fs = require('node:fs');
       setTimeout(() => {
@@ -2439,17 +2457,16 @@ describe('standards report run and report record --log-file', () => {
         fs.writeFileSync(${JSON.stringify(markerFile)}, 'done');
       }, 200);
     `
-    // Pump 4 KiB lines until stdout hits backpressure and stops draining for 120ms, which causally
-    // proves the wrapper's stdout write already returned false (waitingDrain=true) and paused
-    // child.stdout BEFORE the direct child exits and spawns the unref'd 8 MiB descendant.
+    // Pump 4 KiB lines until the wrapper explicitly signals that process.stdout.write returned
+    // false (waitingDrain=true), guaranteeing pre-exit backpressure independent of scheduling.
     const parentCode = `
       const fs = require('node:fs');
       const { spawn } = require('node:child_process');
       const line = 'x'.repeat(4095) + '\\n';
-      let stalled = false;
+      let finished = false;
       function finish() {
-        if (stalled) return;
-        stalled = true;
+        if (finished) return;
+        finished = true;
         const child = spawn('node', ['-e', ${JSON.stringify(descendantCode)}], {
           stdio: ['ignore', 'inherit', 'inherit'],
           detached: true,
@@ -2459,14 +2476,21 @@ describe('standards report run and report record --log-file', () => {
         fs.writeFileSync(${JSON.stringify(parentExitedFile)}, '1');
         process.exit(0);
       }
+      const checkTimer = setInterval(() => {
+        if (fs.existsSync(${JSON.stringify(backpressureFile)})) {
+          clearInterval(checkTimer);
+          finish();
+        }
+      }, 10);
       function pump() {
-        while (!stalled) {
+        while (!finished) {
+          if (fs.existsSync(${JSON.stringify(backpressureFile)})) {
+            clearInterval(checkTimer);
+            finish();
+            return;
+          }
           if (!process.stdout.write(line)) {
-            const timer = setTimeout(finish, 120);
-            process.stdout.once('drain', () => {
-              clearTimeout(timer);
-              pump();
-            });
+            process.stdout.once('drain', pump);
             return;
           }
         }
@@ -2475,7 +2499,21 @@ describe('standards report run and report record --log-file', () => {
     `
     const wrapper = spawn(
       'node',
-      [CLI, 'report', 'run', '--gate', 'bp', '--dir', dir, '--', 'node', '-e', parentCode],
+      [
+        '--import',
+        preloadFile,
+        CLI,
+        'report',
+        'run',
+        '--gate',
+        'bp',
+        '--dir',
+        dir,
+        '--',
+        'node',
+        '-e',
+        parentCode,
+      ],
       { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
     )
     wrapper.stderr.resume()
@@ -2484,7 +2522,8 @@ describe('standards report run and report record --log-file', () => {
       wrapper.once('exit', (code) => resolveExit(code))
     })
     try {
-      // Wait for the direct child to exit and past the descendant's 200ms start delay while stdout stays unread.
+      // Wait for wrapper backpressure signal, direct child exit, and past the descendant's 200ms start delay.
+      await waitForFile(backpressureFile, 3_000)
       await waitForFile(parentExitedFile, 3_000)
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 500))
       expect(existsSync(markerFile)).toBe(false)
