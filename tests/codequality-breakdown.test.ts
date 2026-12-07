@@ -103,6 +103,10 @@ test('module labels group packages generically at packages/<pkg> and normalize p
     language: 'TypeScript',
     module: 'packages/core',
   })
+  expect(classifyPath('\\leading-backslash.ts').module).toBe('(root)')
+  expect(classifyPath('   /spaced-dir.ts').module).toBe('(root)')
+  expect(classifyPath('packages/   /entry.ts').module).toBe('packages')
+  expect(classifyPath(' src /entry.ts').module).toBe('src')
 })
 
 test('every file and recursive function is counted once in each independently scored breakdown', () => {
