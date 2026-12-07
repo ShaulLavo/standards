@@ -17,6 +17,7 @@ interface IngestGatePayload {
   readonly status: GateStatus
   readonly exitCode: number
   readonly durationMs: number
+  readonly durationMeasured?: boolean
   readonly timestamp: number
   readonly producerJob?: string
   readonly producerAttempt?: number
@@ -403,6 +404,7 @@ function toIngestGate(record: GateRecord): IngestGatePayload {
     status: record.status,
     exitCode: record.exitCode,
     durationMs: record.durationMs,
+    ...(record.durationMeasured === false ? { durationMeasured: false } : {}),
     timestamp: record.timestamp,
     ...(record.producerJob !== undefined ? { producerJob: record.producerJob } : {}),
     ...(record.producerAttempt !== undefined ? { producerAttempt: record.producerAttempt } : {}),

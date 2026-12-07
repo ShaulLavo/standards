@@ -391,6 +391,85 @@ describe('comparable gate timing deltas and cache status', () => {
     expect(summary).toContain('| ✅ | **fractional-near** | ok | 6.0s |')
     expect(summary).toContain('| ✅ | **unmeasured** | ok | 0ms |')
     expect(summary).toContain('| ✅ | **measured-zero** | ok | 0ms (-100%) |')
+
+    // Ingest payload carries durationMeasured: false only for unmeasured rows.
+    const loaded = readReportDir(dir)
+    const payload = buildIngestPayload({
+      reportSource: 'check',
+      status: 'success',
+      gates: loaded.gates,
+    })
+    const byGate = new Map(payload.gates.map((g) => [g.gate, g]))
+    expect(byGate.get('unmeasured')?.durationMeasured).toBe(false)
+    expect(byGate.get('measured-zero')?.durationMeasured).toBeUndefined()
+
+    // Fractional 9999.5 median from ingest keeps an 8000ms run below the 20% threshold,
+    // and a failed spawn (`durationMeasured: false`) suppresses `-100%`.
+    const spawnDir = join(scratch, 'spawn-and-fractional-dir')
+    const spawnRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'missing-bin',
+        '--dir',
+        spawnDir,
+        '--',
+        'definitely-nonexistent-binary-for-standards-test',
+      ],
+      REPO_ROOT,
+      scratch,
+    )
+    expect(spawnRun.exitCode).toBe(2)
+    const fastRun = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'lint',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--duration-ms',
+        '8000',
+        '--dir',
+        spawnDir,
+      ],
+      REPO_ROOT,
+      scratch,
+    )
+    expect(fastRun.exitCode).toBe(0)
+    const fractionalServer = await startJsonServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true,"baselineGateP50Ms":{"missing-bin":10000,"lint":9999.5}}')
+    })
+    try {
+      const summaryOut = join(scratch, 'spawn-fractional-summary.md')
+      const repOut = await runCliAsync(
+        [
+          'report',
+          '--status',
+          'failure',
+          '--dir',
+          spawnDir,
+          '--summary-file',
+          summaryOut,
+          '--ingest-url',
+          fractionalServer.url,
+          '--ingest-token',
+          'tok-1',
+        ],
+        REPO_ROOT,
+        scratch,
+      )
+      expect(repOut.exitCode).toBe(0)
+      const rendered = readFileSync(summaryOut, 'utf8')
+      expect(rendered).toContain('| ✅ | **lint** | ok | 8.0s |')
+      expect(rendered).not.toContain('(-100%)')
+    } finally {
+      await fractionalServer.close()
+    }
   })
 
   test('requires native Go package footer lines for cache detection and rejects file-based cache conflicts without report dir', async () => {
@@ -429,6 +508,42 @@ describe('comparable gate timing deltas and cache status', () => {
     expect(rec.exitCode).toBe(0)
     const loaded = readReportDir(dir)
     expect(loaded.gates[0]?.metrics?.cache).toBe('hit')
+
+    // Native Go untimed failure footers ([build failed] / [setup failed]) prevent a false cache hit
+    // and are not added to slowest timing samples.
+    const buildFailDir = join(scratch, 'go-build-fail-dir')
+    const buildFailLog = join(scratch, 'go-build-fail.log')
+    writeFileSync(
+      buildFailLog,
+      [
+        'ok  \texample.org/cached\t(cached)',
+        'FAIL\texample.org/broken [build failed]',
+        'FAIL\texample.org/setup [setup failed]',
+        '',
+      ].join('\n'),
+    )
+    const buildFailRec = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'go-build-fail',
+        '--status',
+        'failed',
+        '--summary',
+        'build failed',
+        '--log-file',
+        buildFailLog,
+        '--dir',
+        buildFailDir,
+      ],
+      REPO_ROOT,
+      scratch,
+    )
+    expect(buildFailRec.exitCode).toBe(0)
+    const buildFailLoaded = readReportDir(buildFailDir)
+    expect(buildFailLoaded.gates[0]?.metrics?.cache).toBe('partial')
+    expect(buildFailLoaded.gates[0]?.metrics?.tests?.slowest).toBeUndefined()
 
     const metricsFile = join(scratch, 'conflict-metrics.json')
     writeFileSync(metricsFile, JSON.stringify({ cache: 'hit' }))

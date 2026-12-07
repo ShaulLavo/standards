@@ -686,6 +686,7 @@ function resolveRunOutcome(
       stderrNote: `standards report run: cannot spawn ${command}: ${detail}.\n`,
       record: {
         ...base,
+        durationMeasured: false,
         status: GATE_STATUS.failed,
         exitCode: EXIT.failed,
         summary: `failed to spawn ${command}: ${detail}`,

@@ -39,6 +39,7 @@ const CARGO_RESULT_PATTERN =
 const GO_OK_PKG_PATTERN =
   /^ok {2}\t(\S+)\t(?:(\d+(?:\.\d+)?)s|(\(cached\)))(?:\tcoverage: (?:\d+(?:\.\d+)?% of statements(?: in [^\t]+)?|\[no statements\]))?(?:\s?\[(?:no tests to run|no fuzz tests to fuzz|-fuzz matches more than one fuzz test, won't fuzz)\])?$/
 const GO_FAIL_PKG_PATTERN = /^FAIL\t(\S+)\t(\d+(?:\.\d+)?)s$/
+const GO_FAIL_UNTIMED_PKG_PATTERN = /^FAIL\t(\S+) \[(?:build|setup) failed\]$/
 const GO_VERBOSE_TEST_PATTERN = /^--- (PASS|FAIL|SKIP):\s+\S+\s+\([\d.]+s\)$/
 
 export interface TestTelemetryResult {
@@ -117,7 +118,7 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
   let hasUnreconciledRunner = false
   let reconciledTotal = 0
   let goCachedPackages = 0
-  let goTimedPackages = 0
+  let goUncachedPackages = 0
 
   function scopeKey(line: CleanedLogLine): string {
     return `${line.stream}\0${line.taskPrefix}`
@@ -509,7 +510,7 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     if (pkg.cached) {
       goCachedPackages += 1
     } else {
-      goTimedPackages += 1
+      goUncachedPackages += 1
       const ms = parseDurationToMs(pkg.durationSeconds, 's')
       if (ms !== undefined) recordFileDuration(stream, taskPrefix, pkg.pkg, ms, true)
     }
@@ -567,7 +568,7 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
       finalizeCargoSplitQueues()
       const detectedCache = scanIncomplete
         ? undefined
-        : resolveGoCacheStatus(goCachedPackages, goTimedPackages)
+        : resolveGoCacheStatus(goCachedPackages, goUncachedPackages)
       const slowest = slowestOmittedDueToCap ? undefined : selectTopSlowest(fileDurations)
       const hasCounts = sawAnySummary
       const hasSlowest = slowest !== undefined && slowest.length > 0
@@ -667,6 +668,13 @@ function parseGoPackageLine(matchLine: string): ParsedGoPackage | undefined {
     return {
       pkg: failPkg[1],
       durationSeconds: failPkg[2],
+      cached: false,
+    }
+  }
+  const untimedFail = GO_FAIL_UNTIMED_PKG_PATTERN.exec(matchLine)
+  if (untimedFail?.[1] !== undefined) {
+    return {
+      pkg: untimedFail[1],
       cached: false,
     }
   }
