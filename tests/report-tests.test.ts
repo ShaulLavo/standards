@@ -375,12 +375,13 @@ describe('test runner telemetry extraction', () => {
     expect(longCapped.slowestOmittedDueToCap).toBe(true)
     expect(longCapped.tests).toBeUndefined()
 
-    // 5,000 unrecognized Turbo task lines including "Running build step" allocate zero scopes and do not trip caps.
+    // 7,500 unrecognized Turbo task lines including parenthesized "Running lint (cached)" allocate zero scopes.
     const noiseCollector = createTestTelemetryCollector()
     const noiseScanner = createLogScanner({ subscribers: [noiseCollector] })
     for (let i = 0; i < 2_500; i += 1) {
       noiseScanner.pushChunk('combined', `pkg-${i}:build: compiling\n`)
       noiseScanner.pushChunk('combined', `pkg-${i}:build: Running build step\n`)
+      noiseScanner.pushChunk('combined', `pkg-${i}:build: Running lint (cached)\n`)
     }
     noiseScanner.pushChunk('combined', 'Running 1 test using 1 worker\n')
     noiseScanner.pushChunk('combined', '  ✓  1 e2e/status.spec.ts:2:1 › active (31ms)\n')
@@ -392,23 +393,38 @@ describe('test runner telemetry extraction', () => {
     expect(noiseResult.derivedInputsCount).toBe(1)
     expect(noiseResult.tests?.slowest).toEqual([{ path: 'e2e/status.spec.ts', durationMs: 31 }])
 
-    // Native Cargo stderr target header pairs with stdout test result for slowest timing.
-    const cargoCollector = createTestTelemetryCollector()
-    const cargoScanner = createLogScanner({ subscribers: [cargoCollector] })
-    cargoScanner.pushChunk(
-      'stderr',
-      '     Running unittests src/lib.rs (target/debug/deps/demo-123)\n',
-    )
-    cargoScanner.pushChunk(
-      'stdout',
-      'test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s\n',
-    )
-    cargoScanner.endStream('stderr')
-    cargoScanner.endStream('stdout')
-    const cargoScan = cargoScanner.finalize()
-    const cargoResult = cargoCollector.finalize(cargoScan.scanIncompleteReason !== undefined)
-    expect(cargoResult.derivedInputsCount).toBe(4)
-    expect(cargoResult.tests?.slowest).toEqual([{ path: 'src/lib.rs', durationMs: 850 }])
+    // Native Cargo pairs multiple targets and results in FIFO order regardless of stderr-first or stdout-first delivery.
+    const cargoStderr = [
+      '     Running unittests src/lib.rs (target/debug/deps/demo-123)',
+      '     Running tests/integration.rs (target/debug/deps/integration-456)',
+      '   Doc-tests demo',
+    ].join('\n')
+    const cargoStdout = [
+      'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s',
+      'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.60s',
+      'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s',
+    ].join('\n')
+    for (const order of ['stderr-first', 'stdout-first'] as const) {
+      const cargoCollector = createTestTelemetryCollector()
+      const cargoScanner = createLogScanner({ subscribers: [cargoCollector] })
+      if (order === 'stderr-first') {
+        cargoScanner.pushChunk('stderr', `${cargoStderr}\n`)
+        cargoScanner.pushChunk('stdout', `${cargoStdout}\n`)
+      } else {
+        cargoScanner.pushChunk('stdout', `${cargoStdout}\n`)
+        cargoScanner.pushChunk('stderr', `${cargoStderr}\n`)
+      }
+      cargoScanner.endStream('stderr')
+      cargoScanner.endStream('stdout')
+      const cargoScan = cargoScanner.finalize()
+      const cargoResult = cargoCollector.finalize(cargoScan.scanIncompleteReason !== undefined)
+      expect(cargoResult.derivedInputsCount).toBe(3)
+      expect(cargoResult.tests?.slowest).toEqual([
+        { path: 'tests/integration.rs', durationMs: 600 },
+        { path: 'src/lib.rs', durationMs: 120 },
+        { path: 'doc-tests:demo', durationMs: 50 },
+      ])
+    }
 
     // Preserving Turbo indentation for telemetry keeps indented prefixed warnings recognized.
     const turboWarn = scanTests(
