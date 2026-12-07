@@ -3160,7 +3160,7 @@ fn round8_explicit_type_beats_private_glob_and_arch_macro_does_not_shadow() {
 }
 
 #[test]
-fn round9_external_module_alias_shadows_without_false_edge_and_std_variant_does_not_shadow() {
+fn round9_and_10_external_aliases_std_env_consts_variant_and_glob_order() {
     // 1. `pub use syn::parse as item;` (unknown third-party external) shadows outer `a::item`:
     //    succeeds when `a::item` lacks `discouraged`, and emits no false edge when it has it.
     for with_local_discouraged in [false, true] {
@@ -3217,8 +3217,8 @@ fn round9_external_module_alias_shadows_without_false_edge_and_std_variant_does_
         }
     }
 
-    // 2. `pub use core::option::Option::Some as item;` is a value-namespace variant (even though
-    //    UpperCamelCase): it must NOT shadow outer `a::item`.
+    // 2. `pub use core::option::Option::Some as item;` occupies the type namespace in Rust,
+    //    so it must NOT emit a false runtime edge to outer `a/item/leaf.rs`.
     let variant_dir = tempdir().unwrap();
     write_files(
         variant_dir.path(),
@@ -3253,9 +3253,79 @@ fn round9_external_module_alias_shadows_without_false_edge_and_std_variant_does_
         .unwrap()
         .id;
     assert!(
-        m_v.edges
+        !m_v.edges
             .iter()
-            .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
-        "core::option::Option::Some variant alias must not shadow outer module a::item"
+            .any(|e| e.from_file == cid && e.to_file == lid),
+        "core::option::Option::Some variant alias occupies type namespace and must not emit edge to a/item/leaf.rs"
     );
+
+    // 3. `pub use std::env::consts as item;` is a real stdlib module and must shadow outer `a::item`.
+    let env_consts = tempdir().unwrap();
+    write_files(
+        env_consts.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r10-env-consts\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", ""),
+            ("src/b.rs", "pub use std::env::consts as item;\n"),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::a::item; { use crate::b::*; let _ = item::OS; } }\n",
+            ),
+        ],
+    );
+    let (_m_ec, out_ec) = run_rust(env_consts.path(), &Config::default()).unwrap();
+    assert!(
+        out_ec.report.complete,
+        "std::env::consts alias must shadow outer a::item without exiting 2"
+    );
+
+    // 4. Sibling globs in the same lexical scope: unknown external `syn::parse_str` must NOT erase
+    //    definite local `a::item` in EITHER import order.
+    for caller_src in [
+        "pub fn call() { use crate::b::*; use crate::a::*; item::leaf::g(); }\n",
+        "pub fn call() { use crate::a::*; use crate::b::*; item::leaf::g(); }\n",
+    ] {
+        let order_dir = tempdir().unwrap();
+        write_files(
+            order_dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"r10-glob-order\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsyn = \"=2.0.119\"\n",
+                ),
+                ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+                ("src/a.rs", "pub mod item;\n"),
+                ("src/a/item.rs", "pub mod leaf;\n"),
+                ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+                ("src/b.rs", "pub use syn::parse_str as item;\n"),
+                ("src/caller.rs", caller_src),
+            ],
+        );
+        let (m_ord, out_ord) = run_rust(order_dir.path(), &Config::default()).unwrap();
+        assert!(out_ord.report.complete);
+        let c_id = m_ord
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/caller.rs")
+            .unwrap()
+            .id;
+        let l_id = m_ord
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/a/item/leaf.rs")
+            .unwrap()
+            .id;
+        assert!(
+            m_ord
+                .edges
+                .iter()
+                .any(|e| e.from_file == c_id && e.to_file == l_id && e.kind == EdgeKind::Runtime),
+            "unknown external glob must not hide definite local glob in either import order: {caller_src}"
+        );
+    }
 }
