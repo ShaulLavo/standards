@@ -5,6 +5,7 @@ use crate::extract_body::{
 };
 use crate::facts::*;
 use crate::sfc::{extract_sfc_script, is_sfc_path};
+use crate::string_domains::extract_string_domains;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::Visit;
@@ -138,6 +139,7 @@ pub fn extract_file(
         state_mutations: Vec::new(),
         fn_return_types: FxHashMap::default(),
         component_wrappers: FxHashMap::default(),
+        string_domains: extract_string_domains(&parsed.program, &lines),
     };
 
     let literal_spans = collect_literal_spans(&parsed.program);

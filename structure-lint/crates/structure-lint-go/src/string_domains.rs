@@ -1,6 +1,7 @@
 use crate::modfile::decode_go_string_literal;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
+use structure_lint_core::rules::is_domain_ident_token;
 use tree_sitter::Node;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,7 +225,7 @@ impl<'a> Extractor<'a> {
         }
         let raw = inner.utf8_text(self.src).ok()?;
         let decoded = decode_go_string_literal(raw, self.rel_path).ok()?;
-        if !is_ident_token(&decoded) {
+        if !is_domain_ident_token(&decoded) {
             return None;
         }
         let line = u32::try_from(inner.start_position().row + 1).expect("line fits in u32");
@@ -294,17 +295,4 @@ fn is_atomic_literal(kind: &str) -> bool {
         kind,
         "interpreted_string_literal" | "raw_string_literal" | "rune_literal"
     )
-}
-
-fn is_ident_token(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < 2 || bytes.len() > 48 {
-        return false;
-    }
-    if !bytes[0].is_ascii_alphabetic() {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
