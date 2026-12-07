@@ -21,7 +21,7 @@ const fetchPullRequestAdvice = "Check out the pull request's merge commit (actio
 // The base is resolved for the scanned tree and never silently falls back to HEAD:
 //   - pull_request synthetic merge commit: its first parent;
 //   - push: event.before, or HEAD^ for a newly created branch;
-//   - otherwise: merge-base of HEAD and origin/main.
+//   - otherwise: merge-base of HEAD and origin's default branch (origin/HEAD or origin/main).
 func ReadAtBase(cwd, file string, env map[string]string) ([]byte, error) {
 	realCwd, err := ResolveWorkingDir(cwd)
 	if err != nil {
@@ -290,20 +290,52 @@ func newBranchBase(cwd string) (string, error) {
 	return parent, nil
 }
 
-func localBase(cwd string) (string, error) {
+type localDefaultRef struct {
+	full   string
+	label  string
+	branch string
+}
+
+func resolveLocalDefaultRef(cwd string) (localDefaultRef, bool, error) {
+	originHead, hasOriginHead, err := gitOutput(cwd, []string{"symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"}, true)
+	if err != nil {
+		return localDefaultRef{}, false, err
+	}
+	const prefix = "refs/remotes/origin/"
+	if hasOriginHead && strings.HasPrefix(originHead, prefix) {
+		_, ok, verifyErr := gitOutput(cwd, []string{"rev-parse", "--verify", "--quiet", originHead}, true)
+		if verifyErr != nil {
+			return localDefaultRef{}, false, verifyErr
+		}
+		if ok {
+			branch := strings.TrimPrefix(originHead, prefix)
+			return localDefaultRef{full: originHead, label: "origin/" + branch, branch: branch}, true, nil
+		}
+	}
 	_, hasMain, err := gitOutput(cwd, []string{"rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"}, true)
 	if err != nil {
-		return "", err
+		return localDefaultRef{}, false, err
 	}
 	if !hasMain {
-		return "", errors.New("there is no origin/main to find the comparison base with. Run: git fetch origin main")
+		return localDefaultRef{}, false, nil
 	}
-	base, ok, err := gitOutput(cwd, []string{"merge-base", "HEAD", "refs/remotes/origin/main"}, true)
+	return localDefaultRef{full: "refs/remotes/origin/main", label: "origin/main", branch: "main"}, true, nil
+}
+
+func localBase(cwd string) (string, error) {
+	ref, ok, err := resolveLocalDefaultRef(cwd)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
-		return "", errors.New("HEAD and origin/main share no fetched history, so the comparison base is unknown. Run: git fetch --unshallow origin main")
+		return "", errors.New("there is no origin/main to find the comparison base with. Run: git fetch origin main")
+	}
+	base, ok, err := gitOutput(cwd, []string{"merge-base", "HEAD", ref.full}, true)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("HEAD and %s share no fetched history, so the comparison base is unknown. Run: git fetch --unshallow origin %s", ref.label, ref.branch)
 	}
 	return base, nil
 }

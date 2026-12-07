@@ -12,7 +12,7 @@ type PathOps = Pick<typeof path, 'isAbsolute' | 'relative' | 'resolve' | 'sep'>
  * The base is resolved for the scanned tree and never falls back to HEAD:
  * - a pull request's merge commit: its first parent;
  * - a push: the commit before the push, or HEAD^ for a new branch;
- * - anywhere else: the merge base of HEAD and origin/main.
+ * - anywhere else: the merge base of HEAD and origin's default branch (origin/HEAD or origin/main).
  */
 export function readAtBase(cwd: string, file: string, env: Env = process.env): string | null {
   const top = git(cwd, ['rev-parse', '--show-toplevel'])
@@ -208,16 +208,35 @@ function eventPayload(env: Env): Record<string, unknown> {
 }
 
 function localBase(cwd: string): string {
-  if (git(cwd, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main']) === undefined) {
+  const ref = resolveLocalDefaultRef(cwd)
+  if (ref === undefined) {
     throw new GateError(
       'there is no origin/main to find the comparison base with. Run: git fetch origin main',
     )
   }
-  const base = git(cwd, ['merge-base', 'HEAD', 'refs/remotes/origin/main'])
+  const base = git(cwd, ['merge-base', 'HEAD', ref.full])
   if (base !== undefined) return base
   throw new GateError(
-    'HEAD and origin/main share no fetched history, so the comparison base is unknown. Run: git fetch --unshallow origin main',
+    `HEAD and ${ref.label} share no fetched history, so the comparison base is unknown. Run: git fetch --unshallow origin ${ref.branch}`,
   )
+}
+
+function resolveLocalDefaultRef(
+  cwd: string,
+): { readonly full: string; readonly label: string; readonly branch: string } | undefined {
+  const originHead = git(cwd, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])
+  if (
+    originHead !== undefined &&
+    originHead.startsWith('refs/remotes/origin/') &&
+    git(cwd, ['rev-parse', '--verify', '--quiet', originHead]) !== undefined
+  ) {
+    const branch = originHead.slice('refs/remotes/origin/'.length)
+    return { full: originHead, label: `origin/${branch}`, branch }
+  }
+  if (git(cwd, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main']) !== undefined) {
+    return { full: 'refs/remotes/origin/main', label: 'origin/main', branch: 'main' }
+  }
+  return undefined
 }
 
 /** Runs git and returns its output, trimmed unless asked not to, or undefined when it fails. */

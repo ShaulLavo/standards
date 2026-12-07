@@ -197,3 +197,49 @@ test('requireWithinRepo rejects Windows cross-drive paths and accepts nested pat
     requireWithinRepo('C:\\repo', 'C:\\other\\gates.json', '..\\other\\gates.json', path.win32),
   ).toThrow(/outside repository root/)
 })
+
+test('readAtBase resolves local default branch via origin/HEAD before falling back to origin/main', () => {
+  const outer = mkdtempSync(join(tmpdir(), 'standards-origin-head-'))
+  try {
+    const dir = join(outer, 'repo')
+    mkdirSync(join(dir, '.baselines'), { recursive: true })
+    git(dir, ['init', '-q', '-b', 'master'])
+
+    const masterBlob = `${JSON.stringify({ entries: [{ key: 'master', allowance: 1, reason: 'master' }] }, null, 2)}\n`
+    const mainBlob = `${JSON.stringify({ entries: [{ key: 'main', allowance: 1, reason: 'main' }] }, null, 2)}\n`
+    const baselineFile = join(dir, '.baselines', 'gates.json')
+    writeFileSync(baselineFile, masterBlob)
+    git(dir, ['add', '.'])
+    git(dir, ['commit', '-q', '-m', 'master base'])
+    git(dir, ['update-ref', 'refs/remotes/origin/master', 'HEAD'])
+    git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/master'])
+
+    // Even when a separate origin/main ref exists, origin/HEAD selects origin/master.
+    git(dir, ['checkout', '-q', '-b', 'stale-main'])
+    writeFileSync(baselineFile, mainBlob)
+    git(dir, ['add', '.'])
+    git(dir, ['commit', '-q', '-m', 'stale main'])
+    git(dir, ['update-ref', 'refs/remotes/origin/main', 'HEAD'])
+
+    git(dir, ['checkout', '-q', 'master'])
+    expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(masterBlob)
+
+    // When origin/HEAD points at an unfetched branch, fall back to origin/main.
+    git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/unfetched'])
+    expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(masterBlob)
+    git(dir, ['checkout', '-q', 'stale-main'])
+    expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(mainBlob)
+
+    // When origin/HEAD points at an unrelated commit, error cites origin/master.
+    git(dir, ['checkout', '-q', '--orphan', 'orphan-branch'])
+    writeFileSync(baselineFile, mainBlob)
+    git(dir, ['add', '.'])
+    git(dir, ['commit', '-q', '-m', 'orphan'])
+    git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/master'])
+    expect(() => readAtBase(dir, '.baselines/gates.json', {})).toThrow(
+      /HEAD and origin\/master share no fetched history.*git fetch --unshallow origin master/,
+    )
+  } finally {
+    rmSync(outer, { recursive: true, force: true })
+  }
+})

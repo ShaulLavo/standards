@@ -472,6 +472,58 @@ func TestReadAtBaseDotDotAfterSymlink(t *testing.T) {
 	}
 }
 
+func TestReadAtBaseOriginHeadDefaultBranch(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".baselines"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init", "-q", "-b", "master")
+
+	masterBlob := "{\n  \"entries\": [\n    {\n      \"key\": \"master\",\n      \"allowance\": 1,\n      \"reason\": \"master\"\n    }\n  ]\n}\n"
+	mainBlob := "{\n  \"entries\": [\n    {\n      \"key\": \"main\",\n      \"allowance\": 1,\n      \"reason\": \"main\"\n    }\n  ]\n}\n"
+	baselineFile := filepath.Join(dir, ".baselines", "gates.json")
+	if err := os.WriteFile(baselineFile, []byte(masterBlob), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "master base")
+	runGit(t, dir, "update-ref", "refs/remotes/origin/master", "HEAD")
+	runGit(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master")
+
+	runGit(t, dir, "checkout", "-q", "-b", "stale-main")
+	if err := os.WriteFile(baselineFile, []byte(mainBlob), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "stale main")
+	runGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+	runGit(t, dir, "checkout", "-q", "master")
+	got, err := baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
+	if err != nil || string(got) != masterBlob {
+		t.Fatalf("origin/HEAD master: got (%q, %v), want %q", string(got), err, masterBlob)
+	}
+
+	// Unfetched origin/HEAD falls back to origin/main.
+	runGit(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/unfetched")
+	runGit(t, dir, "checkout", "-q", "stale-main")
+	got, err = baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
+	if err != nil || string(got) != mainBlob {
+		t.Fatalf("dangling origin/HEAD fallback: got (%q, %v), want %q", string(got), err, mainBlob)
+	}
+
+	// Unrelated history error cites origin/master.
+	runGit(t, dir, "checkout", "-q", "--orphan", "orphan-branch")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "orphan")
+	runGit(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master")
+	_, err = baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
+	if err == nil || !strings.Contains(err.Error(), "HEAD and origin/master share no fetched history") {
+		t.Fatalf("orphan error: got %v, want origin/master message", err)
+	}
+}
+
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", args...) // #nosec G204 -- Test helper invokes git with fixed arguments.
