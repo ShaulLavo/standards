@@ -1,4 +1,6 @@
+import { spawn, type ChildProcess } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { constants as osConstants } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { parseArgs as parseCliArgs } from 'node:util'
 import { isRecord } from '../files.ts'
@@ -8,6 +10,7 @@ import {
   GATE_STATUS,
   MAX_COMMENT_CHARS,
   REPORT_STATUS,
+  gateStatusFromExit,
   isReportOwnedComment,
   readReportDir,
   renderReport,
@@ -19,6 +22,12 @@ import {
 } from '../report.ts'
 import { ingestReport } from '../report-ingest.ts'
 import { envProducerAttempt, envProducerJob, validateGateMetrics } from '../report-metrics.ts'
+import {
+  createLogScanner,
+  scanLogFile,
+  type LogScanResult,
+  type LogScanner,
+} from '../report-warnings.ts'
 
 interface ReportOptions {
   readonly status: ReportStatus
@@ -61,17 +70,21 @@ const NEXT_LINK_PATTERN = /<([^>]+)>;\s*rel="next"/
 const MAX_COMMENT_PAGES = 50
 const DEFAULT_API_URL = 'https://api.github.com'
 const DEFAULT_SERVER_URL = 'https://github.com'
+const POST_EXIT_DRAIN_MS = 2_000
 const USAGE =
   'usage: standards report --status <success|failure|cancelled> [--dir <path>] [--summary-file <path>] [--comment] [--repo <owner/repo>] [--pr <number>] [--sha <sha>] [--run-url <url>] [--marker <id>] [--ingest-url <url>] [--ingest-audience <aud>] [--report-source <id>] [--ingest-token <token>]'
 const RECORD_USAGE =
-  'usage: standards report record --gate <name> --status <pass|findings|failed> --summary <text> [--duration-ms <n>] [--exit-code <n>] [--details <md> | --details-file <path>] [--excerpt <text> | --excerpt-file <path>] [--metrics-json <json> | --metrics-file <path>] [--producer-job <job>] [--producer-attempt <n>] [--dir <path>]'
+  'usage: standards report record --gate <name> --status <pass|findings|failed> --summary <text> [--duration-ms <n>] [--exit-code <n>] [--details <md> | --details-file <path>] [--excerpt <text> | --excerpt-file <path>] [--log-file <path>] [--metrics-json <json> | --metrics-file <path>] [--producer-job <job>] [--producer-attempt <n>] [--dir <path>]'
+const RUN_USAGE =
+  'usage: standards report run --gate <name> [--summary <text>] [--fail-on-warnings] [--dir <path>] [--producer-job <job>] [--producer-attempt <n>] -- <command> [args...]'
 
 /**
  * `standards report`: summarizes recorded gate results into a Markdown step summary and/or
- * sticky pull request comment, optionally ingests structured metrics, or records a custom
- * gate row via `standards report record`.
+ * sticky pull request comment, optionally ingests structured metrics, runs a wrapped command
+ * via `standards report run`, or records a custom gate row via `standards report record`.
  */
 export async function report(cwd: string, args: readonly string[]): Promise<number> {
+  if (args[0] === 'run') return runReportedCommand(cwd, args.slice(1))
   if (args[0] === 'record') return recordCustomGate(cwd, args.slice(1))
   const options = parseArgs(args)
   const env = process.env
@@ -255,6 +268,407 @@ async function maybeUpsertComment(input: MaybeCommentInput): Promise<void> {
   })
 }
 
+interface RunOptions {
+  readonly gate: string
+  readonly summary?: string
+  readonly failOnWarnings: boolean
+  readonly dir?: string
+  readonly producerJob?: string
+  readonly producerAttempt?: number
+  readonly command: string
+  readonly commandArgs: readonly string[]
+}
+
+const RUN_PARSE_OPTIONS = {
+  gate: { type: 'string' },
+  summary: { type: 'string' },
+  'fail-on-warnings': { type: 'boolean' },
+  dir: { type: 'string' },
+  'producer-job': { type: 'string' },
+  'producer-attempt': { type: 'string' },
+} as const
+
+interface SpawnOutcome {
+  readonly kind: 'exited' | 'signaled' | 'spawn-error'
+  readonly exitCode?: number
+  readonly signal?: NodeJS.Signals
+  readonly errorDetail?: string
+  readonly scan?: LogScanResult
+}
+
+interface ResolvedRunOutcome {
+  readonly returnCode: number
+  readonly record: Omit<GateRecord, 'kind'>
+  readonly stderrNote?: string
+}
+
+/**
+ * Runs a wrapped command while streaming stdout/stderr live, extracting warnings/runtime errors
+ * and a bounded failure excerpt, enforcing optional `--fail-on-warnings`, and recording the gate.
+ */
+export async function runReportedCommand(
+  cwd: string,
+  args: readonly string[],
+  drainGraceMs = POST_EXIT_DRAIN_MS,
+): Promise<number> {
+  const options = parseRunArgs(args)
+  const dir = options.dir ?? nonEmpty(process.env.STANDARDS_REPORT_DIR)
+  const startedAt = Date.now()
+  const spawnResult = await executeWrappedCommand(
+    cwd,
+    options.command,
+    options.commandArgs,
+    drainGraceMs,
+  )
+  const durationMs = Math.max(0, Date.now() - startedAt)
+  const resolved = resolveRunOutcome(options, spawnResult, durationMs)
+  if (resolved.stderrNote !== undefined) {
+    process.stderr.write(resolved.stderrNote)
+  }
+  if (dir !== undefined) {
+    tryWriteRunRecord(dir, resolved.record)
+  }
+  return resolved.returnCode
+}
+
+function parseRunArgs(args: readonly string[]): RunOptions {
+  const separator = args.indexOf('--')
+  if (separator === -1) {
+    throw new GateError(`missing "-- <command>": ${RUN_USAGE}.`)
+  }
+  const flagArgs = args.slice(0, separator)
+  const commandSlice = args.slice(separator + 1)
+  const [command, ...commandArgs] = commandSlice
+  if (command === undefined || command.trim() === '') {
+    throw new GateError(`missing command after "--": ${RUN_USAGE}.`)
+  }
+  const parsed = parseRunFlags(flagArgs)
+  const gate = requireNonBlankWithUsage(parsed.gate, '--gate', RUN_USAGE)
+  const summary = optionalNonBlankWithUsage(parsed.summary, '--summary', RUN_USAGE)
+  const dir = optionalNonBlankWithUsage(parsed.dir, '--dir', RUN_USAGE)
+  const producerJob = optionalNonBlankWithUsage(parsed['producer-job'], '--producer-job', RUN_USAGE)
+  const producerAttempt =
+    parsed['producer-attempt'] !== undefined
+      ? parsePositiveInt(parsed['producer-attempt'], '--producer-attempt')
+      : undefined
+  return {
+    gate,
+    summary,
+    failOnWarnings: parsed['fail-on-warnings'] === true,
+    dir,
+    producerJob,
+    producerAttempt,
+    command,
+    commandArgs,
+  }
+}
+
+function parseRunFlags(args: readonly string[]): {
+  readonly gate?: string
+  readonly summary?: string
+  readonly 'fail-on-warnings'?: boolean
+  readonly dir?: string
+  readonly 'producer-job'?: string
+  readonly 'producer-attempt'?: string
+} {
+  let parsed: ReturnType<
+    typeof parseCliArgs<{
+      options: typeof RUN_PARSE_OPTIONS
+      allowPositionals: false
+      strict: true
+      tokens: true
+    }>
+  >
+  try {
+    parsed = parseCliArgs({
+      args: Array.from(args),
+      options: RUN_PARSE_OPTIONS,
+      allowPositionals: false,
+      strict: true,
+      tokens: true,
+    })
+  } catch (error) {
+    throw new GateError(`${error instanceof Error ? error.message : String(error)}: ${RUN_USAGE}.`)
+  }
+  const seen = new Set<string>()
+  for (const token of parsed.tokens) {
+    if (token.kind !== 'option') continue
+    markFlagSeen(seen, `--${token.name}`)
+    if (token.name !== 'fail-on-warnings' && (token.value === undefined || token.value === '')) {
+      throw new GateError(`--${token.name} needs a value.`)
+    }
+  }
+  return parsed.values
+}
+
+function executeWrappedCommand(
+  cwd: string,
+  command: string,
+  commandArgs: readonly string[],
+  drainGraceMs: number,
+): Promise<SpawnOutcome> {
+  return new Promise((resolveRun) => {
+    const scanner = createLogScanner()
+    let child: ChildProcess
+    try {
+      child = spawn(command, commandArgs, {
+        cwd,
+        stdio: ['inherit', 'pipe', 'pipe'],
+        shell: false,
+      })
+    } catch (error) {
+      resolveRun({
+        kind: 'spawn-error',
+        errorDetail: error instanceof Error ? error.message : String(error),
+      })
+      return
+    }
+
+    let settled = false
+    let exitCode: number | null = null
+    let exitSignal: NodeJS.Signals | null = null
+    let drainTimer: ReturnType<typeof setTimeout> | undefined
+
+    const forwardSigint = () => forwardSignal(child, 'SIGINT')
+    const forwardSigterm = () => forwardSignal(child, 'SIGTERM')
+    process.on('SIGINT', forwardSigint)
+    process.on('SIGTERM', forwardSigterm)
+
+    const detachStdout = attachPipeStream(child.stdout, process.stdout, 'stdout', scanner)
+    const detachStderr = attachPipeStream(child.stderr, process.stderr, 'stderr', scanner)
+
+    const cleanup = () => {
+      if (drainTimer !== undefined) {
+        clearTimeout(drainTimer)
+        drainTimer = undefined
+      }
+      process.off('SIGINT', forwardSigint)
+      process.off('SIGTERM', forwardSigterm)
+      detachStdout()
+      detachStderr()
+    }
+
+    const finish = (outcome: SpawnOutcome) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolveRun(outcome)
+    }
+
+    child.once('error', (error: Error) => {
+      finish({ kind: 'spawn-error', errorDetail: error.message })
+    })
+
+    child.once('exit', (code, signal) => {
+      if (settled) return
+      exitCode = code
+      exitSignal = signal
+      drainTimer = setTimeout(() => {
+        scanner.markIncomplete('pipe drain timed out after child exit')
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        finish(finalizeExitOutcome(exitCode, exitSignal, scanner.finalize()))
+      }, drainGraceMs)
+      drainTimer.unref()
+    })
+
+    child.once('close', (code, signal) => {
+      const finalCode = code ?? exitCode
+      const finalSignal = signal ?? exitSignal
+      finish(finalizeExitOutcome(finalCode, finalSignal, scanner.finalize()))
+    })
+  })
+}
+
+function forwardSignal(child: ChildProcess, signal: NodeJS.Signals): void {
+  try {
+    child.kill(signal)
+  } catch {
+    // Child already exited.
+  }
+}
+
+function attachPipeStream(
+  src: NodeJS.ReadableStream | null,
+  dest: NodeJS.WritableStream,
+  streamName: 'stdout' | 'stderr',
+  scanner: LogScanner,
+): () => void {
+  if (src === null) {
+    scanner.endStream(streamName)
+    return () => {}
+  }
+  let waitingDrain = false
+  const onDrain = () => {
+    waitingDrain = false
+    src.resume()
+  }
+  const clearDrain = () => {
+    if (!waitingDrain) return
+    waitingDrain = false
+    dest.off('drain', onDrain)
+  }
+  const onData = (chunk: Buffer | string) => {
+    scanner.pushChunk(streamName, chunk)
+    if (!dest.write(chunk) && !waitingDrain) {
+      waitingDrain = true
+      src.pause()
+      dest.once('drain', onDrain)
+    }
+  }
+  const onEnd = () => {
+    clearDrain()
+    scanner.endStream(streamName)
+  }
+  src.on('data', onData)
+  src.once('end', onEnd)
+  src.once('close', clearDrain)
+  return () => {
+    clearDrain()
+    src.off('data', onData)
+    src.off('end', onEnd)
+    src.off('close', clearDrain)
+  }
+}
+
+function finalizeExitOutcome(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  scan: LogScanResult,
+): SpawnOutcome {
+  if (code !== null) {
+    return { kind: 'exited', exitCode: code, scan }
+  }
+  return { kind: 'signaled', signal: signal ?? 'SIGTERM', scan }
+}
+
+function signalExitCode(signal: NodeJS.Signals): number {
+  const signalNumber = osConstants.signals[signal]
+  return typeof signalNumber === 'number' && signalNumber > 0 ? 128 + signalNumber : EXIT.failed
+}
+
+function resolveRunOutcome(
+  options: RunOptions,
+  spawnResult: SpawnOutcome,
+  durationMs: number,
+): ResolvedRunOutcome {
+  const base = {
+    gate: options.gate,
+    durationMs,
+    timestamp: Date.now(),
+    producerJob: options.producerJob ?? envProducerJob(),
+    producerAttempt: options.producerAttempt ?? envProducerAttempt(),
+  }
+  if (spawnResult.kind === 'spawn-error') {
+    const detail = spawnResult.errorDetail ?? 'unknown error'
+    return {
+      returnCode: EXIT.failed,
+      stderrNote: `standards report run: cannot spawn ${options.command}: ${detail}.\n`,
+      record: {
+        ...base,
+        status: GATE_STATUS.failed,
+        exitCode: EXIT.failed,
+        summary: `failed to spawn ${options.command}: ${detail}`,
+        excerpt: detail,
+      },
+    }
+  }
+
+  const scan = spawnResult.scan ?? { totalWarnings: 0, droppedOversizedLines: 0 }
+  const incomplete = scan.scanIncompleteReason
+  const includeWarningsMetric = incomplete === undefined || scan.totalWarnings > 0
+  const warningsFields = {
+    ...(scan.totalWarnings > 0 && scan.warningsText !== undefined
+      ? { warnings: scan.warningsText }
+      : {}),
+    ...(includeWarningsMetric ? { metrics: { warnings: scan.totalWarnings } } : {}),
+  }
+
+  if (spawnResult.kind === 'signaled') {
+    const sig = spawnResult.signal ?? 'SIGTERM'
+    const code = signalExitCode(sig)
+    return {
+      returnCode: code,
+      record: {
+        ...base,
+        status: GATE_STATUS.failed,
+        exitCode: code,
+        summary: `killed by ${sig}`,
+        ...(scan.excerpt !== undefined ? { excerpt: scan.excerpt } : {}),
+        ...warningsFields,
+      },
+    }
+  }
+
+  const exitCode = spawnResult.exitCode ?? EXIT.failed
+  if (exitCode !== 0) {
+    return {
+      returnCode: exitCode,
+      record: {
+        ...base,
+        status: gateStatusFromExit(exitCode),
+        exitCode,
+        summary: `failed (exit ${exitCode})`,
+        ...(scan.excerpt !== undefined ? { excerpt: scan.excerpt } : {}),
+        ...warningsFields,
+      },
+    }
+  }
+
+  if (options.failOnWarnings && scan.totalWarnings > 0) {
+    const unit = scan.totalWarnings === 1 ? 'warning' : 'warnings'
+    return {
+      returnCode: EXIT.findings,
+      stderrNote: `standards report run: ${options.gate} failed warning policy (${scan.totalWarnings} ${unit}).\n`,
+      record: {
+        ...base,
+        status: GATE_STATUS.findings,
+        exitCode: EXIT.findings,
+        summary: options.summary ?? 'warnings denied',
+        ...warningsFields,
+      },
+    }
+  }
+
+  if (options.failOnWarnings && incomplete !== undefined) {
+    return {
+      returnCode: EXIT.failed,
+      stderrNote: `standards report run: ${options.gate} failed closed (incomplete warning scan: ${incomplete}).\n`,
+      record: {
+        ...base,
+        status: GATE_STATUS.failed,
+        exitCode: EXIT.failed,
+        summary: `incomplete warning scan: ${incomplete}`,
+      },
+    }
+  }
+
+  return {
+    returnCode: EXIT.pass,
+    ...(incomplete !== undefined
+      ? { stderrNote: `standards report run: warning: incomplete log scan (${incomplete}).\n` }
+      : {}),
+    record: {
+      ...base,
+      status: GATE_STATUS.pass,
+      exitCode: EXIT.pass,
+      summary: options.summary ?? 'passed',
+      ...warningsFields,
+    },
+  }
+}
+
+function tryWriteRunRecord(dir: string, record: Omit<GateRecord, 'kind'>): void {
+  try {
+    writeGateRecord(dir, record)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    process.stderr.write(
+      `standards report run: warning: could not write report record (${detail}).\n`,
+    )
+  }
+}
+
 interface RecordOptions {
   readonly gate: string
   readonly status: GateStatus
@@ -265,6 +679,7 @@ interface RecordOptions {
   readonly detailsFile?: string
   readonly excerpt?: string
   readonly excerptFile?: string
+  readonly logFile?: string
   readonly metrics?: GateMetrics
   readonly metricsFile?: string
   readonly producerJob?: string
@@ -282,6 +697,7 @@ const RECORD_PARSE_OPTIONS = {
   'details-file': { type: 'string' },
   excerpt: { type: 'string' },
   'excerpt-file': { type: 'string' },
+  'log-file': { type: 'string' },
   'metrics-json': { type: 'string' },
   'metrics-file': { type: 'string' },
   'producer-job': { type: 'string' },
@@ -289,7 +705,7 @@ const RECORD_PARSE_OPTIONS = {
   dir: { type: 'string' },
 } as const
 
-function recordCustomGate(cwd: string, args: readonly string[]): number {
+async function recordCustomGate(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseRecordArgs(args)
   const dir = options.dir ?? nonEmpty(process.env.STANDARDS_REPORT_DIR)
   if (dir === undefined) return EXIT.pass
@@ -297,17 +713,38 @@ function recordCustomGate(cwd: string, args: readonly string[]): number {
     options.detailsFile !== undefined
       ? readTextArgFile(cwd, options.detailsFile, '--details-file')
       : options.details
-  const excerpt =
+  let excerpt =
     options.excerptFile !== undefined
       ? readTextArgFile(cwd, options.excerptFile, '--excerpt-file')
       : options.excerpt
-  const metrics =
+  let metrics =
     options.metricsFile !== undefined
       ? parseMetricsJson(
           readTextArgFile(cwd, options.metricsFile, '--metrics-file'),
           '--metrics-file',
         )
       : options.metrics
+  let warnings: string | undefined
+  if (options.logFile !== undefined) {
+    if (metrics?.warnings !== undefined) {
+      throw new GateError('pass either --log-file or metrics.warnings, not both.')
+    }
+    const scan = await scanRecordLogFile(cwd, options.logFile)
+    if (scan.scanIncompleteReason !== undefined) {
+      process.stderr.write(
+        `standards report record: warning: incomplete log scan (${scan.scanIncompleteReason}).\n`,
+      )
+    }
+    if (scan.scanIncompleteReason === undefined || scan.totalWarnings > 0) {
+      metrics = { ...metrics, warnings: scan.totalWarnings }
+    }
+    if (scan.totalWarnings > 0) {
+      warnings = scan.warningsText
+    }
+    if (options.status !== GATE_STATUS.pass && excerpt === undefined) {
+      excerpt = scan.excerpt
+    }
+  }
   try {
     writeGateRecord(dir, {
       gate: options.gate,
@@ -317,6 +754,7 @@ function recordCustomGate(cwd: string, args: readonly string[]): number {
       timestamp: Date.now(),
       summary: options.summary,
       excerpt,
+      warnings,
       details,
       metrics,
       producerJob: options.producerJob ?? envProducerJob(),
@@ -330,6 +768,17 @@ function recordCustomGate(cwd: string, args: readonly string[]): number {
   return EXIT.pass
 }
 
+async function scanRecordLogFile(cwd: string, filePath: string): Promise<LogScanResult> {
+  const fullPath = resolve(cwd, filePath)
+  try {
+    return await scanLogFile(fullPath)
+  } catch (error) {
+    throw new GateError(
+      `cannot read --log-file ${fullPath}: ${error instanceof Error ? error.message : String(error)}.`,
+    )
+  }
+}
+
 function parseRecordArgs(args: readonly string[]): RecordOptions {
   const values = runRecordParseArgs(args)
   const gate = requireNonBlank(values.gate, '--gate')
@@ -339,6 +788,7 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
   const detailsFile = optionalNonBlank(values['details-file'], '--details-file')
   const excerpt = values.excerpt
   const excerptFile = optionalNonBlank(values['excerpt-file'], '--excerpt-file')
+  const logFile = optionalNonBlank(values['log-file'], '--log-file')
   const metricsJson = optionalNonBlank(values['metrics-json'], '--metrics-json')
   const metricsFile = optionalNonBlank(values['metrics-file'], '--metrics-file')
   const producerJob = optionalNonBlank(values['producer-job'], '--producer-job')
@@ -358,6 +808,9 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
   }
   const metrics =
     metricsJson !== undefined ? parseMetricsJson(metricsJson, '--metrics-json') : undefined
+  if (logFile !== undefined && metrics?.warnings !== undefined) {
+    throw new GateError('pass either --log-file or metrics.warnings, not both.')
+  }
   return {
     gate,
     status,
@@ -374,6 +827,7 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
     detailsFile,
     excerpt,
     excerptFile,
+    logFile,
     metrics,
     metricsFile,
     producerJob,
@@ -416,13 +870,26 @@ function optionalNonBlank(value: string | undefined, flag: string): string | und
   return requireNonBlank(value, flag)
 }
 
-function requirePresent(value: string | undefined, flag: string): string {
-  if (value === undefined || value === '') throw new GateError(`missing ${flag}: ${RECORD_USAGE}.`)
+function optionalNonBlankWithUsage(
+  value: string | undefined,
+  flag: string,
+  usage: string,
+): string | undefined {
+  if (value === undefined) return undefined
+  return requireNonBlankWithUsage(value, flag, usage)
+}
+
+function requirePresent(value: string | undefined, flag: string, usage = RECORD_USAGE): string {
+  if (value === undefined || value === '') throw new GateError(`missing ${flag}: ${usage}.`)
   return value
 }
 
 function requireNonBlank(value: string | undefined, flag: string): string {
-  const text = requirePresent(value, flag).trim()
+  return requireNonBlankWithUsage(value, flag, RECORD_USAGE)
+}
+
+function requireNonBlankWithUsage(value: string | undefined, flag: string, usage: string): string {
+  const text = requirePresent(value, flag, usage).trim()
   if (text === '') throw new GateError(`${flag} must not be blank.`)
   return text
 }

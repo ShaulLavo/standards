@@ -210,6 +210,68 @@ function checkConsumer(consumer: Consumer): void {
   expectRun([standards, 'doctor'], dir, 1, 'docs/repo-contract.md#shared-config')
   stripCompetingDevDependencies(dir)
   expectRun([standards, 'doctor'], dir, 0, '22 checks passed')
+  checkReport(dir, standards)
+}
+
+function checkReport(dir: string, standards: string): void {
+  const reportDir = join(dir, '.standards-report')
+  const summaryFile = join(dir, 'summary.md')
+  const logFile = join(dir, 'custom.log')
+  writeFileSync(logFile, 'ok\ngo: warning: packaged record warning\n')
+
+  expectRun(
+    [
+      standards,
+      'report',
+      'run',
+      '--gate',
+      'build',
+      '--summary',
+      'built',
+      '--dir',
+      reportDir,
+      '--',
+      'node',
+      '-e',
+      "console.error('[INEFFECTIVE_DYNAMIC_IMPORT] src/a.ts is dynamically and statically imported')",
+    ],
+    dir,
+    0,
+    '[INEFFECTIVE_DYNAMIC_IMPORT]',
+  )
+  expectRun(
+    [
+      standards,
+      'report',
+      'record',
+      '--gate',
+      'custom',
+      '--status',
+      'pass',
+      '--summary',
+      'recorded',
+      '--log-file',
+      logFile,
+      '--dir',
+      reportDir,
+    ],
+    dir,
+    0,
+    '',
+  )
+  expectRun(
+    [standards, 'report', '--status', 'success', '--dir', reportDir, '--summary-file', summaryFile],
+    dir,
+    0,
+    '',
+  )
+  const summary = readFileSync(summaryFile, 'utf8')
+  expect(summary).toContain('2/2 gates · 2 warnings')
+  expect(summary).toContain('<summary>Warnings: build (1)</summary>')
+  expect(summary).toContain('<summary>Warnings: custom (1)</summary>')
+  rmSync(reportDir, { recursive: true, force: true })
+  rmSync(summaryFile, { force: true })
+  rmSync(logFile, { force: true })
 }
 
 function stripCompetingDevDependencies(dir: string): void {
