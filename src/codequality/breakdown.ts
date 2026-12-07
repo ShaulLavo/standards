@@ -66,10 +66,13 @@ function sourceLanguage(path: string): SourceLanguage {
 }
 
 function sourceModule(parts: readonly string[]): string {
-  if (parts[0] === 'packages' && parts.length >= 3) {
-    return parts.slice(0, 2).join('/')
+  const first = parts[0]?.trim() ?? ''
+  if (parts.length <= 1 || first === '') return '(root)'
+  if (first === 'packages' && parts.length >= 3) {
+    const second = parts[1]?.trim() ?? ''
+    return second !== '' ? `packages/${second}` : 'packages'
   }
-  return parts.length > 1 ? (parts[0] ?? '(root)') : '(root)'
+  return first
 }
 
 /** File-path conventions only: embedded Rust test modules stay with their source file. */

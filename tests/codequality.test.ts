@@ -1447,3 +1447,43 @@ test('codequality skips unsupported POSIX hotspot paths without dropping the gat
     ])
   })
 })
+
+test('codequality keeps gate records valid for leading-backslash and whitespace-directory files', () => {
+  if (process.platform === 'win32') return
+  fixture((root) => {
+    const reportDir = join(root, '.standards-report')
+    mkdirSync(join(root, '   '), { recursive: true })
+    writeFileSync(
+      join(root, '\\leading.ts'),
+      'export function leading(x: number) { return x > 0 ? 1 : 0 }\n',
+    )
+    writeFileSync(
+      join(root, '   ', 'spaced.ts'),
+      'export function spacedDir(x: number) { return x > 0 ? 1 : 0 }\n',
+    )
+    const result = runCli(root, ['--json'], analyzer, undefined, {
+      STANDARDS_REPORT_DIR: reportDir,
+    })
+    expect(result.exitCode).toBe(0)
+    const loaded = readReportDir(reportDir)
+    expect(loaded.invalid).toEqual([])
+    expect(loaded.gates).toHaveLength(1)
+    expect(loaded.gates[0]?.metrics?.inputs).toBe(2)
+    expect(
+      loaded.gates[0]?.metrics?.complexity?.filter((entry) => entry.scopeKind === 'module'),
+    ).toEqual([
+      {
+        scopeKind: 'module',
+        scopeName: '(root)',
+        files: 2,
+        functions: 2,
+        cognitiveMax: 1,
+        cognitiveMedian: 1,
+        cognitiveP95: 1,
+        cyclomaticMax: 2,
+        cyclomaticMedian: 2,
+        cyclomaticP95: 2,
+      },
+    ])
+  })
+})
