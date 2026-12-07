@@ -92,6 +92,8 @@ interface RenderReportInput {
   readonly serverUrl?: string
   readonly runUrl?: string
   readonly maxChars?: number
+  readonly baselineGateP50Ms?: Readonly<Record<string, number>>
+  readonly currentAttempt?: number
 }
 
 const MAX_SUMMARY_CHARS = 500
@@ -331,7 +333,9 @@ export function renderReport(input: RenderReportInput): string {
   if (meta !== undefined) header.push(meta)
 
   const core = Array.from(header)
-  if (input.gates.length > 0) core.push(renderGateTable(input.gates))
+  if (input.gates.length > 0) {
+    core.push(renderGateTable(input.gates, input.baselineGateP50Ms, input.currentAttempt))
+  }
   const statusNote = renderStatusNote(input.status, input.gates, input.runUrl)
   if (statusNote !== undefined) core.push(statusNote)
   const excerpts = renderFailureExcerpts(input.gates)
@@ -496,16 +500,58 @@ function renderMetadata(input: RenderReportInput): string | undefined {
   return parts.length > 0 ? parts.join(' · ') : undefined
 }
 
-function renderGateTable(gates: readonly GateRecord[]): string {
+const MIN_DELTA_MS = 1_000
+const MIN_DELTA_PCT = 20
+
+function renderGateTable(
+  gates: readonly GateRecord[],
+  baselineGateP50Ms?: Readonly<Record<string, number>>,
+  currentAttempt?: number,
+): string {
   const header = ['| | Gate | Result | Time |', '| :-: | :--- | :--- | ---: |']
+  const gateCounts = countGatesByName(gates)
   const rows = gates.map((gate) => {
     const icon = GATE_STATUS_ICON[gate.status]
     const name = `**${escapeTableCell(gate.gate)}**`
     const details = renderGateResultCell(gate)
-    const duration = formatDuration(gate.durationMs)
+    const duration = formatGateDuration(gate, gateCounts, baselineGateP50Ms, currentAttempt)
     return `| ${icon} | ${name} | ${details} | ${duration} |`
   })
   return header.concat(rows).join('\n')
+}
+
+function countGatesByName(gates: readonly GateRecord[]): ReadonlyMap<string, number> {
+  const counts = new Map<string, number>()
+  for (const gate of gates) {
+    counts.set(gate.gate, (counts.get(gate.gate) ?? 0) + 1)
+  }
+  return counts
+}
+
+function formatGateDuration(
+  gate: GateRecord,
+  gateCounts: ReadonlyMap<string, number>,
+  baselineGateP50Ms: Readonly<Record<string, number>> | undefined,
+  currentAttempt: number | undefined,
+): string {
+  const base = formatDuration(gate.durationMs)
+  if (baselineGateP50Ms === undefined) return base
+  if ((gateCounts.get(gate.gate) ?? 0) > 1) return base
+  if (
+    gate.producerAttempt !== undefined &&
+    currentAttempt !== undefined &&
+    gate.producerAttempt !== currentAttempt
+  ) {
+    return base
+  }
+  if (!Object.hasOwn(baselineGateP50Ms, gate.gate)) return base
+  const p50Ms = baselineGateP50Ms[gate.gate]
+  if (p50Ms === undefined || p50Ms <= 0) return base
+  const deltaMs = gate.durationMs - p50Ms
+  const pct = Math.round((deltaMs / p50Ms) * 100)
+  if (Math.abs(deltaMs) < MIN_DELTA_MS || Math.abs(pct) < MIN_DELTA_PCT) return base
+  const sign = pct >= 0 ? `+${pct}%` : `${pct}%`
+  return `${base} (${sign})`
 }
 
 function renderGateResultCell(gate: GateRecord): string {
@@ -514,6 +560,7 @@ function renderGateResultCell(gate: GateRecord): string {
   if (summary !== undefined) parts.push(escapeTableCell(summary))
   const testBadge = formatTestAnnotations(gate.metrics?.tests)
   if (testBadge !== undefined) parts.push(testBadge)
+  if (gate.metrics?.cache !== undefined) parts.push(`cache: ${gate.metrics.cache}`)
   const warnings = gate.metrics?.warnings
   if (warnings !== undefined && warnings > 0) {
     parts.push(`⚠️ ${formatWarningCount(warnings)}`)

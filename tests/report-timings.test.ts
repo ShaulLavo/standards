@@ -1,0 +1,333 @@
+import { afterAll, describe, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { readReportDir, renderReport, type GateRecord } from '../src/report.ts'
+import { buildIngestPayload, ingestReport } from '../src/report-ingest.ts'
+import { validateGateMetrics } from '../src/report-metrics.ts'
+import { REPO_ROOT, runCliAsync } from './report-helpers.ts'
+
+const scratch = mkdtempSync(join(tmpdir(), 'standards-timings-'))
+
+afterAll(() => {
+  rmSync(scratch, { recursive: true, force: true })
+})
+
+function startJsonServer(
+  responder: (req: IncomingMessage, res: ServerResponse) => void,
+): Promise<{ readonly url: string; close(): Promise<void> }> {
+  return new Promise((resolveStart) => {
+    const server = createServer(responder)
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      const port = typeof addr === 'object' && addr !== null ? addr.port : 0
+      resolveStart({
+        url: `http://127.0.0.1:${port}/v1/reports`,
+        close: () =>
+          new Promise<void>((resolveClose, rejectClose) => {
+            server.closeAllConnections()
+            server.close((error) => {
+              if (error) rejectClose(error)
+              else resolveClose()
+            })
+          }),
+      })
+    })
+  })
+}
+
+describe('comparable gate timing deltas and cache status', () => {
+  test('renders notable deltas only for single fresh executions and suppresses duplicate/carried/noise rows', () => {
+    const gates: readonly GateRecord[] = [
+      // Notable regression: 15s vs 10s baseline (+50%)
+      {
+        kind: 'gate',
+        gate: 'build',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 15_000,
+        timestamp: 1000,
+        summary: 'built',
+        producerAttempt: 2,
+        metrics: { cache: 'miss' },
+      },
+      // Notable speedup: 6s vs 10s baseline (-40%)
+      {
+        kind: 'gate',
+        gate: 'lint',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 6_000,
+        timestamp: 1001,
+        summary: 'clean',
+        producerAttempt: 2,
+        metrics: { cache: 'hit' },
+      },
+      // Below noise threshold (<20% or <1s): no delta rendered
+      {
+        kind: 'gate',
+        gate: 'fast',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 800,
+        timestamp: 1002,
+        summary: 'ok',
+        producerAttempt: 2,
+      },
+      // Carried-over earlier attempt: delta suppressed
+      {
+        kind: 'gate',
+        gate: 'carried',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 20_000,
+        timestamp: 1003,
+        summary: 'cached attempt',
+        producerAttempt: 1,
+      },
+      // Duplicate gate names (shards): deltas suppressed on both rows
+      {
+        kind: 'gate',
+        gate: 'shard',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 5_000,
+        timestamp: 1004,
+        summary: 'shard 1',
+        producerAttempt: 2,
+      },
+      {
+        kind: 'gate',
+        gate: 'shard',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 5_000,
+        timestamp: 1005,
+        summary: 'shard 2',
+        producerAttempt: 2,
+      },
+    ]
+
+    const rendered = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates,
+      invalid: [],
+      currentAttempt: 2,
+      baselineGateP50Ms: {
+        build: 10_000,
+        lint: 10_000,
+        fast: 200,
+        carried: 5_000,
+        shard: 10_000,
+      },
+    })
+
+    expect(rendered).toContain('| ✅ | **build** | built · cache: miss | 15.0s (+50%) |')
+    expect(rendered).toContain('| ✅ | **lint** | clean · cache: hit | 6.0s (-40%) |')
+    expect(rendered).toContain('| ✅ | **fast** | ok | 800ms |')
+    expect(rendered).toContain('| ✅ | **carried** | cached attempt | 20.0s |')
+    expect(rendered).toContain('| ✅ | **shard** | shard 1 | 5.0s |')
+    expect(rendered).toContain('| ✅ | **shard** | shard 2 | 5.0s |')
+    // No sum-of-medians total delta in metadata line.
+    expect(rendered).not.toContain('vs main')
+  })
+
+  test('auto-detects Turborepo and go test cache status, honors explicit --cache override, and forwards cache to ingest', async () => {
+    expect(validateGateMetrics({ cache: 'partial' }, { rejectUnknownKeys: true })).toEqual({
+      ok: true,
+      value: { cache: 'partial' },
+    })
+    expect(validateGateMetrics({ cache: null }).ok).toBe(false)
+    expect(validateGateMetrics({ cache: 'warm' }).ok).toBe(false)
+
+    const dir = join(scratch, 'cache-detect-dir')
+    const turboRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'turbo-build',
+        '--dir',
+        dir,
+        '--',
+        'node',
+        '-e',
+        "console.log('Cached:    5 cached, 10 total')",
+      ],
+      REPO_ROOT,
+      scratch,
+    )
+    expect(turboRun.exitCode).toBe(0)
+
+    const goRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'go-tests',
+        '--dir',
+        dir,
+        '--',
+        'node',
+        '-e',
+        "console.log('ok  \\tgithub.com/example/a\\t(cached)\\nok  \\tgithub.com/example/b\\t(cached)')",
+      ],
+      REPO_ROOT,
+      scratch,
+    )
+    expect(goRun.exitCode).toBe(0)
+
+    // Explicit --cache overrides auto-detection.
+    const overrideRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'override',
+        '--cache',
+        'miss',
+        '--dir',
+        dir,
+        '--',
+        'node',
+        '-e',
+        "console.log('>>> FULL TURBO')",
+      ],
+      REPO_ROOT,
+      scratch,
+    )
+    expect(overrideRun.exitCode).toBe(0)
+
+    const loaded = readReportDir(dir)
+    expect(loaded.gates.map((g) => [g.gate, g.metrics?.cache])).toEqual([
+      ['turbo-build', 'partial'],
+      ['go-tests', 'hit'],
+      ['override', 'miss'],
+    ])
+    const payload = buildIngestPayload({
+      reportSource: 'workflow-rollup',
+      status: 'success',
+      gates: loaded.gates,
+    })
+    expect(payload.gates.map((g) => g.metrics?.cache)).toEqual(['partial', 'hit', 'miss'])
+  })
+
+  test('parses baselineGateP50Ms from ingest response (bounded at 64 KiB) and supports --baseline-timings override', async () => {
+    const okServer = await startJsonServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true,"baselineGateP50Ms":{"build":10000,"__proto__":2000}}')
+    })
+    const bigServer = await startJsonServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({ ok: true, pad: 'x'.repeat(70_000), baselineGateP50Ms: { build: 100 } }),
+      )
+    })
+    try {
+      const outcome = await ingestReport({
+        ingestUrl: okServer.url,
+        token: 'tok-1',
+        reportSource: 'check',
+        status: 'success',
+        gates: [],
+        writeStdout: () => {},
+        writeStderr: () => {},
+      })
+      expect(outcome.ok).toBe(true)
+      if (outcome.ok) {
+        expect(outcome.baselineGateP50Ms?.build).toBe(10_000)
+        expect(outcome.baselineGateP50Ms?.['__proto__']).toBe(2_000)
+      }
+
+      // Oversized >64 KiB ingest response still succeeds fail-open with undefined baselines.
+      const bigOutcome = await ingestReport({
+        ingestUrl: bigServer.url,
+        token: 'tok-1',
+        reportSource: 'check',
+        status: 'success',
+        gates: [],
+        writeStdout: () => {},
+        writeStderr: () => {},
+      })
+      expect(bigOutcome.ok).toBe(true)
+      if (bigOutcome.ok) {
+        expect(bigOutcome.baselineGateP50Ms).toBeUndefined()
+      }
+
+      // End-to-end `standards report` runs ingest before rendering and renders remote delta,
+      // while explicit `--baseline-timings` overrides remote baselines.
+      const reportDir = join(scratch, 'e2e-timings-dir')
+      mkdirSync(reportDir, { recursive: true })
+      const rec = await runCliAsync(
+        [
+          'report',
+          'record',
+          '--gate',
+          'build',
+          '--status',
+          'pass',
+          '--summary',
+          'built',
+          '--duration-ms',
+          '15000',
+          '--dir',
+          reportDir,
+        ],
+        REPO_ROOT,
+        scratch,
+      )
+      expect(rec.exitCode).toBe(0)
+
+      const remoteSummary = join(scratch, 'remote-summary.md')
+      const remoteRep = await runCliAsync(
+        [
+          'report',
+          '--status',
+          'success',
+          '--dir',
+          reportDir,
+          '--summary-file',
+          remoteSummary,
+          '--ingest-url',
+          okServer.url,
+          '--ingest-token',
+          'tok-1',
+        ],
+        REPO_ROOT,
+        scratch,
+      )
+      expect(remoteRep.exitCode).toBe(0)
+      expect(readFileSync(remoteSummary, 'utf8')).toContain('| 15.0s (+50%) |')
+
+      const baselineFile = join(scratch, 'baselines.json')
+      writeFileSync(baselineFile, JSON.stringify({ build: 30_000 }))
+      const localSummary = join(scratch, 'local-summary.md')
+      const localRep = await runCliAsync(
+        [
+          'report',
+          '--status',
+          'success',
+          '--dir',
+          reportDir,
+          '--summary-file',
+          localSummary,
+          '--baseline-timings',
+          baselineFile,
+          '--ingest-url',
+          okServer.url,
+          '--ingest-token',
+          'tok-1',
+        ],
+        REPO_ROOT,
+        scratch,
+      )
+      expect(localRep.exitCode).toBe(0)
+      expect(readFileSync(localSummary, 'utf8')).toContain('| 15.0s (-50%) |')
+    } finally {
+      await okServer.close()
+      await bigServer.close()
+    }
+  })
+})

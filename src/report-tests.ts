@@ -1,6 +1,7 @@
 import {
   MAX_SLOWEST_TEST_FILES,
   MAX_TEST_FILE_PATH_LEN,
+  type CacheStatus,
   type SlowestTestFile,
   type TestMetrics,
 } from './report-metrics.ts'
@@ -42,6 +43,7 @@ export interface TestTelemetryResult {
   readonly tests?: TestMetrics
   readonly derivedInputsCount?: number
   readonly slowestOmittedDueToCap: boolean
+  readonly detectedCache?: CacheStatus
 }
 
 export interface TestTelemetryCollector extends LogLineSubscriber {
@@ -112,6 +114,8 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
   let sawAnySummary = false
   let hasUnreconciledRunner = false
   let reconciledTotal = 0
+  let goCachedPackages = 0
+  let goTimedPackages = 0
 
   function scopeKey(line: CleanedLogLine): string {
     return `${line.stream}\0${line.taskPrefix}`
@@ -501,7 +505,10 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     const pkg = GO_PKG_PATTERN.exec(matchLine)
     if (pkg?.[1] === undefined) return false
     const isCached = pkg[3] !== undefined
-    if (!isCached) {
+    if (isCached) {
+      goCachedPackages += 1
+    } else {
+      goTimedPackages += 1
       const ms = parseDurationToMs(pkg[2], 's')
       if (ms !== undefined) recordFileDuration(stream, taskPrefix, pkg[1], ms, true)
     }
@@ -557,11 +564,17 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
       }
       scopes.clear()
       finalizeCargoSplitQueues()
+      const detectedCache = scanIncomplete
+        ? undefined
+        : resolveGoCacheStatus(goCachedPackages, goTimedPackages)
       const slowest = slowestOmittedDueToCap ? undefined : selectTopSlowest(fileDurations)
       const hasCounts = sawAnySummary
       const hasSlowest = slowest !== undefined && slowest.length > 0
       if (!hasCounts && !hasSlowest) {
-        return { slowestOmittedDueToCap }
+        return {
+          slowestOmittedDueToCap,
+          ...(detectedCache !== undefined ? { detectedCache } : {}),
+        }
       }
       const tests: TestMetrics = {
         ...(passed !== undefined ? { passed } : {}),
@@ -582,6 +595,7 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
         tests,
         ...(canDeriveInputs ? { derivedInputsCount: reconciledTotal } : {}),
         slowestOmittedDueToCap,
+        ...(detectedCache !== undefined ? { detectedCache } : {}),
       }
     },
   }
@@ -630,6 +644,13 @@ function applyPlaywrightCount(
   if (kind === 'skipped') pending.skipped = (pending.skipped ?? 0) + value
   if (kind === 'did not run') pending.didNotRun = (pending.didNotRun ?? 0) + value
   if (kind === 'interrupted') pending.interrupted = (pending.interrupted ?? 0) + value
+}
+
+function resolveGoCacheStatus(cached: number, timed: number): CacheStatus | undefined {
+  if (cached === 0 && timed === 0) return undefined
+  if (cached > 0 && timed === 0) return 'hit'
+  if (cached > 0 && timed > 0) return 'partial'
+  return 'miss'
 }
 
 function selectTopSlowest(

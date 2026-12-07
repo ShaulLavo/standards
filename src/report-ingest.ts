@@ -51,8 +51,8 @@ interface IngestReportInput {
   readonly writeStderr?: (text: string) => void
 }
 
-type IngestOutcome =
-  | { readonly ok: true }
+export type IngestOutcome =
+  | { readonly ok: true; readonly baselineGateP50Ms?: Readonly<Record<string, number>> }
   | { readonly ok: false; readonly skipped: boolean; readonly reason: string }
 
 type RequestStage = 'OIDC token request' | 'ingest POST'
@@ -60,6 +60,7 @@ type RequestStage = 'OIDC token request' | 'ingest POST'
 const DEFAULT_TIMEOUT_MS = 10_000
 const DEFAULT_RETRY_DELAY_MS = 250
 const MAX_WARNING_DETAIL_CHARS = 240
+const MAX_INGEST_RESPONSE_BYTES = 64 * 1024
 const USER_AGENT = '@shaulavo/standards'
 const LOCALHOST_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 
@@ -160,12 +161,15 @@ async function executeIngest(ctx: ExecuteIngestContext): Promise<IngestOutcome> 
   if (!posted.ok) {
     return failWarn(ctx.writeStderr, false, posted.detail, ctx.secrets)
   }
-  await drainBodyQuietly(posted.response)
+  const baselineGateP50Ms = await parseIngestBaselinesQuietly(posted.response)
   const unit = payload.gates.length === 1 ? 'gate' : 'gates'
   ctx.writeStdout(
     `standards report: ingested ${payload.gates.length} ${unit} (${payload.reportSource}).\n`,
   )
-  return { ok: true }
+  return {
+    ok: true,
+    ...(baselineGateP50Ms !== undefined ? { baselineGateP50Ms } : {}),
+  }
 }
 
 type TokenResult =
@@ -384,6 +388,7 @@ function projectIngestMetrics(metrics: GateMetrics | undefined): IngestGateMetri
     ...(metrics.suppressions !== undefined ? { suppressions: metrics.suppressions } : {}),
     ...(metrics.warnings !== undefined ? { warnings: metrics.warnings } : {}),
     ...(tests !== undefined ? { tests } : {}),
+    ...(metrics.cache !== undefined ? { cache: metrics.cache } : {}),
     ...(metrics.complexity !== undefined ? { complexity: metrics.complexity } : {}),
     ...(metrics.hotspots !== undefined ? { hotspots: metrics.hotspots } : {}),
     ...(metrics.artifacts !== undefined ? { artifacts: metrics.artifacts } : {}),
@@ -403,6 +408,88 @@ function toIngestGate(record: GateRecord): IngestGatePayload {
     ...(record.producerAttempt !== undefined ? { producerAttempt: record.producerAttempt } : {}),
     ...(metrics !== undefined ? { metrics } : {}),
   }
+}
+
+async function parseIngestBaselinesQuietly(
+  response: Response,
+): Promise<Readonly<Record<string, number>> | undefined> {
+  try {
+    const rawText = await readBoundedText(response, MAX_INGEST_RESPONSE_BYTES)
+    if (rawText === undefined || rawText.trim() === '') return undefined
+    const parsed: unknown = JSON.parse(rawText)
+    if (!isObjectRecord(parsed) || !isObjectRecord(parsed.baselineGateP50Ms)) return undefined
+    return parseBaselineMap(parsed.baselineGateP50Ms)
+  } catch {
+    return undefined
+  }
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string | undefined> {
+  const reader = response.body?.getReader()
+  if (reader === undefined) return undefined
+  const collected = await collectBoundedChunks(reader, maxBytes)
+  if (collected === undefined) return undefined
+  const merged = new Uint8Array(collected.totalBytes)
+  let offset = 0
+  for (const chunk of collected.chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder('utf8').decode(merged)
+}
+
+interface ByteReader {
+  read(): Promise<{ readonly done: boolean; readonly value?: Uint8Array }>
+  cancel(): Promise<void>
+}
+
+async function collectBoundedChunks(
+  reader: ByteReader,
+  maxBytes: number,
+): Promise<{ readonly chunks: readonly Uint8Array[]; readonly totalBytes: number } | undefined> {
+  try {
+    return await drainReaderBounded(reader, maxBytes)
+  } catch {
+    return undefined
+  }
+}
+
+async function drainReaderBounded(
+  reader: ByteReader,
+  maxBytes: number,
+): Promise<{ readonly chunks: readonly Uint8Array[]; readonly totalBytes: number } | undefined> {
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return { chunks, totalBytes }
+    if (value === undefined) continue
+    totalBytes += value.byteLength
+    if (totalBytes > maxBytes) {
+      await reader.cancel().catch(() => {})
+      return undefined
+    }
+    chunks.push(value)
+  }
+}
+
+function parseBaselineMap(
+  raw: Record<string, unknown>,
+): Readonly<Record<string, number>> | undefined {
+  const out = Object.create(null) as Record<string, number>
+  let count = 0
+  for (const [gate, value] of Object.entries(raw)) {
+    if (gate.trim() === '') continue
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue
+    Object.defineProperty(out, gate, {
+      value: Math.round(value),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    })
+    count += 1
+  }
+  return count > 0 ? out : undefined
 }
 
 async function drainBodyQuietly(response: Response): Promise<void> {
