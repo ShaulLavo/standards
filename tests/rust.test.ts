@@ -177,8 +177,8 @@ describe('standards rust unit helpers', () => {
   })
 
   test('parseMacheteVersion extracts bare or prefixed versions', () => {
-    expect(parseMacheteVersion('0.9.2\n')).toBe('0.9.2')
-    expect(parseMacheteVersion('cargo-machete 0.9.2\n')).toBe('0.9.2')
+    expect(parseMacheteVersion('0.10.1\n')).toBe('0.10.1')
+    expect(parseMacheteVersion('cargo-machete 0.10.1\n')).toBe('0.10.1')
     expect(parseMacheteVersion('   ')).toBe('')
   })
 

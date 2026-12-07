@@ -216,7 +216,7 @@ test('CLI reports a missing analyzer instead of publishing an empty result', () 
     const result = runCli(root, ['--json'], join(root, 'missing-cccc'))
     expect(result.exitCode).not.toBe(0)
     expect(result.stdout).toBe('')
-    expect(result.stderr).toContain('failed to verify cccc 1.9.1')
+    expect(result.stderr).toContain('failed to verify cccc 1.10.2')
   })
 })
 
@@ -1037,7 +1037,7 @@ test('CLI uses built-in default config when cccc.toml is absent, rejects missing
     }
     expect(recorded.gate).toBe('codequality')
     expect(recorded.status).toBe('pass')
-    expect(recorded.summary).toContain('cccc 1.9.1: 1 files, 1 functions')
+    expect(recorded.summary).toContain('cccc 1.10.2: 1 files, 1 functions')
 
     const missingCfg = runCli(root, ['--config', join(root, 'missing.toml'), '--json'])
     expect(missingCfg.exitCode).toBe(2)

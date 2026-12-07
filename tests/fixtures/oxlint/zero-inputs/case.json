@@ -7,7 +7,7 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "scanned zero files (oxlint 1.88.0)"
+    "scanned zero files (oxlint 1.96.0)"
   ],
   "links": {
     "node_modules/@shaulavo/standards": "$STANDARDS_REPO"

@@ -1,5 +1,5 @@
 /**
- * `standards codequality`: runs pinned cccc 1.9.1 with optional Git base comparison and
+ * `standards codequality`: runs pinned cccc 1.10.2 with optional Git base comparison and
  * diff-anchored function matching.
  * Ported from ShaulLavo/waffle (`scripts/codequality.ts`, commits `bae48ee` and `03b5e11`).
  */

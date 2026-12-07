@@ -15,7 +15,7 @@ import {
 /** A producer's validated result, plus what the gate prints about each record. */
 export interface Produced {
   readonly command: string
-  /** The analyzer and its version, such as `jscpd 5.4.2`. */
+  /** The analyzer and its version, such as `jscpd 5.4.3`. */
   readonly tool: string
   readonly unit: string
   readonly scan: ScanResult

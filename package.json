@@ -28,16 +28,16 @@
   "dependencies": {
     "@tsconfig/bun": "1.0.12",
     "@tsconfig/node24": "24.0.6",
-    "jscpd": "5.4.2",
-    "knip": "6.41.0",
-    "oxc-parser": "0.160.0",
+    "jscpd": "5.4.3",
+    "knip": "6.48.0",
+    "oxc-parser": "0.161.0",
     "oxc-plugin-react-compiler": "0.2.0",
-    "oxfmt": "0.70.0",
-    "oxlint": "1.88.0",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
     "publint": "0.3.25"
   },
   "devDependencies": {
-    "@types/bun": "1.4.4",
+    "@types/bun": "1.4.5",
     "@types/semver": "7.8.0",
     "@types/validate-npm-package-name": "^4.0.2",
     "htmlparser2": "12.0.0",

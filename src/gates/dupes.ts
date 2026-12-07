@@ -170,7 +170,7 @@ const EXPECTED_OUTPUT = [
  * the version, so a jscpd update allows none until each one is read and listed again.
  */
 const ADVISORIES: Readonly<Record<string, readonly string[]>> = {
-  '5.4.2': [
+  '5.4.3': [
     // `similarity: 1` runs the similar-function search; only jscpd 5.4.0 and older turned it off.
     'Warning: --similarity 1 reports functions with the same structure; up to jscpd 5.4.0 a ratio of 1 turned the search off, so leave the option out to keep it off',
   ],
