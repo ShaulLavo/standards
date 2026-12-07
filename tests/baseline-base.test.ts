@@ -197,3 +197,92 @@ test('requireWithinRepo rejects Windows cross-drive paths and accepts nested pat
     requireWithinRepo('C:\\repo', 'C:\\other\\gates.json', '..\\other\\gates.json', path.win32),
   ).toThrow(/outside repository root/)
 })
+
+test('readAtBase resolves local default branch via origin/HEAD before falling back to origin/main', () => {
+  const outer = mkdtempSync(join(tmpdir(), 'standards-origin-head-'))
+  try {
+    const dir = join(outer, 'repo')
+    mkdirSync(join(dir, '.baselines'), { recursive: true })
+    git(dir, ['init', '-q', '-b', 'master'])
+
+    const masterBlob = `${JSON.stringify({ entries: [{ key: 'master', allowance: 1, reason: 'master' }] }, null, 2)}\n`
+    const mainBlob = `${JSON.stringify({ entries: [{ key: 'main', allowance: 1, reason: 'main' }] }, null, 2)}\n`
+    const nbspBlob = `${JSON.stringify({ entries: [{ key: 'nbsp', allowance: 1, reason: 'nbsp' }] }, null, 2)}\n`
+    const baselineFile = join(dir, '.baselines', 'gates.json')
+    writeFileSync(baselineFile, masterBlob)
+    git(dir, ['add', '.'])
+    git(dir, ['commit', '-q', '-m', 'master base'])
+    git(dir, ['update-ref', 'refs/remotes/origin/master', 'HEAD'])
+    git(dir, ['update-ref', 'refs/remotes/origin/release/v1', 'HEAD'])
+    git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/master'])
+
+    // On stale-main, origin/master gives masterBlob while origin/main gives mainBlob.
+    git(dir, ['checkout', '-q', '-b', 'stale-main'])
+    writeFileSync(baselineFile, mainBlob)
+    git(dir, ['add', '.'])
+    git(dir, ['commit', '-q', '-m', 'stale main'])
+    git(dir, ['update-ref', 'refs/remotes/origin/main', 'HEAD'])
+    expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(masterBlob)
+
+    // Dangling origin/HEAD must fall back to origin/main even if a tag shares the full ref spelling.
+    git(dir, [
+      'update-ref',
+      'refs/tags/refs/remotes/origin/unfetched',
+      'refs/remotes/origin/master',
+    ])
+    git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/unfetched'])
+    expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(mainBlob)
+
+    // Valid tracking ref names with trailing non-ASCII whitespace (U+00A0, U+0085) are not trimmed.
+    writeFileSync(baselineFile, nbspBlob)
+    git(dir, ['add', '.'])
+    git(dir, ['commit', '-q', '-m', 'nbsp ref'])
+    for (const suffix of ['\u00a0', '\u0085']) {
+      const refName = `refs/remotes/origin/release/v1${suffix}`
+      git(dir, ['update-ref', refName, 'HEAD'])
+      git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', refName])
+      expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(nbspBlob)
+    }
+
+    // Tracking refs containing Git-valid non-UTF-8 bytes (0xff) resolve without falling back to origin/main.
+    execFileSync(
+      'python3',
+      [
+        '-c',
+        'import subprocess, sys; ref = b"refs/remotes/origin/raw-\\xff"; subprocess.run([b"git", b"update-ref", ref, b"refs/remotes/origin/master"], check=True); subprocess.run([b"git", b"symbolic-ref", b"refs/remotes/origin/HEAD", ref], check=True)',
+      ],
+      { cwd: dir, stdio: 'pipe' },
+    )
+    expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(masterBlob)
+
+    // When origin/HEAD points at an unrelated commit, error cites origin/master (or origin/HEAD for non-UTF-8 refs).
+    git(dir, ['checkout', '-q', '--orphan', 'orphan-branch'])
+    writeFileSync(baselineFile, mainBlob)
+    git(dir, ['add', '.'])
+    git(dir, ['commit', '-q', '-m', 'orphan'])
+    git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/master'])
+    expect(() => readAtBase(dir, '.baselines/gates.json', {})).toThrow(
+      /HEAD and origin\/master share no fetched history.*git fetch --unshallow origin master/,
+    )
+    // A valid branch starting with U+FEFF (UTF-8 BOM) preserves the BOM in the advice.
+    const bomRef = 'refs/remotes/origin/\ufeffmaster'
+    git(dir, ['update-ref', bomRef, 'refs/remotes/origin/master'])
+    git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', bomRef])
+    expect(() => readAtBase(dir, '.baselines/gates.json', {})).toThrow(
+      /HEAD and origin\/\ufeffmaster share no fetched history, so the comparison base is unknown\. Run: git fetch --unshallow origin \ufeffmaster$/,
+    )
+    execFileSync(
+      'python3',
+      [
+        '-c',
+        'import subprocess; ref = b"refs/remotes/origin/raw-\\xff"; subprocess.run([b"git", b"symbolic-ref", b"refs/remotes/origin/HEAD", ref], check=True)',
+      ],
+      { cwd: dir, stdio: 'pipe' },
+    )
+    expect(() => readAtBase(dir, '.baselines/gates.json', {})).toThrow(
+      /HEAD and origin\/HEAD share no fetched history, so the comparison base is unknown\. Run: git fetch --unshallow origin$/,
+    )
+  } finally {
+    rmSync(outer, { recursive: true, force: true })
+  }
+})
