@@ -472,6 +472,38 @@ describe('test runner telemetry extraction', () => {
     expect(manySplit.derivedInputsCount).toBe(1_002)
     expect(manySplit.tests?.slowest?.[0]).toEqual({ path: 'e2e/slow.spec.ts', durationMs: 250 })
 
+    // Overflowing Cargo split queue (2,001 repeated runs) stays local to Cargo in BOTH delivery orders
+    // and never drops unrelated Playwright timings or flips the distinct-file cap.
+    const repeatedHeadings =
+      '     Running tests/repeated.rs (target/debug/build/demo/h1/out/repeated)\n'.repeat(
+        MAX_TRACKED_TEST_FILES + 1,
+      )
+    const repeatedResults =
+      'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n'.repeat(
+        MAX_TRACKED_TEST_FILES + 1,
+      )
+    for (const order of ['targets-first', 'results-first'] as const) {
+      const overCollector = createTestTelemetryCollector()
+      const overScanner = createLogScanner({ subscribers: [overCollector] })
+      if (order === 'targets-first') {
+        overScanner.pushChunk('stderr', repeatedHeadings)
+        overScanner.pushChunk('stdout', repeatedResults)
+      } else {
+        overScanner.pushChunk('stdout', repeatedResults)
+        overScanner.pushChunk('stderr', repeatedHeadings)
+      }
+      overScanner.pushChunk('stdout', 'Running 1 test using 1 worker\n')
+      overScanner.pushChunk('stdout', '  ✓  1 e2e/slow.spec.ts:2:1 › active (250ms)\n')
+      overScanner.pushChunk('stdout', '  1 passed (300ms)\n')
+      overScanner.endStream('stderr')
+      overScanner.endStream('stdout')
+      const overScan = overScanner.finalize()
+      const over = overCollector.finalize(overScan.scanIncompleteReason !== undefined)
+      expect(over.slowestOmittedDueToCap).toBe(false)
+      expect(over.derivedInputsCount).toBe(MAX_TRACKED_TEST_FILES + 2)
+      expect(over.tests?.slowest).toEqual([{ path: 'e2e/slow.spec.ts', durationMs: 250 }])
+    }
+
     // Split stdout/stderr Cargo run with a harness = false target omits ambiguous timings instead of shifting them.
     const splitAmbiguousCollector = createTestTelemetryCollector()
     const splitAmbiguousScanner = createLogScanner({ subscribers: [splitAmbiguousCollector] })

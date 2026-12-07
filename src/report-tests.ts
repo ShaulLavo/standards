@@ -428,7 +428,6 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     if (queue === undefined || queue.overflowed) return
     if (queuedCargoSplitResults >= MAX_TRACKED_TEST_FILES) {
       queue.overflowed = true
-      slowestOmittedDueToCap = true
       return
     }
     queue.results.push({ stream, durationMs })
