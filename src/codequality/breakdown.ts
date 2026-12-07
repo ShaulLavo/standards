@@ -2,7 +2,12 @@
  * Consumer-agnostic area, language, and module breakdowns for cccc reports.
  * Ported from ShaulLavo/waffle (`scripts/codequality-breakdown.ts`, commit `bae48ee`).
  */
-import type { SourceArea } from '../report-metrics.ts'
+import {
+  MAX_NON_PRODUCTION_HOTSPOTS,
+  MAX_PRODUCTION_HOTSPOTS,
+  normalizeHotspotPath,
+  type SourceArea,
+} from '../report-metrics.ts'
 import type { ComplexityHotspot } from '../report.ts'
 import { flattenFunctions, type FunctionEntry, type FunctionReport, type Report } from './report.ts'
 
@@ -147,12 +152,8 @@ export function summarizeBreakdowns(report: Pick<Report, 'files'>): Breakdowns {
   }
 }
 
-const MAX_PRODUCTION_HOTSPOTS = 25
-const MAX_NON_PRODUCTION_HOTSPOTS = 10
-
-function normalizeHotspotPath(path: string): string {
-  const normalized = path.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '')
-  return normalized === '' ? path : normalized
+function resolveHotspotPath(path: string): string {
+  return normalizeHotspotPath(path) ?? path.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '')
 }
 
 function formatHotspotName(entry: FunctionEntry): string {
@@ -181,7 +182,7 @@ function compareHotspots(left: ComplexityHotspot, right: ComplexityHotspot): num
 }
 
 function toHotspot(entry: FunctionEntry): ComplexityHotspot {
-  const path = normalizeHotspotPath(entry.path)
+  const path = resolveHotspotPath(entry.path)
   const classification = classifyPath(path)
   return {
     path,

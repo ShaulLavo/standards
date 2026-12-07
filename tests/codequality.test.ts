@@ -1377,3 +1377,32 @@ test('CLI records exact overall, area, language, and module complexity snapshots
     })
   })
 })
+
+test('codequality preserves leading spaces in real filenames in recorded hotspots', () => {
+  fixture((root) => {
+    const reportDir = join(root, '.standards-report')
+    writeFileSync(
+      join(root, ' spaced.ts'),
+      'export function spaced(x: number) { return x > 0 ? 1 : 0 }\n',
+    )
+    const result = runCli(root, ['--json'], analyzer, undefined, {
+      STANDARDS_REPORT_DIR: reportDir,
+    })
+    expect(result.exitCode).toBe(0)
+    const loaded = readReportDir(reportDir)
+    expect(loaded.invalid).toEqual([])
+    expect(loaded.gates[0]?.metrics?.hotspots).toEqual([
+      {
+        path: ' spaced.ts',
+        name: 'spaced',
+        kind: 'function',
+        line: 1,
+        area: 'production',
+        module: '(root)',
+        language: 'TypeScript',
+        cognitive: 1,
+        cyclomatic: 2,
+      },
+    ])
+  })
+})

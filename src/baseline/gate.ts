@@ -4,7 +4,7 @@ import { GateError, verdict } from '../gate.ts'
 import { isRecord } from '../files.ts'
 import { readAtBase } from './base.ts'
 import {
-  compare,
+  compareWithStats,
   shrink,
   validateScan,
   type Diagnostic,
@@ -45,17 +45,12 @@ export function judgeBaseline(
   const text = readBaseline(baselinePath, display)
   const current = shrinking && text !== null ? shrunk(scan, text, display) : text
   const base = current === null ? null : readAtBase(cwd, baselinePath)
-  const result = compare(scan, current, base)
+  const { comparison: result, allowed } = compareWithStats(scan, current, base)
   if (result.verdict === 'invalid') throw new GateError(invalidMessage(display, result.diagnostics))
   if (current !== null && current !== text) replaceFile(baselinePath, current, display)
-  const allowed = scan.records.length - result.diagnostics.filter(isRecordProblem).length
-  const baselineAllowed = current === null ? 0 : allowed
   const note = current !== null && allowed > 0 ? `${allowed} allowed by ${display}` : ''
   const report = result.diagnostics.map((item) => render(item, produced.details)).concat(note)
-  return verdict(
-    produced.command,
-    scanOf(produced, result.diagnostics, report.join('\n'), baselineAllowed),
-  )
+  return verdict(produced.command, scanOf(produced, result.diagnostics, report.join('\n'), allowed))
 }
 
 /** The baseline text, or null only when no file exists at the path. Any other read failure fails closed. */

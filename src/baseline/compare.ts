@@ -52,6 +52,11 @@ export interface Comparison {
   readonly diagnostics: readonly Diagnostic[]
 }
 
+export interface ComparisonWithStats {
+  readonly comparison: Comparison
+  readonly allowed: number
+}
+
 /** A baseline entry. Fields other than these three belong to the consumer and are kept as they are. */
 interface Entry {
   readonly key: string
@@ -75,11 +80,23 @@ export function compare(
   baseline: string | null,
   baseBaseline: string | null,
 ): Comparison {
-  if (baseline === null) return judge(scan.records.map(unlisted))
+  return compareWithStats(scan, baseline, baseBaseline).comparison
+}
+
+/**
+ * Like `compare`, also returning how many scanned records are permitted by both the current
+ * baseline and the comparison base (excluding unlisted, over-allowance, not-at-base, and raised debt).
+ */
+export function compareWithStats(
+  scan: ValidScan,
+  baseline: string | null,
+  baseBaseline: string | null,
+): ComparisonWithStats {
+  if (baseline === null) return { comparison: judge(scan.records.map(unlisted)), allowed: 0 }
   const current = parseBaseline(baseline, '')
-  if ('invalid' in current) return invalid(current.invalid)
+  if ('invalid' in current) return { comparison: invalid(current.invalid), allowed: 0 }
   const base = baseBaseline === null ? emptyBaseline() : parseBaseline(baseBaseline, BASE)
-  if ('invalid' in base) return invalid(base.invalid)
+  if ('invalid' in base) return { comparison: invalid(base.invalid), allowed: 0 }
   const allowances = new Map(current.baseline.entries.map((entry) => [entry.key, entry.allowance]))
   const measures = new Map(scan.records.map((record) => [record.key, record.measure]))
   const baseAllowances = new Map(base.baseline.entries.map((entry) => [entry.key, entry.allowance]))
@@ -89,7 +106,21 @@ export function compare(
       scan.coverage === 'full' ? checkStale(entry, measures) : [],
     ),
   )
-  return judge(recordProblems.concat(entryProblems))
+  const allowed = scan.records.filter((record) =>
+    isAllowedRecord(record, allowances, baseAllowances),
+  ).length
+  return { comparison: judge(recordProblems.concat(entryProblems)), allowed }
+}
+
+function isAllowedRecord(
+  record: ScanRecord,
+  allowances: ReadonlyMap<string, number>,
+  baseAllowances: ReadonlyMap<string, number>,
+): boolean {
+  const allowance = allowances.get(record.key)
+  const baseAllowance = baseAllowances.get(record.key)
+  if (allowance === undefined || baseAllowance === undefined) return false
+  return allowance <= baseAllowance && record.measure <= allowance
 }
 
 export type Shrunk = { readonly text: string } | { readonly comparison: Comparison }

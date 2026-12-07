@@ -54,6 +54,9 @@ interface ValidateMetricsOptions {
   readonly rejectUnknownKeys?: boolean
 }
 
+export const MAX_PRODUCTION_HOTSPOTS = 25
+export const MAX_NON_PRODUCTION_HOTSPOTS = 10
+
 const COMPLEXITY_SCOPE_KINDS = new Set<string>(['overall', 'area', 'language', 'module'])
 const SOURCE_AREAS = new Set<string>(['production', 'tests', 'tooling'])
 const ARTIFACT_SCOPES = new Set<string>(['measure', 'head', 'base'])
@@ -123,11 +126,22 @@ function trimmedNonEmpty(value: unknown): string | undefined {
   return trimmed === '' ? undefined : trimmed
 }
 
-function normalizeHotspotPath(value: unknown): string | undefined {
-  const trimmed = trimmedNonEmpty(value)
-  if (trimmed === undefined) return undefined
-  const normalized = trimmed.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '')
-  return normalized === '' ? undefined : normalized
+/**
+ * Normalizes path separators and leading `./` prefixes while preserving significant filename
+ * whitespace, rejecting absolute, control-character, directory, or dot-segment paths.
+ */
+export function normalizeHotspotPath(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0) return undefined
+  if (/[\0\r\n]/.test(value)) return undefined
+  const slashes = value.replaceAll('\\', '/')
+  if (slashes.startsWith('/') || /^[A-Za-z]:/.test(slashes)) return undefined
+  const normalized = slashes.replace(/^(?:\.\/)+/, '')
+  if (normalized === '' || normalized.trim() === '' || normalized.endsWith('/')) return undefined
+  const segments = normalized.split('/')
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    return undefined
+  }
+  return normalized
 }
 
 function findUnknownKey(
@@ -281,7 +295,7 @@ function validateHotspotStrings(
 ): MetricsValidationResult<HotspotStrings> {
   const path = normalizeHotspotPath(raw.path)
   if (path === undefined) {
-    return { ok: false, reason: `${label}.path must be a non-empty string` }
+    return { ok: false, reason: `${label}.path must be a relative source file path` }
   }
   const name = trimmedNonEmpty(raw.name)
   if (name === undefined) {
@@ -430,9 +444,26 @@ function validateHotspotsArray(
     return { ok: false, reason: 'metrics.hotspots must be an array when present' }
   }
   const hotspots: ComplexityHotspot[] = []
+  let productionCount = 0
+  let nonProductionCount = 0
   for (let index = 0; index < raw.length; index += 1) {
     const validated = validateComplexityHotspot(raw[index], index, rejectUnknownKeys)
     if (!validated.ok) return validated
+    const isProduction = validated.value.area === 'production'
+    productionCount += isProduction ? 1 : 0
+    nonProductionCount += isProduction ? 0 : 1
+    if (productionCount > MAX_PRODUCTION_HOTSPOTS) {
+      return {
+        ok: false,
+        reason: `metrics.hotspots may contain at most ${MAX_PRODUCTION_HOTSPOTS} production entries`,
+      }
+    }
+    if (nonProductionCount > MAX_NON_PRODUCTION_HOTSPOTS) {
+      return {
+        ok: false,
+        reason: `metrics.hotspots may contain at most ${MAX_NON_PRODUCTION_HOTSPOTS} non-production entries`,
+      }
+    }
     hotspots.push(validated.value)
   }
   return { ok: true, value: hotspots }

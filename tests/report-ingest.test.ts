@@ -421,11 +421,16 @@ describe('structured gate metrics and provenance', () => {
         hotspots: [
           {
             ...validHotspot,
-            path: '  .\\src\\engine.ts  ',
+            path: '.\\src\\engine.ts',
             name: ' run / inner ',
             kind: ' arrow ',
             module: ' src ',
             language: ' TypeScript ',
+          },
+          {
+            ...validHotspot,
+            path: './ spaced.ts',
+            module: '(root)',
           },
         ],
       },
@@ -440,9 +445,38 @@ describe('structured gate metrics and provenance', () => {
         baselineAllowed: 4,
         suppressions: 3,
         complexity: [{ ...baseSnapshot, cognitiveMedian: 2, cyclomaticMedian: 3 }],
-        hotspots: [validHotspot],
+        hotspots: [validHotspot, { ...validHotspot, path: ' spaced.ts', module: '(root)' }],
       },
     })
+
+    // Hotspot area caps: exact boundary (25 production + 10 combined tests/tooling) passes;
+    // one above either cap fails.
+    const makeHotspot = (index: number, area: ComplexityHotspot['area']): ComplexityHotspot => ({
+      ...validHotspot,
+      path: `${area === 'production' ? 'src' : area}/fn-${index}.ts`,
+      name: `fn${index}`,
+      area,
+      module: area === 'production' ? 'src' : area,
+    })
+    const maxProd = Array.from({ length: 25 }, (_, index) => makeHotspot(index, 'production'))
+    const maxNonProd = Array.from({ length: 6 }, (_, index) => makeHotspot(index, 'tests')).concat(
+      Array.from({ length: 4 }, (_, index) => makeHotspot(index, 'tooling')),
+    )
+    expect(
+      validateGateMetrics({ hotspots: maxProd.concat(maxNonProd) }, { rejectUnknownKeys: true }).ok,
+    ).toBe(true)
+    expect(
+      validateGateMetrics(
+        { hotspots: maxProd.concat(makeHotspot(25, 'production')) },
+        { rejectUnknownKeys: true },
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateGateMetrics(
+        { hotspots: maxNonProd.concat(makeHotspot(10, 'tooling')) },
+        { rejectUnknownKeys: true },
+      ).ok,
+    ).toBe(false)
 
     // Zero counts are accepted.
     expect(validateGateMetrics({ baselineAllowed: 0, suppressions: 0 }).ok).toBe(true)
@@ -466,7 +500,22 @@ describe('structured gate metrics and provenance', () => {
       { hotspots: [{ ...validHotspot, extra: true }] },
       { hotspots: [{ ...validHotspot, path: '' }] },
       { hotspots: [{ ...validHotspot, path: '   ' }] },
+      { hotspots: [{ ...validHotspot, path: '.' }] },
       { hotspots: [{ ...validHotspot, path: './' }] },
+      { hotspots: [{ ...validHotspot, path: './.' }] },
+      { hotspots: [{ ...validHotspot, path: '..' }] },
+      { hotspots: [{ ...validHotspot, path: '../escape.ts' }] },
+      { hotspots: [{ ...validHotspot, path: '..\\escape.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/../' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/../engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/./engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src//engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/' }] },
+      { hotspots: [{ ...validHotspot, path: '/abs/engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'C:\\src\\engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: '\\\\host\\share\\engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/a\nb.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/a\0b.ts' }] },
       { hotspots: [{ ...validHotspot, name: '   ' }] },
       { hotspots: [{ ...validHotspot, kind: '' }] },
       { hotspots: [{ ...validHotspot, module: '' }] },
@@ -601,6 +650,136 @@ describe('structured gate metrics and provenance', () => {
     expect(emptyExit).toBe(EXIT.failed)
     expect(emptyNote?.metrics).toEqual({ inputs: 0, unit: 'files', findings: 0 })
     expect(emptyNote?.metrics?.baselineAllowed).toBeUndefined()
+
+    // Base-policy enforcement: entries missing at base or raised above base are NOT counted
+    // as allowed debt, while valid base-permitted entries still are.
+    writeFileSync(
+      baselineFile,
+      `${JSON.stringify({
+        entries: [
+          { key: 'dup-a', allowance: 2, reason: 'unchanged valid debt' },
+          { key: 'dup-b', allowance: 2, reason: 'illegally raised from 1 to 2' },
+          { key: 'dup-added', allowance: 1, reason: 'missing at comparison base' },
+        ],
+      })}\n`,
+    )
+    const policyProduced: Produced = {
+      command: 'dupes',
+      tool: 'jscpd 5.4.3',
+      unit: 'files',
+      scan: {
+        inputs: 6,
+        coverage: 'full',
+        records: [
+          { key: 'dup-a', measure: 2 },
+          { key: 'dup-b', measure: 2 },
+          { key: 'dup-added', measure: 1 },
+          { key: 'dup-unlisted', measure: 1 },
+        ],
+      },
+      details: new Map(),
+    }
+    resetGateNote()
+    const policyExit = judgeBaseline(policyProduced, repo, baselineFile, false)
+    const policyNote = consumeGateNote()
+    expect(policyExit).toBe(EXIT.findings)
+    expect(policyNote?.metrics).toEqual({
+      inputs: 6,
+      unit: 'files',
+      findings: 3,
+      baselineAllowed: 1,
+    })
+
+    // Shrinking evaluates against the post-shrink baseline: lowering a raised allowance back
+    // to its base allowance restores it as allowed debt.
+    const shrinkProduced: Produced = {
+      command: 'dupes',
+      tool: 'jscpd 5.4.3',
+      unit: 'files',
+      scan: {
+        inputs: 6,
+        coverage: 'full',
+        records: [
+          { key: 'dup-a', measure: 2 },
+          { key: 'dup-b', measure: 1 },
+        ],
+      },
+      details: new Map(),
+    }
+    resetGateNote()
+    const shrinkExit = judgeBaseline(shrinkProduced, repo, baselineFile, true)
+    const shrinkNote = consumeGateNote()
+    expect(shrinkExit).toBe(EXIT.pass)
+    expect(shrinkNote?.metrics).toEqual({
+      inputs: 6,
+      unit: 'files',
+      findings: 0,
+      baselineAllowed: 2,
+    })
+  })
+
+  test('standards report record rejects hotspot arrays exceeding area caps', async () => {
+    const dir = join(scratch, 'record-hotspot-cap')
+    const baseHotspot = {
+      path: 'src/a.ts',
+      name: 'fn',
+      kind: 'function',
+      line: 1,
+      area: 'production',
+      module: 'src',
+      language: 'TypeScript',
+      cognitive: 5,
+      cyclomatic: 3,
+    }
+    const tooManyProd = Array.from({ length: 26 }, (_, index) => ({
+      ...baseHotspot,
+      path: `src/f${index}.ts`,
+    }))
+    const prodRun = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'codequality',
+        '--status',
+        'pass',
+        '--summary',
+        'too many hotspots',
+        '--metrics-json',
+        JSON.stringify({ hotspots: tooManyProd }),
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(prodRun.exitCode).toBe(2)
+    expect(prodRun.stderr).toContain('at most 25 production entries')
+
+    const tooManyNonProd = Array.from({ length: 11 }, (_, index) => ({
+      ...baseHotspot,
+      path: `tests/t${index}.test.ts`,
+      area: 'tests',
+      module: 'tests',
+    }))
+    const nonProdRun = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'codequality',
+        '--status',
+        'pass',
+        '--summary',
+        'too many test hotspots',
+        '--metrics-json',
+        JSON.stringify({ hotspots: tooManyNonProd }),
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(nonProdRun.exitCode).toBe(2)
+    expect(nonProdRun.stderr).toContain('at most 10 non-production entries')
   })
 
   test('suppressions gate records metrics.suppressions for clean and mixed directive runs', async () => {
