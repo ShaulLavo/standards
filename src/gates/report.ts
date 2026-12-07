@@ -325,7 +325,7 @@ export async function runReportedCommand(
   const durationMs = Math.max(0, Date.now() - startedAt)
   const resolved = resolveRunOutcome(options, spawnResult, durationMs)
   if (resolved.stderrNote !== undefined) {
-    process.stderr.write(resolved.stderrNote)
+    safeWriteStderr(resolved.stderrNote)
   }
   if (dir !== undefined) {
     tryWriteRunRecord(dir, resolved.record)
@@ -490,12 +490,33 @@ function forwardSignal(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+const brokenPipeGuarded = new WeakSet<NodeJS.WritableStream>()
+
+function guardBrokenPipe(stream: NodeJS.WritableStream): void {
+  if (brokenPipeGuarded.has(stream)) return
+  brokenPipeGuarded.add(stream)
+  stream.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') return
+    throw error
+  })
+}
+
+function safeWriteStderr(text: string): void {
+  guardBrokenPipe(process.stderr)
+  try {
+    process.stderr.write(text)
+  } catch {
+    // A closed stderr consumer should not replace the wrapped command's exit code.
+  }
+}
+
 function attachPipeStream(
   src: NodeJS.ReadableStream | null,
   dest: NodeJS.WritableStream,
   streamName: 'stdout' | 'stderr',
   scanner: LogScanner,
 ): () => void {
+  guardBrokenPipe(dest)
   if (src === null) {
     scanner.endStream(streamName)
     return () => {}
@@ -687,10 +708,11 @@ function tryWriteRunRecord(dir: string, record: Omit<GateRecord, 'kind'>): void 
   try {
     writeGateRecord(dir, record)
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    process.stderr.write(
-      `standards report run: warning: could not write report record (${detail}).\n`,
+    const detail = redactSecrets(
+      error instanceof Error ? error.message : String(error),
+      collectEnvSecrets(),
     )
+    safeWriteStderr(`standards report run: warning: could not write report record (${detail}).\n`)
   }
 }
 

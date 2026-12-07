@@ -2317,7 +2317,8 @@ describe('standards report run and report record --log-file', () => {
     expect(noDir.exitCode).toBe(0)
   })
 
-  test('report run preserves child exit code and gate record when stdout consumer closes early (EPIPE)', async () => {
+  test('report run preserves child exit code and gate record when stdout or stderr consumer closes early (EPIPE)', async () => {
+    // Case 1: stdout closed immediately via `| head -c 0`.
     const dir = join(scratch, 'report-run-epipe')
     const proc = spawn(
       'bash',
@@ -2344,6 +2345,60 @@ describe('standards report run and report record --log-file', () => {
     expect(rec?.gate).toBe('probe')
     expect(rec?.exitCode).toBe(7)
     expect(rec?.status).toBe('failed')
+
+    // Case 2: pending stdout writes remain buffered when child exits 7, then reader closes after record is written.
+    const pendingDir = join(scratch, 'report-run-epipe-pending')
+    const pendingProc = spawn(
+      'node',
+      [
+        CLI,
+        'report',
+        'run',
+        '--gate',
+        'pending',
+        '--dir',
+        pendingDir,
+        '--',
+        'node',
+        '-e',
+        "const fs = require('node:fs'); const line = 'x'.repeat(4095) + '\\n'; for (let i = 0; i < 64; i += 1) fs.writeSync(1, line); process.exitCode = 7;",
+      ],
+      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    const pendingStderr: Buffer[] = []
+    pendingProc.stderr.on('data', (chunk: Buffer) => pendingStderr.push(chunk))
+    const pendingExitPromise = new Promise<number | null>((resolveExit, rejectExit) => {
+      pendingProc.once('error', rejectExit)
+      pendingProc.once('exit', (code) => resolveExit(code))
+    })
+    await waitForRecordCount(pendingDir, 1, 3_000)
+    pendingProc.stdout.destroy()
+    const pendingExit = await pendingExitPromise
+    expect(pendingExit).toBe(7)
+    expect(Buffer.concat(pendingStderr).toString('utf8')).not.toContain('EPIPE')
+    expect(readReportDir(pendingDir).gates[0]?.exitCode).toBe(7)
+
+    // Case 3: spawn error diagnostic written to closed stderr via `2>&1 | head -c 0` preserves exit 2.
+    const spawnEpipeDir = join(scratch, 'report-run-epipe-spawn')
+    const spawnProc = spawn(
+      'bash',
+      [
+        '-c',
+        `set +e; node "$1" report run --gate probe --dir "$2" -- /missing/standards-epipe-probe 2>&1 | head -c 0; printf '%s' "\${PIPESTATUS[0]}"`,
+        '--',
+        CLI,
+        spawnEpipeDir,
+      ],
+      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    const spawnOut: Buffer[] = []
+    spawnProc.stdout.on('data', (chunk: Buffer) => spawnOut.push(chunk))
+    await new Promise<void>((resolveDone, rejectDone) => {
+      spawnProc.once('error', rejectDone)
+      spawnProc.once('close', () => resolveDone())
+    })
+    expect(Buffer.concat(spawnOut).toString('utf8')).toBe('2')
+    expect(readReportDir(spawnEpipeDir).gates[0]?.exitCode).toBe(2)
   })
 
   test('report run redacts secrets from spawn error stderr, summary, and failure excerpt', async () => {
@@ -2384,18 +2439,23 @@ describe('standards report run and report record --log-file', () => {
         fs.writeFileSync(${JSON.stringify(markerFile)}, 'done');
       }, 200);
     `
+    // Write 256 KiB (> OS pipe + stream highWaterMark), wait 150ms so the wrapper's stdout write
+    // definitely hits backpressure (waitingDrain=true) BEFORE the direct child exits, then spawn
+    // an unref'd descendant that attempts to write 8 MiB.
     const parentCode = `
       const fs = require('node:fs');
       const { spawn } = require('node:child_process');
       const line = 'x'.repeat(4095) + '\\n';
-      for (let i = 0; i < 32; i += 1) fs.writeSync(1, line);
-      const child = spawn('node', ['-e', ${JSON.stringify(descendantCode)}], {
-        stdio: ['ignore', 'inherit', 'inherit'],
-        detached: true,
-      });
-      fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
-      child.unref();
-      fs.writeFileSync(${JSON.stringify(parentExitedFile)}, '1');
+      for (let i = 0; i < 64; i += 1) fs.writeSync(1, line);
+      setTimeout(() => {
+        const child = spawn('node', ['-e', ${JSON.stringify(descendantCode)}], {
+          stdio: ['ignore', 'inherit', 'inherit'],
+          detached: true,
+        });
+        fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+        child.unref();
+        fs.writeFileSync(${JSON.stringify(parentExitedFile)}, '1');
+      }, 150);
     `
     const wrapper = spawn(
       'node',
@@ -2403,6 +2463,10 @@ describe('standards report run and report record --log-file', () => {
       { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
     )
     wrapper.stderr.resume()
+    const exitPromise = new Promise<number | null>((resolveExit, rejectExit) => {
+      wrapper.once('error', rejectExit)
+      wrapper.once('exit', (code) => resolveExit(code))
+    })
     try {
       // Wait for the direct child to exit and past the descendant's 200ms start delay while stdout stays unread.
       await waitForFile(parentExitedFile, 3_000)
@@ -2411,10 +2475,7 @@ describe('standards report run and report record --log-file', () => {
 
       // Once the reader consumes stdout, backpressure releases and the wrapper exits cleanly.
       wrapper.stdout.resume()
-      const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
-        wrapper.once('error', rejectExit)
-        wrapper.once('exit', (code) => resolveExit(code))
-      })
+      const exitCode = await exitPromise
       expect(exitCode).toBe(0)
       expect(existsSync(markerFile)).toBe(true)
     } finally {
@@ -2429,6 +2490,14 @@ async function waitForFile(path: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (!existsSync(path)) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`)
+    await new Promise((resolveTick) => setTimeout(resolveTick, 20))
+  }
+}
+
+async function waitForRecordCount(dir: string, count: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (readReportDir(dir).gates.length < count) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} gate record(s)`)
     await new Promise((resolveTick) => setTimeout(resolveTick, 20))
   }
 }
