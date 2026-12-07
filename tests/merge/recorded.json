@@ -186,31 +186,38 @@
           }
         },
         "rollupHead": "2222222222222222222222222222222222222222",
-        "compare": {
-          "status": "ahead",
-          "ahead_by": 2,
-          "behind_by": 0,
-          "total_commits": 2,
-          "merge_base_commit": {
-            "sha": "1111111111111111111111111111111111111111"
-          },
-          "commits": [
+        "postApprovalHistory": {
+          "kind": "chain",
+          "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "steps": [
             {
-              "sha": "3333333333333333333333333333333333333333"
+              "kind": "single",
+              "sha": "3333333333333333333333333333333333333333",
+              "parent": "1111111111111111111111111111111111111111",
+              "changes": [
+                {
+                  "path": "README.md",
+                  "oldMode": "100644",
+                  "newMode": "100644"
+                }
+              ]
             },
             {
-              "sha": "2222222222222222222222222222222222222222"
-            }
-          ],
-          "files": [
-            {
-              "filename": "README.md",
-              "status": "modified"
-            },
-            {
-              "filename": "docs/new-guide.md",
-              "previous_filename": "docs/old-guide.md",
-              "status": "renamed"
+              "kind": "single",
+              "sha": "2222222222222222222222222222222222222222",
+              "parent": "3333333333333333333333333333333333333333",
+              "changes": [
+                {
+                  "path": "docs/old-guide.md",
+                  "oldMode": "100644",
+                  "newMode": "000000"
+                },
+                {
+                  "path": "docs/new-guide.md",
+                  "oldMode": "000000",
+                  "newMode": "100644"
+                }
+              ]
             }
           ]
         }
@@ -236,27 +243,26 @@
           }
         },
         "rollupHead": "2222222222222222222222222222222222222222",
-        "compare": {
-          "status": "ahead",
-          "ahead_by": 1,
-          "behind_by": 0,
-          "total_commits": 1,
-          "merge_base_commit": {
-            "sha": "1111111111111111111111111111111111111111"
-          },
-          "commits": [
+        "postApprovalHistory": {
+          "kind": "chain",
+          "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "steps": [
             {
-              "sha": "2222222222222222222222222222222222222222"
-            }
-          ],
-          "files": [
-            {
-              "filename": "README.md",
-              "status": "modified"
-            },
-            {
-              "filename": "src/index.ts",
-              "status": "modified"
+              "kind": "single",
+              "sha": "2222222222222222222222222222222222222222",
+              "parent": "1111111111111111111111111111111111111111",
+              "changes": [
+                {
+                  "path": "README.md",
+                  "oldMode": "100644",
+                  "newMode": "100644"
+                },
+                {
+                  "path": "src/index.ts",
+                  "oldMode": "100644",
+                  "newMode": "100644"
+                }
+              ]
             }
           ]
         }
@@ -264,7 +270,7 @@
       "expect": {
         "verdict": "refuse",
         "contains": [
-          "non-Markdown files changed",
+          "modifies non-Markdown file(s)",
           "1111111111111111111111111111111111111111",
           "2222222222222222222222222222222222222222",
           "src/index.ts"
@@ -286,31 +292,33 @@
           }
         },
         "rollupHead": "2222222222222222222222222222222222222222",
-        "compare": {
-          "status": "ahead",
-          "ahead_by": 1,
-          "behind_by": 0,
-          "total_commits": 1,
-          "merge_base_commit": {
-            "sha": "1111111111111111111111111111111111111111"
-          },
-          "commits": [
+        "postApprovalHistory": {
+          "kind": "chain",
+          "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "steps": [
             {
-              "sha": "2222222222222222222222222222222222222222"
-            }
-          ],
-          "files": [
-            {
-              "filename": "docs/app.md",
-              "previous_filename": "src/app.ts",
-              "status": "renamed"
+              "kind": "single",
+              "sha": "2222222222222222222222222222222222222222",
+              "parent": "1111111111111111111111111111111111111111",
+              "changes": [
+                {
+                  "path": "src/app.ts",
+                  "oldMode": "100644",
+                  "newMode": "000000"
+                },
+                {
+                  "path": "docs/app.md",
+                  "oldMode": "000000",
+                  "newMode": "100644"
+                }
+              ]
             }
           ]
         }
       },
       "expect": {
         "verdict": "refuse",
-        "contains": ["non-Markdown files changed", "src/app.ts -> docs/app.md"]
+        "contains": ["modifies non-Markdown file(s)", "src/app.ts"]
       }
     },
     {
@@ -761,7 +769,7 @@
       }
     },
     {
-      "name": "non-ancestor approved SHA (diverged) refuses",
+      "name": "non-ancestor approved SHA refuses",
       "overrides": {
         "pullRequest": {
           "number": 42,
@@ -775,39 +783,22 @@
           }
         },
         "rollupHead": "2222222222222222222222222222222222222222",
-        "compare": {
-          "status": "diverged",
-          "ahead_by": 1,
-          "behind_by": 1,
-          "total_commits": 1,
-          "merge_base_commit": {
-            "sha": "3333333333333333333333333333333333333333"
-          },
-          "commits": [
-            {
-              "sha": "2222222222222222222222222222222222222222"
-            }
-          ],
-          "files": [
-            {
-              "filename": "README.md",
-              "status": "modified"
-            }
-          ]
+        "postApprovalHistory": {
+          "kind": "not-on-first-parent-chain",
+          "isAncestor": false
         }
       },
       "expect": {
         "verdict": "refuse",
         "contains": [
           "is not an ancestor of head",
-          "diverged",
           "1111111111111111111111111111111111111111",
           "2222222222222222222222222222222222222222"
         ]
       }
     },
     {
-      "name": "non-ancestor approved SHA (compare 404 no common ancestor) refuses",
+      "name": "approved SHA off the first-parent chain refuses",
       "overrides": {
         "pullRequest": {
           "number": 42,
@@ -821,14 +812,18 @@
           }
         },
         "rollupHead": "2222222222222222222222222222222222222222",
-        "compare": {
-          "status": "404",
-          "message": "No common ancestor between 1111111111111111111111111111111111111111 and 2222222222222222222222222222222222222222."
+        "postApprovalHistory": {
+          "kind": "not-on-first-parent-chain",
+          "isAncestor": true,
+          "stoppedAt": "3333333333333333333333333333333333333333"
         }
       },
       "expect": {
         "verdict": "refuse",
-        "contains": ["is not an ancestor of head", "No common ancestor"]
+        "contains": [
+          "is not on the first-parent chain of head",
+          "3333333333333333333333333333333333333333"
+        ]
       }
     },
     {
@@ -1313,7 +1308,7 @@
       }
     },
     {
-      "name": "truncated compare response (250-commit cap) fails closed as invalid",
+      "name": "missing post-approval history fails closed as invalid",
       "overrides": {
         "pullRequest": {
           "number": 42,
@@ -1326,28 +1321,11 @@
             "ref": "main"
           }
         },
-        "rollupHead": "2222222222222222222222222222222222222222",
-        "compare": {
-          "status": "ahead",
-          "ahead_by": 260,
-          "behind_by": 0,
-          "total_commits": 260,
-          "commits": [
-            {
-              "sha": "2222222222222222222222222222222222222222"
-            }
-          ],
-          "files": [
-            {
-              "filename": "README.md",
-              "status": "modified"
-            }
-          ]
-        }
+        "rollupHead": "2222222222222222222222222222222222222222"
       },
       "expect": {
         "verdict": "invalid",
-        "contains": ["truncated", "250 commits"]
+        "contains": ["post-approval history", "is missing"]
       }
     },
     {

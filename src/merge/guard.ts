@@ -1,4 +1,5 @@
 import { isRecord } from '../files.ts'
+import { evaluateAncestry } from './ancestry.ts'
 import { evaluateChecks } from './checks.ts'
 import { parseCandidateVerdicts, resolveVerdicts, type VerdictResolution } from './verdicts.ts'
 
@@ -29,10 +30,10 @@ export interface RawMergeInputs {
   /** Paginated GraphQL pullRequest.commits(last: 1) statusCheckRollup response (single page or array of pages) */
   readonly statusCheckRollup: unknown
   /**
-   * GET /repos/{owner}/{repo}/compare/{approvedSha}...{head},
+   * Structured Git post-approval history from `approvedSha` to `head`,
    * required when the resolved writer verdict is an approval at a SHA different from head.
    */
-  readonly compare?: unknown
+  readonly postApprovalHistory?: unknown
 }
 
 export interface ParsedMergeContext {
@@ -41,15 +42,18 @@ export interface ParsedMergeContext {
   readonly branchProtectionChecks: unknown
   readonly branchRules: unknown
   readonly statusCheckRollup: unknown
-  readonly compare?: unknown
+  readonly postApprovalHistory?: unknown
 }
 
 export type MergeDecision =
   | {
       readonly verdict: 'allow'
       readonly head: string
+      readonly base: string
       readonly approvedSha: string
       readonly requiredChecks: readonly string[]
+      readonly postApprovalSummary?: string
+      readonly verifiedBaseSha?: string
     }
   | {
       readonly verdict: 'refuse'
@@ -62,11 +66,6 @@ export type MergeDecision =
     }
 
 const FULL_SHA = /^[0-9a-f]{40}$/
-const COMPARE_STATUSES = new Set(['ahead', 'behind', 'diverged', 'identical'])
-// GitHub's compare REST endpoint caps commits at 250 and files at 300.
-const COMPARE_MAX_COMMITS = 250
-const COMPARE_MAX_FILES = 300
-const MARKDOWN_PATH = /(?:^|\/)[^/]+\.md$/i
 
 export function parsePullRequest(
   raw: unknown,
@@ -96,7 +95,7 @@ export function parsePullRequest(
   return { ok: true, pr: { number, state, draft: raw.draft as boolean, head, base } }
 }
 
-/** Pure merge-guard decision engine over recorded GitHub API JSON payloads. */
+/** Pure merge-guard decision engine over recorded GitHub API and Git inspection payloads. */
 export function evaluateMerge(inputs: RawMergeInputs): MergeDecision {
   const prResult = parsePullRequest(inputs.pullRequest)
   if (!prResult.ok) return { verdict: 'invalid', errors: prResult.errors }
@@ -111,7 +110,7 @@ export function evaluateMerge(inputs: RawMergeInputs): MergeDecision {
     branchProtectionChecks: inputs.branchProtectionChecks,
     branchRules: inputs.branchRules,
     statusCheckRollup: inputs.statusCheckRollup,
-    compare: inputs.compare,
+    postApprovalHistory: inputs.postApprovalHistory,
   })
 }
 
@@ -134,20 +133,30 @@ export function evaluateParsedMerge(context: ParsedMergeContext): MergeDecision 
     verdictResult.ok && verdictResult.outcome.kind === 'approved'
       ? verdictResult.outcome.sha
       : undefined
-  const compareOutcome =
+  const ancestryOutcome =
     approvedSha !== undefined && approvedSha !== pr.head
-      ? checkCompare(context.compare, approvedSha, pr.head)
-      : { ok: true as const, refusals: [] as readonly string[] }
-  if (!compareOutcome.ok) errors.push(...compareOutcome.errors)
+      ? evaluateAncestry({
+          history: context.postApprovalHistory,
+          approvedSha,
+          head: pr.head,
+          base: pr.base,
+        })
+      : {
+          ok: true as const,
+          refusals: [] as readonly string[],
+          summary: undefined,
+          verifiedBaseSha: undefined,
+        }
+  if (!ancestryOutcome.ok) errors.push(...ancestryOutcome.errors)
 
-  if (errors.length > 0 || !verdictResult.ok || !checksResult.ok || !compareOutcome.ok) {
+  if (errors.length > 0 || !verdictResult.ok || !checksResult.ok || !ancestryOutcome.ok) {
     return { verdict: 'invalid', errors }
   }
 
   const reasons: string[] = []
   collectPrStateRefusals(pr, reasons)
   if (verdictResult.outcome.kind === 'refused') reasons.push(verdictResult.outcome.reason)
-  reasons.push(...compareOutcome.refusals)
+  reasons.push(...ancestryOutcome.refusals)
   reasons.push(...checksResult.refusals)
 
   if (reasons.length > 0) return { verdict: 'refuse', head: pr.head, reasons }
@@ -157,8 +166,15 @@ export function evaluateParsedMerge(context: ParsedMergeContext): MergeDecision 
   return {
     verdict: 'allow',
     head: pr.head,
+    base: pr.base,
     approvedSha,
     requiredChecks: checksResult.requiredChecks,
+    ...(ancestryOutcome.summary === undefined
+      ? {}
+      : { postApprovalSummary: ancestryOutcome.summary }),
+    ...(ancestryOutcome.verifiedBaseSha === undefined
+      ? {}
+      : { verifiedBaseSha: ancestryOutcome.verifiedBaseSha }),
   }
 }
 
@@ -168,214 +184,9 @@ function collectPrStateRefusals(pr: PullRequest, reasons: string[]): void {
   if (pr.draft) reasons.push(`${label} is a draft (head ${pr.head})`)
 }
 
-type CompareOutcome =
-  | { readonly ok: true; readonly refusals: readonly string[] }
-  | { readonly ok: false; readonly errors: readonly string[] }
-
-function checkCompare(raw: unknown, approvedSha: string, head: string): CompareOutcome {
-  if (raw === undefined || raw === null) {
-    return {
-      ok: false,
-      errors: [`compare response between ${approvedSha} and ${head} is missing`],
-    }
-  }
-  if (!isRecord(raw)) {
-    return { ok: false, errors: ['compare response must be a JSON object'] }
-  }
-  if (raw.status === '404' && typeof raw.message === 'string') {
-    return {
-      ok: true,
-      refusals: [
-        `approved SHA ${approvedSha} is not an ancestor of head ${head} (GitHub compare returned 404: ${raw.message})`,
-      ],
-    }
-  }
-  return checkCompareObject(raw, approvedSha, head)
-}
-
-function checkCompareObject(
-  raw: Record<string, unknown>,
-  approvedSha: string,
-  head: string,
-): CompareOutcome {
-  const errors: string[] = []
-  const status =
-    typeof raw.status === 'string' && COMPARE_STATUSES.has(raw.status) ? raw.status : undefined
-  if (status === undefined) {
-    errors.push(`compare response has unsupported status "${String(raw.status)}"`)
-  }
-  const aheadBy = nonNegInt(raw.ahead_by, 'compare.ahead_by', errors)
-  const behindBy = nonNegInt(raw.behind_by, 'compare.behind_by', errors)
-  const totalCommits = nonNegInt(raw.total_commits, 'compare.total_commits', errors)
-  const commits = Array.isArray(raw.commits) ? raw.commits : undefined
-  if (commits === undefined) errors.push('compare.commits must be an array')
-  const files = parseCompareFiles(raw.files, errors)
-  const mergeBaseSha = parseMergeBaseSha(raw.merge_base_commit, errors)
-  if (
-    errors.length > 0 ||
-    status === undefined ||
-    aheadBy === undefined ||
-    behindBy === undefined ||
-    totalCommits === undefined ||
-    commits === undefined ||
-    files === undefined
-  ) {
-    return { ok: false, errors }
-  }
-  const truncation = checkCompareTruncation(
-    approvedSha,
-    head,
-    status,
-    aheadBy,
-    totalCommits,
-    commits.length,
-    files.length,
-  )
-  if (truncation !== undefined) return { ok: false, errors: [truncation] }
-  if (status !== 'ahead' || behindBy !== 0) {
-    return {
-      ok: true,
-      refusals: [
-        `approved SHA ${approvedSha} is not an ancestor of head ${head} (compare status "${status}", ahead ${aheadBy}, behind ${behindBy})`,
-      ],
-    }
-  }
-  if (mergeBaseSha !== undefined && mergeBaseSha !== approvedSha) {
-    return {
-      ok: true,
-      refusals: [
-        `approved SHA ${approvedSha} is not an ancestor of head ${head} (merge base is ${mergeBaseSha})`,
-      ],
-    }
-  }
-  const offending = nonMarkdownFiles(files)
-  if (offending.length === 0) return { ok: true, refusals: [] }
-  return {
-    ok: true,
-    refusals: [
-      `non-Markdown files changed between approved SHA ${approvedSha} and head ${head}: ${offending.join(', ')}`,
-    ],
-  }
-}
-
-interface CompareFile {
-  readonly filename: string
-  readonly status: string
-  readonly previousFilename?: string
-}
-
-function parseCompareFiles(raw: unknown, errors: string[]): CompareFile[] | undefined {
-  if (!Array.isArray(raw)) {
-    errors.push('compare.files must be an array')
-    return undefined
-  }
-  const parsed: CompareFile[] = []
-  for (let index = 0; index < raw.length; index += 1) {
-    const entry = parseOneCompareFile(raw[index], `compare.files[${index}]`, errors)
-    if (entry !== undefined) parsed.push(entry)
-  }
-  return parsed
-}
-
-function parseOneCompareFile(
-  item: unknown,
-  label: string,
-  errors: string[],
-): CompareFile | undefined {
-  if (!isRecord(item)) {
-    errors.push(`${label} must be an object`)
-    return undefined
-  }
-  const filename =
-    typeof item.filename === 'string' && item.filename.trim() !== '' ? item.filename : undefined
-  if (filename === undefined) errors.push(`${label}.filename must be a non-empty string`)
-  const status = typeof item.status === 'string' && item.status !== '' ? item.status : undefined
-  if (status === undefined) errors.push(`${label}.status must be a non-empty string`)
-  const previous = parsePreviousFilename(item.previous_filename, status, label, errors)
-  if (filename === undefined || status === undefined || previous === 'invalid') return undefined
-  return { filename, status, previousFilename: previous }
-}
-
-function parsePreviousFilename(
-  value: unknown,
-  status: string | undefined,
-  label: string,
-  errors: string[],
-): string | undefined | 'invalid' {
-  if (value === null || value === undefined) {
-    if (status === 'renamed') {
-      errors.push(`${label}.previous_filename is required when status is "renamed"`)
-      return 'invalid'
-    }
-    return undefined
-  }
-  if (typeof value === 'string' && value.trim() !== '') return value
-  errors.push(`${label}.previous_filename must be a non-empty string`)
-  return 'invalid'
-}
-
-function parseMergeBaseSha(raw: unknown, errors: string[]): string | undefined {
-  if (raw === null || raw === undefined) return undefined
-  if (!isRecord(raw) || typeof raw.sha !== 'string' || !FULL_SHA.test(raw.sha)) {
-    errors.push('compare.merge_base_commit.sha must be a 40-character hex SHA')
-    return undefined
-  }
-  return raw.sha
-}
-
-function checkCompareTruncation(
-  approvedSha: string,
-  head: string,
-  status: string,
-  aheadBy: number,
-  totalCommits: number,
-  returnedCommits: number,
-  returnedFiles: number,
-): string | undefined {
-  if (
-    totalCommits > COMPARE_MAX_COMMITS ||
-    totalCommits > returnedCommits ||
-    aheadBy > returnedCommits
-  ) {
-    return `compare response between ${approvedSha} and ${head} is truncated (${returnedCommits} of ${totalCommits} commits returned; GitHub compare API caps at ${COMPARE_MAX_COMMITS} commits)`
-  }
-  if (returnedFiles >= COMPARE_MAX_FILES) {
-    return `compare response between ${approvedSha} and ${head} returned ${returnedFiles} files and may be truncated (GitHub compare API caps at ${COMPARE_MAX_FILES} files)`
-  }
-  if (status === 'ahead' && (aheadBy === 0 || totalCommits === 0)) {
-    return `compare response between ${approvedSha} and ${head} reports status "ahead" with zero commits`
-  }
-  return undefined
-}
-
-function nonMarkdownFiles(files: readonly CompareFile[]): string[] {
-  const offending: string[] = []
-  for (const file of files) {
-    const newOk = isMarkdownPath(file.filename)
-    const prevOk = file.previousFilename === undefined || isMarkdownPath(file.previousFilename)
-    if (newOk && prevOk) continue
-    offending.push(
-      file.previousFilename === undefined
-        ? file.filename
-        : `${file.previousFilename} -> ${file.filename}`,
-    )
-  }
-  return offending
-}
-
-function isMarkdownPath(path: string): boolean {
-  return MARKDOWN_PATH.test(path)
-}
-
 function parseOptionalPrNumber(value: unknown, errors: string[]): number | undefined {
   if (value === undefined) return undefined
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value
   errors.push('pull request "number" must be a positive integer')
-  return undefined
-}
-
-function nonNegInt(value: unknown, label: string, errors: string[]): number | undefined {
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value
-  errors.push(`${label} must be a non-negative integer`)
   return undefined
 }
