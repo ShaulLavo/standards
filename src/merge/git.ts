@@ -6,14 +6,19 @@ import { runProcess, type ToolRun } from '../package.ts'
 import type { PostApprovalCommitChange, PostApprovalHistory, PostApprovalStep } from './ancestry.ts'
 
 const FULL_SHA = /^[0-9a-f]{40}$/
-const HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?$/
 const RAW_DIFF_HEADER = /^:([0-7]{6}) ([0-7]{6}) [0-9a-f]{40} [0-9a-f]{40} ([ADMT])$/
 const MAX_FIRST_PARENT_STEPS = 250
+const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null'
 
 export interface PostApprovalGitTarget {
   readonly approvedSha: string
   readonly head: string
   readonly baseSha: string
+}
+
+export interface GitRemoteTarget {
+  readonly host: string
+  readonly repo: string
 }
 
 interface RevListEntry {
@@ -23,14 +28,15 @@ interface RevListEntry {
 
 /**
  * Fetches `head` and `baseSha` into a disposable bare Git repository (blobless partial clone,
- * hermetic config, authenticated via `gh auth git-credential`) and inspects the first-parent
- * chain from `approvedSha` to `head` using real `git diff-tree` and `git merge-tree --write-tree`.
+ * hermetic config and attributes, authenticated via `gh auth git-credential`) and inspects the
+ * first-parent chain from `approvedSha` to `head` using real `git diff-tree` and
+ * `git --attr-source=<P1> merge-tree --write-tree`.
  */
 export async function fetchAndInspectPostApprovalHistory(
-  repo: string,
+  remote: GitRemoteTarget,
   target: PostApprovalGitTarget,
 ): Promise<PostApprovalHistory> {
-  const remoteUrl = githubRemoteUrl(repo)
+  const remoteUrl = `https://${remote.host}/${remote.repo}.git`
   const bareDir = mkdtempSync(join(tmpdir(), 'standards-merge-git-'))
   try {
     await initHermeticBareRepo(bareDir, remoteUrl)
@@ -41,7 +47,7 @@ export async function fetchAndInspectPostApprovalHistory(
     )
     if (fetched.exitCode !== 0) {
       throw new GateError(
-        `git fetch failed for ${repo} (${wantShas.join(', ')}) (exit ${fetched.exitCode}): ${describeGitFailure(fetched)}`,
+        `git fetch failed for ${remote.host}/${remote.repo} (${wantShas.join(', ')}) (exit ${fetched.exitCode}): ${describeGitFailure(fetched)}`,
       )
     }
     return await inspectPostApprovalHistory(bareDir, target)
@@ -77,15 +83,6 @@ export async function inspectPostApprovalHistory(
     steps.push(await inspectCommitStep(gitDir, entry, baseSha))
   }
   return { kind: 'chain', baseSha, steps }
-}
-
-function githubRemoteUrl(repo: string): string {
-  const rawHost = process.env.GH_HOST?.trim()
-  const host = rawHost === undefined || rawHost === '' ? 'github.com' : rawHost
-  if (!HOST_PATTERN.test(host)) {
-    throw new GateError(`invalid GH_HOST "${host}" for git fetch.`)
-  }
-  return `https://${host}/${repo}.git`
 }
 
 async function initHermeticBareRepo(bareDir: string, remoteUrl: string): Promise<void> {
@@ -313,6 +310,7 @@ async function runMergeTree(
   | { readonly mergeTreeStatus: 'conflict'; readonly conflictPaths: readonly string[] }
 > {
   const run = await runGit(gitDir, [
+    `--attr-source=${firstParent}`,
     'merge-tree',
     '--write-tree',
     '--no-messages',
@@ -330,8 +328,9 @@ async function runMergeTree(
     return { mergeTreeStatus: 'conflict', conflictPaths }
   }
   const hint =
-    run.stderr.includes('unknown option') && run.stderr.includes('write-tree')
-      ? ' (git >= 2.38 is required for git merge-tree --write-tree)'
+    run.stderr.includes('unknown option') &&
+    (run.stderr.includes('write-tree') || run.stderr.includes('attr-source'))
+      ? ' (git >= 2.40 is required for --attr-source and merge-tree --write-tree)'
       : ''
   throw new GateError(
     `git merge-tree --write-tree failed for ${firstParent} and ${secondParent} (exit ${run.exitCode})${hint}: ${describeGitFailure(run)}`,
@@ -427,9 +426,16 @@ function runGit(gitDir: string, args: readonly string[]): Promise<ToolRun> {
     env[key] = value
   }
   env.GIT_CONFIG_NOSYSTEM = '1'
-  env.GIT_CONFIG_GLOBAL = '/dev/null'
+  env.GIT_CONFIG_GLOBAL = NULL_DEVICE
+  env.GIT_ATTR_NOSYSTEM = '1'
   env.GIT_TERMINAL_PROMPT = '0'
-  return runProcess('git', 'git', args, gitDir, env)
+  return runProcess(
+    'git',
+    'git',
+    ['-c', `core.attributesFile=${NULL_DEVICE}`].concat(args),
+    gitDir,
+    env,
+  )
 }
 
 function describeGitFailure(run: ToolRun): string {

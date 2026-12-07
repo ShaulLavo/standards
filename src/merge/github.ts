@@ -1,7 +1,7 @@
 import { isRecord } from '../files.ts'
 import { GateError } from '../gate.ts'
 import { runProcess, type ToolRun } from '../package.ts'
-import { fetchAndInspectPostApprovalHistory } from './git.ts'
+import { fetchAndInspectPostApprovalHistory, type GitRemoteTarget } from './git.ts'
 import { parsePullRequest, type ParsedMergeContext } from './guard.ts'
 import {
   candidateAuthorLogins,
@@ -10,7 +10,8 @@ import {
   type VerdictResolution,
 } from './verdicts.ts'
 
-const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+const REPO_SEGMENT = /^[A-Za-z0-9_.-]+$/
+const HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?$/
 const FULL_SHA = /^[0-9a-f]{40}$/
 const PROTECTION_ABSENT_MESSAGES = new Set([
   'Branch not protected',
@@ -97,45 +98,126 @@ const ROLLUP_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $endCurs
   }
 }`
 
+export type RepoTarget = GitRemoteTarget
+
 export type TargetRecheckResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string }
 
-/** Validates an explicit or resolved `owner/repo` string. */
+/** Validates a plain `<owner>/<repo>` string. */
 export function validateRepo(repo: string): string {
-  if (!REPO_PATTERN.test(repo)) {
+  const parts = repo.split('/')
+  if (parts.length !== 2) {
     throw new GateError(`invalid repository "${repo}": expected <owner>/<repo>.`)
   }
-  const [owner, name] = repo.split('/')
-  if (owner === '.' || owner === '..' || name === '.' || name === '..') {
-    throw new GateError(`invalid repository "${repo}": expected <owner>/<repo>.`)
-  }
-  return repo
+  return validateOwnerRepo(parts[0] ?? '', parts[1] ?? '', repo)
 }
 
-/** Resolves `<owner>/<repo>` from `--repo` or the current checkout via `gh repo view`. */
-export async function resolveRepo(cwd: string, explicitRepo: string | undefined): Promise<string> {
-  if (explicitRepo !== undefined) return validateRepo(explicitRepo)
-  const run = await runGh(cwd, ['repo', 'view', '--json', 'nameWithOwner'])
+/** Validates an explicit `[<host>/]<owner>/<repo>` specification and binds a single host identity. */
+export function parseRepoTarget(spec: string): RepoTarget {
+  const parts = spec.split('/')
+  if (parts.length === 2) {
+    const [owner = '', name = ''] = parts
+    const repo = validateOwnerRepo(owner, name, spec)
+    return { host: defaultGitHubHost(), repo }
+  }
+  if (parts.length === 3) {
+    const [host = '', owner = '', name = ''] = parts
+    const validHost = validateHost(host, `repository "${spec}"`)
+    if (!validHost.includes('.') && !validHost.includes(':')) {
+      throw new GateError(
+        `invalid repository "${spec}": host "${host}" must be a fully qualified hostname.`,
+      )
+    }
+    const repo = validateOwnerRepo(owner, name, spec)
+    return { host: validHost, repo }
+  }
+  throw new GateError(`invalid repository "${spec}": expected [<host>/]<owner>/<repo>.`)
+}
+
+/** Resolves a single `(host, owner/repo)` identity from `--repo` or the current checkout via `gh repo view`. */
+export async function resolveRepo(
+  cwd: string,
+  explicitRepo: RepoTarget | undefined,
+): Promise<RepoTarget> {
+  if (explicitRepo !== undefined) return explicitRepo
+  const run = await runGh(cwd, ['repo', 'view', '--json', 'nameWithOwner,url'])
   if (run.exitCode !== 0) {
     throw new GateError(
-      `cannot resolve repository via gh repo view (pass --repo <owner/repo>): ${describeFailure(run)}`,
+      `cannot resolve repository via gh repo view (pass --repo [<host>/]<owner>/<repo>): ${describeFailure(run)}`,
     )
   }
   const parsed = parseJson(run.stdout, 'gh repo view')
-  if (!isRecord(parsed) || typeof parsed.nameWithOwner !== 'string') {
-    throw new GateError('gh repo view returned a malformed JSON payload.')
+  if (
+    !isRecord(parsed) ||
+    typeof parsed.nameWithOwner !== 'string' ||
+    typeof parsed.url !== 'string'
+  ) {
+    throw new GateError(
+      'gh repo view returned a malformed JSON payload (expected nameWithOwner and url).',
+    )
   }
-  return validateRepo(parsed.nameWithOwner)
+  return parseResolvedRepoView(parsed.nameWithOwner, parsed.url)
 }
 
-/** Fetches every GitHub API payload and Git post-approval proof needed to evaluate the merge guard once. */
+function parseResolvedRepoView(nameWithOwner: string, rawUrl: string): RepoTarget {
+  const parts = nameWithOwner.split('/')
+  if (parts.length !== 2) {
+    throw new GateError(`gh repo view returned invalid nameWithOwner "${nameWithOwner}".`)
+  }
+  const repo = validateOwnerRepo(parts[0] ?? '', parts[1] ?? '', nameWithOwner)
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(rawUrl)
+  } catch {
+    throw new GateError(`gh repo view returned invalid repository URL "${rawUrl}".`)
+  }
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    throw new GateError(`gh repo view returned unsupported repository URL "${rawUrl}".`)
+  }
+  const host = validateHost(parsedUrl.host, 'gh repo view url')
+  const normalizedPath = parsedUrl.pathname.replace(/^\/+|\/+$/g, '').toLowerCase()
+  if (normalizedPath !== repo.toLowerCase()) {
+    throw new GateError(`gh repo view URL "${rawUrl}" does not match nameWithOwner "${repo}".`)
+  }
+  return { host, repo }
+}
+
+function defaultGitHubHost(): string {
+  const rawHost = process.env.GH_HOST?.trim()
+  if (rawHost === undefined || rawHost === '') return 'github.com'
+  return validateHost(rawHost, 'GH_HOST')
+}
+
+function validateHost(host: string, label: string): string {
+  if (!HOST_PATTERN.test(host)) {
+    throw new GateError(`invalid hostname "${host}" from ${label}.`)
+  }
+  return host
+}
+
+function validateOwnerRepo(owner: string, name: string, raw: string): string {
+  if (
+    !REPO_SEGMENT.test(owner) ||
+    !REPO_SEGMENT.test(name) ||
+    owner === '.' ||
+    owner === '..' ||
+    name === '.' ||
+    name === '..'
+  ) {
+    throw new GateError(`invalid repository "${raw}": expected [<host>/]<owner>/<repo>.`)
+  }
+  return `${owner}/${name}`
+}
+
+/** Fetches every GitHub API payload and Git post-approval proof pinned to one `(host, owner/repo)`. */
 export async function fetchMergeContext(
   cwd: string,
-  repo: string,
+  target: RepoTarget,
   prNumber: number,
 ): Promise<ParsedMergeContext> {
-  const pullRequest = await ghApiJson(cwd, `repos/${repo}/pulls/${prNumber}`)
+  const { host, repo } = target
+  const pullRequest = await ghApiJson(cwd, host, `repos/${repo}/pulls/${prNumber}`)
   const parsedPr = parsePullRequest(pullRequest)
   if (!parsedPr.ok) {
     throw new GateError(`malformed pull request response:\n  ${parsedPr.errors.join('\n  ')}`)
@@ -145,14 +227,14 @@ export async function fetchMergeContext(
   const [owner = '', name = ''] = repo.split('/')
   const [reviews, comments, branchProtectionChecks, branchRules, statusCheckRollup] =
     await Promise.all([
-      fetchGraphqlPages(cwd, 'reviews', REVIEWS_QUERY, owner, name, prNumber),
-      ghApiPaginatedArray(cwd, `repos/${repo}/issues/${prNumber}/comments?per_page=100`),
-      fetchBranchProtectionChecks(cwd, repo, encodedBase),
-      ghApiPaginatedArray(cwd, `repos/${repo}/rules/branches/${encodedBase}?per_page=100`),
-      fetchGraphqlPages(cwd, 'statusCheckRollup', ROLLUP_QUERY, owner, name, prNumber),
+      fetchGraphqlPages(cwd, host, 'reviews', REVIEWS_QUERY, owner, name, prNumber),
+      ghApiPaginatedArray(cwd, host, `repos/${repo}/issues/${prNumber}/comments?per_page=100`),
+      fetchBranchProtectionChecks(cwd, host, repo, encodedBase),
+      ghApiPaginatedArray(cwd, host, `repos/${repo}/rules/branches/${encodedBase}?per_page=100`),
+      fetchGraphqlPages(cwd, host, 'statusCheckRollup', ROLLUP_QUERY, owner, name, prNumber),
     ])
 
-  const verdictResult = await resolveFetchedVerdicts(cwd, repo, reviews, comments, pr.head)
+  const verdictResult = await resolveFetchedVerdicts(cwd, target, reviews, comments, pr.head)
   const approvedSha =
     verdictResult.ok && verdictResult.outcome.kind === 'approved'
       ? verdictResult.outcome.sha
@@ -160,8 +242,8 @@ export async function fetchMergeContext(
 
   let postApprovalHistory: unknown
   if (approvedSha !== undefined && approvedSha !== pr.head) {
-    const baseSha = await fetchBaseBranchSha(cwd, repo, pr.base)
-    postApprovalHistory = await fetchAndInspectPostApprovalHistory(repo, {
+    const baseSha = await fetchBaseBranchSha(cwd, target, pr.base)
+    postApprovalHistory = await fetchAndInspectPostApprovalHistory(target, {
       approvedSha,
       head: pr.head,
       baseSha,
@@ -184,7 +266,7 @@ export async function fetchMergeContext(
  */
 export async function recheckMergeTarget(
   cwd: string,
-  repo: string,
+  target: RepoTarget,
   prNumber: number,
   expected: {
     readonly head: string
@@ -192,7 +274,7 @@ export async function recheckMergeTarget(
     readonly verifiedBaseSha?: string
   },
 ): Promise<TargetRecheckResult> {
-  const pullRequest = await ghApiJson(cwd, `repos/${repo}/pulls/${prNumber}`)
+  const pullRequest = await ghApiJson(cwd, target.host, `repos/${target.repo}/pulls/${prNumber}`)
   const parsedPr = parsePullRequest(pullRequest)
   if (!parsedPr.ok) {
     throw new GateError(
@@ -219,18 +301,18 @@ export async function recheckMergeTarget(
     }
   }
   if (expected.verifiedBaseSha === undefined) return { ok: true }
-  return recheckBaseSnapshot(cwd, repo, expected.base, expected.verifiedBaseSha)
+  return recheckBaseSnapshot(cwd, target, expected.base, expected.verifiedBaseSha)
 }
 
 async function recheckBaseSnapshot(
   cwd: string,
-  repo: string,
+  target: RepoTarget,
   base: string,
   verifiedBaseSha: string,
 ): Promise<TargetRecheckResult> {
-  const currentBaseSha = await fetchBaseBranchSha(cwd, repo, base)
+  const currentBaseSha = await fetchBaseBranchSha(cwd, target, base)
   if (currentBaseSha === verifiedBaseSha) return { ok: true }
-  const compare = await fetchCompare(cwd, repo, verifiedBaseSha, currentBaseSha)
+  const compare = await fetchCompare(cwd, target, verifiedBaseSha, currentBaseSha)
   if (isRecord(compare) && compare.status === '404' && typeof compare.message === 'string') {
     return {
       ok: false,
@@ -255,10 +337,7 @@ function verifyBaseFastForward(
   const behindBy = compare.behind_by
   const mergeBase = isRecord(compare.merge_base_commit) ? compare.merge_base_commit.sha : undefined
   if (
-    (status !== 'ahead' &&
-      status !== 'behind' &&
-      status !== 'diverged' &&
-      status !== 'identical') ||
+    (status !== 'ahead' && status !== 'behind' && status !== 'diverged') ||
     typeof behindBy !== 'number' ||
     !Number.isSafeInteger(behindBy) ||
     behindBy < 0 ||
@@ -269,11 +348,7 @@ function verifyBaseFastForward(
       `compare response for base branch "${base}" (${verifiedBaseSha}...${currentBaseSha}) is malformed.`,
     )
   }
-  if (
-    (status === 'ahead' || status === 'identical') &&
-    behindBy === 0 &&
-    mergeBase === verifiedBaseSha
-  ) {
+  if (status === 'ahead' && behindBy === 0 && mergeBase === verifiedBaseSha) {
     return { ok: true }
   }
   return {
@@ -282,9 +357,9 @@ function verifyBaseFastForward(
   }
 }
 
-async function fetchBaseBranchSha(cwd: string, repo: string, base: string): Promise<string> {
-  const endpoint = `repos/${repo}/git/ref/heads/${encodeRefPath(base)}`
-  const payload = await ghApiJson(cwd, endpoint)
+async function fetchBaseBranchSha(cwd: string, target: RepoTarget, base: string): Promise<string> {
+  const endpoint = `repos/${target.repo}/git/ref/heads/${encodeRefPath(base)}`
+  const payload = await ghApiJson(cwd, target.host, endpoint)
   if (!isRecord(payload)) {
     throw new GateError(
       `gh api ${endpoint} did not return a single ref object for "refs/heads/${base}".`,
@@ -315,7 +390,7 @@ function encodeRefPath(branch: string): string {
 
 async function resolveFetchedVerdicts(
   cwd: string,
-  repo: string,
+  target: RepoTarget,
   reviews: unknown,
   comments: unknown,
   head: string,
@@ -327,7 +402,8 @@ async function resolveFetchedVerdicts(
     logins.map(async (login): Promise<[string, unknown]> => {
       const payload = await ghApiJson(
         cwd,
-        `repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`,
+        target.host,
+        `repos/${target.repo}/collaborators/${encodeURIComponent(login)}/permission`,
       )
       return [login.toLowerCase(), payload]
     }),
@@ -336,16 +412,18 @@ async function resolveFetchedVerdicts(
   return resolveVerdicts(candidateResult.candidates, authorPermissions, head)
 }
 
-/** Exact `gh` argument list for squash-merging a verified PR at `head`. */
-export function mergeCommandArgs(
-  prNumber: number,
-  head: string,
-  explicitRepo: string | undefined,
-): string[] {
-  const repoArgs = explicitRepo === undefined ? [] : ['--repo', explicitRepo]
-  return ['pr', 'merge', String(prNumber)]
-    .concat(repoArgs)
-    .concat(['--squash', '--match-head-commit', head])
+/** Exact `gh` argument list for squash-merging a verified PR pinned to `(host, owner/repo)` and `head`. */
+export function mergeCommandArgs(prNumber: number, head: string, target: RepoTarget): string[] {
+  return [
+    'pr',
+    'merge',
+    String(prNumber),
+    '--repo',
+    `${target.host}/${target.repo}`,
+    '--squash',
+    '--match-head-commit',
+    head,
+  ]
 }
 
 /** Executes `gh pr merge ...` and fails closed on any non-zero exit. */
@@ -359,6 +437,7 @@ export async function executeMerge(cwd: string, args: readonly string[]): Promis
 
 async function fetchGraphqlPages(
   cwd: string,
+  host: string,
   label: string,
   query: string,
   owner: string,
@@ -367,6 +446,8 @@ async function fetchGraphqlPages(
 ): Promise<unknown[]> {
   const run = await runGh(cwd, [
     'api',
+    '--hostname',
+    host,
     'graphql',
     '--paginate',
     '--slurp',
@@ -393,11 +474,12 @@ async function fetchGraphqlPages(
 
 async function fetchBranchProtectionChecks(
   cwd: string,
+  host: string,
   repo: string,
   encodedBase: string,
 ): Promise<unknown> {
   const endpoint = `repos/${repo}/branches/${encodedBase}/protection/required_status_checks`
-  const run = await runGh(cwd, ['api', endpoint])
+  const run = await runGh(cwd, ['api', '--hostname', host, endpoint])
   if (run.exitCode === 0) return parseJson(run.stdout, `gh api ${endpoint}`)
   const notFound = parseHttp404(run)
   if (notFound !== undefined && PROTECTION_ABSENT_MESSAGES.has(notFound.message)) {
@@ -408,28 +490,32 @@ async function fetchBranchProtectionChecks(
 
 async function fetchCompare(
   cwd: string,
-  repo: string,
+  target: RepoTarget,
   baseRef: string,
   headSha: string,
 ): Promise<unknown> {
-  const endpoint = `repos/${repo}/compare/${encodeURIComponent(baseRef)}...${encodeURIComponent(headSha)}`
-  const run = await runGh(cwd, ['api', endpoint])
+  const endpoint = `repos/${target.repo}/compare/${encodeURIComponent(baseRef)}...${encodeURIComponent(headSha)}`
+  const run = await runGh(cwd, ['api', '--hostname', target.host, endpoint])
   if (run.exitCode === 0) return parseJson(run.stdout, `gh api ${endpoint}`)
   const notFound = parseHttp404(run)
   if (notFound !== undefined) return notFound
   throw new GateError(`gh api ${endpoint} failed (exit ${run.exitCode}): ${describeFailure(run)}`)
 }
 
-async function ghApiJson(cwd: string, endpoint: string): Promise<unknown> {
-  const run = await runGh(cwd, ['api', endpoint])
+async function ghApiJson(cwd: string, host: string, endpoint: string): Promise<unknown> {
+  const run = await runGh(cwd, ['api', '--hostname', host, endpoint])
   if (run.exitCode !== 0) {
     throw new GateError(`gh api ${endpoint} failed (exit ${run.exitCode}): ${describeFailure(run)}`)
   }
   return parseJson(run.stdout, `gh api ${endpoint}`)
 }
 
-async function ghApiPaginatedArray(cwd: string, endpoint: string): Promise<unknown[]> {
-  const run = await runGh(cwd, ['api', '--paginate', '--slurp', endpoint])
+async function ghApiPaginatedArray(
+  cwd: string,
+  host: string,
+  endpoint: string,
+): Promise<unknown[]> {
+  const run = await runGh(cwd, ['api', '--hostname', host, '--paginate', '--slurp', endpoint])
   if (run.exitCode !== 0) {
     throw new GateError(`gh api ${endpoint} failed (exit ${run.exitCode}): ${describeFailure(run)}`)
   }

@@ -3,15 +3,16 @@ import {
   executeMerge,
   fetchMergeContext,
   mergeCommandArgs,
+  parseRepoTarget,
   recheckMergeTarget,
   resolveRepo,
-  validateRepo,
+  type RepoTarget,
 } from '../merge/github.ts'
 import { evaluateParsedMerge } from '../merge/guard.ts'
 
 interface MergeOptions {
   readonly pr: number
-  readonly repo: string | undefined
+  readonly repo: RepoTarget | undefined
   readonly dryRun: boolean
 }
 
@@ -25,8 +26,8 @@ const PR_NUMBER = /^[1-9]\d*$/
  */
 export async function merge(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseArgs(args)
-  const repo = await resolveRepo(cwd, options.repo)
-  const context = await fetchMergeContext(cwd, repo, options.pr)
+  const target = await resolveRepo(cwd, options.repo)
+  const context = await fetchMergeContext(cwd, target, options.pr)
   const decision = evaluateParsedMerge(context)
 
   if (decision.verdict === 'invalid') {
@@ -41,14 +42,14 @@ export async function merge(cwd: string, args: readonly string[]): Promise<numbe
     return EXIT.findings
   }
 
-  const ghArgs = mergeCommandArgs(options.pr, decision.head, options.repo)
+  const ghArgs = mergeCommandArgs(options.pr, decision.head, target)
   const displayCommand = ['gh'].concat(ghArgs).join(' ')
   const approvalDetail =
     decision.postApprovalSummary === undefined
       ? `approved @ ${decision.approvedSha}`
       : `approved @ ${decision.approvedSha}, ${decision.postApprovalSummary}`
   if (!options.dryRun) {
-    const targetCheck = await recheckMergeTarget(cwd, repo, options.pr, decision)
+    const targetCheck = await recheckMergeTarget(cwd, target, options.pr, decision)
     if (!targetCheck.ok) {
       process.stderr.write(
         `standards merge: refused to merge PR #${options.pr} (head ${decision.head}):\n  - ${targetCheck.reason}\n`,
@@ -73,7 +74,7 @@ export async function merge(cwd: string, args: readonly string[]): Promise<numbe
 
 function parseArgs(args: readonly string[]): MergeOptions {
   let pr: number | undefined
-  let repo: string | undefined
+  let repo: RepoTarget | undefined
   let dryRun = false
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? ''
@@ -89,7 +90,7 @@ function parseArgs(args: readonly string[]): MergeOptions {
     }
     if (arg.startsWith('-')) {
       throw new GateError(
-        `rejected argument ${arg}: standards merge accepts <pr> [--repo <owner/repo>] [--dry-run].`,
+        `rejected argument ${arg}: standards merge accepts <pr> [--repo [<host>/]<owner>/<repo>] [--dry-run].`,
       )
     }
     if (pr !== undefined) {
@@ -99,7 +100,7 @@ function parseArgs(args: readonly string[]): MergeOptions {
   }
   if (pr === undefined) {
     throw new GateError(
-      'missing <pr>: usage: standards merge <pr> [--repo <owner/repo>] [--dry-run].',
+      'missing <pr>: usage: standards merge <pr> [--repo [<host>/]<owner>/<repo>] [--dry-run].',
     )
   }
   return { pr, repo, dryRun }
@@ -108,13 +109,15 @@ function parseArgs(args: readonly string[]): MergeOptions {
 function parseRepoFlag(
   arg: string,
   next: string | undefined,
-  existing: string | undefined,
-): { readonly repo: string; readonly advance: number } {
+  existing: RepoTarget | undefined,
+): { readonly repo: RepoTarget; readonly advance: number } {
   if (existing !== undefined) throw new GateError('duplicate --repo flag.')
   const inline = arg.startsWith('--repo=')
   const value = inline ? arg.slice('--repo='.length) : next
-  if (value === undefined || value === '') throw new GateError('--repo needs <owner/repo>.')
-  return { repo: validateRepo(value), advance: inline ? 0 : 1 }
+  if (value === undefined || value === '') {
+    throw new GateError('--repo needs [<host>/]<owner>/<repo>.')
+  }
+  return { repo: parseRepoTarget(value), advance: inline ? 0 : 1 }
 }
 
 function parsePrNumber(raw: string): number {

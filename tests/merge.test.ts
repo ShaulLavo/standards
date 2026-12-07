@@ -672,6 +672,38 @@ test('real git: rename across Markdown boundary, Markdown mode change, and rever
   }
 })
 
+test('real git: clean Git replay across base rename relocation allows exact tree and refuses tampered relocation', async () => {
+  const repo = new TestGitRepo('base-rename-relocation')
+  repo.write('before/widget.ts', 'export const a = 1\nexport const b = 2\nexport const c = 3\n')
+  repo.commitAll('init')
+  repo.git(['branch', '-M', 'main'])
+
+  repo.git(['checkout', '-q', '-b', 'feat'])
+  repo.write('before/widget.ts', 'export const a = 10\nexport const b = 2\nexport const c = 3\n')
+  const approved = repo.commitAll('pr edit before/widget.ts')
+
+  repo.git(['checkout', '-q', 'main'])
+  mkdirSync(join(repo.workDir, 'after'), { recursive: true })
+  repo.git(['mv', 'before/widget.ts', 'after/widget.ts'])
+  const baseTip = repo.commitAll('base renames widget')
+
+  const cleanDecision = await mergeMainAndEvaluate(repo, approved, baseTip)
+  expect(cleanDecision.verdict).toBe('allow')
+
+  // Tampering with the relocated file during the merge must still fail bit-for-bit tree equality
+  repo.git(['reset', '--hard', '-q', approved])
+  repo.git(['merge', '-q', '--no-commit', '--no-ff', 'main'])
+  repo.write('after/widget.ts', 'export const a = 10\nexport const b = 999\nexport const c = 3\n')
+  const tamperedHead = repo.commitAll('tampered relocated merge')
+  const tamperedDecision = await evaluateRealRepo(repo, approved, tamperedHead, baseTip)
+  expect(tamperedDecision.verdict).toBe('refuse')
+  if (tamperedDecision.verdict === 'refuse') {
+    expect(tamperedDecision.reasons.join('\n')).toContain(
+      'does not match clean git merge-tree result',
+    )
+  }
+})
+
 interface MockGhRoute {
   readonly exitCode?: number
   readonly stdout?: unknown
@@ -687,16 +719,22 @@ interface CliRun {
   readonly calls: readonly (readonly string[])[]
 }
 
+interface CliRunOptions {
+  readonly bareOriginDir?: string
+  readonly host?: string
+  readonly extraEnv?: Readonly<Record<string, string>>
+}
+
 /**
  * Runs the built CLI against a fake `gh` script and (when `bareOriginDir` is supplied) a thin
- * `git` shim that rewrites only `https://github.com/example/widget.git` to `file://<bareOriginDir>`
+ * `git` shim that rewrites only `https://<host>/example/widget.git` to `file://<bareOriginDir>`
  * before execing the real system `git` binary.
  */
 function runMergeCli(
   name: string,
   args: readonly string[],
   routes: Readonly<Record<string, MockGhEntry>>,
-  bareOriginDir?: string,
+  options: CliRunOptions = {},
 ): CliRun {
   const binDir = mkdtempSync(join(scratch, `${name}-`))
   const routesFile = join(binDir, 'routes.json')
@@ -716,8 +754,9 @@ const args = process.argv.slice(2)
 if (args[0] === 'auth' && args[1] === 'git-credential') process.exit(0)
 fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')
 const routes = JSON.parse(fs.readFileSync(${JSON.stringify(routesFile)}, 'utf8'))
-const key = args[0] === 'api' && args[1] === 'graphql'
-  ? (args.join(' ').includes('reviews(first:') ? 'api graphql reviews' : 'api graphql rollup')
+const isGraphql = args[0] === 'api' && args[1] === '--hostname' && args[3] === 'graphql'
+const key = isGraphql
+  ? 'api --hostname ' + args[2] + ' graphql ' + (args.join(' ').includes('reviews(first:') ? 'reviews' : 'rollup')
   : args.join(' ')
 const entry = routes[key]
 if (!entry) {
@@ -737,15 +776,16 @@ process.exit(route.exitCode ?? 0)
   )
   chmodSync(fakeGh, 0o755)
 
-  if (bareOriginDir !== undefined) {
+  if (options.bareOriginDir !== undefined) {
     const fakeGit = join(binDir, 'git')
-    const fileUrl = `file://${bareOriginDir}`
+    const remoteUrl = `https://${options.host ?? 'github.com'}/example/widget.git`
+    const fileUrl = `file://${options.bareOriginDir}`
     writeFileSync(
       fakeGit,
       `#!/usr/bin/env node
 const { spawnSync } = require('node:child_process')
 const args = process.argv.slice(2).map((arg) =>
-  arg === 'https://github.com/example/widget.git' ? ${JSON.stringify(fileUrl)} : arg
+  arg === ${JSON.stringify(remoteUrl)} ? ${JSON.stringify(fileUrl)} : arg
 )
 const res = spawnSync(${JSON.stringify(REAL_GIT)}, args, { stdio: 'inherit' })
 process.exit(res.status ?? 1)
@@ -759,6 +799,7 @@ process.exit(res.status ?? 1)
     env: {
       PATH: `${binDir}:${process.env.PATH ?? ''}`,
       HOME: binDir,
+      ...options.extraEnv,
     },
     stdout: 'pipe',
     stderr: 'pipe',
@@ -789,11 +830,15 @@ function baseRoutes(
   overrides: Readonly<Record<string, MockGhEntry>> = {},
   baseRef = 'main',
   approvedSha = fixtures.shas.approved,
+  host = 'github.com',
 ): Record<string, MockGhEntry> {
   const encodedBase = encodeURIComponent(baseRef)
+  const api = `api --hostname ${host}`
   return {
-    'repo view --json nameWithOwner': { stdout: { nameWithOwner: repo } },
-    [`api repos/${repo}/pulls/${pr}`]: {
+    'repo view --json nameWithOwner,url': {
+      stdout: { nameWithOwner: repo, url: `https://${host}/${repo}` },
+    },
+    [`${api} repos/${repo}/pulls/${pr}`]: {
       stdout: {
         number: pr,
         state: 'open',
@@ -802,22 +847,22 @@ function baseRoutes(
         base: { ref: baseRef },
       },
     },
-    'api graphql reviews': {
+    [`${api} graphql reviews`]: {
       stdout: [reviewForSha(approvedSha)],
     },
-    [`api --paginate --slurp repos/${repo}/issues/${pr}/comments?per_page=100`]: {
+    [`${api} --paginate --slurp repos/${repo}/issues/${pr}/comments?per_page=100`]: {
       stdout: [[]],
     },
-    [`api repos/${repo}/collaborators/maintainer/permission`]: {
+    [`${api} repos/${repo}/collaborators/maintainer/permission`]: {
       stdout: { permission: 'admin' },
     },
-    [`api repos/${repo}/branches/${encodedBase}/protection/required_status_checks`]: {
+    [`${api} repos/${repo}/branches/${encodedBase}/protection/required_status_checks`]: {
       stdout: fixtures.defaults.branchProtectionChecks,
     },
-    [`api --paginate --slurp repos/${repo}/rules/branches/${encodedBase}?per_page=100`]: {
+    [`${api} --paginate --slurp repos/${repo}/rules/branches/${encodedBase}?per_page=100`]: {
       stdout: [[]],
     },
-    'api graphql rollup': {
+    [`${api} graphql rollup`]: {
       stdout: [rollupPage(head, defaultRollupNodes())],
     },
     ...overrides,
@@ -828,24 +873,37 @@ function refPayload(branch: string, sha: string): Record<string, unknown> {
   return { ref: `refs/heads/${branch}`, object: { type: 'commit', sha } }
 }
 
-test('CLI executes gh pr merge --squash --match-head-commit <head> when all rules pass', () => {
+test('CLI executes gh pr merge with explicit host/repo and --match-head-commit when all rules pass', () => {
   const head = fixtures.shas.approved
   const routes = baseRoutes('example/widget', 42, head, {
-    [`pr merge 42 --squash --match-head-commit ${head}`]: { stdout: 'Merged PR #42\n' },
+    [`pr merge 42 --repo github.com/example/widget --squash --match-head-commit ${head}`]: {
+      stdout: 'Merged PR #42\n',
+    },
   })
   const run = runMergeCli('allow-merge', ['42'], routes)
   expect(run.exitCode).toBe(0)
-  expect(run.stdout).toContain(`Running: gh pr merge 42 --squash --match-head-commit ${head}`)
-  expect(run.calls).toContainEqual(['pr', 'merge', '42', '--squash', '--match-head-commit', head])
+  expect(run.stdout).toContain(
+    `Running: gh pr merge 42 --repo github.com/example/widget --squash --match-head-commit ${head}`,
+  )
+  expect(run.calls).toContainEqual([
+    'pr',
+    'merge',
+    '42',
+    '--repo',
+    'github.com/example/widget',
+    '--squash',
+    '--match-head-commit',
+    head,
+  ])
 })
 
-test('CLI --dry-run with --repo prints exact gh pr merge command without executing it', () => {
+test('CLI --dry-run with --repo prints exact pinned gh pr merge command without executing it', () => {
   const head = fixtures.shas.approved
   const routes = baseRoutes('example/widget', 42, head)
   const run = runMergeCli('dry-run', ['42', '--repo', 'example/widget', '--dry-run'], routes)
   expect(run.exitCode).toBe(0)
   expect(run.stdout).toContain(
-    `dry-run: gh pr merge 42 --repo example/widget --squash --match-head-commit ${head}`,
+    `dry-run: gh pr merge 42 --repo github.com/example/widget --squash --match-head-commit ${head}`,
   )
   expect(run.calls.some((call) => call[0] === 'pr' && call[1] === 'merge')).toBe(false)
 })
@@ -853,23 +911,25 @@ test('CLI --dry-run with --repo prints exact gh pr merge command without executi
 test('CLI handles branch protection 404 cleanly when rulesets define required checks', () => {
   const head = fixtures.shas.approved
   const routes = baseRoutes('example/widget', 42, head, {
-    'api repos/example/widget/branches/main/protection/required_status_checks': {
-      exitCode: 1,
-      stdout: { message: 'Branch not protected', status: '404' },
-      stderr: 'gh: Branch not protected (HTTP 404)\n',
-    },
-    'api --paginate --slurp repos/example/widget/rules/branches/main?per_page=100': {
-      stdout: [
-        [
-          {
-            type: 'required_status_checks',
-            parameters: {
-              required_status_checks: [{ context: 'check / check', integration_id: 15368 }],
+    'api --hostname github.com repos/example/widget/branches/main/protection/required_status_checks':
+      {
+        exitCode: 1,
+        stdout: { message: 'Branch not protected', status: '404' },
+        stderr: 'gh: Branch not protected (HTTP 404)\n',
+      },
+    'api --hostname github.com --paginate --slurp repos/example/widget/rules/branches/main?per_page=100':
+      {
+        stdout: [
+          [
+            {
+              type: 'required_status_checks',
+              parameters: {
+                required_status_checks: [{ context: 'check / check', integration_id: 15368 }],
+              },
             },
-          },
+          ],
         ],
-      ],
-    },
+      },
   })
   const run = runMergeCli('rulesets-only', ['42', '--repo', 'example/widget', '--dry-run'], routes)
   expect(run.exitCode).toBe(0)
@@ -879,9 +939,10 @@ test('CLI handles branch protection 404 cleanly when rulesets define required ch
 test('CLI refuses (exit 1) and never calls gh pr merge on a merge-queue base branch', () => {
   const head = fixtures.shas.approved
   const routes = baseRoutes('example/widget', 42, head, {
-    'api --paginate --slurp repos/example/widget/rules/branches/main?per_page=100': {
-      stdout: [[{ type: 'merge_queue', parameters: { merge_method: 'SQUASH' } }]],
-    },
+    'api --hostname github.com --paginate --slurp repos/example/widget/rules/branches/main?per_page=100':
+      {
+        stdout: [[{ type: 'merge_queue', parameters: { merge_method: 'SQUASH' } }]],
+      },
   })
   const run = runMergeCli('merge-queue', ['42', '--repo', 'example/widget'], routes)
   expect(run.exitCode).toBe(1)
@@ -892,7 +953,7 @@ test('CLI refuses (exit 1) and never calls gh pr merge on a merge-queue base bra
 test('CLI fails closed (exit 2) when collaborator permission lookup fails', () => {
   const head = fixtures.shas.approved
   const routes = baseRoutes('example/widget', 42, head, {
-    'api repos/example/widget/collaborators/maintainer/permission': {
+    'api --hostname github.com repos/example/widget/collaborators/maintainer/permission': {
       exitCode: 1,
       stdout: { message: 'Must have push access to view repository collaborators.', status: '403' },
       stderr: 'gh: Must have push access to view repository collaborators. (HTTP 403)\n',
@@ -906,11 +967,12 @@ test('CLI fails closed (exit 2) when collaborator permission lookup fails', () =
 test('CLI fails closed (exit 2) when branch protection returns HTTP 403', () => {
   const head = fixtures.shas.approved
   const routes = baseRoutes('example/widget', 42, head, {
-    'api repos/example/widget/branches/main/protection/required_status_checks': {
-      exitCode: 1,
-      stdout: { message: 'Must have admin rights to Repository.', status: '403' },
-      stderr: 'gh: Must have admin rights to Repository. (HTTP 403)\n',
-    },
+    'api --hostname github.com repos/example/widget/branches/main/protection/required_status_checks':
+      {
+        exitCode: 1,
+        stdout: { message: 'Must have admin rights to Repository.', status: '403' },
+        stderr: 'gh: Must have admin rights to Repository. (HTTP 403)\n',
+      },
   })
   const run = runMergeCli('protection-403', ['42', '--repo', 'example/widget', '--dry-run'], routes)
   expect(run.exitCode).toBe(2)
@@ -920,7 +982,7 @@ test('CLI fails closed (exit 2) when branch protection returns HTTP 403', () => 
 test('CLI fails closed (exit 2) on malformed JSON from gh api', () => {
   const head = fixtures.shas.approved
   const routes = baseRoutes('example/widget', 42, head, {
-    'api repos/example/widget/pulls/42': { stdout: '{truncated' },
+    'api --hostname github.com repos/example/widget/pulls/42': { stdout: '{truncated' },
   })
   const run = runMergeCli('malformed-json', ['42', '--repo', 'example/widget'], routes)
   expect(run.exitCode).toBe(2)
@@ -930,7 +992,7 @@ test('CLI fails closed (exit 2) on malformed JSON from gh api', () => {
 test('CLI fails closed (exit 2) when gh pr merge aborts on head mismatch', () => {
   const head = fixtures.shas.approved
   const routes = baseRoutes('example/widget', 42, head, {
-    [`pr merge 42 --repo example/widget --squash --match-head-commit ${head}`]: {
+    [`pr merge 42 --repo github.com/example/widget --squash --match-head-commit ${head}`]: {
       exitCode: 1,
       stderr: 'Pull Request head commit did not match\n',
     },
@@ -951,16 +1013,17 @@ test('CLI refuses (exit 1) and never calls gh pr merge on code commit after appr
     'example/widget',
     42,
     head,
-    { 'api repos/example/widget/git/ref/heads/main': { stdout: refPayload('main', baseTip) } },
+    {
+      'api --hostname github.com repos/example/widget/git/ref/heads/main': {
+        stdout: refPayload('main', baseTip),
+      },
+    },
     'main',
     approved,
   )
-  const run = runMergeCli(
-    'code-after-approval',
-    ['42', '--repo', 'example/widget'],
-    routes,
-    repo.bareDir,
-  )
+  const run = runMergeCli('code-after-approval', ['42', '--repo', 'example/widget'], routes, {
+    bareOriginDir: repo.bareDir,
+  })
   expect(run.exitCode).toBe(1)
   expect(run.stderr).toContain('modifies non-Markdown file(s)')
   expect(run.stderr).toContain('src/change.ts')
@@ -979,7 +1042,7 @@ test('CLI allows clean base merge on slash-named base branch and prints post-app
     42,
     head,
     {
-      'api repos/example/widget/git/ref/heads/release/1.0': {
+      'api --hostname github.com repos/example/widget/git/ref/heads/release/1.0': {
         stdout: refPayload('release/1.0', baseTip),
       },
     },
@@ -990,12 +1053,12 @@ test('CLI allows clean base merge on slash-named base branch and prints post-app
     'clean-base-merge',
     ['42', '--repo', 'example/widget', '--dry-run'],
     routes,
-    repo.bareDir,
+    { bareOriginDir: repo.bareDir },
   )
   expect(run.exitCode).toBe(0)
   expect(run.stdout).toContain(`approved @ ${approved}, followed by clean base merge`)
   expect(run.stdout).toContain(
-    `dry-run: gh pr merge 42 --repo example/widget --squash --match-head-commit ${head}`,
+    `dry-run: gh pr merge 42 --repo github.com/example/widget --squash --match-head-commit ${head}`,
   )
 })
 
@@ -1010,22 +1073,165 @@ test('CLI refuses (exit 1) evil base merge and never calls gh pr merge', () => {
     'example/widget',
     42,
     head,
-    { 'api repos/example/widget/git/ref/heads/main': { stdout: refPayload('main', baseTip) } },
+    {
+      'api --hostname github.com repos/example/widget/git/ref/heads/main': {
+        stdout: refPayload('main', baseTip),
+      },
+    },
     'main',
     approved,
   )
-  const run = runMergeCli(
-    'evil-base-merge',
-    ['42', '--repo', 'example/widget'],
-    routes,
-    repo.bareDir,
-  )
+  const run = runMergeCli('evil-base-merge', ['42', '--repo', 'example/widget'], routes, {
+    bareOriginDir: repo.bareDir,
+  })
   expect(run.exitCode).toBe(1)
   expect(run.stderr).toContain('does not match clean git merge-tree result')
   expect(run.calls.some((call) => call[0] === 'pr' && call[1] === 'merge')).toBe(false)
 })
 
-test('CLI rechecks base target before merging: allows base fast-forward, refuses retarget or base rewrite', () => {
+test('CLI bare-fetch suppresses ambient XDG gitattributes and honors committed .gitattributes via --attr-source', () => {
+  // 1. Ambient XDG attributes must NOT turn a real conflict into a clean merge
+  const ambientRepo = new TestGitRepo('cli-ambient-attrs')
+  ambientRepo.write('normal.txt', 'base\n')
+  ambientRepo.commitAll('init')
+  ambientRepo.git(['branch', '-M', 'main'])
+  ambientRepo.git(['checkout', '-q', '-b', 'feat'])
+  ambientRepo.write('normal.txt', 'base\nfeat\n')
+  const approved1 = ambientRepo.commitAll('feat edit')
+  ambientRepo.git(['checkout', '-q', 'main'])
+  ambientRepo.write('normal.txt', 'base\nmain\n')
+  const baseTip1 = ambientRepo.commitAll('main edit')
+  ambientRepo.git(['checkout', '-q', 'feat'])
+  const conflictMerge = Bun.spawnSync([REAL_GIT, 'merge', '--no-edit', 'main'], {
+    cwd: ambientRepo.workDir,
+  })
+  expect(conflictMerge.exitCode).not.toBe(0)
+  ambientRepo.write('normal.txt', 'base\nfeat\nmain\n')
+  const head1 = ambientRepo.commitAll('union-resolved conflict')
+  ambientRepo.pushAll()
+
+  const xdgDir = mkdtempSync(join(scratch, 'xdg-attrs-'))
+  mkdirSync(join(xdgDir, 'git'), { recursive: true })
+  writeFileSync(join(xdgDir, 'git/attributes'), 'normal.txt merge=union\n')
+
+  const ambientRoutes = baseRoutes(
+    'example/widget',
+    42,
+    head1,
+    {
+      'api --hostname github.com repos/example/widget/git/ref/heads/main': {
+        stdout: refPayload('main', baseTip1),
+      },
+    },
+    'main',
+    approved1,
+  )
+  const ambientRun = runMergeCli(
+    'ambient-attrs',
+    ['42', '--repo', 'example/widget'],
+    ambientRoutes,
+    {
+      bareOriginDir: ambientRepo.bareDir,
+      extraEnv: { XDG_CONFIG_HOME: xdgDir },
+    },
+  )
+  expect(ambientRun.exitCode).toBe(1)
+  expect(ambientRun.stderr).toContain('is not conflict-free')
+  expect(ambientRun.stderr).toContain('normal.txt')
+
+  // 2. Committed .gitattributes (`merge=union`) MUST be honored through the bare-fetch path
+  const committedRepo = new TestGitRepo('cli-committed-attrs')
+  committedRepo.write('.gitattributes', 'changelog.txt merge=union\n')
+  committedRepo.write('changelog.txt', 'base\n')
+  committedRepo.commitAll('init with union attribute')
+  committedRepo.git(['branch', '-M', 'main'])
+  committedRepo.git(['checkout', '-q', '-b', 'feat'])
+  committedRepo.write('changelog.txt', 'base\nfeat\n')
+  const approved2 = committedRepo.commitAll('feat changelog')
+  committedRepo.git(['checkout', '-q', 'main'])
+  committedRepo.write('changelog.txt', 'base\nmain\n')
+  const baseTip2 = committedRepo.commitAll('main changelog')
+  committedRepo.git(['checkout', '-q', 'feat'])
+  committedRepo.git(['merge', '-q', '--no-edit', 'main'])
+  const head2 = committedRepo.revParse('HEAD')
+  committedRepo.pushAll()
+
+  const committedRoutes = baseRoutes(
+    'example/widget',
+    42,
+    head2,
+    {
+      'api --hostname github.com repos/example/widget/git/ref/heads/main': {
+        stdout: refPayload('main', baseTip2),
+      },
+    },
+    'main',
+    approved2,
+  )
+  const committedRun = runMergeCli(
+    'committed-attrs',
+    ['42', '--repo', 'example/widget', '--dry-run'],
+    committedRoutes,
+    { bareOriginDir: committedRepo.bareDir, extraEnv: { XDG_CONFIG_HOME: xdgDir } },
+  )
+  expect(committedRun.exitCode).toBe(0)
+  expect(committedRun.stdout).toContain(`approved @ ${approved2}, followed by clean base merge`)
+})
+
+test('CLI binds one Enterprise host and repo across API, Git fetch, and final gh pr merge', () => {
+  const { repo, approved, baseTip } = setupBaseAndPr('cli-ghe-host')
+  repo.git(['merge', '-q', '--no-edit', 'main'])
+  const head = repo.revParse('HEAD')
+  repo.pushAll()
+
+  const host = 'ghe.example.com'
+  const routes = baseRoutes(
+    'example/widget',
+    42,
+    head,
+    {
+      [`api --hostname ${host} repos/example/widget/git/ref/heads/main`]: {
+        stdout: refPayload('main', baseTip),
+      },
+      [`pr merge 42 --repo ${host}/example/widget --squash --match-head-commit ${head}`]: {
+        stdout: 'Merged PR #42\n',
+      },
+    },
+    'main',
+    approved,
+    host,
+  )
+  // Checkout-resolved (no --repo flag): gh repo view provides Enterprise URL, pinning all calls to ghe.example.com
+  const inferredRun = runMergeCli('ghe-inferred', ['42'], routes, {
+    bareOriginDir: repo.bareDir,
+    host,
+  })
+  expect(inferredRun.exitCode).toBe(0)
+  expect(inferredRun.calls).toContainEqual([
+    'pr',
+    'merge',
+    '42',
+    '--repo',
+    `${host}/example/widget`,
+    '--squash',
+    '--match-head-commit',
+    head,
+  ])
+
+  // Explicit --repo ghe.example.com/example/widget also pins every API, fetch, and merge call to ghe.example.com
+  const explicitRun = runMergeCli(
+    'ghe-explicit',
+    ['42', '--repo', `${host}/example/widget`, '--dry-run'],
+    routes,
+    { bareOriginDir: repo.bareDir, host },
+  )
+  expect(explicitRun.exitCode).toBe(0)
+  expect(explicitRun.stdout).toContain(
+    `dry-run: gh pr merge 42 --repo ${host}/example/widget --squash --match-head-commit ${head}`,
+  )
+})
+
+test('CLI rechecks base target before merging: allows base fast-forward, refuses retarget/rewrite, rejects malformed identical', () => {
   const { repo, approved, baseTip } = setupBaseAndPr('cli-recheck')
   repo.git(['merge', '-q', '--no-edit', 'main'])
   const head = repo.revParse('HEAD')
@@ -1040,32 +1246,34 @@ test('CLI rechecks base target before merging: allows base fast-forward, refuses
     42,
     head,
     {
-      'api repos/example/widget/git/ref/heads/main': [
+      'api --hostname github.com repos/example/widget/git/ref/heads/main': [
         { stdout: refPayload('main', baseTip) },
         { stdout: refPayload('main', baseTipNext) },
       ],
-      [`api repos/example/widget/compare/${baseTip}...${baseTipNext}`]: {
+      [`api --hostname github.com repos/example/widget/compare/${baseTip}...${baseTipNext}`]: {
         stdout: {
           status: 'ahead',
           behind_by: 0,
           merge_base_commit: { sha: baseTip },
         },
       },
-      [`pr merge 42 --repo example/widget --squash --match-head-commit ${head}`]: {
+      [`pr merge 42 --repo github.com/example/widget --squash --match-head-commit ${head}`]: {
         stdout: 'Merged PR #42\n',
       },
     },
     'main',
     approved,
   )
-  const ffRun = runMergeCli('base-ff', ['42', '--repo', 'example/widget'], ffRoutes, repo.bareDir)
+  const ffRun = runMergeCli('base-ff', ['42', '--repo', 'example/widget'], ffRoutes, {
+    bareOriginDir: repo.bareDir,
+  })
   expect(ffRun.exitCode).toBe(0)
   expect(ffRun.calls).toContainEqual([
     'pr',
     'merge',
     '42',
     '--repo',
-    'example/widget',
+    'github.com/example/widget',
     '--squash',
     '--match-head-commit',
     head,
@@ -1077,7 +1285,7 @@ test('CLI rechecks base target before merging: allows base fast-forward, refuses
     42,
     head,
     {
-      'api repos/example/widget/pulls/42': [
+      'api --hostname github.com repos/example/widget/pulls/42': [
         {
           stdout: {
             number: 42,
@@ -1097,7 +1305,9 @@ test('CLI rechecks base target before merging: allows base fast-forward, refuses
           },
         },
       ],
-      'api repos/example/widget/git/ref/heads/main': { stdout: refPayload('main', baseTip) },
+      'api --hostname github.com repos/example/widget/git/ref/heads/main': {
+        stdout: refPayload('main', baseTip),
+      },
     },
     'main',
     approved,
@@ -1106,7 +1316,7 @@ test('CLI rechecks base target before merging: allows base fast-forward, refuses
     'base-retarget',
     ['42', '--repo', 'example/widget'],
     retargetRoutes,
-    repo.bareDir,
+    { bareOriginDir: repo.bareDir },
   )
   expect(retargetRun.exitCode).toBe(1)
   expect(retargetRun.stderr).toContain('base branch retargeted from "main" to "other"')
@@ -1119,11 +1329,11 @@ test('CLI rechecks base target before merging: allows base fast-forward, refuses
     42,
     head,
     {
-      'api repos/example/widget/git/ref/heads/main': [
+      'api --hostname github.com repos/example/widget/git/ref/heads/main': [
         { stdout: refPayload('main', baseTip) },
         { stdout: refPayload('main', rewrittenSha) },
       ],
-      [`api repos/example/widget/compare/${baseTip}...${rewrittenSha}`]: {
+      [`api --hostname github.com repos/example/widget/compare/${baseTip}...${rewrittenSha}`]: {
         stdout: {
           status: 'diverged',
           behind_by: 1,
@@ -1138,9 +1348,40 @@ test('CLI rechecks base target before merging: allows base fast-forward, refuses
     'base-rewrite',
     ['42', '--repo', 'example/widget'],
     rewriteRoutes,
-    repo.bareDir,
+    { bareOriginDir: repo.bareDir },
   )
   expect(rewriteRun.exitCode).toBe(1)
   expect(rewriteRun.stderr).toContain('base branch "main" was rewritten')
   expect(rewriteRun.calls.some((call) => call[0] === 'pr' && call[1] === 'merge')).toBe(false)
+
+  // 4. Compare returning "identical" for distinct base SHAs fails closed as invalid (exit 2)
+  const identicalRoutes = baseRoutes(
+    'example/widget',
+    42,
+    head,
+    {
+      'api --hostname github.com repos/example/widget/git/ref/heads/main': [
+        { stdout: refPayload('main', baseTip) },
+        { stdout: refPayload('main', rewrittenSha) },
+      ],
+      [`api --hostname github.com repos/example/widget/compare/${baseTip}...${rewrittenSha}`]: {
+        stdout: {
+          status: 'identical',
+          behind_by: 0,
+          merge_base_commit: { sha: baseTip },
+        },
+      },
+    },
+    'main',
+    approved,
+  )
+  const identicalRun = runMergeCli(
+    'base-identical-malformed',
+    ['42', '--repo', 'example/widget'],
+    identicalRoutes,
+    { bareOriginDir: repo.bareDir },
+  )
+  expect(identicalRun.exitCode).toBe(2)
+  expect(identicalRun.stderr).toContain('is malformed')
+  expect(identicalRun.calls.some((call) => call[0] === 'pr' && call[1] === 'merge')).toBe(false)
 })
