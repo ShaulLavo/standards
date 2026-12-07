@@ -549,6 +549,15 @@ func TestReadAtBaseOriginHeadDefaultBranch(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "HEAD and origin/master share no fetched history") {
 		t.Fatalf("orphan error: got %v, want origin/master message", err)
 	}
+	// A valid branch starting with U+FEFF (UTF-8 BOM) preserves the BOM in the advice.
+	bomRef := "refs/remotes/origin/\ufeffmaster"
+	runGit(t, dir, "update-ref", bomRef, "refs/remotes/origin/master")
+	runGit(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", bomRef)
+	_, err = baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
+	wantBOMErr := "HEAD and origin/\ufeffmaster share no fetched history, so the comparison base is unknown. Run: git fetch --unshallow origin \ufeffmaster"
+	if err == nil || err.Error() != wantBOMErr {
+		t.Fatalf("bom orphan error: got %v, want %q", err, wantBOMErr)
+	}
 	runGit(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", rawRef)
 	_, err = baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
 	wantNonUTF8Err := "HEAD and origin/HEAD share no fetched history, so the comparison base is unknown. Run: git fetch --unshallow origin"

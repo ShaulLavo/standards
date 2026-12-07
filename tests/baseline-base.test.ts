@@ -264,6 +264,13 @@ test('readAtBase resolves local default branch via origin/HEAD before falling ba
     expect(() => readAtBase(dir, '.baselines/gates.json', {})).toThrow(
       /HEAD and origin\/master share no fetched history.*git fetch --unshallow origin master/,
     )
+    // A valid branch starting with U+FEFF (UTF-8 BOM) preserves the BOM in the advice.
+    const bomRef = 'refs/remotes/origin/\ufeffmaster'
+    git(dir, ['update-ref', bomRef, 'refs/remotes/origin/master'])
+    git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', bomRef])
+    expect(() => readAtBase(dir, '.baselines/gates.json', {})).toThrow(
+      /HEAD and origin\/\ufeffmaster share no fetched history, so the comparison base is unknown\. Run: git fetch --unshallow origin \ufeffmaster$/,
+    )
     execFileSync(
       'python3',
       [

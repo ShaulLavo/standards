@@ -207,7 +207,7 @@ function eventPayload(env: Env): Record<string, unknown> {
   return readRecord(path)
 }
 
-const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true })
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 interface LocalDefaultRef {
   readonly commit: string
