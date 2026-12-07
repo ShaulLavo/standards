@@ -1,7 +1,7 @@
 use crate::extract::{FlatUse, ItemVis};
 use crate::loader::LoadedTarget;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use structure_lint_core::model::{EdgeKind, UnresolvedImport};
 
 #[derive(Debug, Clone)]
@@ -643,13 +643,10 @@ fn lookup_block_scope_chain(
         if overlay_has_definite_type_shadow(scopes, ov, first) {
             return Some(RootModLookup::NotInternalMod);
         }
-        if let Some(glob_mod) =
-            lookup_overlay_glob_mod(target, scopes, origin_mod, &ov.glob_sources, first)
+        if let Some(glob_hit) =
+            lookup_overlay_glob_type_ns(target, scopes, origin_mod, &ov.glob_sources, first)
         {
-            return Some(RootModLookup::Found(glob_mod));
-        }
-        if lookup_overlay_glob_type_symbol(target, scopes, origin_mod, &ov.glob_sources, first) {
-            return Some(RootModLookup::NotInternalMod);
+            return Some(glob_hit);
         }
         cur = ov.parent;
     }
@@ -668,25 +665,57 @@ fn overlay_has_definite_type_shadow(scopes: &[ModuleScope], ov: &LocalOverlay, n
     scopes[*def_mod].local_type_defs.contains_key(def_name)
 }
 
-fn lookup_overlay_glob_type_symbol(
+fn lookup_overlay_glob_type_ns(
     target: &LoadedTarget,
     scopes: &[ModuleScope],
     origin_mod: usize,
     sources: &[usize],
     name: &str,
-) -> bool {
+) -> Option<RootModLookup> {
     let mut visited: FxHashSet<(usize, Option<usize>)> = FxHashSet::default();
-    let mut queue: Vec<(usize, Option<usize>)> = sources.iter().map(|&m| (m, None)).collect();
-    while let Some((m, via_mod)) = queue.pop() {
+    let mut queue: VecDeque<(usize, Option<usize>)> = sources.iter().map(|&m| (m, None)).collect();
+    while let Some((m, via_mod)) = queue.pop_front() {
         if !visited.insert((m, via_mod)) {
             continue;
         }
-        if module_exports_type_to(target, scopes, origin_mod, m, via_mod, name) {
-            return true;
+        if let Some(hit) =
+            module_direct_type_ns_binding(target, scopes, origin_mod, m, via_mod, name)
+        {
+            return Some(hit);
         }
         push_visible_globs(target, scopes, origin_mod, m, via_mod, &mut queue);
     }
-    false
+    None
+}
+
+fn module_direct_type_ns_binding(
+    target: &LoadedTarget,
+    scopes: &[ModuleScope],
+    origin_mod: usize,
+    m: usize,
+    via_mod: Option<usize>,
+    name: &str,
+) -> Option<RootModLookup> {
+    if let Some(&child) = target.modules[m].children.get(name)
+        && child_mod_visible_from(target, origin_mod, m, via_mod, name)
+    {
+        return Some(RootModLookup::Found(child));
+    }
+    if let Some(&aliased) = scopes[m].pub_mod_aliases.get(name)
+        && let Some(&scope_mod) = scopes[m].pub_mod_alias_vis.get(name)
+        && item_visible_from(target, origin_mod, via_mod, scope_mod)
+    {
+        return Some(RootModLookup::Found(aliased));
+    }
+    if item_visible_from(target, origin_mod, via_mod, m)
+        && let Some(&aliased) = scopes[m].mod_aliases.get(name)
+    {
+        return Some(RootModLookup::Found(aliased));
+    }
+    if module_exports_type_to(target, scopes, origin_mod, m, via_mod, name) {
+        return Some(RootModLookup::NotInternalMod);
+    }
+    None
 }
 
 fn module_exports_type_to(
@@ -730,34 +759,34 @@ fn push_visible_globs(
     origin_mod: usize,
     m: usize,
     via_mod: Option<usize>,
-    queue: &mut Vec<(usize, Option<usize>)>,
+    queue: &mut VecDeque<(usize, Option<usize>)>,
 ) {
     if item_visible_from(target, origin_mod, via_mod, m) {
         for &src in &scopes[m].glob_sources {
-            queue.push((src, Some(m)));
+            queue.push_back((src, Some(m)));
         }
         return;
     }
     for &src in &scopes[m].pub_glob_sources {
         let glob_scope = scopes[m].pub_glob_vis.get(&src).copied().unwrap_or(m);
         if item_visible_from(target, origin_mod, via_mod, glob_scope) {
-            queue.push((src, Some(m)));
+            queue.push_back((src, Some(m)));
         }
     }
 }
 
 fn external_binding_is_type_ns(targets: &FxHashMap<String, Vec<String>>, name: &str) -> bool {
     let Some(segs) = targets.get(name) else {
-        return true;
+        return false;
     };
     external_target_is_type_ns(segs)
 }
 
 fn external_target_is_type_ns(target_segs: &[String]) -> bool {
     let Some(last) = target_segs.last() else {
-        return true;
+        return false;
     };
-    if target_segs.len() <= 1 {
+    if target_segs.len() == 1 {
         return true;
     }
     if is_camel_case_type_name(last) {
@@ -769,7 +798,7 @@ fn external_target_is_type_ns(target_segs: &[String]) -> bool {
     if matches!(target_segs[0].as_str(), "std" | "core" | "alloc") {
         return is_known_std_type_or_mod_path(&target_segs[1..]);
     }
-    true
+    false
 }
 
 fn is_camel_case_type_name(ident: &str) -> bool {
@@ -798,10 +827,10 @@ fn is_known_std_type_or_mod_path(rest: &[String]) -> bool {
     let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
     match refs.as_slice() {
         [top] => is_std_top_module(top),
-        ["primitive", _] => true,
-        ["ffi", leaf] => *leaf == "c_str" || leaf.starts_with("c_"),
+        ["primitive", sub] => is_rust_primitive_type(sub),
+        ["ffi", leaf] => *leaf == "c_str" || is_std_c_type(leaf),
         ["os", sub] => is_std_os_module(sub),
-        ["os", "raw", leaf] => leaf.starts_with("c_"),
+        ["os", "raw", leaf] => is_std_c_type(leaf),
         ["os", "unix", sub] => matches!(
             *sub,
             "ffi" | "fs" | "io" | "net" | "prelude" | "process" | "raw" | "thread"
@@ -829,9 +858,90 @@ fn is_known_std_type_or_mod_path(rest: &[String]) -> bool {
             "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024" | "v1"
         ),
         ["f16" | "f32" | "f64" | "f128", "consts"] => true,
-        ["arch", _] => true,
+        ["arch", sub] => is_std_arch_module(sub),
         _ => false,
     }
+}
+
+fn is_rust_primitive_type(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "char"
+            | "str"
+            | "f16"
+            | "f32"
+            | "f64"
+            | "f128"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+    )
+}
+
+fn is_std_c_type(name: &str) -> bool {
+    matches!(
+        name,
+        "c_char"
+            | "c_double"
+            | "c_float"
+            | "c_int"
+            | "c_long"
+            | "c_longlong"
+            | "c_ptrdiff_t"
+            | "c_schar"
+            | "c_short"
+            | "c_size_t"
+            | "c_ssize_t"
+            | "c_uchar"
+            | "c_uint"
+            | "c_ulong"
+            | "c_ulonglong"
+            | "c_ushort"
+            | "c_void"
+    )
+}
+
+fn is_std_arch_module(name: &str) -> bool {
+    matches!(
+        name,
+        "aarch64"
+            | "arm"
+            | "arm64ec"
+            | "avr"
+            | "bpf"
+            | "csky"
+            | "hexagon"
+            | "loongarch32"
+            | "loongarch64"
+            | "m68k"
+            | "mips"
+            | "mips32r6"
+            | "mips64"
+            | "mips64r6"
+            | "msp430"
+            | "nvptx64"
+            | "powerpc"
+            | "powerpc64"
+            | "riscv32"
+            | "riscv64"
+            | "s390x"
+            | "sparc"
+            | "sparc64"
+            | "wasm32"
+            | "wasm64"
+            | "x86"
+            | "x86_64"
+    )
 }
 
 fn is_std_top_module(name: &str) -> bool {
@@ -1031,40 +1141,6 @@ fn overlay_chain_external_target(
             return None;
         }
         cur = ov.parent;
-    }
-    None
-}
-
-fn lookup_overlay_glob_mod(
-    target: &LoadedTarget,
-    scopes: &[ModuleScope],
-    origin_mod: usize,
-    sources: &[usize],
-    name: &str,
-) -> Option<usize> {
-    let mut visited: FxHashSet<(usize, Option<usize>)> = FxHashSet::default();
-    let mut queue: Vec<(usize, Option<usize>)> = sources.iter().map(|&m| (m, None)).collect();
-    while let Some((m, via_mod)) = queue.pop() {
-        if !visited.insert((m, via_mod)) {
-            continue;
-        }
-        if let Some(&child) = target.modules[m].children.get(name)
-            && child_mod_visible_from(target, origin_mod, m, via_mod, name)
-        {
-            return Some(child);
-        }
-        if let Some(&aliased) = scopes[m].pub_mod_aliases.get(name)
-            && let Some(&scope_mod) = scopes[m].pub_mod_alias_vis.get(name)
-            && item_visible_from(target, origin_mod, via_mod, scope_mod)
-        {
-            return Some(aliased);
-        }
-        if item_visible_from(target, origin_mod, via_mod, m)
-            && let Some(&aliased) = scopes[m].mod_aliases.get(name)
-        {
-            return Some(aliased);
-        }
-        push_visible_globs(target, scopes, origin_mod, m, via_mod, &mut queue);
     }
     None
 }

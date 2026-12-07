@@ -3033,3 +3033,128 @@ fn round7_pub_self_in_scope_std_unix_shadow_and_drop_typo_fail_closed() {
         "broken first-party path item::leaf::typo() must fail closed even with external value alias drop"
     );
 }
+
+#[test]
+fn round8_explicit_type_beats_private_glob_and_arch_macro_does_not_shadow() {
+    // 1. Explicit `pub(self) use crate::v::PublicType as item;` beats `use crate::x::*;` (which has `pub mod item`).
+    let priv_glob = tempdir().unwrap();
+    write_files(
+        priv_glob.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r8-priv-glob\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod b;\npub mod v;\npub mod x;\n"),
+            (
+                "src/v.rs",
+                "pub struct PublicType;\nimpl PublicType { pub fn only_on_inner() {} }\n",
+            ),
+            ("src/x.rs", "pub mod item;\n"),
+            ("src/x/item.rs", "pub fn only_on_inner() {}\n"),
+            (
+                "src/b.rs",
+                "use crate::x::*;\npub(self) use crate::v::PublicType as item;\npub mod sibling;\n",
+            ),
+            (
+                "src/b/sibling.rs",
+                "pub fn call() { use super::*; item::only_on_inner(); }\n",
+            ),
+        ],
+    );
+    let (m_pg, out_pg) = run_rust(priv_glob.path(), &Config::default()).unwrap();
+    assert!(out_pg.report.complete);
+    let sib_id = m_pg
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/b/sibling.rs")
+        .unwrap()
+        .id;
+    let x_item_id = m_pg
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/x/item.rs")
+        .unwrap()
+        .id;
+    assert!(
+        !m_pg
+            .edges
+            .iter()
+            .any(|e| e.from_file == sib_id && e.to_file == x_item_id),
+        "explicit pub(self) type import in b must beat private glob `use crate::x::*`"
+    );
+
+    // 2. `pub use std::arch::is_x86_feature_detected as item;` is a macro, NOT a module/type:
+    //    it preserves `caller -> a/item/leaf.rs` AND fails closed on `item::leaf::typo()`.
+    let arch_ok = tempdir().unwrap();
+    write_files(
+        arch_ok.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r8-arch-ok\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod leaf;\n"),
+            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+            (
+                "src/b.rs",
+                "pub use std::arch::is_x86_feature_detected as item;\n",
+            ),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::g(); } }\n",
+            ),
+        ],
+    );
+    let (m_ao, out_ao) = run_rust(arch_ok.path(), &Config::default()).unwrap();
+    assert!(out_ao.report.complete);
+    let cid = m_ao
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/caller.rs")
+        .unwrap()
+        .id;
+    let lid = m_ao
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/a/item/leaf.rs")
+        .unwrap()
+        .id;
+    assert!(
+        m_ao.edges
+            .iter()
+            .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
+        "std::arch macro alias must not shadow outer module a::item"
+    );
+
+    let arch_typo = tempdir().unwrap();
+    write_files(
+        arch_typo.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r8-arch-typo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod leaf;\n"),
+            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+            (
+                "src/b.rs",
+                "pub use std::arch::is_x86_feature_detected as item;\n",
+            ),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::typo(); } }\n",
+            ),
+        ],
+    );
+    let (_m_at, out_at) = run_rust(arch_typo.path(), &Config::default()).unwrap();
+    assert_eq!(out_at.exit_code, EXIT_ERROR);
+    assert!(
+        !out_at.report.complete,
+        "item::leaf::typo() must fail closed with std::arch macro alias"
+    );
+}
