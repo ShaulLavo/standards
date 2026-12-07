@@ -56,6 +56,7 @@ export interface GateRecord {
   readonly timestamp: number
   readonly summary?: string
   readonly excerpt?: string
+  readonly warnings?: string
   readonly details?: string
   readonly metrics?: GateMetrics
   readonly producerJob?: string
@@ -96,6 +97,8 @@ interface RenderReportInput {
 const MAX_SUMMARY_CHARS = 500
 const MAX_EXCERPT_LINES = 30
 const MAX_EXCERPT_CHARS = 2000
+export const MAX_WARNINGS_LINES = 80
+export const MAX_WARNINGS_CHARS = 6_000
 export const MAX_DETAILS_LINES = 200
 export const MAX_DETAILS_CHARS = 16_000
 export const MAX_COMMENT_CHARS = 60_000
@@ -167,6 +170,23 @@ export function capExcerpt(raw: string | undefined): string | undefined {
   return capText(raw, MAX_EXCERPT_LINES, MAX_EXCERPT_CHARS)?.text
 }
 
+/** Caps warning text to at most 80 lines and 6000 characters (counting any truncation suffix). */
+export function capWarnings(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  const lines = trimmed.split(/\r\n|\n|\r/)
+  let body = lines.join('\n')
+  if (lines.length > MAX_WARNINGS_LINES) {
+    body = `${lines.slice(0, MAX_WARNINGS_LINES - 1).join('\n')}${TRUNCATION_SUFFIX}`
+  }
+  if (body.length > MAX_WARNINGS_CHARS) {
+    const head = body.slice(0, MAX_WARNINGS_CHARS - TRUNCATION_SUFFIX.length).trimEnd()
+    body = `${head}${TRUNCATION_SUFFIX}`
+  }
+  return body
+}
+
 function capDetails(raw: string | undefined): string | undefined {
   return capText(raw, MAX_DETAILS_LINES, MAX_DETAILS_CHARS)?.text
 }
@@ -221,8 +241,12 @@ export function writeGateRecord(
   mkdirSync(targetDir, { recursive: true })
   const summary = capSummary(input.summary)
   const excerpt = capExcerpt(input.excerpt)
+  const warnings = capWarnings(input.warnings)
   const details = capDetails(input.details)
   const metrics = resolveWriteMetrics(input.metrics)
+  if (warnings !== undefined && (metrics?.warnings === undefined || metrics.warnings < 1)) {
+    throw new Error('warnings text requires a positive metrics.warnings count')
+  }
   const producerJob = resolveWriteProducerJob(input.producerJob)
   const producerAttempt = resolveWriteProducerAttempt(input.producerAttempt)
   const record: GateRecord = {
@@ -234,6 +258,7 @@ export function writeGateRecord(
     timestamp: input.timestamp,
     ...(summary !== undefined ? { summary } : {}),
     ...(excerpt !== undefined ? { excerpt } : {}),
+    ...(warnings !== undefined ? { warnings } : {}),
     ...(details !== undefined ? { details } : {}),
     ...(metrics !== undefined ? { metrics } : {}),
     ...(producerJob !== undefined ? { producerJob } : {}),
@@ -313,7 +338,8 @@ export function renderReport(input: RenderReportInput): string {
   if (excerpts.length > 0) core.push(excerpts.join('\n\n'))
   if (input.invalid.length > 0) core.push(renderInvalidRecords(input.invalid))
 
-  const detailBlocks = renderGateDetails(input.gates)
+  const warningBlocks = renderWarningBlocks(input.gates)
+  const detailBlocks = warningBlocks.concat(renderGateDetails(input.gates))
   return fitReportText(header, core, detailBlocks, input.maxChars, input.runUrl)
 }
 
@@ -322,11 +348,13 @@ function renderHeading(status: ReportStatus, gates: readonly GateRecord[]): stri
   if (gates.length === 0) return base
   const passed = gates.filter((gate) => gate.status === GATE_STATUS.pass).length
   const failed = gates.length - passed
+  const totalWarnings = gates.reduce((sum, gate) => sum + (gate.metrics?.warnings ?? 0), 0)
+  const warningSuffix = totalWarnings > 0 ? ` · ${formatWarningCount(totalWarnings)}` : ''
   if (failed === 0) {
-    return `${base} · ${passed}/${gates.length} ${gates.length === 1 ? 'gate' : 'gates'}`
+    return `${base} · ${passed}/${gates.length} ${gates.length === 1 ? 'gate' : 'gates'}${warningSuffix}`
   }
   const parts = [`${failed} failed`].concat(passed > 0 ? [`${passed} passed`] : [])
-  return `${base} · ${parts.join(', ')}`
+  return `${base} · ${parts.join(', ')}${warningSuffix}`
 }
 
 function loadRecordFile(
@@ -399,6 +427,9 @@ function validateGateRecord(
   if (raw.excerpt !== undefined && typeof raw.excerpt !== 'string') {
     return { ok: false, reason: 'excerpt must be a string when present' }
   }
+  if (raw.warnings !== undefined && typeof raw.warnings !== 'string') {
+    return { ok: false, reason: 'warnings must be a string when present' }
+  }
   if (raw.details !== undefined && typeof raw.details !== 'string') {
     return { ok: false, reason: 'details must be a string when present' }
   }
@@ -412,6 +443,13 @@ function validateGateRecord(
   if (producerAttempt !== undefined && !producerAttempt.ok) return producerAttempt
   const summary = capSummary(raw.summary)
   const excerpt = capExcerpt(raw.excerpt)
+  const warnings = capWarnings(raw.warnings)
+  if (
+    warnings !== undefined &&
+    (metrics?.value.warnings === undefined || metrics.value.warnings < 1)
+  ) {
+    return { ok: false, reason: 'warnings text requires a positive metrics.warnings count' }
+  }
   const details = capDetails(raw.details)
   return {
     ok: true,
@@ -424,6 +462,7 @@ function validateGateRecord(
       timestamp: raw.timestamp,
       ...(summary !== undefined ? { summary } : {}),
       ...(excerpt !== undefined ? { excerpt } : {}),
+      ...(warnings !== undefined ? { warnings } : {}),
       ...(details !== undefined ? { details } : {}),
       ...(metrics !== undefined ? { metrics: metrics.value } : {}),
       ...(producerJob !== undefined ? { producerJob: producerJob.value } : {}),
@@ -461,12 +500,28 @@ function renderGateTable(gates: readonly GateRecord[]): string {
   const rows = gates.map((gate) => {
     const icon = GATE_STATUS_ICON[gate.status]
     const name = `**${escapeTableCell(gate.gate)}**`
-    const summary = capSummary(gate.summary)
-    const details = summary !== undefined ? escapeTableCell(summary) : '—'
+    const details = renderGateResultCell(gate)
     const duration = formatDuration(gate.durationMs)
     return `| ${icon} | ${name} | ${details} | ${duration} |`
   })
   return header.concat(rows).join('\n')
+}
+
+function renderGateResultCell(gate: GateRecord): string {
+  const summary = capSummary(gate.summary)
+  const warnings = gate.metrics?.warnings
+  const warningBadge =
+    warnings !== undefined && warnings > 0 ? `⚠️ ${formatWarningCount(warnings)}` : undefined
+  if (summary !== undefined && warningBadge !== undefined) {
+    return `${escapeTableCell(summary)} · ${warningBadge}`
+  }
+  if (summary !== undefined) return escapeTableCell(summary)
+  if (warningBadge !== undefined) return warningBadge
+  return '—'
+}
+
+function formatWarningCount(count: number): string {
+  return `${count} ${count === 1 ? 'warning' : 'warnings'}`
 }
 
 function renderStatusNote(
@@ -507,6 +562,28 @@ function renderFailureExcerpts(gates: readonly GateRecord[]): string[] {
         `<summary>${summaryText}</summary>`,
         '',
         fencedCodeBlock(excerpt),
+        '',
+        '</details>',
+      ].join('\n'),
+    )
+  }
+  return blocks
+}
+
+function renderWarningBlocks(gates: readonly GateRecord[]): string[] {
+  const blocks: string[] = []
+  for (const gate of gates) {
+    const warningsCount = gate.metrics?.warnings
+    if (warningsCount === undefined || warningsCount < 1) continue
+    const warnings = capWarnings(gate.warnings)
+    if (warnings === undefined) continue
+    const summaryText = escapeHtml(flattenLine(`Warnings: ${gate.gate} (${warningsCount})`))
+    blocks.push(
+      [
+        '<details>',
+        `<summary>${summaryText}</summary>`,
+        '',
+        fencedCodeBlock(warnings),
         '',
         '</details>',
       ].join('\n'),

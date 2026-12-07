@@ -1,4 +1,5 @@
 import type { GateMetrics, GateRecord, GateStatus, ReportStatus } from './report.ts'
+import { redactSecrets } from './report-warnings.ts'
 
 interface IngestGatePayload {
   readonly gate: string
@@ -385,11 +386,7 @@ function failWarn(
 }
 
 function sanitizeWarningDetail(detail: string, secrets: readonly string[]): string {
-  let text = detail.replace(/(?:\r\n|\r|\n)+/g, ' ').trim()
-  for (const secret of secrets) {
-    if (secret !== '') text = text.replaceAll(secret, '[REDACTED]')
-  }
-  text = text.replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
+  const text = redactSecrets(detail.replace(/(?:\r\n|\r|\n)+/g, ' ').trim(), secrets)
   if (text.length <= MAX_WARNING_DETAIL_CHARS) return text
   return `${text.slice(0, MAX_WARNING_DETAIL_CHARS - 3).trimEnd()}...`
 }
