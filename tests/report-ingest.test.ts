@@ -1081,6 +1081,7 @@ describe('standards report OIDC metrics ingest', () => {
           permissions?: unknown
           steps: readonly {
             name?: string
+            if?: string
             'continue-on-error'?: boolean
             'timeout-minutes'?: number
             run?: string
@@ -1100,8 +1101,22 @@ describe('standards report OIDC metrics ingest', () => {
       expect(step?.['continue-on-error'], `${stepName} continue-on-error`).toBe(true)
       expect(typeof step?.['timeout-minutes'], `${stepName} timeout-minutes`).toBe('number')
     }
+    const fallbackStep = workflow.jobs.check.steps.find(
+      (step) => step.name === 'Fallback code quality summary',
+    )
+    expect(fallbackStep?.if).toBe(
+      "always() && inputs.codequality && steps.codequality.outcome != 'skipped'",
+    )
+    const uploadStep = workflow.jobs.check.steps.find(
+      (step) => step.name === 'Upload code quality report',
+    )
+    expect(uploadStep?.if).toBe(
+      "always() && inputs.codequality && steps.codequality.outcome == 'success'",
+    )
     const reportStep = workflow.jobs.check.steps.find((step) => step.name === 'Report')
-    expect(reportStep?.run).toContain('timeout 240')
+    expect((reportStep?.['timeout-minutes'] ?? 0) * 60).toBeGreaterThan(240)
+    expect(reportStep?.run).toContain('if ! timeout 240 "$standards_bin" "${args[@]}"; then')
+    expect(reportStep?.run).toContain('if ! timeout 240 node dist/cli.js "${args[@]}"; then')
     expect(reportStep?.env?.STANDARDS_INGEST_URL).toBe(
       '${{ inputs.ingest-url || vars.STANDARDS_INGEST_URL }}',
     )
