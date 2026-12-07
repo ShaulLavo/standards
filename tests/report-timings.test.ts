@@ -330,4 +330,141 @@ describe('comparable gate timing deltas and cache status', () => {
       await bigServer.close()
     }
   })
+
+  test('applies delta thresholds before rounding and skips unmeasured durations', async () => {
+    const dir = join(scratch, 'threshold-and-unmeasured-dir')
+    const cases: readonly (readonly [string, string | undefined])[] = [
+      ['slow-near', '11960'],
+      ['fast-near', '8010'],
+      ['fractional-near', '5997'],
+      ['unmeasured', undefined],
+      ['measured-zero', '0'],
+    ]
+    for (const [gate, durationMs] of cases) {
+      const args = [
+        'report',
+        'record',
+        '--gate',
+        gate,
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--dir',
+        dir,
+      ].concat(durationMs !== undefined ? ['--duration-ms', durationMs] : [])
+      const rec = await runCliAsync(args, REPO_ROOT, scratch)
+      expect(rec.exitCode).toBe(0)
+    }
+
+    const baselineFile = join(scratch, 'fractional-baselines.json')
+    writeFileSync(
+      baselineFile,
+      JSON.stringify({
+        'slow-near': 10_000,
+        'fast-near': 10_000,
+        'fractional-near': 4997.4,
+        unmeasured: 10_000,
+        'measured-zero': 10_000,
+      }),
+    )
+    const summaryFile = join(scratch, 'threshold-summary.md')
+    const rep = await runCliAsync(
+      [
+        'report',
+        '--status',
+        'success',
+        '--dir',
+        dir,
+        '--summary-file',
+        summaryFile,
+        '--baseline-timings',
+        baselineFile,
+      ],
+      REPO_ROOT,
+      scratch,
+    )
+    expect(rep.exitCode).toBe(0)
+    const summary = readFileSync(summaryFile, 'utf8')
+    expect(summary).toContain('| ✅ | **slow-near** | ok | 12.0s |')
+    expect(summary).toContain('| ✅ | **fast-near** | ok | 8.0s |')
+    expect(summary).toContain('| ✅ | **fractional-near** | ok | 6.0s |')
+    expect(summary).toContain('| ✅ | **unmeasured** | ok | 0ms |')
+    expect(summary).toContain('| ✅ | **measured-zero** | ok | 0ms (-100%) |')
+  })
+
+  test('requires native Go package footer lines for cache detection and rejects file-based cache conflicts without report dir', async () => {
+    const dir = join(scratch, 'go-footer-and-conflict-dir')
+    const logPath = join(scratch, 'go-cached-with-noise.log')
+    writeFileSync(
+      logPath,
+      [
+        '=== RUN   TestNoise',
+        'ok request 0.20s remaining',
+        'FAIL\texample.org/fake\t(cached)',
+        '--- PASS: TestNoise (0.00s)',
+        'PASS',
+        'ok  \texample.org/real\t(cached)\tcoverage: 82.4% of statements',
+        '',
+      ].join('\n'),
+    )
+    const rec = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'go-tests',
+        '--status',
+        'pass',
+        '--summary',
+        'passed',
+        '--log-file',
+        logPath,
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+      scratch,
+    )
+    expect(rec.exitCode).toBe(0)
+    const loaded = readReportDir(dir)
+    expect(loaded.gates[0]?.metrics?.cache).toBe('hit')
+
+    const metricsFile = join(scratch, 'conflict-metrics.json')
+    writeFileSync(metricsFile, JSON.stringify({ cache: 'hit' }))
+    for (const args of [
+      [
+        'report',
+        'record',
+        '--gate',
+        'build',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--cache',
+        'miss',
+        '--metrics-file',
+        metricsFile,
+      ],
+      [
+        'report',
+        'record',
+        '--gate',
+        'build',
+        '--status',
+        'pass',
+        '--summary',
+        'ok',
+        '--metrics-file',
+        metricsFile,
+        '--cache',
+        'miss',
+      ],
+    ]) {
+      const conflict = await runCliAsync(args, REPO_ROOT, scratch, { STANDARDS_REPORT_DIR: '' })
+      expect(conflict.exitCode).toBe(2)
+      expect(conflict.stderr).toContain('pass either --cache or metrics.cache, not both')
+    }
+  })
 })

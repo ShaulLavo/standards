@@ -36,7 +36,9 @@ const CARGO_DOCTEST_PATTERN = /^\s{3}Doc-tests\s+([A-Za-z_][A-Za-z0-9_-]*)\s*$/
 const CARGO_RESULT_PATTERN =
   /^test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;\s+\d+\s+measured;\s+\d+\s+filtered out;\s+finished in\s+([\d.]+)s$/
 
-const GO_PKG_PATTERN = /^(?:ok|FAIL)\s+(\S+)\s+(?:([\d.]+)s|(\(cached\)))/
+const GO_OK_PKG_PATTERN =
+  /^ok {2}\t(\S+)\t(?:(\d+(?:\.\d+)?)s|(\(cached\)))(?:\tcoverage: (?:\d+(?:\.\d+)?% of statements(?: in [^\t]+)?|\[no statements\]))?(?:\s?\[(?:no tests to run|no fuzz tests to fuzz|-fuzz matches more than one fuzz test, won't fuzz)\])?$/
+const GO_FAIL_PKG_PATTERN = /^FAIL\t(\S+)\t(\d+(?:\.\d+)?)s$/
 const GO_VERBOSE_TEST_PATTERN = /^--- (PASS|FAIL|SKIP):\s+\S+\s+\([\d.]+s\)$/
 
 export interface TestTelemetryResult {
@@ -502,15 +504,14 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
       if (verbose[1] === 'SKIP') scope.goVerboseSkipped += 1
       return true
     }
-    const pkg = GO_PKG_PATTERN.exec(matchLine)
-    if (pkg?.[1] === undefined) return false
-    const isCached = pkg[3] !== undefined
-    if (isCached) {
+    const pkg = parseGoPackageLine(matchLine)
+    if (pkg === undefined) return false
+    if (pkg.cached) {
       goCachedPackages += 1
     } else {
       goTimedPackages += 1
-      const ms = parseDurationToMs(pkg[2], 's')
-      if (ms !== undefined) recordFileDuration(stream, taskPrefix, pkg[1], ms, true)
+      const ms = parseDurationToMs(pkg.durationSeconds, 's')
+      if (ms !== undefined) recordFileDuration(stream, taskPrefix, pkg.pkg, ms, true)
     }
     const scope = peekScope(line)
     if (scope !== undefined) {
@@ -644,6 +645,32 @@ function applyPlaywrightCount(
   if (kind === 'skipped') pending.skipped = (pending.skipped ?? 0) + value
   if (kind === 'did not run') pending.didNotRun = (pending.didNotRun ?? 0) + value
   if (kind === 'interrupted') pending.interrupted = (pending.interrupted ?? 0) + value
+}
+
+interface ParsedGoPackage {
+  readonly pkg: string
+  readonly durationSeconds?: string
+  readonly cached: boolean
+}
+
+function parseGoPackageLine(matchLine: string): ParsedGoPackage | undefined {
+  const okPkg = GO_OK_PKG_PATTERN.exec(matchLine)
+  if (okPkg?.[1] !== undefined) {
+    return {
+      pkg: okPkg[1],
+      durationSeconds: okPkg[2],
+      cached: okPkg[3] !== undefined,
+    }
+  }
+  const failPkg = GO_FAIL_PKG_PATTERN.exec(matchLine)
+  if (failPkg?.[1] !== undefined) {
+    return {
+      pkg: failPkg[1],
+      durationSeconds: failPkg[2],
+      cached: false,
+    }
+  }
+  return undefined
 }
 
 function resolveGoCacheStatus(cached: number, timed: number): CacheStatus | undefined {

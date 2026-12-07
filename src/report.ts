@@ -53,6 +53,7 @@ export interface GateRecord {
   readonly status: GateStatus
   readonly exitCode: number
   readonly durationMs: number
+  readonly durationMeasured?: boolean
   readonly timestamp: number
   readonly summary?: string
   readonly excerpt?: string
@@ -257,6 +258,7 @@ export function writeGateRecord(
     status: input.status,
     exitCode: input.exitCode,
     durationMs: Math.max(0, Math.round(input.durationMs)),
+    ...(input.durationMeasured === false ? { durationMeasured: false } : {}),
     timestamp: input.timestamp,
     ...(summary !== undefined ? { summary } : {}),
     ...(excerpt !== undefined ? { excerpt } : {}),
@@ -423,6 +425,9 @@ function validateGateRecord(
   ) {
     return { ok: false, reason: 'durationMs must be a non-negative finite number' }
   }
+  if (raw.durationMeasured !== undefined && typeof raw.durationMeasured !== 'boolean') {
+    return { ok: false, reason: 'durationMeasured must be a boolean when present' }
+  }
   if (typeof raw.timestamp !== 'number' || !Number.isFinite(raw.timestamp) || raw.timestamp < 0) {
     return { ok: false, reason: 'timestamp must be a non-negative finite number' }
   }
@@ -464,6 +469,7 @@ function validateGateRecord(
       status: raw.status,
       exitCode: raw.exitCode,
       durationMs: raw.durationMs,
+      ...(raw.durationMeasured === false ? { durationMeasured: false } : {}),
       timestamp: raw.timestamp,
       ...(summary !== undefined ? { summary } : {}),
       ...(excerpt !== undefined ? { excerpt } : {}),
@@ -535,6 +541,7 @@ function formatGateDuration(
   currentAttempt: number | undefined,
 ): string {
   const base = formatDuration(gate.durationMs)
+  if (gate.durationMeasured === false) return base
   if (baselineGateP50Ms === undefined) return base
   if ((gateCounts.get(gate.gate) ?? 0) > 1) return base
   if (
@@ -546,10 +553,11 @@ function formatGateDuration(
   }
   if (!Object.hasOwn(baselineGateP50Ms, gate.gate)) return base
   const p50Ms = baselineGateP50Ms[gate.gate]
-  if (p50Ms === undefined || p50Ms <= 0) return base
+  if (p50Ms === undefined || !Number.isFinite(p50Ms) || p50Ms <= 0) return base
   const deltaMs = gate.durationMs - p50Ms
+  if (Math.abs(deltaMs) < MIN_DELTA_MS) return base
+  if (Math.abs(deltaMs) * 100 < MIN_DELTA_PCT * p50Ms) return base
   const pct = Math.round((deltaMs / p50Ms) * 100)
-  if (Math.abs(deltaMs) < MIN_DELTA_MS || Math.abs(pct) < MIN_DELTA_PCT) return base
   const sign = pct >= 0 ? `+${pct}%` : `${pct}%`
   return `${base} (${sign})`
 }

@@ -482,7 +482,7 @@ function parseBaselineMap(
     if (gate.trim() === '') continue
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue
     Object.defineProperty(out, gate, {
-      value: Math.round(value),
+      value,
       enumerable: true,
       configurable: true,
       writable: true,

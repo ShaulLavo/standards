@@ -184,7 +184,7 @@ function readBaselineTimingsFile(cwd: string, filePath: string): Readonly<Record
       )
     }
     Object.defineProperty(out, gate, {
-      value: Math.round(value),
+      value,
       enumerable: true,
       configurable: true,
       writable: true,
@@ -806,7 +806,7 @@ interface RecordOptions {
   readonly gate: string
   readonly status: GateStatus
   readonly summary: string
-  readonly durationMs: number
+  readonly durationMs?: number
   readonly exitCode: number
   readonly details?: string
   readonly detailsFile?: string
@@ -842,16 +842,6 @@ const RECORD_PARSE_OPTIONS = {
 
 async function recordCustomGate(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseRecordArgs(args)
-  const dir = options.dir ?? nonEmpty(process.env.STANDARDS_REPORT_DIR)
-  if (dir === undefined) return EXIT.pass
-  const details =
-    options.detailsFile !== undefined
-      ? readTextArgFile(cwd, options.detailsFile, '--details-file')
-      : options.details
-  let excerpt =
-    options.excerptFile !== undefined
-      ? readTextArgFile(cwd, options.excerptFile, '--excerpt-file')
-      : options.excerpt
   let metrics =
     options.metricsFile !== undefined
       ? parseMetricsJson(
@@ -865,11 +855,21 @@ async function recordCustomGate(cwd: string, args: readonly string[]): Promise<n
     }
     metrics = { ...metrics, cache: options.cache }
   }
+  if (options.logFile !== undefined && metrics?.warnings !== undefined) {
+    throw new GateError('pass either --log-file or metrics.warnings, not both.')
+  }
+  const dir = options.dir ?? nonEmpty(process.env.STANDARDS_REPORT_DIR)
+  if (dir === undefined) return EXIT.pass
+  const details =
+    options.detailsFile !== undefined
+      ? readTextArgFile(cwd, options.detailsFile, '--details-file')
+      : options.details
+  let excerpt =
+    options.excerptFile !== undefined
+      ? readTextArgFile(cwd, options.excerptFile, '--excerpt-file')
+      : options.excerpt
   let warnings: string | undefined
   if (options.logFile !== undefined) {
-    if (metrics?.warnings !== undefined) {
-      throw new GateError('pass either --log-file or metrics.warnings, not both.')
-    }
     const { scan, tests } = await scanRecordLogFile(cwd, options.logFile)
     if (scan.scanIncompleteReason !== undefined) {
       safeWriteStderr(
@@ -895,7 +895,8 @@ async function recordCustomGate(cwd: string, args: readonly string[]): Promise<n
       gate: options.gate,
       status: options.status,
       exitCode: options.exitCode,
-      durationMs: options.durationMs,
+      durationMs: options.durationMs ?? 0,
+      ...(options.durationMs === undefined ? { durationMeasured: false } : {}),
       timestamp: Date.now(),
       summary: options.summary,
       excerpt,
@@ -982,12 +983,6 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
   }
   const metrics =
     metricsJson !== undefined ? parseMetricsJson(metricsJson, '--metrics-json') : undefined
-  if (logFile !== undefined && metrics?.warnings !== undefined) {
-    throw new GateError('pass either --log-file or metrics.warnings, not both.')
-  }
-  if (cache !== undefined && metrics?.cache !== undefined) {
-    throw new GateError('pass either --cache or metrics.cache, not both.')
-  }
   return {
     gate,
     status,
@@ -995,7 +990,7 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
     durationMs:
       values['duration-ms'] !== undefined
         ? parseNonNegativeInt(values['duration-ms'], '--duration-ms')
-        : 0,
+        : undefined,
     exitCode:
       values['exit-code'] !== undefined
         ? parseNonNegativeInt(values['exit-code'], '--exit-code')
