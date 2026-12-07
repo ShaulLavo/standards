@@ -9,6 +9,16 @@
 {%- else -%}
 {%- set workflow_tag = default_workflow_tag -%}
 {%- endif -%}
+{%- set toolchains = [] -%}
+{%- if 'ts' in languages -%}
+{%- set _ = toolchains.extend(['bun', 'node']) -%}
+{%- endif -%}
+{%- if 'go' in languages -%}
+{%- set _ = toolchains.append('go') -%}
+{%- endif -%}
+{%- if 'rust' in languages -%}
+{%- set _ = toolchains.append('rust') -%}
+{%- endif -%}
 name: CI
 
 on:
@@ -30,13 +40,9 @@ jobs:
   check:
     uses: ShaulLavo/standards/.github/workflows/check.yml@{{ workflow_sha }} # {{ workflow_tag }}
     with:
-{%- if 'ts' in languages and 'go' in languages %}
-      toolchains: bun node go
-{%- elif 'go' in languages %}
-      toolchains: go
+      toolchains: {{ toolchains | join(' ') }}
+{%- if 'ts' not in languages %}
       command: ./scripts/check.sh
-{%- else %}
-      toolchains: bun node
 {%- endif %}
 {%- if supports_comments and 'ts' in languages %}
       comment: true

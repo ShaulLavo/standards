@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       toolchains:
-        description: Toolchains to install, separated by spaces or commas. Supported values are bun, node, and go.
+        description: Toolchains to install, separated by spaces or commas. Supported values are bun, node, go, and rust.
         required: true
         type: string
       command:
@@ -91,9 +91,13 @@ jobs:
               go mod download all
               installed=true
             fi
+            if [ -f Cargo.lock ]; then
+              cargo fetch --locked
+              installed=true
+            fi
           fi
           if [ "$installed" = false ]; then
-            echo "::error::No bun.lock, package-lock.json, or go.mod. Commit a lockfile or pass the install input."
+            echo "::error::No bun.lock, package-lock.json, go.mod, or Cargo.lock. Commit a lockfile or pass the install input."
             exit 1
           fi
 

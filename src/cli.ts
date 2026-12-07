@@ -14,6 +14,7 @@ import { merge } from './gates/merge.ts'
 import { newProject } from './gates/new.ts'
 import { publint } from './gates/publint.ts'
 import { report } from './gates/report.ts'
+import { rust } from './gates/rust.ts'
 import { size } from './gates/size.ts'
 import { skills } from './gates/skills.ts'
 import { source } from './gates/source.ts'
@@ -35,6 +36,7 @@ const COMMANDS: Record<string, Command> = {
   structure,
   publint,
   actionlint,
+  rust,
   codequality,
   size,
   doctor,
@@ -63,6 +65,7 @@ Gates:
   structure     structure-lint findings within the baseline  [dir] [--shrink]
   publint       package metadata of a packed tarball <file.tgz>
   actionlint    lint .github/workflows
+  rust          cargo fmt, locked clippy (-D warnings, allow reason), and pinned cargo-machete
   codequality   complexity scorecard via pinned cccc [--base <ref>] [--report-dir <dir>]
   size          measure or compare artifact sizes    <measure|report> [options]
   doctor        run every preflight and repo-contract check together

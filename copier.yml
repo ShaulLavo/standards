@@ -11,14 +11,17 @@ _exclude:
   - "{% if _copier_operation == 'update' or adopt_configs_only or visibility != 'public' %}/.github{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/renovate.json{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only or 'ts' not in languages %}/package.json{% endif %}"
-  - "{% if _copier_operation == 'update' or adopt_configs_only or 'ts' not in languages %}/src{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or ('ts' not in languages and 'rust' not in languages) %}/src{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only or 'ts' not in languages %}/test{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages %}/go.mod{% endif %}"
-  - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages %}/scripts{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'rust' not in languages %}/Cargo.toml{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or ('go' not in languages and not ('rust' in languages and 'ts' not in languages)) %}/scripts{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages or surface not in ['cli', 'service'] %}/main.go{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages or surface not in ['cli', 'service'] %}/main_test.go{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages or surface in ['cli', 'service'] %}/lib.go{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only or 'go' not in languages or surface in ['cli', 'service'] %}/lib_test.go{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'rust' not in languages or surface in ['cli', 'service'] %}/src/lib.rs{% endif %}"
+  - "{% if _copier_operation == 'update' or adopt_configs_only or 'rust' not in languages or surface not in ['cli', 'service'] %}/src/main.rs{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only or not hooks %}/lefthook.yml{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/AGENTS.md{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/CLAUDE.md{% endif %}"
@@ -33,6 +36,8 @@ _exclude:
   - "{% if 'ts' not in languages %}/.standards.json{% endif %}"
   - "{% if 'ts' not in languages or surface != 'library' %}/tsconfig.build.json{% endif %}"
   - "{% if 'go' not in languages %}/.golangci.yml{% endif %}"
+  - "{% if 'rust' not in languages %}/rustfmt.toml{% endif %}"
+  - "{% if 'rust' not in languages %}/clippy.toml{% endif %}"
   # Conditional starter source and test files.
   - "{% if 'ts' not in languages or surface != 'library' or react %}/src/index.ts{% endif %}"
   - "{% if 'ts' not in languages or surface != 'library' or not react %}/src/index.tsx{% endif %}"
@@ -70,6 +75,7 @@ languages:
   choices:
     - ts
     - go
+    - rust
   default:
     - ts
   validator: >-
@@ -103,6 +109,17 @@ go_package:
     {%- set keywords = ['break', 'case', 'chan', 'const', 'continue', 'default', 'defer', 'else', 'fallthrough', 'for', 'func', 'go', 'goto', 'if', 'import', 'interface', 'main', 'map', 'package', 'range', 'return', 'select', 'struct', 'switch', 'type', 'var'] -%}
     {%- if not (go_package | regex_search('\A[a-z][a-z0-9_]*\Z')) or go_package in keywords -%}
     must be a lowercase Go library package identifier (starts with a-z, only a-z0-9_, and not main or a Go keyword)
+    {%- endif -%}
+
+rust_crate:
+  type: str
+  help: Cargo package name for the starter Rust crate
+  when: "{{ 'rust' in languages }}"
+  default: "{{ name.split('/')[-1] | replace('.', '-') }}"
+  validator: >-
+    {%- set reserved = ['abstract', 'as', 'async', 'await', 'become', 'box', 'break', 'const', 'continue', 'crate', 'do', 'dyn', 'else', 'enum', 'extern', 'false', 'final', 'fn', 'for', 'gen', 'if', 'impl', 'in', 'let', 'loop', 'macro', 'match', 'mod', 'move', 'mut', 'override', 'priv', 'pub', 'ref', 'return', 'self', 'static', 'struct', 'super', 'test', 'trait', 'true', 'try', 'type', 'typeof', 'unsafe', 'unsized', 'use', 'virtual', 'where', 'while', 'yield'] -%}
+    {%- if not (rust_crate | regex_search('\A[a-z][a-z0-9_-]*\Z')) or rust_crate in reserved -%}
+    must be a valid Cargo crate name (lowercase, starts with a-z, only a-z0-9_-, not a Rust keyword)
     {%- endif -%}
 
 ts_runtime:
@@ -162,6 +179,8 @@ adopt_configs_only:
   validator: >-
     {%- if _copier_operation != 'update' and not adopt_configs_only and visibility == 'public' and 'go' in languages and not standards_workflow_sha and not (_copier_conf.vcs_ref_hash | default('', true)) -%}
     public Go templates require a Git template checkout or explicit standards_workflow_sha
+    {%- elif _copier_operation != 'update' and not adopt_configs_only and visibility == 'public' and 'rust' in languages and not standards_workflow_sha and not (_copier_conf.vcs_ref_hash | default('', true)) -%}
+    public Rust templates require a Git template checkout or explicit standards_workflow_sha
     {%- endif -%}
 
 standards_package:

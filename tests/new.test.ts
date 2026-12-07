@@ -679,4 +679,41 @@ describe('standards new', () => {
     },
     CAP_MS,
   )
+
+  test(
+    'scaffolds --preset rust-library, generates Cargo.lock, and passes ./scripts/check.sh',
+    () => {
+      const target = join(scratch, 'my-rust-lib')
+      const env = envWithCopier()
+      const created = runCmd(
+        [
+          'node',
+          CLI,
+          'new',
+          target,
+          '--preset',
+          'rust-library',
+          '--template',
+          templateRepo,
+          '--vcs-ref',
+          'v0.1.1',
+        ],
+        scratch,
+        env,
+      )
+      expect({ exitCode: created.exitCode, output: created.output }).toMatchObject({ exitCode: 0 })
+      expect(existsSync(join(target, 'Cargo.toml'))).toBe(true)
+      expect(existsSync(join(target, 'Cargo.lock'))).toBe(true)
+      expect(existsSync(join(target, 'src/lib.rs'))).toBe(true)
+      expect(existsSync(join(target, 'rustfmt.toml'))).toBe(true)
+      expect(existsSync(join(target, 'clippy.toml'))).toBe(true)
+      expect(existsSync(join(target, 'package.json'))).toBe(false)
+      expect(existsSync(join(target, '.standards.json'))).toBe(false)
+      expect(created.stdout).toContain('cargo generate-lockfile')
+      expect(created.stdout).toContain('./scripts/check.sh')
+      const check = runCmd(['./scripts/check.sh'], target, env)
+      expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+    },
+    CAP_MS,
+  )
 })

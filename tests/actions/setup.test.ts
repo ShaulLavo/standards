@@ -28,6 +28,7 @@ function select(toolchains: string): { exitCode: number; output: string; selecte
   writeFileSync(join(scratch, 'bun'), '')
   writeFileSync(join(scratch, 'node'), '')
   writeFileSync(join(scratch, 'go'), '')
+  writeFileSync(join(scratch, 'rust'), '')
   const result = Bun.spawnSync(['bash', '-c', selectScript()], {
     cwd: scratch,
     env: { PATH: process.env.PATH ?? '', TOOLCHAINS: toolchains, GITHUB_OUTPUT: outputFile },
@@ -42,13 +43,15 @@ function select(toolchains: string): { exitCode: number; output: string; selecte
 }
 
 test.each([
-  ['bun node', 'bun=true node=true go=false'],
-  ['bun, node', 'bun=true node=true go=false'],
-  ['node', 'bun=false node=true go=false'],
-  ['go', 'bun=false node=false go=true'],
-  ['bun node go', 'bun=true node=true go=true'],
-  ['bun\nnode', 'bun=true node=true go=false'],
-  ['bun,,node,go', 'bun=true node=true go=true'],
+  ['bun node', 'bun=true node=true go=false rust=false'],
+  ['bun, node', 'bun=true node=true go=false rust=false'],
+  ['node', 'bun=false node=true go=false rust=false'],
+  ['go', 'bun=false node=false go=true rust=false'],
+  ['rust', 'bun=false node=false go=false rust=true'],
+  ['bun node go', 'bun=true node=true go=true rust=false'],
+  ['bun node rust', 'bun=true node=true go=false rust=true'],
+  ['bun\nnode', 'bun=true node=true go=false rust=false'],
+  ['bun,,node,go,rust', 'bun=true node=true go=true rust=true'],
 ])('selects %j', (input, selected) => {
   expect(select(input)).toMatchObject({ exitCode: 0, selected })
 })

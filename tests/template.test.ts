@@ -426,6 +426,82 @@ describe('Template source tree integrity', () => {
   )
 
   test(
+    'rust-only library and cli render without TS files and pass ./scripts/check.sh with zero commits',
+    () => {
+      for (const surface of ['library', 'cli'] as const) {
+        const dir = join(scratch, `combo-rust-${surface}`)
+        renderCombination(
+          REPO_ROOT,
+          dir,
+          {
+            name: `sample-rust-${surface}`,
+            languages: '["rust"]',
+            surface,
+            visibility: 'public',
+            hooks: 'true',
+          },
+          'HEAD',
+          false,
+        )
+        expect(existsSync(join(dir, 'Cargo.toml'))).toBe(true)
+        expect(existsSync(join(dir, 'rustfmt.toml'))).toBe(true)
+        expect(existsSync(join(dir, 'clippy.toml'))).toBe(true)
+        expect(existsSync(join(dir, 'scripts/check.sh'))).toBe(true)
+        expect(existsSync(join(dir, 'package.json'))).toBe(false)
+        expect(existsSync(join(dir, '.oxlintrc.json'))).toBe(false)
+        expect(existsSync(join(dir, '.golangci.yml'))).toBe(false)
+        expect(existsSync(join(dir, surface === 'cli' ? 'src/main.rs' : 'src/lib.rs'))).toBe(true)
+        expect(existsSync(join(dir, surface === 'cli' ? 'src/lib.rs' : 'src/main.rs'))).toBe(false)
+        const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+        expect(ci).toContain('toolchains: rust')
+        expect(ci).toContain('command: ./scripts/check.sh')
+        mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
+        mustRun(['cargo', 'generate-lockfile'], dir, copierEnv())
+        const check = runCmd(['./scripts/check.sh'], dir, copierEnv())
+        expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+      }
+    },
+    CAP_MS,
+  )
+
+  test(
+    'mixed ts+rust template renders both ecosystems and passes bun run check (including standards rust)',
+    () => {
+      const dir = join(scratch, 'combo-ts-rust')
+      renderCombination(
+        REPO_ROOT,
+        dir,
+        {
+          name: 'sample-ts-rust',
+          languages: '["ts", "rust"]',
+          ts_runtime: 'bun',
+          react: 'false',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'true',
+        },
+        'HEAD',
+      )
+      expect(existsSync(join(dir, 'package.json'))).toBe(true)
+      expect(existsSync(join(dir, 'Cargo.toml'))).toBe(true)
+      expect(existsSync(join(dir, 'rustfmt.toml'))).toBe(true)
+      expect(existsSync(join(dir, 'clippy.toml'))).toBe(true)
+      expect(existsSync(join(dir, 'src/index.ts'))).toBe(true)
+      expect(existsSync(join(dir, 'src/lib.rs'))).toBe(true)
+      expect(existsSync(join(dir, 'scripts/check.sh'))).toBe(false)
+      const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+      expect(ci).toContain('toolchains: bun node rust')
+      mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
+      mustRun(['cargo', 'generate-lockfile'], dir, copierEnv())
+      mustRun(['bun', 'install'], dir, copierEnv())
+      const check = runCmd(['bun', 'run', 'check'], dir, copierEnv())
+      expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+      expect(check.output).toContain('standards rust:')
+    },
+    CAP_MS,
+  )
+
+  test(
     'copier.yml validator rejects invalid npm package names',
     () => {
       const dir = join(scratch, 'bad-copier-name')
@@ -894,6 +970,30 @@ describe('Copier template rendering (no Git history)', () => {
       expect(plainGo.exitCode).not.toBe(0)
       expect(plainGo.output).toContain(
         'public Go templates require a Git template checkout or explicit standards_workflow_sha',
+      )
+
+      // Plain non-Git template dirs must reject public Rust starters without a Rust-capable workflow SHA.
+      const plainRustOut = join(scratch, 'direct-plain-rust-rejected')
+      const plainRust = runCmd(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--data',
+          'name=plain-rust-copy',
+          '--data',
+          'languages=["rust"]',
+          '--data',
+          'visibility=public',
+          plainDir,
+          plainRustOut,
+        ],
+        scratch,
+        env,
+      )
+      expect(plainRust.exitCode).not.toBe(0)
+      expect(plainRust.output).toContain(
+        'public Rust templates require a Git template checkout or explicit standards_workflow_sha',
       )
 
       const plainGoPrivate = join(scratch, 'direct-plain-go-private')

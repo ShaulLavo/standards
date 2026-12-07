@@ -15,6 +15,7 @@ import validateNpmPackageName from 'validate-npm-package-name'
 import { STANDARDS_CONFIG, checkMinVersion, compareSemver, parseSemver } from '../compatibility.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { PACKAGE_VERSION, runProcess } from '../package.ts'
+import { readValueFlag } from './flags.ts'
 
 export const DEFAULT_TEMPLATE = 'https://github.com/ShaulLavo/standards.git'
 const PINNED_COPIER = '9.19.1'
@@ -43,6 +44,13 @@ const PRESETS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   },
   'go-library': {
     languages: '["go"]',
+    surface: 'library',
+    visibility: 'public',
+    hooks: 'true',
+    adopt_configs_only: 'false',
+  },
+  'rust-library': {
+    languages: '["rust"]',
     surface: 'library',
     visibility: 'public',
     hooks: 'true',
@@ -107,19 +115,33 @@ async function installDependencies(targetDir: string, ran: CommandRecord[]): Pro
     }
     ran.push({ command: 'bun install', result: 'installed dependencies and wrote bun.lock' })
   }
-  if (!existsSync(join(targetDir, 'go.mod'))) return
-  if (!probeTool('go', targetDir, ['version']).ok) {
+  if (existsSync(join(targetDir, 'go.mod'))) {
+    if (!probeTool('go', targetDir, ['version']).ok) {
+      throw new GateError(
+        'go is missing from PATH. Install Go from https://go.dev/dl/ or pass --no-install.',
+      )
+    }
+    const tidy = await runProcess('go', 'go', ['mod', 'tidy'], targetDir)
+    if (tidy.exitCode !== 0) {
+      throw new GateError(
+        `go mod tidy failed with exit code ${tidy.exitCode}:\n${(tidy.stderr + tidy.stdout).trim()}`,
+      )
+    }
+    ran.push({ command: 'go mod tidy', result: 'downloaded Go dependencies and wrote go.sum' })
+  }
+  if (!existsSync(join(targetDir, 'Cargo.toml'))) return
+  if (!probeTool('cargo', targetDir).ok) {
     throw new GateError(
-      'go is missing from PATH. Install Go from https://go.dev/dl/ or pass --no-install.',
+      'cargo is missing from PATH. Install Rust from https://rustup.rs/ or pass --no-install.',
     )
   }
-  const tidy = await runProcess('go', 'go', ['mod', 'tidy'], targetDir)
-  if (tidy.exitCode !== 0) {
+  const lock = await runProcess('cargo', 'cargo', ['generate-lockfile'], targetDir)
+  if (lock.exitCode !== 0) {
     throw new GateError(
-      `go mod tidy failed with exit code ${tidy.exitCode}:\n${(tidy.stderr + tidy.stdout).trim()}`,
+      `cargo generate-lockfile failed with exit code ${lock.exitCode}:\n${(lock.stderr + lock.stdout).trim()}`,
     )
   }
-  ran.push({ command: 'go mod tidy', result: 'downloaded Go dependencies and wrote go.sum' })
+  ran.push({ command: 'cargo generate-lockfile', result: 'generated Cargo.lock' })
 }
 
 /** Validates an npm package name for a new package before rendering a template. */
@@ -197,7 +219,7 @@ function parseArgs(args: readonly string[]): NewOptions {
       noInstall = true
       continue
     }
-    const flag = readValueFlag(arg, args[index + 1])
+    const flag = readValueFlag(arg, args[index + 1], VALUE_FLAGS, { allowWhitespace: true })
     if (flag) {
       index += flag.advance
       applyFlag(flags, flag.name, flag.value)
@@ -264,20 +286,6 @@ const VALUE_FLAGS = new Set([
   '--vcs-ref',
   '--package',
 ])
-
-function readValueFlag(
-  arg: string,
-  next: string | undefined,
-): { readonly name: string; readonly value: string; readonly advance: number } | undefined {
-  const eq = arg.indexOf('=')
-  const name = eq === -1 ? arg : arg.slice(0, eq)
-  if (!VALUE_FLAGS.has(name)) return undefined
-  const value = eq === -1 ? next : arg.slice(eq + 1)
-  if (value === undefined || value === '') {
-    throw new GateError(`${name} needs a value.`)
-  }
-  return { name, value, advance: eq === -1 ? 1 : 0 }
-}
 
 function requireUnique(existing: string | undefined, flag: string, value: string): string {
   if (existing !== undefined) throw new GateError(`duplicate ${flag} flag.`)
@@ -422,9 +430,11 @@ function formatCommand(command: string, args: readonly string[]): string {
 function printSummary(targetDir: string, ran: readonly CommandRecord[], noInstall: boolean): void {
   const hasTs = existsSync(join(targetDir, 'package.json'))
   const hasGo = existsSync(join(targetDir, 'go.mod'))
+  const hasRust = existsSync(join(targetDir, 'Cargo.toml'))
   const installSteps: string[] = []
   if (noInstall && hasTs) installSteps.push('  bun install')
   if (noInstall && hasGo) installSteps.push('  go mod tidy')
+  if (noInstall && hasRust) installSteps.push('  cargo generate-lockfile')
   const checkCommand = hasTs ? '  bun run check' : '  ./scripts/check.sh'
   const lines = [`Created project in ${targetDir}`, '', 'Commands run:']
     .concat(ran.map((entry) => `  - ${entry.command} (${entry.result})`))
