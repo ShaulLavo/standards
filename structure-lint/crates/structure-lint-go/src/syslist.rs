@@ -126,6 +126,9 @@ impl GoTarget {
         if matches_implied_os(&self.goos, tag) {
             return true;
         }
+        if matches_default_arch_tag(&self.goarch, tag) {
+            return true;
+        }
         if is_supported_release_tag(tag) {
             return true;
         }
@@ -166,6 +169,25 @@ fn matches_implied_os(goos: &str, tag: &str) -> bool {
         || (tag == "darwin" && goos == "ios")
 }
 
+/// Default `gogoarchTags()` from Go's `src/internal/buildcfg/cfg.go`.
+fn matches_default_arch_tag(goarch: &str, tag: &str) -> bool {
+    match goarch {
+        "386" => tag == "386.sse2",
+        "amd64" => tag == "amd64.v1",
+        "arm" => matches!(tag, "arm.5" | "arm.6" | "arm.7"),
+        "arm64" => tag == "arm64.v8.0",
+        "mips" => tag == "mips.hardfloat",
+        "mipsle" => tag == "mipsle.hardfloat",
+        "mips64" => tag == "mips64.hardfloat",
+        "mips64le" => tag == "mips64le.hardfloat",
+        "ppc64" => tag == "ppc64.power8",
+        "ppc64le" => tag == "ppc64le.power8",
+        "riscv64" => tag == "riscv64.rva20u64",
+        "wasm" => matches!(tag, "wasm.satconv" | "wasm.signext"),
+        _ => false,
+    }
+}
+
 fn is_supported_release_tag(tag: &str) -> bool {
     let Some(minor_str) = tag.strip_prefix("go1.") else {
         return false;
@@ -190,13 +212,10 @@ pub fn good_os_arch_file(file_name: &str, target: &GoTarget) -> bool {
     }
     let n = parts.len();
     if n >= 2 && is_known_os(parts[n - 2]) && is_known_arch(parts[n - 1]) {
-        return parts[n - 2] == target.goos && parts[n - 1] == target.goarch;
+        return target.match_tag(parts[n - 2]) && target.match_tag(parts[n - 1]);
     }
-    if n >= 1 && is_known_os(parts[n - 1]) {
-        return parts[n - 1] == target.goos;
-    }
-    if n >= 1 && is_known_arch(parts[n - 1]) {
-        return parts[n - 1] == target.goarch;
+    if n >= 1 && (is_known_os(parts[n - 1]) || is_known_arch(parts[n - 1])) {
+        return target.match_tag(parts[n - 1]);
     }
     true
 }

@@ -1,4 +1,4 @@
-use crate::extract::{GoFileFacts, GoStruct};
+use crate::extract::{ForwardTarget, GoFileFacts, GoStruct};
 use crate::loader::LoadedGoWorkspace;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +16,7 @@ struct StructIndex<'a> {
 struct WorkspaceIndex<'a> {
     structs_by_pkg_name: FxHashMap<(usize, &'a str), StructIndex<'a>>,
     callback_ifaces: FxHashSet<(usize, &'a str)>,
+    func_type_defs: FxHashSet<(usize, &'a str)>,
     file_alias_to_pkg: Vec<FxHashMap<&'a str, usize>>,
     file_pkg_idx: Vec<usize>,
 }
@@ -27,7 +28,7 @@ pub fn run_go_rules(ws: &LoadedGoWorkspace, config: &Config) -> Vec<Finding> {
     run_tangle(ws, &index, &mut findings);
     run_field_leak(ws, &index, config, &mut findings);
     run_shared_state(ws, &index, config, &mut findings);
-    run_shallow_module(ws, config, &mut findings);
+    run_shallow_module(ws, &index, config, &mut findings);
     run_wide_injection(ws, &index, config, &mut findings);
     run_duplicate_type(ws, config, &mut findings);
     findings
@@ -43,6 +44,7 @@ fn build_workspace_index<'a>(ws: &'a LoadedGoWorkspace) -> WorkspaceIndex<'a> {
 
     let mut method_owners: FxHashSet<(usize, &str)> = FxHashSet::default();
     let mut callback_ifaces: FxHashSet<(usize, &str)> = FxHashSet::default();
+    let mut func_type_defs: FxHashSet<(usize, &str)> = FxHashSet::default();
     for (fidx, file) in ws.files.iter().enumerate() {
         let pkg_idx = file_pkg_idx[fidx];
         for func in &file.facts.funcs {
@@ -54,6 +56,9 @@ fn build_workspace_index<'a>(ws: &'a LoadedGoWorkspace) -> WorkspaceIndex<'a> {
             if iface.is_callback_only {
                 callback_ifaces.insert((pkg_idx, iface.name.as_str()));
             }
+        }
+        for ft in &file.facts.func_type_defs {
+            func_type_defs.insert((pkg_idx, ft.as_str()));
         }
     }
 
@@ -74,20 +79,10 @@ fn build_workspace_index<'a>(ws: &'a LoadedGoWorkspace) -> WorkspaceIndex<'a> {
     }
 
     let mut file_alias_to_pkg = Vec::with_capacity(ws.files.len());
-    for file in &ws.files {
+    for resolved in &ws.resolved_imports {
         let mut map: FxHashMap<&str, usize> = FxHashMap::default();
-        for imp in &file.facts.imports {
-            if imp.is_blank || imp.is_dot {
-                continue;
-            }
-            if let Some(&target_pkg) = ws.pkg_by_import.get(&imp.path) {
-                let effective_name = imp
-                    .explicit_alias
-                    .as_deref()
-                    .unwrap_or(ws.packages[target_pkg].package_name.as_str());
-                map.insert(effective_name, target_pkg);
-                map.insert(imp.local_name.as_str(), target_pkg);
-            }
+        for (alias, pkg_idx) in resolved {
+            map.insert(alias.as_str(), *pkg_idx);
         }
         file_alias_to_pkg.push(map);
     }
@@ -95,6 +90,7 @@ fn build_workspace_index<'a>(ws: &'a LoadedGoWorkspace) -> WorkspaceIndex<'a> {
     WorkspaceIndex {
         structs_by_pkg_name,
         callback_ifaces,
+        func_type_defs,
         file_alias_to_pkg,
         file_pkg_idx,
     }
@@ -244,7 +240,6 @@ fn run_field_leak(
             if !st_info.has_methods || st_info.file_idx == fidx {
                 continue;
             }
-            // Writes inside a method of the same struct in another file of the same package are internal.
             if index.file_pkg_idx[fidx] == st_info.pkg_idx
                 && write.owner_type.as_deref() == Some(st_info.def.name.as_str())
             {
@@ -258,7 +253,7 @@ fn run_field_leak(
             else {
                 continue;
             };
-            if field.is_callable || is_callback_interface_field(field, st_info.file_idx, index) {
+            if is_declared_callable_field(field, st_info.file_idx, ws, index) {
                 continue;
             }
             let entry = writers
@@ -317,20 +312,33 @@ fn run_field_leak(
     }
 }
 
-fn is_callback_interface_field(
+fn is_declared_callable_field(
     field: &crate::extract::GoField,
     def_file_idx: usize,
+    ws: &LoadedGoWorkspace,
     index: &WorkspaceIndex<'_>,
 ) -> bool {
+    if field.is_inline_func {
+        return true;
+    }
     let Some(tref) = &field.type_ref else {
         return false;
     };
+    if let Some(alias) = tref.pkg_alias.as_deref()
+        && ws.files[def_file_idx].facts.http_aliases.contains(alias)
+        && matches!(tref.type_name.as_str(), "Handler" | "HandlerFunc")
+    {
+        return true;
+    }
     let Some(pkg) = resolve_target_pkg(index, def_file_idx, tref.pkg_alias.as_deref()) else {
         return false;
     };
     index
         .callback_ifaces
         .contains(&(pkg, tref.type_name.as_str()))
+        || index
+            .func_type_defs
+            .contains(&(pkg, tref.type_name.as_str()))
 }
 
 fn run_shared_state(
@@ -404,11 +412,20 @@ fn run_shared_state(
     }
 }
 
-fn run_shallow_module(ws: &LoadedGoWorkspace, config: &Config, out: &mut Vec<Finding>) {
+fn run_shallow_module(
+    ws: &LoadedGoWorkspace,
+    index: &WorkspaceIndex<'_>,
+    config: &Config,
+    out: &mut Vec<Finding>,
+) {
     let min_forwards =
         usize::try_from(config.rule_limit("shallow-module", "minForwards")).expect("fits");
-    for file in &ws.files {
-        let (total_exported, forwards, targets, first_line) = count_file_forwards(&file.facts);
+    for (fidx, file) in ws.files.iter().enumerate() {
+        let (total_exported, forwards, targets, first_line) = count_file_forwards(
+            &file.facts,
+            &index.file_alias_to_pkg[fidx],
+            &ws.external_import_aliases[fidx],
+        );
         if forwards < min_forwards || forwards * 2 < total_exported {
             continue;
         }
@@ -430,7 +447,11 @@ fn run_shallow_module(ws: &LoadedGoWorkspace, config: &Config, out: &mut Vec<Fin
     }
 }
 
-fn count_file_forwards(facts: &GoFileFacts) -> (usize, usize, BTreeSet<String>, u32) {
+fn count_file_forwards(
+    facts: &GoFileFacts,
+    internal_aliases: &FxHashMap<&str, usize>,
+    external_aliases: &FxHashSet<String>,
+) -> (usize, usize, BTreeSet<String>, u32) {
     let mut total_exported = 0usize;
     let mut forwards = 0usize;
     let mut targets = BTreeSet::new();
@@ -440,17 +461,36 @@ fn count_file_forwards(facts: &GoFileFacts) -> (usize, usize, BTreeSet<String>, 
             continue;
         }
         total_exported += 1;
-        if func.is_forward {
-            if forwards == 0 {
-                first_line = func.line;
-            }
-            forwards += 1;
-            if let Some(target) = &func.forward_target_pkg {
-                targets.insert(target.clone());
-            }
+        let Some(target) = resolve_forward_label(
+            func.forward_target.as_ref(),
+            internal_aliases,
+            external_aliases,
+        ) else {
+            continue;
+        };
+        if forwards == 0 {
+            first_line = func.line;
         }
+        forwards += 1;
+        targets.insert(target);
     }
     (total_exported, forwards, targets, first_line)
+}
+
+fn resolve_forward_label(
+    candidate: Option<&ForwardTarget>,
+    internal_aliases: &FxHashMap<&str, usize>,
+    external_aliases: &FxHashSet<String>,
+) -> Option<String> {
+    match candidate? {
+        ForwardTarget::PkgAlias(alias) => {
+            if internal_aliases.contains_key(alias.as_str()) || external_aliases.contains(alias) {
+                return Some(alias.clone());
+            }
+            None
+        }
+        ForwardTarget::Delegate(expr) => Some(expr.clone()),
+    }
 }
 
 fn run_wide_injection(
@@ -473,7 +513,7 @@ fn run_wide_injection(
             let collabs: Vec<&str> = st
                 .fields
                 .iter()
-                .filter(|f| !f.is_primitive && !f.is_callable)
+                .filter(|f| !f.is_primitive && !is_declared_callable_field(f, fidx, ws, index))
                 .map(|f| f.type_text.as_str())
                 .collect();
             if collabs.len() <= max {
@@ -538,7 +578,7 @@ fn run_duplicate_type(ws: &LoadedGoWorkspace, config: &Config, out: &mut Vec<Fin
             let mut members: Vec<String> = st
                 .fields
                 .iter()
-                .map(|f| format!("{}:{}", f.name, f.type_text))
+                .map(|f| format!("{}:{}:{}", f.name, f.type_text, f.tag))
                 .collect();
             members.sort();
             let shape = format!("struct:{}", members.join(";"));

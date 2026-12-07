@@ -1,6 +1,6 @@
 use crate::buildtags::should_build;
 use crate::extract::{GoFileFacts, extract_go_file};
-use crate::modfile::{GoModFile, ReplaceRule, parse_go_mod, parse_go_work};
+use crate::modfile::{GoModFile, ReplaceRule, RequireRule, parse_go_mod, parse_go_work};
 use crate::syslist::{GoTarget, good_os_arch_file};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -30,6 +30,7 @@ const GO_MODULE_SKIP_DIRS: &[&str] = &["third_party", "vendor", "testdata"];
 pub struct LoadedGoFile {
     pub rel_path: String,
     pub abs_path: PathBuf,
+    pub workspace_id: usize,
     pub module_idx: usize,
     pub pkg_import_path: String,
     pub pkg_rel_dir: String,
@@ -38,6 +39,7 @@ pub struct LoadedGoFile {
 
 #[derive(Debug, Clone)]
 pub struct LoadedGoPackage {
+    pub workspace_id: usize,
     pub import_path: String,
     pub rel_dir: String,
     pub module_idx: usize,
@@ -54,11 +56,13 @@ pub struct ScopedReplace {
 
 #[derive(Debug, Clone)]
 pub struct LoadedGoModule {
+    pub workspace_id: usize,
     pub module_path: String,
     pub dir: PathBuf,
     pub rel_dir: String,
-    pub requires: Vec<String>,
+    pub requires: Vec<RequireRule>,
     pub replaces: Vec<ScopedReplace>,
+    pub ignores: Vec<PathBuf>,
     pub nested_module_paths: Vec<String>,
 }
 
@@ -76,11 +80,19 @@ pub struct LoadedGoWorkspace {
     pub files: Vec<LoadedGoFile>,
     pub edges: Vec<ResolvedGoEdge>,
     pub unresolved: Vec<UnresolvedImport>,
-    pub external_imports: u32,
-    pub pkg_by_import: FxHashMap<String, usize>,
+    pub resolved_imports: Vec<Vec<(String, usize)>>,
+    pub external_import_aliases: Vec<FxHashSet<String>>,
+}
+
+type WorkspaceReplaces = FxHashMap<usize, Vec<ScopedReplace>>;
+
+struct DiscoveredWorkspaces {
+    seeds: Vec<ModuleSeed>,
+    replaces: WorkspaceReplaces,
 }
 
 struct ModuleSeed {
+    workspace_id: usize,
     dir: PathBuf,
     modfile: GoModFile,
 }
@@ -88,6 +100,7 @@ struct ModuleSeed {
 struct CandidateFile {
     rel_path: String,
     abs_path: PathBuf,
+    workspace_id: usize,
     module_idx: usize,
     pkg_import_path: String,
     pkg_rel_dir: String,
@@ -116,7 +129,8 @@ pub fn load_go_workspace(
     let filter = IgnoreFilter::build_for_root(root, &config.ignore)
         .map_err(|e| ScanError::Setup(e.to_string()))?;
 
-    let (seeds, workspace_replaces) = discover_module_seeds(root, config, &filter)?;
+    let discovered = discover_module_seeds(root, config, &filter)?;
+    let (seeds, workspace_replaces) = (discovered.seeds, discovered.replaces);
     if seeds.is_empty() {
         return Ok(LoadedGoWorkspace {
             modules: Vec::new(),
@@ -124,8 +138,8 @@ pub fn load_go_workspace(
             files: Vec::new(),
             edges: Vec::new(),
             unresolved: Vec::new(),
-            external_imports: 0,
-            pkg_by_import: FxHashMap::default(),
+            resolved_imports: Vec::new(),
+            external_import_aliases: Vec::new(),
         });
     }
 
@@ -144,13 +158,23 @@ pub fn load_go_workspace(
                 from_workspace: false,
             })
             .collect();
-        replaces.extend(workspace_replaces.iter().cloned());
+        if let Some(ws_replaces) = workspace_replaces.get(&seed.workspace_id) {
+            replaces.extend(ws_replaces.iter().cloned());
+        }
+        let ignores: Vec<PathBuf> = seed
+            .modfile
+            .ignores
+            .iter()
+            .map(|entry| resolve_lexical_dir(&seed.dir, entry))
+            .collect();
         modules.push(LoadedGoModule {
+            workspace_id: seed.workspace_id,
             module_path: seed.modfile.module_path,
             dir: seed.dir,
             rel_dir,
             requires: seed.modfile.requires,
             replaces,
+            ignores,
             nested_module_paths: Vec::new(),
         });
     }
@@ -162,7 +186,9 @@ pub fn load_go_workspace(
             root,
             mod_root: &module.dir,
             module_path: &module.module_path,
+            workspace_id: module.workspace_id,
             module_idx: mod_idx,
+            mod_ignores: &module.ignores,
             target: &target,
             filter: &filter,
         };
@@ -172,7 +198,8 @@ pub fn load_go_workspace(
 
     candidates.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    let parsed: Result<Vec<LoadedGoFile>, ScanError> = candidates
+    // Collect results in sorted `rel_path` order so the first parse error is deterministic across thread counts.
+    let parsed_results: Vec<Result<LoadedGoFile, ScanError>> = candidates
         .into_par_iter()
         .map(|cand| {
             let facts =
@@ -180,6 +207,7 @@ pub fn load_go_workspace(
             Ok(LoadedGoFile {
                 rel_path: cand.rel_path,
                 abs_path: cand.abs_path,
+                workspace_id: cand.workspace_id,
                 module_idx: cand.module_idx,
                 pkg_import_path: cand.pkg_import_path,
                 pkg_rel_dir: cand.pkg_rel_dir,
@@ -188,24 +216,25 @@ pub fn load_go_workspace(
         })
         .collect();
 
-    // `go/build` skips files with `package documentation`.
-    let files: Vec<LoadedGoFile> = parsed?
-        .into_iter()
-        .filter(|f| f.facts.package_name != "documentation")
-        .collect();
+    let mut files = Vec::with_capacity(parsed_results.len());
+    for res in parsed_results {
+        let file = res?;
+        if file.facts.package_name != "documentation" {
+            files.push(file);
+        }
+    }
 
-    let (packages, pkg_by_import) = build_packages(&files);
-    let (edges, unresolved, external_imports) =
-        resolve_workspace_imports(root, &modules, &packages, &files, &pkg_by_import);
+    let (packages, pkg_by_ws_import) = build_packages(&files);
+    let resolved = resolve_workspace_imports(root, &modules, &packages, &files, &pkg_by_ws_import);
 
     Ok(LoadedGoWorkspace {
         modules,
         packages,
         files,
-        edges,
-        unresolved,
-        external_imports,
-        pkg_by_import,
+        edges: resolved.edges,
+        unresolved: resolved.unresolved,
+        resolved_imports: resolved.resolved_imports,
+        external_import_aliases: resolved.external_import_aliases,
     })
 }
 
@@ -213,46 +242,67 @@ fn discover_module_seeds(
     root: &Path,
     config: &Config,
     filter: &IgnoreFilter,
-) -> Result<(Vec<ModuleSeed>, Vec<ScopedReplace>), ScanError> {
+) -> Result<DiscoveredWorkspaces, ScanError> {
+    let mut next_ws_id = 0usize;
     if let Some(entries) = &config.projects {
-        return load_explicit_projects(root, entries, filter);
+        return load_explicit_projects(root, entries, filter, &mut next_ws_id);
     }
 
     let root_work = root.join("go.work");
     if root_work.is_file() && !filter.is_ignored_path(Path::new("go.work")) {
-        return load_go_work_file(root, &root_work, filter);
+        let ws_id = alloc_ws_id(&mut next_ws_id);
+        let (seeds, replaces) = load_go_work_file(root, &root_work, filter, ws_id)?;
+        let mut ws_map = FxHashMap::default();
+        ws_map.insert(ws_id, replaces);
+        return Ok(DiscoveredWorkspaces {
+            seeds,
+            replaces: ws_map,
+        });
     }
 
     let root_mod = root.join("go.mod");
     if root_mod.is_file() && !filter.is_ignored_path(Path::new("go.mod")) {
-        let seed = load_single_go_mod(root, &root_mod)?;
-        return Ok((vec![seed], Vec::new()));
+        let ws_id = alloc_ws_id(&mut next_ws_id);
+        let seed = load_single_go_mod(root, &root_mod, ws_id)?;
+        return Ok(DiscoveredWorkspaces {
+            seeds: vec![seed],
+            replaces: FxHashMap::default(),
+        });
     }
 
-    // No root go.work/go.mod: discover top-level Go workspaces/modules under root
-    // while skipping third_party/, vendor/, testdata/, and ignored dirs BEFORE discovery.
     let mut seeds = Vec::new();
-    let mut workspace_replaces = Vec::new();
+    let mut ws_replaces = FxHashMap::default();
     let mut seen_dirs: FxHashSet<PathBuf> = FxHashSet::default();
     walk_for_manifests(
         root,
         root,
         filter,
+        &mut next_ws_id,
         &mut seen_dirs,
         &mut seeds,
-        &mut workspace_replaces,
+        &mut ws_replaces,
     )?;
     seeds.sort_by(|a, b| a.dir.cmp(&b.dir));
-    Ok((seeds, workspace_replaces))
+    Ok(DiscoveredWorkspaces {
+        seeds,
+        replaces: ws_replaces,
+    })
+}
+
+fn alloc_ws_id(next_ws_id: &mut usize) -> usize {
+    let id = *next_ws_id;
+    *next_ws_id += 1;
+    id
 }
 
 fn load_explicit_projects(
     root: &Path,
     entries: &[String],
     filter: &IgnoreFilter,
-) -> Result<(Vec<ModuleSeed>, Vec<ScopedReplace>), ScanError> {
+    next_ws_id: &mut usize,
+) -> Result<DiscoveredWorkspaces, ScanError> {
     let mut seeds = Vec::new();
-    let mut replaces = Vec::new();
+    let mut ws_replaces: FxHashMap<usize, Vec<ScopedReplace>> = FxHashMap::default();
     let mut seen_dirs: FxHashSet<PathBuf> = FxHashSet::default();
 
     for entry in entries {
@@ -265,6 +315,9 @@ fn load_explicit_projects(
                 "explicit Go project \"{entry}\" escapes scan root"
             )));
         }
+        if is_third_party_or_excluded_path(root, &canonical, filter) {
+            continue;
+        }
         let is_work = canonical.file_name().and_then(|n| n.to_str()) == Some("go.work")
             || (canonical.is_dir() && canonical.join("go.work").is_file());
         if is_work {
@@ -273,13 +326,14 @@ fn load_explicit_projects(
             } else {
                 canonical
             };
-            let (work_seeds, work_replaces) = load_go_work_file(root, &work_path, filter)?;
+            let ws_id = alloc_ws_id(next_ws_id);
+            let (work_seeds, work_replaces) = load_go_work_file(root, &work_path, filter, ws_id)?;
             for seed in work_seeds {
                 if seen_dirs.insert(seed.dir.clone()) {
                     seeds.push(seed);
                 }
             }
-            replaces.extend(work_replaces);
+            ws_replaces.insert(ws_id, work_replaces);
             continue;
         }
         let mod_path = if canonical.is_dir() {
@@ -292,19 +346,24 @@ fn load_explicit_projects(
                 "explicit Go project \"{entry}\" does not contain go.mod"
             )));
         }
-        let seed = load_single_go_mod(root, &mod_path)?;
+        let ws_id = alloc_ws_id(next_ws_id);
+        let seed = load_single_go_mod(root, &mod_path, ws_id)?;
         if seen_dirs.insert(seed.dir.clone()) {
             seeds.push(seed);
         }
     }
     seeds.sort_by(|a, b| a.dir.cmp(&b.dir));
-    Ok((seeds, replaces))
+    Ok(DiscoveredWorkspaces {
+        seeds,
+        replaces: ws_replaces,
+    })
 }
 
 fn load_go_work_file(
     root: &Path,
     work_path: &Path,
     filter: &IgnoreFilter,
+    workspace_id: usize,
 ) -> Result<(Vec<ModuleSeed>, Vec<ScopedReplace>), ScanError> {
     let raw = fs::read_to_string(work_path)
         .map_err(|err| ScanError::Setup(format!("cannot read {}: {err}", work_path.display())))?;
@@ -330,7 +389,7 @@ fn load_go_work_file(
             )));
         }
         if seen_dirs.insert(use_dir) {
-            seeds.push(load_single_go_mod(root, &mod_path)?);
+            seeds.push(load_single_go_mod(root, &mod_path, workspace_id)?);
         }
     }
     seeds.sort_by(|a, b| a.dir.cmp(&b.dir));
@@ -346,7 +405,11 @@ fn load_go_work_file(
     Ok((seeds, scoped_replaces))
 }
 
-fn load_single_go_mod(root: &Path, mod_path: &Path) -> Result<ModuleSeed, ScanError> {
+fn load_single_go_mod(
+    root: &Path,
+    mod_path: &Path,
+    workspace_id: usize,
+) -> Result<ModuleSeed, ScanError> {
     let raw = fs::read_to_string(mod_path)
         .map_err(|err| ScanError::Setup(format!("cannot read {}: {err}", mod_path.display())))?;
     let label = normalize_rel_path(root, mod_path)
@@ -354,16 +417,21 @@ fn load_single_go_mod(root: &Path, mod_path: &Path) -> Result<ModuleSeed, ScanEr
         .unwrap_or_else(|| mod_path.display().to_string());
     let modfile = parse_go_mod(&raw, &label).map_err(ScanError::Setup)?;
     let dir = mod_path.parent().unwrap_or(root).to_path_buf();
-    Ok(ModuleSeed { dir, modfile })
+    Ok(ModuleSeed {
+        workspace_id,
+        dir,
+        modfile,
+    })
 }
 
 fn walk_for_manifests(
     root: &Path,
     dir: &Path,
     filter: &IgnoreFilter,
+    next_ws_id: &mut usize,
     seen_dirs: &mut FxHashSet<PathBuf>,
     seeds: &mut Vec<ModuleSeed>,
-    workspace_replaces: &mut Vec<ScopedReplace>,
+    ws_replaces: &mut FxHashMap<usize, Vec<ScopedReplace>>,
 ) -> Result<(), ScanError> {
     let mut entries = read_sorted_dir_entries(dir)?;
     let mut has_go_work = false;
@@ -379,20 +447,22 @@ fn walk_for_manifests(
 
     if has_go_work {
         let work_path = dir.join("go.work");
-        let (work_seeds, work_replaces) = load_go_work_file(root, &work_path, filter)?;
+        let ws_id = alloc_ws_id(next_ws_id);
+        let (work_seeds, work_replaces) = load_go_work_file(root, &work_path, filter, ws_id)?;
         for seed in work_seeds {
             if seen_dirs.insert(seed.dir.clone()) {
                 seeds.push(seed);
             }
         }
-        workspace_replaces.extend(work_replaces);
+        ws_replaces.insert(ws_id, work_replaces);
         return Ok(());
     }
     if has_go_mod {
         let mod_path = dir.join("go.mod");
         let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         if seen_dirs.insert(canonical) {
-            seeds.push(load_single_go_mod(root, &mod_path)?);
+            let ws_id = alloc_ws_id(next_ws_id);
+            seeds.push(load_single_go_mod(root, &mod_path, ws_id)?);
         }
         return Ok(());
     }
@@ -411,7 +481,15 @@ fn walk_for_manifests(
         if is_ignored_dir(root, &path, filter) {
             continue;
         }
-        walk_for_manifests(root, &path, filter, seen_dirs, seeds, workspace_replaces)?;
+        walk_for_manifests(
+            root,
+            &path,
+            filter,
+            next_ws_id,
+            seen_dirs,
+            seeds,
+            ws_replaces,
+        )?;
     }
     Ok(())
 }
@@ -420,7 +498,9 @@ struct ModuleWalkCtx<'a> {
     root: &'a Path,
     mod_root: &'a Path,
     module_path: &'a str,
+    workspace_id: usize,
     module_idx: usize,
+    mod_ignores: &'a [PathBuf],
     target: &'a GoTarget,
     filter: &'a IgnoreFilter,
 }
@@ -431,8 +511,6 @@ fn collect_module_candidates(
     nested_mods: &mut Vec<String>,
     out: &mut Vec<CandidateFile>,
 ) -> Result<(), ScanError> {
-    // Nested subdirectories containing their own `go.mod` form separate Go modules and are
-    // excluded from this module's package tree (matching `go list ./...`).
     if dir != ctx.mod_root && dir.join("go.mod").is_file() {
         if let Ok(raw) = fs::read_to_string(dir.join("go.mod"))
             && let Ok(parsed) = parse_go_mod(&raw, "go.mod")
@@ -460,6 +538,9 @@ fn collect_module_candidates(
                 path.display()
             )));
         };
+        if is_mod_ignored_path(&path, ctx.mod_ignores) {
+            continue;
+        }
         if is_real_dir(&path) {
             if !should_skip_module_dir_name(name_str)
                 && !is_ignored_dir(ctx.root, &path, ctx.filter)
@@ -478,6 +559,10 @@ fn collect_module_candidates(
         collect_module_candidates(ctx, &sub, nested_mods, out)?;
     }
     Ok(())
+}
+
+fn is_mod_ignored_path(path: &Path, mod_ignores: &[PathBuf]) -> bool {
+    mod_ignores.iter().any(|ignored| path.starts_with(ignored))
 }
 
 fn maybe_admit_go_file(
@@ -524,6 +609,7 @@ fn maybe_admit_go_file(
     out.push(CandidateFile {
         rel_path,
         abs_path: path.to_path_buf(),
+        workspace_id: ctx.workspace_id,
         module_idx: ctx.module_idx,
         pkg_import_path,
         pkg_rel_dir,
@@ -532,30 +618,52 @@ fn maybe_admit_go_file(
     Ok(())
 }
 
-fn build_packages(files: &[LoadedGoFile]) -> (Vec<LoadedGoPackage>, FxHashMap<String, usize>) {
-    let mut by_import: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+fn build_packages(
+    files: &[LoadedGoFile],
+) -> (Vec<LoadedGoPackage>, FxHashMap<(usize, String), usize>) {
+    let mut by_key: BTreeMap<(usize, String, String), Vec<usize>> = BTreeMap::new();
     for (idx, file) in files.iter().enumerate() {
-        by_import
-            .entry(file.pkg_import_path.clone())
+        by_key
+            .entry((
+                file.workspace_id,
+                file.pkg_import_path.clone(),
+                file.pkg_rel_dir.clone(),
+            ))
             .or_default()
             .push(idx);
     }
 
-    let mut packages = Vec::with_capacity(by_import.len());
-    let mut pkg_by_import = FxHashMap::default();
-    for (import_path, file_indices) in by_import {
+    let mut packages = Vec::with_capacity(by_key.len());
+    let mut pkg_by_ws_import = FxHashMap::default();
+    for ((workspace_id, import_path, rel_dir), file_indices) in by_key {
         let first = &files[file_indices[0]];
         let pkg_idx = packages.len();
-        pkg_by_import.insert(import_path.clone(), pkg_idx);
+        pkg_by_ws_import.insert((workspace_id, import_path.clone()), pkg_idx);
         packages.push(LoadedGoPackage {
+            workspace_id,
             import_path,
-            rel_dir: first.pkg_rel_dir.clone(),
+            rel_dir,
             module_idx: first.module_idx,
             package_name: first.facts.package_name.clone(),
             file_indices,
         });
     }
-    (packages, pkg_by_import)
+    (packages, pkg_by_ws_import)
+}
+
+struct ResolvedImportsOut {
+    edges: Vec<ResolvedGoEdge>,
+    unresolved: Vec<UnresolvedImport>,
+    resolved_imports: Vec<Vec<(String, usize)>>,
+    external_import_aliases: Vec<FxHashSet<String>>,
+}
+
+struct ImportResolveCtx<'a> {
+    root: &'a Path,
+    modules: &'a [LoadedGoModule],
+    module_by_ws_dir: &'a FxHashMap<(usize, PathBuf), usize>,
+    pkg_by_ws_import: &'a FxHashMap<(usize, String), usize>,
+    ws_requires: &'a FxHashMap<usize, FxHashMap<&'a str, FxHashSet<&'a str>>>,
 }
 
 fn resolve_workspace_imports(
@@ -563,57 +671,109 @@ fn resolve_workspace_imports(
     modules: &[LoadedGoModule],
     packages: &[LoadedGoPackage],
     files: &[LoadedGoFile],
-    pkg_by_import: &FxHashMap<String, usize>,
-) -> (Vec<ResolvedGoEdge>, Vec<UnresolvedImport>, u32) {
+    pkg_by_ws_import: &FxHashMap<(usize, String), usize>,
+) -> ResolvedImportsOut {
     let mut edges = Vec::new();
     let mut unresolved = Vec::new();
-    let mut external_imports: u32 = 0;
+    let mut resolved_imports = Vec::with_capacity(files.len());
+    let mut external_import_aliases = Vec::with_capacity(files.len());
 
-    let module_by_dir: FxHashMap<PathBuf, usize> = modules
+    let module_by_ws_dir: FxHashMap<(usize, PathBuf), usize> = modules
         .iter()
         .enumerate()
-        .map(|(i, m)| (m.dir.clone(), i))
+        .map(|(i, m)| ((m.workspace_id, m.dir.clone()), i))
         .collect();
+
+    let mut ws_requires: FxHashMap<usize, FxHashMap<&str, FxHashSet<&str>>> = FxHashMap::default();
+    for m in modules {
+        let req_map = ws_requires.entry(m.workspace_id).or_default();
+        for req in &m.requires {
+            req_map
+                .entry(req.path.as_str())
+                .or_default()
+                .insert(req.version.as_str());
+        }
+    }
+
+    let ctx = ImportResolveCtx {
+        root,
+        modules,
+        module_by_ws_dir: &module_by_ws_dir,
+        pkg_by_ws_import,
+        ws_requires: &ws_requires,
+    };
 
     for (file_idx, file) in files.iter().enumerate() {
         let module = &modules[file.module_idx];
-        let mut seen_targets: FxHashSet<usize> = FxHashSet::default();
-        for imp in &file.facts.imports {
-            match resolve_single_import(
-                root,
-                module,
-                modules,
-                &module_by_dir,
-                pkg_by_import,
-                &imp.path,
-            ) {
-                ImportResolution::Internal(pkg_idx)
-                    if packages[pkg_idx].import_path != file.pkg_import_path
-                        && seen_targets.insert(pkg_idx) =>
-                {
+        let (file_resolved, file_ext_aliases) = resolve_file_imports(
+            &ctx,
+            module,
+            packages,
+            file_idx,
+            file,
+            &mut edges,
+            &mut unresolved,
+        );
+        resolved_imports.push(file_resolved);
+        external_import_aliases.push(file_ext_aliases);
+    }
+
+    ResolvedImportsOut {
+        edges,
+        unresolved,
+        resolved_imports,
+        external_import_aliases,
+    }
+}
+
+fn resolve_file_imports(
+    ctx: &ImportResolveCtx<'_>,
+    module: &LoadedGoModule,
+    packages: &[LoadedGoPackage],
+    file_idx: usize,
+    file: &LoadedGoFile,
+    edges: &mut Vec<ResolvedGoEdge>,
+    unresolved: &mut Vec<UnresolvedImport>,
+) -> (Vec<(String, usize)>, FxHashSet<String>) {
+    let mut seen_targets: FxHashSet<usize> = FxHashSet::default();
+    let mut file_resolved: Vec<(String, usize)> = Vec::new();
+    let mut file_ext_aliases: FxHashSet<String> = FxHashSet::default();
+
+    for imp in &file.facts.imports {
+        let named = !imp.is_blank && !imp.is_dot;
+        match resolve_single_import(ctx, module, &imp.path) {
+            ImportResolution::Internal(pkg_idx) => {
+                if named {
+                    let effective = imp
+                        .explicit_alias
+                        .clone()
+                        .unwrap_or_else(|| packages[pkg_idx].package_name.clone());
+                    file_resolved.push((effective, pkg_idx));
+                }
+                if packages[pkg_idx].rel_dir != file.pkg_rel_dir && seen_targets.insert(pkg_idx) {
                     edges.push(ResolvedGoEdge {
                         from_file_idx: file_idx,
                         to_pkg_idx: pkg_idx,
                         line: imp.line,
                     });
                 }
-                ImportResolution::Internal(_) => {}
-                ImportResolution::External => {
-                    external_imports = external_imports.saturating_add(1);
-                }
-                ImportResolution::Broken(reason) => {
-                    unresolved.push(UnresolvedImport {
-                        file: file.rel_path.clone(),
-                        line: imp.line,
-                        specifier: imp.path.clone(),
-                        reason,
-                    });
-                }
+            }
+            ImportResolution::External if named => {
+                file_ext_aliases.insert(imp.local_name.clone());
+            }
+            ImportResolution::External => {}
+            ImportResolution::Broken(reason) => {
+                unresolved.push(UnresolvedImport {
+                    file: file.rel_path.clone(),
+                    line: imp.line,
+                    specifier: imp.path.clone(),
+                    reason,
+                });
             }
         }
     }
 
-    (edges, unresolved, external_imports)
+    (file_resolved, file_ext_aliases)
 }
 
 enum ImportResolution {
@@ -623,11 +783,8 @@ enum ImportResolution {
 }
 
 fn resolve_single_import(
-    root: &Path,
+    ctx: &ImportResolveCtx<'_>,
     current_mod: &LoadedGoModule,
-    modules: &[LoadedGoModule],
-    module_by_dir: &FxHashMap<PathBuf, usize>,
-    pkg_by_import: &FxHashMap<String, usize>,
     spec: &str,
 ) -> ImportResolution {
     if spec == "C" {
@@ -639,25 +796,24 @@ fn resolve_single_import(
         );
     }
 
-    if let Some(res) = resolve_via_replace(
-        root,
-        current_mod,
-        modules,
-        module_by_dir,
-        pkg_by_import,
-        spec,
-    ) {
+    let ws_id = current_mod.workspace_id;
+    let direct_ws_pkg = ctx
+        .pkg_by_ws_import
+        .get(&(ws_id, spec.to_string()))
+        .copied();
+
+    if let Some(res) = resolve_via_replace(ctx, current_mod, direct_ws_pkg, spec) {
         return res;
     }
 
-    let matched_workspace = longest_matching_module(modules, spec);
+    let matched_workspace = longest_matching_module_in_workspace(ctx.modules, ws_id, spec);
     if let Some(mod_idx) = matched_workspace {
-        let ws_len = modules[mod_idx].module_path.len();
-        if has_longer_external_prefix(current_mod, spec, ws_len) {
+        let ws_len = ctx.modules[mod_idx].module_path.len();
+        if has_longer_external_prefix(current_mod, spec, ws_len) && direct_ws_pkg.is_none() {
             return ImportResolution::External;
         }
-        return match pkg_by_import.get(spec) {
-            Some(&pkg_idx) => ImportResolution::Internal(pkg_idx),
+        return match direct_ws_pkg {
+            Some(pkg_idx) => ImportResolution::Internal(pkg_idx),
             None => ImportResolution::Broken(format!(
                 "internal Go package \"{spec}\" not found in active build profile"
             )),
@@ -668,47 +824,114 @@ fn resolve_single_import(
 }
 
 fn resolve_via_replace(
-    root: &Path,
+    ctx: &ImportResolveCtx<'_>,
     current_mod: &LoadedGoModule,
-    modules: &[LoadedGoModule],
-    module_by_dir: &FxHashMap<PathBuf, usize>,
-    pkg_by_import: &FxHashMap<String, usize>,
+    direct_ws_pkg: Option<usize>,
     spec: &str,
 ) -> Option<ImportResolution> {
+    let ws_reqs = ctx.ws_requires.get(&current_mod.workspace_id);
     let best = current_mod
         .replaces
         .iter()
         .filter(|r| path_has_prefix(spec, &r.rule.old_path))
-        .max_by_key(|r| (r.rule.old_path.len(), r.from_workspace))?;
+        .filter(|r| replace_version_applies(r, ws_reqs))
+        .max_by_key(|r| {
+            (
+                r.rule.old_path.len(),
+                r.from_workspace,
+                r.rule.old_version.is_some(),
+            )
+        })?;
 
     if !best.rule.is_local {
+        if let Some(pkg_idx) = direct_ws_pkg {
+            return Some(ImportResolution::Internal(pkg_idx));
+        }
         return Some(ImportResolution::External);
     }
 
     let target_dir = resolve_lexical_dir(&best.base_dir, &best.rule.new_path);
-    if is_path_under_excluded_vendor(root, &target_dir) {
+    let suffix = spec[best.rule.old_path.len()..].trim_start_matches('/');
+    if is_path_under_excluded_vendor(ctx.root, &target_dir) {
+        let pkg_dir = if suffix.is_empty() {
+            target_dir.clone()
+        } else {
+            target_dir.join(suffix)
+        };
+        if direct_ws_pkg.is_some() && !dir_has_go_files(&pkg_dir) {
+            return None;
+        }
         return Some(ImportResolution::External);
     }
 
     let canonical = target_dir.canonicalize().unwrap_or(target_dir);
-    let Some(&target_mod_idx) = module_by_dir.get(&canonical) else {
+    let Some(&target_mod_idx) = ctx
+        .module_by_ws_dir
+        .get(&(current_mod.workspace_id, canonical))
+    else {
+        if direct_ws_pkg.is_some() {
+            return None;
+        }
         return Some(ImportResolution::External);
     };
-    let suffix = &spec[best.rule.old_path.len()..];
-    let rewritten = format!("{}{suffix}", modules[target_mod_idx].module_path);
-    match pkg_by_import.get(&rewritten) {
+    let rewritten = if suffix.is_empty() {
+        ctx.modules[target_mod_idx].module_path.clone()
+    } else {
+        format!("{}/{suffix}", ctx.modules[target_mod_idx].module_path)
+    };
+    match ctx
+        .pkg_by_ws_import
+        .get(&(current_mod.workspace_id, rewritten.clone()))
+    {
         Some(&pkg_idx) => Some(ImportResolution::Internal(pkg_idx)),
-        None => Some(ImportResolution::Broken(format!(
-            "replaced Go package \"{spec}\" (\"{rewritten}\") not found in active build profile"
-        ))),
+        None => {
+            if let Some(pkg_idx) = direct_ws_pkg {
+                return Some(ImportResolution::Internal(pkg_idx));
+            }
+            Some(ImportResolution::Broken(format!(
+                "replaced Go package \"{spec}\" (\"{rewritten}\") not found in active build profile"
+            )))
+        }
     }
 }
 
-fn longest_matching_module(modules: &[LoadedGoModule], spec: &str) -> Option<usize> {
+fn replace_version_applies(
+    rep: &ScopedReplace,
+    ws_reqs: Option<&FxHashMap<&str, FxHashSet<&str>>>,
+) -> bool {
+    let Some(ver) = rep.rule.old_version.as_deref() else {
+        return true;
+    };
+    ws_reqs
+        .and_then(|reqs| reqs.get(rep.rule.old_path.as_str()))
+        .is_some_and(|versions| versions.contains(ver))
+}
+
+fn dir_has_go_files(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && s.ends_with(".go")
+            && !s.ends_with("_test.go")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn longest_matching_module_in_workspace(
+    modules: &[LoadedGoModule],
+    workspace_id: usize,
+    spec: &str,
+) -> Option<usize> {
     modules
         .iter()
         .enumerate()
-        .filter(|(_, m)| path_has_prefix(spec, &m.module_path))
+        .filter(|(_, m)| m.workspace_id == workspace_id && path_has_prefix(spec, &m.module_path))
         .max_by_key(|(_, m)| m.module_path.len())
         .map(|(idx, _)| idx)
 }
@@ -717,7 +940,8 @@ fn has_longer_external_prefix(current_mod: &LoadedGoModule, spec: &str, ws_len: 
     current_mod
         .requires
         .iter()
-        .chain(current_mod.nested_module_paths.iter())
+        .map(|r| r.path.as_str())
+        .chain(current_mod.nested_module_paths.iter().map(String::as_str))
         .any(|ext| ext.len() > ws_len && path_has_prefix(spec, ext))
 }
 
@@ -755,7 +979,7 @@ fn is_path_under_excluded_vendor(root: &Path, path: &Path) -> bool {
     rel.components().any(|comp| {
         comp.as_os_str()
             .to_str()
-            .is_some_and(|s| matches!(s, "third_party" | "vendor" | "testdata"))
+            .is_some_and(should_skip_module_dir_name)
     })
 }
 

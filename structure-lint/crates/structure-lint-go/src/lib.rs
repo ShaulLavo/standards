@@ -80,7 +80,6 @@ impl LanguageFrontend for GoFrontend {
         }
 
         model.unresolved_imports.extend(ws.unresolved.clone());
-        model.external_unresolved = model.external_unresolved.saturating_add(0);
 
         if mode == CollectMode::Full {
             model.language_findings.extend(run_go_rules(&ws, config));

@@ -151,7 +151,8 @@ fn eval_plus_build_lines(prefix: &str, target: &GoTarget) -> Result<bool, String
 fn eval_plus_build_body(body: &str, target: &GoTarget) -> bool {
     let clauses: Vec<&str> = body.split_whitespace().collect();
     if clauses.is_empty() {
-        return true;
+        // In Go's `go/build/constraint`, a bare `// +build` line has zero OR clauses and evaluates to false.
+        return false;
     }
     clauses
         .into_iter()

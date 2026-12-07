@@ -623,3 +623,422 @@ type SharedRow struct {
         "expected tangle on Alpha ~ Beta, got: {rules_keys:?}"
     );
 }
+
+#[test]
+fn round1_escaped_imports_workspace_isolation_replaces_and_file_selection() {
+    // 1. Escaped import string must decode (`example.com/dem\x6f/missing` fails closed; present emits edge)
+    //    and `go.work` `use "./space\x20name"` must decode `\x20`.
+    let esc_dir = tempdir().unwrap();
+    write_file(
+        esc_dir.path(),
+        "go.work",
+        "go 1.26.0\n\nuse \"./space\\x20name\"\n",
+    );
+    write_file(
+        esc_dir.path(),
+        "space name/go.mod",
+        "module example.com/demo\n\ngo 1.26.0\n",
+    );
+    write_file(
+        esc_dir.path(),
+        "space name/main.go",
+        "package main\n\nimport _ \"example.com/dem\\x6f/missing\"\n\nfunc main() {}\n",
+    );
+    let miss_model = scan_go(esc_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert_eq!(miss_model.unresolved_imports.len(), 1);
+    assert_eq!(
+        miss_model.unresolved_imports[0].specifier,
+        "example.com/demo/missing"
+    );
+
+    write_file(
+        esc_dir.path(),
+        "space name/missing/m.go",
+        "package missing\n",
+    );
+    let ok_model = scan_go(esc_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(ok_model.unresolved_imports.is_empty());
+    assert_eq!(ok_model.edges.len(), 1);
+
+    // 2 & 3. Distinct workspaces with same module path stay isolated, and versioned/foreign
+    //    `go.work` replaces never suppress another workspace's or main module's real edges.
+    let iso_dir = tempdir().unwrap();
+    write_file(iso_dir.path(), "a/go.work", "go 1.26.0\n\nuse ./mod\n");
+    write_file(
+        iso_dir.path(),
+        "a/mod/go.mod",
+        "module example.com/demo\n\ngo 1.26.0\n",
+    );
+    write_file(
+        iso_dir.path(),
+        "a/mod/extra/local/local.go",
+        "package local\n\nfunc A() {}\n",
+    );
+    write_file(
+        iso_dir.path(),
+        "a/mod/main.go",
+        "package main\n\nimport \"example.com/demo/extra/local\"\n\nfunc main() { local.A() }\n",
+    );
+    write_file(
+        iso_dir.path(),
+        "b/go.work",
+        "go 1.26.0\n\nuse ./mod\n\nreplace example.com/demo/extra v1.1.0 => ./third_party/extra\n",
+    );
+    write_file(
+        iso_dir.path(),
+        "b/mod/go.mod",
+        "module example.com/demo\n\ngo 1.26.0\n",
+    );
+    write_file(
+        iso_dir.path(),
+        "b/mod/extra/local/local.go",
+        "package local\n\nfunc B() {}\n",
+    );
+    write_file(
+        iso_dir.path(),
+        "b/mod/main.go",
+        "package main\n\nimport \"example.com/demo/extra/local\"\n\nfunc main() { local.B() }\n",
+    );
+
+    let iso_model = scan_go(iso_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(iso_model.unresolved_imports.is_empty());
+    assert_eq!(iso_model.edges.len(), 2);
+    let mut edge_pairs: Vec<(&str, &str)> = iso_model
+        .edges
+        .iter()
+        .map(|e| {
+            (
+                iso_model.file(e.from_file).rel_path.as_str(),
+                iso_model.file(e.to_file).rel_path.as_str(),
+            )
+        })
+        .collect();
+    edge_pairs.sort();
+    assert_eq!(
+        edge_pairs,
+        vec![
+            ("a/mod/main.go", "a/mod/extra/local/local.go"),
+            ("b/mod/main.go", "b/mod/extra/local/local.go"),
+        ]
+    );
+
+    // 4. Go filename tag matching (`android/arm64` admits `_linux.go` and `_linux_arm64.go`,
+    //    `amd64.v1` matches default `linux/amd64`, `-tags=windows` admits `_windows.go`,
+    //    bare `// +build` excludes).
+    let sel_dir = tempdir().unwrap();
+    write_file(
+        sel_dir.path(),
+        "go.mod",
+        "module example.com/sel\n\ngo 1.26.0\n",
+    );
+    write_file(sel_dir.path(), "only_linux.go", "package sel\n");
+    write_file(sel_dir.path(), "only_linux_arm64.go", "package sel\n");
+    write_file(sel_dir.path(), "only_windows.go", "package sel\n");
+    write_file(
+        sel_dir.path(),
+        "amd64_v1.go",
+        "//go:build amd64.v1\n\npackage sel\n",
+    );
+    write_file(
+        sel_dir.path(),
+        "bare_plus_build.go",
+        "// +build\n\npackage sel\n",
+    );
+
+    let android_cfg = Config::parse_toml("go_target = \"android/arm64\"\n", "cfg").unwrap();
+    let android_model = scan_go(sel_dir.path(), &android_cfg, CollectMode::GraphOnly).unwrap();
+    let android_files: Vec<&str> = android_model
+        .files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert_eq!(android_files, vec!["only_linux.go", "only_linux_arm64.go"]);
+
+    let linux_win_tag_cfg = Config::parse_toml("go_build_tags = [\"windows\"]\n", "cfg").unwrap();
+    let linux_win_model =
+        scan_go(sel_dir.path(), &linux_win_tag_cfg, CollectMode::GraphOnly).unwrap();
+    let linux_win_files: Vec<&str> = linux_win_model
+        .files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert_eq!(
+        linux_win_files,
+        vec!["amd64_v1.go", "only_linux.go", "only_windows.go"]
+    );
+}
+
+#[test]
+fn round1_exclusions_malformed_inputs_and_declaration_based_rules() {
+    // 5 & 6. `go.mod` `ignore`, explicit `third_party/`, `go.work` `_dep/`, `package documentation`
+    //    with broken body, comment-only file rejection, and bare `require` rejection.
+    let ex_dir = tempdir().unwrap();
+    write_file(
+        ex_dir.path(),
+        "go.mod",
+        "module example.com/ex\n\ngo 1.26.0\n\nignore ./ignored\n",
+    );
+    write_file(ex_dir.path(), "main.go", "package main\n\nfunc main() {}\n");
+    write_file(
+        ex_dir.path(),
+        "ignored/ignored.go",
+        "package ignored\n\nfunc Ignored() {}\n",
+    );
+    write_file(
+        ex_dir.path(),
+        "doc.go",
+        "package documentation\n\nthis is intentionally invalid Go syntax {{{{\n",
+    );
+    let ex_model = scan_go(ex_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    let ex_files: Vec<&str> = ex_model.files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(ex_files, vec!["main.go"]);
+
+    // Explicit third_party project and go.work `_dep` must not be admitted.
+    let tp_dir = tempdir().unwrap();
+    write_file(
+        tp_dir.path(),
+        "third_party/dep/go.mod",
+        "module example.com/tp\n\ngo 1.26.0\n",
+    );
+    write_file(tp_dir.path(), "third_party/dep/a.go", "package tp\n");
+    let tp_cfg = Config::parse_toml("projects = [\"third_party/dep/go.mod\"]\n", "cfg").unwrap();
+    let tp_model = scan_go(tp_dir.path(), &tp_cfg, CollectMode::GraphOnly).unwrap();
+    assert!(tp_model.files.is_empty());
+
+    let uw_dir = tempdir().unwrap();
+    write_file(uw_dir.path(), "go.work", "go 1.26.0\n\nuse ./_dep\n");
+    write_file(
+        uw_dir.path(),
+        "_dep/go.mod",
+        "module example.com/u\n\ngo 1.26.0\n",
+    );
+    write_file(uw_dir.path(), "_dep/u.go", "package u\n");
+    let uw_model = scan_go(uw_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(uw_model.files.is_empty());
+
+    // Comment-only `.go` file fails closed.
+    let cmt_dir = tempdir().unwrap();
+    write_file(
+        cmt_dir.path(),
+        "go.mod",
+        "module example.com/c\n\ngo 1.26.0\n",
+    );
+    write_file(cmt_dir.path(), "only_comment.go", "// just a comment\n");
+    assert!(scan_go(cmt_dir.path(), &Config::default(), CollectMode::GraphOnly).is_err());
+
+    // Bare `require` fails closed.
+    let req_dir = tempdir().unwrap();
+    write_file(
+        req_dir.path(),
+        "go.mod",
+        "module example.com/r\n\ngo 1.26.0\nrequire\n",
+    );
+    write_file(req_dir.path(), "main.go", "package main\n");
+    assert!(scan_go(req_dir.path(), &Config::default(), CollectMode::GraphOnly).is_err());
+
+    // 7, 8, 9. Shadowed capitalized locals, aliased std imports, declared func types vs struct
+    //    spelling, mismatched package dir forwarders, multiline raw strings, and struct tags.
+    let r_dir = tempdir().unwrap();
+    write_file(
+        r_dir.path(),
+        "go.mod",
+        "module example.com/r1\n\ngo 1.26.0\n",
+    );
+
+    // Shadowed capitalized locals must NOT trigger shared-state; aliased errors.New IS exempt;
+    // slice containing errors.New is NOT exempt.
+    write_file(
+        r_dir.path(),
+        "internal/st/vars.go",
+        r#"
+package st
+
+import e "errors"
+
+var Shared = 1
+var ErrAlias = e.New("boom")
+var ErrList = []error{e.New("x")}
+"#,
+    );
+    write_file(
+        r_dir.path(),
+        "internal/st/local1.go",
+        r#"
+package st
+
+func Shadow1() {
+    Shared := 1
+    Shared++
+    _ = Shared
+    ErrAlias = nil
+    ErrList = nil
+}
+"#,
+    );
+    write_file(
+        r_dir.path(),
+        "internal/st/local2.go",
+        r#"
+package st
+
+func Shadow2(Shared int) {
+    Shared++
+    _ = Shared
+    ErrAlias = nil
+    ErrList = nil
+}
+"#,
+    );
+
+    // Declared `type Hook func()` is exempt, while concrete `EventHandler` struct is NOT exempt.
+    write_file(
+        r_dir.path(),
+        "internal/cb/cb.go",
+        r#"
+package cb
+
+type Hook func()
+type EventHandler struct {
+    ID int
+}
+type Service struct {
+    OnRun   Hook
+    Handler EventHandler
+}
+
+func (s *Service) Start() {}
+"#,
+    );
+    write_file(
+        r_dir.path(),
+        "internal/cb/caller.go",
+        r#"
+package cb
+
+func Wire(s *Service) {
+    s.OnRun = func() {}
+    s.Handler = EventHandler{ID: 1}
+}
+"#,
+    );
+
+    // Mismatched dir (`real-dir` -> `package real`) forwarders MUST be detected;
+    // aliased `import h "net/http"` handlers MUST be exempt.
+    write_file(
+        r_dir.path(),
+        "internal/real-dir/real.go",
+        "package real\n\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 3 }\n",
+    );
+    write_file(
+        r_dir.path(),
+        "internal/wrap/fwd.go",
+        r#"
+package wrap
+
+import "example.com/r1/internal/real-dir"
+
+func A() int { return real.A() }
+func B() int { return real.B() }
+func C() int { return real.C() }
+"#,
+    );
+    write_file(
+        r_dir.path(),
+        "internal/wrap/http_alias.go",
+        r#"
+package wrap
+
+import (
+    h "net/http"
+    "example.com/r1/internal/real-dir"
+)
+
+func H1(w h.ResponseWriter, r *h.Request) { real.A() }
+func H2(w h.ResponseWriter, r *h.Request) { real.B() }
+func H3(w h.ResponseWriter, r *h.Request) { real.C() }
+"#,
+    );
+
+    // Struct tags distinguish types in duplicate-type; multiline raw string counts as data (not 25 code lines).
+    write_file(
+        r_dir.path(),
+        "internal/tags/a.go",
+        "package tags\n\ntype Row struct {\n\tA string `json:\"a\"`\n\tB string `json:\"b\"`\n\tC string `json:\"c\"`\n\tD string `json:\"d\"`\n}\nconst Raw = `\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n`\n",
+    );
+    write_file(
+        r_dir.path(),
+        "internal/tags/b.go",
+        "package tags\n\ntype Row struct {\n\tA string `json:\"x\"`\n\tB string `json:\"b\"`\n\tC string `json:\"c\"`\n\tD string `json:\"d\"`\n}\n",
+    );
+
+    let r_model = scan_go(r_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let raw_file = r_model
+        .files
+        .iter()
+        .find(|f| f.rel_path == "internal/tags/a.go")
+        .unwrap();
+    assert!(
+        raw_file.code_lines <= 10,
+        "multiline raw string must not count as 20+ code lines, got {}",
+        raw_file.code_lines
+    );
+
+    let outcome = evaluate(&r_model, &Config::default(), &[]);
+    let shared: Vec<&str> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "shared-state")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert_eq!(shared, vec!["[go] internal/st/vars.go#ErrList"]);
+
+    let field_leaks: Vec<&str> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "field-leak")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert_eq!(field_leaks, vec!["[go] internal/cb/cb.go#Service.Handler"]);
+
+    let shallow: Vec<&str> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "shallow-module")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert_eq!(shallow, vec!["[go] internal/wrap/fwd.go"]);
+
+    assert!(
+        !outcome
+            .report
+            .findings
+            .iter()
+            .any(|f| f.rule == "duplicate-type"),
+        "structs with differing tags must not trigger duplicate-type"
+    );
+
+    // 10. Deterministic first syntax error across parallel files.
+    let err_dir = tempdir().unwrap();
+    write_file(
+        err_dir.path(),
+        "go.mod",
+        "module example.com/errs\n\ngo 1.26.0\n",
+    );
+    for i in 0..32 {
+        write_file(
+            err_dir.path(),
+            &format!("f{i:03}.go"),
+            "package errs\n\nfunc broken( {\n",
+        );
+    }
+    for _ in 0..5 {
+        let err = scan_go(err_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap_err();
+        assert!(
+            err.starts_with("f000.go:"),
+            "expected deterministic f000.go error, got: {err}"
+        );
+    }
+}
