@@ -46,15 +46,18 @@ fn apply_go_mod_directive(
 ) -> Result<(), String> {
     match kw {
         "module" => {
+            if !out.module_path.is_empty() {
+                return Err(format!("{path_label}: duplicate `module` directive"));
+            }
             if args.len() != 1 || args[0].is_empty() {
                 return Err(format!("{path_label}: invalid `module` directive"));
             }
             out.module_path = args[0].clone();
         }
         "require" => {
-            if args.len() < 2 {
+            if args.len() != 2 || args[0].is_empty() || args[1].is_empty() {
                 return Err(format!(
-                    "{path_label}: `require` directive requires module path and version"
+                    "{path_label}: `require` directive expects exact `<module> <version>`"
                 ));
             }
             out.requires.push(RequireRule {
@@ -139,7 +142,11 @@ fn tokenize_directives(
         if tokens.is_empty() {
             continue;
         }
-        process_directive_tokens(tokens, &mut active_block, &mut directives);
+        if let Some(block_kw) = active_block.clone() {
+            handle_block_tokens(block_kw, tokens, &mut active_block, &mut directives);
+            continue;
+        }
+        handle_top_level_tokens(tokens, &mut active_block, &mut directives);
     }
 
     if let Some(unclosed) = active_block {
@@ -150,43 +157,46 @@ fn tokenize_directives(
     Ok(directives)
 }
 
-fn process_directive_tokens(
+fn handle_block_tokens(
+    block_kw: String,
     tokens: Vec<String>,
     active_block: &mut Option<String>,
     directives: &mut Vec<(String, Vec<String>)>,
 ) {
-    if let Some(block_kw) = active_block.clone() {
-        if tokens.len() == 1 && tokens[0] == ")" {
-            *active_block = None;
-            return;
-        }
-        if tokens.last().is_some_and(|t| t == ")") {
-            let args = tokens[..tokens.len() - 1].to_vec();
-            if !args.is_empty() {
-                directives.push((block_kw, args));
-            }
-            *active_block = None;
-            return;
-        }
-        directives.push((block_kw, tokens));
+    if tokens.len() == 1 && tokens[0] == ")" {
+        *active_block = None;
         return;
     }
+    if tokens.last().is_some_and(|t| t == ")") {
+        let args = tokens[..tokens.len() - 1].to_vec();
+        if !args.is_empty() {
+            directives.push((block_kw, args));
+        }
+        *active_block = None;
+        return;
+    }
+    directives.push((block_kw, tokens));
+}
 
-    if tokens.len() >= 2 && tokens[1] == "(" {
+fn handle_top_level_tokens(
+    tokens: Vec<String>,
+    active_block: &mut Option<String>,
+    directives: &mut Vec<(String, Vec<String>)>,
+) {
+    if tokens.len() < 2 || tokens[1] != "(" {
         let kw = tokens[0].clone();
-        if tokens.last().is_some_and(|t| t == ")") {
-            let inner = tokens[2..tokens.len() - 1].to_vec();
-            if !inner.is_empty() {
-                directives.push((kw, inner));
-            }
-            return;
-        }
-        *active_block = Some(kw);
+        directives.push((kw, tokens[1..].to_vec()));
         return;
     }
-
     let kw = tokens[0].clone();
-    directives.push((kw, tokens[1..].to_vec()));
+    if tokens.last().is_some_and(|t| t == ")") {
+        let inner = tokens[2..tokens.len() - 1].to_vec();
+        if !inner.is_empty() {
+            directives.push((kw, inner));
+        }
+        return;
+    }
+    *active_block = Some(kw);
 }
 
 fn tokenize_line(line: &str, path_label: &str, line_no: usize) -> Result<Vec<String>, String> {
@@ -209,7 +219,10 @@ fn tokenize_line(line: &str, path_label: &str, line_no: usize) -> Result<Vec<Str
             continue;
         }
         if b == b'"' {
-            let (tok, next) = read_go_interpreted_string(line, i, path_label, line_no)?;
+            let (raw_bytes, next) = read_go_interpreted_bytes(line, i, path_label, line_no)?;
+            let tok = String::from_utf8(raw_bytes).map_err(|_| {
+                format!("{path_label}:{line_no}: string literal is not valid UTF-8")
+            })?;
             out.push(tok);
             i = next;
             continue;
@@ -235,37 +248,41 @@ fn tokenize_line(line: &str, path_label: &str, line_no: usize) -> Result<Vec<Str
     Ok(out)
 }
 
-/// Decodes a Go interpreted string literal (`"..."`) or raw string literal (`` `...` ``).
-pub fn decode_go_string_literal(raw: &str, label: &str) -> Result<String, String> {
+/// Decodes a Go string literal (`"..."` or `` `...` ``) into raw bytes without requiring UTF-8
+/// (Go string literals allow arbitrary bytes via `\xHH` and `\OOO`).
+pub fn decode_go_string_bytes(raw: &str, label: &str) -> Result<Vec<u8>, String> {
     if raw.starts_with('`') && raw.ends_with('`') && raw.len() >= 2 {
-        return Ok(raw[1..raw.len() - 1].replace('\r', ""));
+        return Ok(raw[1..raw.len() - 1].replace('\r', "").into_bytes());
     }
     if raw.starts_with('"') {
-        let (decoded, end) = read_go_interpreted_string(raw, 0, label, 1)?;
+        let (bytes, end) = read_go_interpreted_bytes(raw, 0, label, 1)?;
         if end != raw.len() {
             return Err(format!("{label}: trailing characters after string literal"));
         }
-        return Ok(decoded);
+        return Ok(bytes);
     }
-    Ok(raw.to_string())
+    Ok(raw.as_bytes().to_vec())
 }
 
-fn read_go_interpreted_string(
+/// Decodes a Go interpreted string literal (`"..."`) or raw string literal (`` `...` ``) as UTF-8.
+pub fn decode_go_string_literal(raw: &str, label: &str) -> Result<String, String> {
+    let bytes = decode_go_string_bytes(raw, label)?;
+    String::from_utf8(bytes).map_err(|_| format!("{label}: string literal is not valid UTF-8"))
+}
+
+fn read_go_interpreted_bytes(
     line: &str,
     start: usize,
     path_label: &str,
     line_no: usize,
-) -> Result<(String, usize), String> {
+) -> Result<(Vec<u8>, usize), String> {
     let bytes = line.as_bytes();
     let mut i = start + 1;
     let mut out: Vec<u8> = Vec::new();
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'"' {
-            let text = String::from_utf8(out).map_err(|_| {
-                format!("{path_label}:{line_no}: string literal is not valid UTF-8")
-            })?;
-            return Ok((text, i + 1));
+            return Ok((out, i + 1));
         }
         if b == b'\\' {
             i = decode_go_escape(bytes, i + 1, path_label, line_no, &mut out)?;
@@ -450,10 +467,18 @@ tool github.com/ShaulLavo/standards/go/cmd/checkgate
         assert!(!parsed.replaces[2].is_local);
 
         assert!(parse_go_mod("module example.com/bad\nrequire\n", "go.mod").is_err());
+        assert!(
+            parse_go_mod(
+                "module example.com/bad\nrequire example.com/x v1.0.0 extra\n",
+                "go.mod"
+            )
+            .is_err()
+        );
+        assert!(parse_go_mod("module example.com/a\nmodule example.com/b\n", "go.mod").is_err());
     }
 
     #[test]
-    fn parses_go_work_use_with_escapes_and_replace() {
+    fn parses_go_work_use_with_escapes_and_raw_bytes() {
         let src = r#"
 go 1.26.0
 
@@ -472,6 +497,10 @@ replace example.com/ext => ./third_party/ext
         assert_eq!(
             decode_go_string_literal(r#""example.com/dem\x6f/util""#, "import").unwrap(),
             "example.com/demo/util"
+        );
+        assert_eq!(
+            decode_go_string_bytes(r#""\xff""#, "tag").unwrap(),
+            decode_go_string_bytes(r#""\377""#, "tag").unwrap()
         );
     }
 }

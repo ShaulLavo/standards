@@ -1042,3 +1042,279 @@ func H3(w h.ResponseWriter, r *h.Request) { real.C() }
         );
     }
 }
+
+#[test]
+fn round2_mvs_replaces_cross_module_local_replace_unanchored_ignore_and_scopes() {
+    // 1. MVS version selection + sibling workspace member replacement.
+    let mvs_dir = tempdir().unwrap();
+    write_file(
+        mvs_dir.path(),
+        "go.work",
+        "go 1.26.0\n\nuse (\n\t./a\n\t./b\n)\n\nreplace example.com/demo/dep v1.1.0 => ./third_party/dep11\nreplace example.com/demo/dep => ./third_party/dep12\n",
+    );
+    write_file(
+        mvs_dir.path(),
+        "third_party/dep11/child/child.go",
+        "package child\n",
+    );
+    write_file(mvs_dir.path(), "third_party/dep12/dep.go", "package dep\n");
+    write_file(mvs_dir.path(), "third_party/sib/sib.go", "package sib\n");
+    write_file(
+        mvs_dir.path(),
+        "a/go.mod",
+        "module example.com/demo\n\ngo 1.26.0\n\nrequire example.com/demo/dep v1.1.0\n",
+    );
+    write_file(
+        mvs_dir.path(),
+        "a/dep/child/child.go",
+        "package child\n\nfunc Hello() {}\n",
+    );
+    write_file(
+        mvs_dir.path(),
+        "a/main.go",
+        "package main\n\nimport (\n\t\"example.com/demo/dep/child\"\n\t\"example.com/demo/sib\"\n)\n\nfunc main() { child.Hello(); _ = sib.X }\n",
+    );
+    write_file(
+        mvs_dir.path(),
+        "b/go.mod",
+        "module example.com/other\n\ngo 1.26.0\n\nrequire example.com/demo/dep v1.2.0\n\nreplace example.com/demo/sib => ../third_party/sib\n",
+    );
+    write_file(mvs_dir.path(), "b/b.go", "package other\n");
+
+    let mvs_model = scan_go(mvs_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(
+        mvs_model.unresolved_imports.is_empty(),
+        "unexpected unresolved: {:?}",
+        mvs_model.unresolved_imports
+    );
+    let mvs_edges: Vec<(&str, &str)> = mvs_model
+        .edges
+        .iter()
+        .map(|e| {
+            (
+                mvs_model.file(e.from_file).rel_path.as_str(),
+                mvs_model.file(e.to_file).rel_path.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(mvs_edges, vec![("a/main.go", "a/dep/child/child.go")]);
+
+    // 2. Explicit local replacement across independent discovered modules (`a/` -> `../dep`).
+    let rep_dir = tempdir().unwrap();
+    write_file(
+        rep_dir.path(),
+        "a/go.mod",
+        "module example.com/a\n\ngo 1.26.0\n\nrequire example.com/parent/dep v0.0.0\n\nreplace example.com/parent/dep => ../dep\n",
+    );
+    write_file(
+        rep_dir.path(),
+        "a/main.go",
+        "package main\n\nimport \"example.com/parent/dep/child\"\n\nfunc main() { child.Work() }\n",
+    );
+    write_file(
+        rep_dir.path(),
+        "dep/go.mod",
+        "module example.com/parent/dep\n\ngo 1.26.0\n",
+    );
+    write_file(
+        rep_dir.path(),
+        "dep/child/child.go",
+        "package child\n\nfunc Work() {}\n",
+    );
+    let rep_model = scan_go(rep_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(rep_model.unresolved_imports.is_empty());
+    assert_eq!(rep_model.edges.len(), 1);
+    assert_eq!(
+        rep_model.file(rep_model.edges[0].from_file).rel_path,
+        "a/main.go"
+    );
+    assert_eq!(
+        rep_model.file(rep_model.edges[0].to_file).rel_path,
+        "dep/child/child.go"
+    );
+
+    // 3. Reject `var X = 1` before `package p`, malformed `require` with extra token, duplicate `module`.
+    let bad_pkg = tempdir().unwrap();
+    write_file(
+        bad_pkg.path(),
+        "go.mod",
+        "module example.com/badpkg\n\ngo 1.26.0\n",
+    );
+    write_file(bad_pkg.path(), "a.go", "var X = 1\npackage p\n");
+    assert!(scan_go(bad_pkg.path(), &Config::default(), CollectMode::GraphOnly).is_err());
+
+    // 4. Unanchored `ignore generated` skips `sub/generated/gen.go`, while `ignore ./rooted` only skips root `rooted/`.
+    let ign_dir = tempdir().unwrap();
+    write_file(
+        ign_dir.path(),
+        "go.mod",
+        "module example.com/ign\n\ngo 1.26.0\n\nignore generated\nignore ./rooted\n",
+    );
+    write_file(
+        ign_dir.path(),
+        "main.go",
+        "package main\n\nfunc main() {}\n",
+    );
+    write_file(
+        ign_dir.path(),
+        "sub/generated/gen.go",
+        "package generated\n",
+    );
+    write_file(ign_dir.path(), "rooted/r.go", "package rooted\n");
+    write_file(ign_dir.path(), "sub/rooted/keep.go", "package rooted\n");
+    let ign_model = scan_go(ign_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    let ign_files: Vec<&str> = ign_model
+        .files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert_eq!(ign_files, vec!["main.go", "sub/rooted/keep.go"]);
+
+    // 5, 6, 7. Block-scoped shadows, `for Shared = range`, transitive `type Hook Base`,
+    //    parenthesized/named HTTP result wrappers, raw-byte tags, and structured tag shapes.
+    let rule_dir = tempdir().unwrap();
+    write_file(
+        rule_dir.path(),
+        "go.mod",
+        "module example.com/r2\n\ngo 1.26.0\n",
+    );
+    write_file(
+        rule_dir.path(),
+        "internal/scope/vars.go",
+        "package scope\n\nvar Shared = 0\nvar Ranged = 0\n",
+    );
+    write_file(
+        rule_dir.path(),
+        "internal/scope/w1.go",
+        r#"
+package scope
+
+func InnerShadowThenWrite() {
+    {
+        Shared := 0
+        _ = Shared
+    }
+    Shared++
+    for Ranged = range []int{1} {
+    }
+}
+"#,
+    );
+    write_file(
+        rule_dir.path(),
+        "internal/scope/w2.go",
+        r#"
+package scope
+
+func DirectWrite() {
+    Shared++
+    Ranged++
+}
+"#,
+    );
+
+    // Transitive callable type `type Base func(); type Hook Base` exempt from field-leak.
+    write_file(
+        rule_dir.path(),
+        "internal/hook/hook.go",
+        r#"
+package hook
+
+type Base func()
+type Hook Base
+type Svc struct {
+    OnHook Hook
+}
+
+func (s *Svc) Run() {}
+"#,
+    );
+    write_file(
+        rule_dir.path(),
+        "internal/hook/caller.go",
+        "package hook\n\nfunc Set(s *Svc) { s.OnHook = func() {} }\n",
+    );
+
+    // Aliased HTTP wrappers with `(h.Handler)` and `(out h.Handler)` exempt from shallow-module.
+    write_file(
+        rule_dir.path(),
+        "internal/httpwrap/target.go",
+        "package httpwrap\n\nimport h \"net/http\"\n\nfunc Make() h.Handler { return nil }\n",
+    );
+    write_file(
+        rule_dir.path(),
+        "internal/httpwrap/wrap.go",
+        r#"
+package httpwrap
+
+import (
+    h "net/http"
+    "example.com/r2/internal/scope"
+)
+
+func W1() (h.Handler) { return h.HandlerFunc(func(h.ResponseWriter, *h.Request) { scope.DirectWrite() }) }
+func W2() (out h.Handler) { return h.NotFoundHandler() }
+func W3() (h.HandlerFunc) { return h.NotFound }
+"#,
+    );
+
+    // Raw-byte tags `\xff` and `\377` MUST match as duplicate-type;
+    // delimiter-collision tags must NOT match as duplicate-type.
+    write_file(
+        rule_dir.path(),
+        "internal/tagbytes/a.go",
+        "package tagbytes\n\ntype RawDup struct {\n\tA int \"\\xff\"\n\tB int \"b\"\n\tC int \"c\"\n\tD int \"d\"\n}\ntype NoCollide struct {\n\tA int \"one;B:int:two\"\n\tB int \"three\"\n\tC int \"c\"\n\tD int \"d\"\n}\n",
+    );
+    write_file(
+        rule_dir.path(),
+        "internal/tagbytes/b.go",
+        "package tagbytes\n\ntype RawDup struct {\n\tA int \"\\377\"\n\tB int \"b\"\n\tC int \"c\"\n\tD int \"d\"\n}\ntype NoCollide struct {\n\tA int \"one\"\n\tB int \"two;B:int:three\"\n\tC int \"c\"\n\tD int \"d\"\n}\n",
+    );
+
+    let rule_model = scan_go(rule_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let outcome = evaluate(&rule_model, &Config::default(), &[]);
+
+    let mut shared: Vec<&str> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "shared-state")
+        .map(|f| f.key.as_str())
+        .collect();
+    shared.sort();
+    assert_eq!(
+        shared,
+        vec![
+            "[go] internal/scope/vars.go#Ranged",
+            "[go] internal/scope/vars.go#Shared",
+        ]
+    );
+
+    assert!(
+        !outcome
+            .report
+            .findings
+            .iter()
+            .any(|f| f.rule == "field-leak"),
+        "transitive `type Hook Base` must be exempt from field-leak"
+    );
+
+    assert!(
+        !outcome
+            .report
+            .findings
+            .iter()
+            .any(|f| f.rule == "shallow-module"),
+        "parenthesized/named HTTP handler return wrappers must be exempt from shallow-module"
+    );
+
+    let dup_keys: Vec<&str> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "duplicate-type")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert_eq!(dup_keys.len(), 1, "expected only RawDup, got: {dup_keys:?}");
+    assert!(dup_keys[0].starts_with("[go] .#RawDup#"));
+}

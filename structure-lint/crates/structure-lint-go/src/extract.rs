@@ -1,4 +1,4 @@
-use crate::modfile::decode_go_string_literal;
+use crate::modfile::{decode_go_string_bytes, decode_go_string_literal};
 use rustc_hash::{FxHashMap, FxHashSet};
 use structure_lint_core::engine::CollectMode;
 use tree_sitter::{Node, Parser};
@@ -18,7 +18,7 @@ pub struct GoField {
     pub name: String,
     pub exported: bool,
     pub type_text: String,
-    pub tag: String,
+    pub tag: Vec<u8>,
     pub type_ref: Option<GoTypeRef>,
     pub is_inline_func: bool,
     pub is_primitive: bool,
@@ -115,6 +115,7 @@ pub struct GoFileFacts {
     pub structs: Vec<GoStruct>,
     pub interfaces: Vec<GoInterface>,
     pub func_type_defs: Vec<String>,
+    pub type_chains: Vec<(String, GoTypeRef)>,
     pub funcs: Vec<GoFunc>,
     pub package_vars: Vec<GoPackageVar>,
     pub field_writes: Vec<GoFieldWrite>,
@@ -124,6 +125,7 @@ pub struct GoFileFacts {
 
 type LocalTypeMap = FxHashMap<String, (Option<String>, String)>;
 
+#[derive(Clone)]
 struct LocalBindings {
     types: LocalTypeMap,
     names: FxHashSet<String>,
@@ -150,8 +152,8 @@ pub fn extract_go_file(
     let root = tree.root_node();
     let src = source.as_bytes();
 
-    // Check `package documentation` before failing on body syntax errors, matching `go/build`.
-    let package_name = find_package_name(root, src);
+    // Check initial `package documentation` before failing on body syntax errors, matching `go/build`.
+    let package_name = find_initial_package_name(root, src);
     if package_name.as_deref() == Some("documentation") {
         return Ok(GoFileFacts {
             package_name: "documentation".to_string(),
@@ -162,7 +164,7 @@ pub fn extract_go_file(
         return Err(format!("{rel_path}: Go syntax error"));
     }
     let Some(package_name) = package_name else {
-        return Err(format!("{rel_path}: missing Go package clause"));
+        return Err(format!("{rel_path}: missing initial Go package clause"));
     };
 
     let mut facts = GoFileFacts {
@@ -185,7 +187,7 @@ pub fn extract_go_file(
     let std_aliases = collect_std_aliases(&facts.imports);
     facts.http_aliases = std_aliases.http.clone();
 
-    let mut pkg_var_types: FxHashMap<String, (Option<String>, String)> = FxHashMap::default();
+    let mut pkg_var_types: LocalTypeMap = FxHashMap::default();
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         match child.kind() {
@@ -213,20 +215,18 @@ pub fn extract_go_file(
     Ok(facts)
 }
 
-fn find_package_name(root: Node<'_>, src: &[u8]) -> Option<String> {
+/// Go requires the `package` clause to be the first non-comment declaration in a file.
+fn find_initial_package_name(root: Node<'_>, src: &[u8]) -> Option<String> {
     let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        if child.kind() != "package_clause" {
-            continue;
-        }
-        if let Some(pkg) = first_named_of_kind(child, "package_identifier") {
-            let name = node_text(pkg, src);
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
-        }
+    let first = root
+        .named_children(&mut cursor)
+        .find(|n| n.kind() != "comment")?;
+    if first.kind() != "package_clause" {
+        return None;
     }
-    None
+    let pkg = first_named_of_kind(first, "package_identifier")?;
+    let name = node_text(pkg, src);
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 fn collect_std_aliases(imports: &[GoImport]) -> StdAliases {
@@ -460,6 +460,11 @@ fn extract_type_spec(spec: Node<'_>, src: &[u8], facts: &mut GoFileFacts) {
         "function_type" => {
             facts.func_type_defs.push(name);
         }
+        "type_identifier" | "qualified_type" | "generic_type" => {
+            if let Some(tref) = extract_named_type_ref(type_node, src) {
+                facts.type_chains.push((name, tref));
+            }
+        }
         _ => {}
     }
 }
@@ -487,8 +492,8 @@ fn push_field_decl(field_decl: Node<'_>, src: &[u8], out: &mut Vec<GoField>) {
     let tag = field_decl
         .child_by_field_name("tag")
         .map(|t| {
-            decode_go_string_literal(node_text(t, src), "tag")
-                .unwrap_or_else(|_| node_text(t, src).to_string())
+            let raw = node_text(t, src);
+            decode_go_string_bytes(raw, "tag").unwrap_or_else(|_| raw.as_bytes().to_vec())
         })
         .unwrap_or_default();
     let type_ref = extract_named_type_ref(type_node, src);
@@ -569,7 +574,7 @@ fn extract_pkg_var_decl(
     src: &[u8],
     std_aliases: &StdAliases,
     facts: &mut GoFileFacts,
-    pkg_var_types: &mut FxHashMap<String, (Option<String>, String)>,
+    pkg_var_types: &mut LocalTypeMap,
 ) {
     let mut cursor = decl.walk();
     for child in decl.named_children(&mut cursor) {
@@ -588,7 +593,7 @@ fn extract_pkg_var_spec_list(
     src: &[u8],
     std_aliases: &StdAliases,
     facts: &mut GoFileFacts,
-    pkg_var_types: &mut FxHashMap<String, (Option<String>, String)>,
+    pkg_var_types: &mut LocalTypeMap,
 ) {
     let mut inner = list.walk();
     for spec in list.named_children(&mut inner) {
@@ -603,7 +608,7 @@ fn push_pkg_var_spec(
     src: &[u8],
     std_aliases: &StdAliases,
     facts: &mut GoFileFacts,
-    pkg_var_types: &mut FxHashMap<String, (Option<String>, String)>,
+    pkg_var_types: &mut LocalTypeMap,
 ) {
     let type_ref = spec
         .child_by_field_name("type")
@@ -673,7 +678,7 @@ fn extract_func_decl(
     decl: Node<'_>,
     src: &[u8],
     std_aliases: &StdAliases,
-    pkg_var_types: &FxHashMap<String, (Option<String>, String)>,
+    pkg_var_types: &LocalTypeMap,
     facts: &mut GoFileFacts,
 ) {
     let Some(name_node) = decl.child_by_field_name("name") else {
@@ -691,8 +696,8 @@ fn extract_func_decl(
     let forward_target = body.and_then(|b| detect_forward_call(b, &params, None, src));
 
     if let Some(body_node) = body {
-        let locals = seed_locals(&params, None, pkg_var_types);
-        scan_body_facts(body_node, src, None, &locals, facts);
+        let mut locals = seed_locals(&params, None, pkg_var_types);
+        scan_scoped_node(body_node, src, None, &mut locals, facts);
     }
 
     facts.funcs.push(GoFunc {
@@ -710,7 +715,7 @@ fn extract_method_decl(
     decl: Node<'_>,
     src: &[u8],
     std_aliases: &StdAliases,
-    pkg_var_types: &FxHashMap<String, (Option<String>, String)>,
+    pkg_var_types: &LocalTypeMap,
     facts: &mut GoFileFacts,
 ) {
     let Some(name_node) = decl.child_by_field_name("name") else {
@@ -746,8 +751,8 @@ fn extract_method_decl(
     }
 
     if let Some(body_node) = body {
-        let locals = seed_locals(&params, recv_info.as_ref(), pkg_var_types);
-        scan_body_facts(body_node, src, receiver_type.as_deref(), &locals, facts);
+        let mut locals = seed_locals(&params, recv_info.as_ref(), pkg_var_types);
+        scan_scoped_node(body_node, src, receiver_type.as_deref(), &mut locals, facts);
     }
 
     facts.funcs.push(GoFunc {
@@ -830,7 +835,7 @@ fn is_http_handler_signature(
         return false;
     }
     if let Some(res) = decl.child_by_field_name("result")
-        && let Some(tref) = extract_named_type_ref(res, src)
+        && let Some(tref) = extract_single_result_type_ref(res, src)
         && let Some(alias) = tref.pkg_alias.as_deref()
         && http_aliases.contains(alias)
         && matches!(tref.type_name.as_str(), "Handler" | "HandlerFunc")
@@ -854,6 +859,19 @@ fn is_http_handler_signature(
                 && t.type_name == "Request"
         });
     is_writer && is_req
+}
+
+/// Extracts the type reference from a single Go function result, whether bare (`h.Handler`),
+/// parenthesized (`(h.Handler)`), or named (`(out h.Handler)`).
+fn extract_single_result_type_ref(result: Node<'_>, src: &[u8]) -> Option<GoTypeRef> {
+    if result.kind() != "parameter_list" {
+        return extract_named_type_ref(result, src);
+    }
+    let params = extract_params(result, src);
+    if params.len() != 1 {
+        return None;
+    }
+    params.into_iter().next()?.type_ref
 }
 
 fn detect_forward_call(
@@ -969,58 +987,136 @@ fn seed_locals(
     }
 }
 
-fn scan_body_facts(
-    body: Node<'_>,
+fn creates_lexical_scope(kind: &str) -> bool {
+    matches!(
+        kind,
+        "block"
+            | "if_statement"
+            | "for_statement"
+            | "expression_switch_statement"
+            | "type_switch_statement"
+            | "select_statement"
+            | "expression_case"
+            | "type_case"
+            | "communication_case"
+            | "default_case"
+            | "func_literal"
+    )
+}
+
+fn scan_scoped_node(
+    node: Node<'_>,
     src: &[u8],
     owner_type: Option<&str>,
-    initial: &LocalBindings,
+    locals: &mut LocalBindings,
     facts: &mut GoFileFacts,
 ) {
-    let mut local_types = initial.types.clone();
-    let mut local_names = initial.names.clone();
-    let mut stack = vec![body];
-    while let Some(node) = stack.pop() {
-        match node.kind() {
-            "short_var_declaration" => {
-                record_short_var_types(node, src, &mut local_types, &mut local_names);
-            }
-            "range_clause" => {
-                record_range_locals(node, src, &mut local_types, &mut local_names);
-            }
-            "var_spec" => {
-                record_local_var_spec(node, src, &mut local_types, &mut local_names);
-            }
-            "assignment_statement" => {
-                record_assignment_writes(node, src, owner_type, &local_types, &local_names, facts);
-            }
-            "inc_statement" | "dec_statement" => {
-                let mut c = node.walk();
-                if let Some(target) = node.named_children(&mut c).next() {
-                    record_write_lhs(target, src, owner_type, &local_types, &local_names, facts);
-                }
-            }
-            "call_expression" => {
-                record_call_facts(node, src, owner_type, &local_types, &local_names, facts);
-            }
-            "composite_literal" => {
-                record_composite_type_edge(node, src, owner_type, facts);
-            }
-            _ => {}
+    if creates_lexical_scope(node.kind()) {
+        let mut inner = locals.clone();
+        if node.kind() == "func_literal"
+            && let Some(params_node) = node.child_by_field_name("parameters")
+        {
+            bind_closure_params(params_node, src, &mut inner);
         }
-        let mut cursor = node.walk();
-        let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
-            stack.push(child);
+        scan_children_in_order(node, src, owner_type, &mut inner, facts);
+        return;
+    }
+
+    match node.kind() {
+        "short_var_declaration" => {
+            scan_rhs_before_decl(
+                node.child_by_field_name("right"),
+                src,
+                owner_type,
+                locals,
+                facts,
+            );
+            record_short_var_types(node, src, locals);
+            return;
+        }
+        "range_clause" => {
+            scan_rhs_before_decl(
+                node.child_by_field_name("right"),
+                src,
+                owner_type,
+                locals,
+                facts,
+            );
+            handle_range_clause(node, src, owner_type, locals, facts);
+            return;
+        }
+        "var_spec" => {
+            scan_rhs_before_decl(
+                node.child_by_field_name("value"),
+                src,
+                owner_type,
+                locals,
+                facts,
+            );
+            record_local_var_spec(node, src, locals);
+            return;
+        }
+        "assignment_statement" => {
+            record_assignment_writes(node, src, owner_type, locals, facts);
+        }
+        "inc_statement" | "dec_statement" => {
+            let mut c = node.walk();
+            if let Some(target) = node.named_children(&mut c).next() {
+                record_write_lhs(target, src, owner_type, locals, facts);
+            }
+        }
+        "call_expression" => {
+            record_call_facts(node, src, owner_type, locals, facts);
+        }
+        "composite_literal" => {
+            record_composite_type_edge(node, src, owner_type, facts);
+        }
+        _ => {}
+    }
+
+    scan_children_in_order(node, src, owner_type, locals, facts);
+}
+
+fn scan_children_in_order(
+    node: Node<'_>,
+    src: &[u8],
+    owner_type: Option<&str>,
+    locals: &mut LocalBindings,
+    facts: &mut GoFileFacts,
+) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        scan_scoped_node(child, src, owner_type, locals, facts);
+    }
+}
+
+fn scan_rhs_before_decl(
+    rhs: Option<Node<'_>>,
+    src: &[u8],
+    owner_type: Option<&str>,
+    locals: &mut LocalBindings,
+    facts: &mut GoFileFacts,
+) {
+    if let Some(node) = rhs {
+        scan_scoped_node(node, src, owner_type, locals, facts);
+    }
+}
+
+fn bind_closure_params(params_node: Node<'_>, src: &[u8], locals: &mut LocalBindings) {
+    for param in extract_params(params_node, src) {
+        let Some(pname) = param.name else {
+            continue;
+        };
+        locals.names.insert(pname.clone());
+        if let Some(tref) = param.type_ref {
+            locals.types.insert(pname, (tref.pkg_alias, tref.type_name));
+        } else {
+            locals.types.remove(&pname);
         }
     }
 }
 
-fn record_short_var_types(
-    node: Node<'_>,
-    src: &[u8],
-    local_types: &mut FxHashMap<String, (Option<String>, String)>,
-    local_names: &mut FxHashSet<String>,
-) {
+fn record_short_var_types(node: Node<'_>, src: &[u8], locals: &mut LocalBindings) {
     let lhs = collect_expr_list(node.child_by_field_name("left"));
     let rhs = collect_expr_list(node.child_by_field_name("right"));
     for (idx, lnode) in lhs.iter().enumerate() {
@@ -1031,40 +1127,55 @@ fn record_short_var_types(
         if name == "_" {
             continue;
         }
-        local_names.insert(name.clone());
+        locals.names.insert(name.clone());
         let inferred = rhs.get(idx).and_then(|r| infer_expr_type(*r, src));
         if let Some(tref) = inferred {
-            local_types.insert(name, (tref.pkg_alias, tref.type_name));
+            locals.types.insert(name, (tref.pkg_alias, tref.type_name));
         } else {
-            local_types.remove(&name);
+            locals.types.remove(&name);
         }
     }
 }
 
-fn record_range_locals(
+fn handle_range_clause(
     node: Node<'_>,
     src: &[u8],
-    local_types: &mut FxHashMap<String, (Option<String>, String)>,
-    local_names: &mut FxHashSet<String>,
+    owner_type: Option<&str>,
+    locals: &mut LocalBindings,
+    facts: &mut GoFileFacts,
 ) {
+    let is_short_decl = range_uses_short_decl(node, src);
     for lnode in collect_expr_list(node.child_by_field_name("left")) {
-        if lnode.kind() != "identifier" {
+        if is_short_decl {
+            bind_range_ident(lnode, src, locals);
             continue;
         }
-        let name = node_text(lnode, src);
-        if name != "_" {
-            local_names.insert(name.to_string());
-            local_types.remove(name);
-        }
+        record_write_lhs(lnode, src, owner_type, locals, facts);
     }
 }
 
-fn record_local_var_spec(
-    spec: Node<'_>,
-    src: &[u8],
-    local_types: &mut FxHashMap<String, (Option<String>, String)>,
-    local_names: &mut FxHashSet<String>,
-) {
+fn bind_range_ident(lnode: Node<'_>, src: &[u8], locals: &mut LocalBindings) {
+    if lnode.kind() != "identifier" {
+        return;
+    }
+    let name = node_text(lnode, src);
+    if name != "_" {
+        locals.names.insert(name.to_string());
+        locals.types.remove(name);
+    }
+}
+
+fn range_uses_short_decl(range_node: Node<'_>, src: &[u8]) -> bool {
+    let mut cursor = range_node.walk();
+    for child in range_node.children(&mut cursor) {
+        if !child.is_named() && node_text(child, src) == ":=" {
+            return true;
+        }
+    }
+    false
+}
+
+fn record_local_var_spec(spec: Node<'_>, src: &[u8], locals: &mut LocalBindings) {
     let type_ref = spec
         .child_by_field_name("type")
         .and_then(|t| extract_named_type_ref(t, src));
@@ -1076,14 +1187,14 @@ fn record_local_var_spec(
         if name == "_" {
             continue;
         }
-        local_names.insert(name.clone());
+        locals.names.insert(name.clone());
         let inferred = type_ref
             .clone()
             .or_else(|| values.get(idx).and_then(|v| infer_expr_type(*v, src)));
         if let Some(tref) = inferred {
-            local_types.insert(name, (tref.pkg_alias, tref.type_name));
+            locals.types.insert(name, (tref.pkg_alias, tref.type_name));
         } else {
-            local_types.remove(&name);
+            locals.types.remove(&name);
         }
     }
 }
@@ -1092,12 +1203,11 @@ fn record_assignment_writes(
     node: Node<'_>,
     src: &[u8],
     owner_type: Option<&str>,
-    local_types: &FxHashMap<String, (Option<String>, String)>,
-    local_names: &FxHashSet<String>,
+    locals: &LocalBindings,
     facts: &mut GoFileFacts,
 ) {
     for lhs in collect_expr_list(node.child_by_field_name("left")) {
-        record_write_lhs(lhs, src, owner_type, local_types, local_names, facts);
+        record_write_lhs(lhs, src, owner_type, locals, facts);
     }
 }
 
@@ -1105,8 +1215,7 @@ fn record_write_lhs(
     lhs: Node<'_>,
     src: &[u8],
     owner_type: Option<&str>,
-    local_types: &FxHashMap<String, (Option<String>, String)>,
-    local_names: &FxHashSet<String>,
+    locals: &LocalBindings,
     facts: &mut GoFileFacts,
 ) {
     let target = unwrap_index_lhs(lhs);
@@ -1121,7 +1230,7 @@ fn record_write_lhs(
         let field_name = node_text(field, src).to_string();
         let line = node_line(target);
         if operand.kind() == "identifier"
-            && let Some((pkg, ty)) = local_types.get(op_text)
+            && let Some((pkg, ty)) = locals.types.get(op_text)
         {
             facts.field_writes.push(GoFieldWrite {
                 owner_type: owner_type.map(str::to_string),
@@ -1133,7 +1242,7 @@ fn record_write_lhs(
             return;
         }
         if operand.kind() == "identifier"
-            && !local_names.contains(op_text)
+            && !locals.names.contains(op_text)
             && is_exported(&field_name)
         {
             facts.var_writes.push(GoVarWrite {
@@ -1146,7 +1255,7 @@ fn record_write_lhs(
     }
     if target.kind() == "identifier" {
         let name = node_text(target, src);
-        if is_exported(name) && !local_names.contains(name) {
+        if is_exported(name) && !locals.names.contains(name) {
             facts.var_writes.push(GoVarWrite {
                 target_pkg: None,
                 var_name: name.to_string(),
@@ -1170,8 +1279,7 @@ fn record_call_facts(
     call: Node<'_>,
     src: &[u8],
     owner_type: Option<&str>,
-    local_types: &FxHashMap<String, (Option<String>, String)>,
-    local_names: &FxHashSet<String>,
+    locals: &LocalBindings,
     facts: &mut GoFileFacts,
 ) {
     let Some(func_node) = call.child_by_field_name("function") else {
@@ -1193,8 +1301,8 @@ fn record_call_facts(
         && let Some(pkg_node) = operand.child_by_field_name("operand")
         && let Some(var_node) = operand.child_by_field_name("field")
         && pkg_node.kind() == "identifier"
-        && !local_names.contains(node_text(pkg_node, src))
-        && !local_types.contains_key(node_text(pkg_node, src))
+        && !locals.names.contains(node_text(pkg_node, src))
+        && !locals.types.contains_key(node_text(pkg_node, src))
         && is_exported(node_text(var_node, src))
         && is_mutating_var_method(method_name)
     {
@@ -1207,7 +1315,7 @@ fn record_call_facts(
 
     if let Some(owner) = owner_type
         && operand.kind() == "identifier"
-        && let Some((pkg, ty)) = local_types.get(node_text(operand, src))
+        && let Some((pkg, ty)) = locals.types.get(node_text(operand, src))
     {
         facts.type_edges.push(GoTypeEdge {
             from_type: owner.to_string(),

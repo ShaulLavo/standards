@@ -15,8 +15,7 @@ struct StructIndex<'a> {
 
 struct WorkspaceIndex<'a> {
     structs_by_pkg_name: FxHashMap<(usize, &'a str), StructIndex<'a>>,
-    callback_ifaces: FxHashSet<(usize, &'a str)>,
-    func_type_defs: FxHashSet<(usize, &'a str)>,
+    callable_types: FxHashSet<(usize, &'a str)>,
     file_alias_to_pkg: Vec<FxHashMap<&'a str, usize>>,
     file_pkg_idx: Vec<usize>,
 }
@@ -42,9 +41,17 @@ fn build_workspace_index<'a>(ws: &'a LoadedGoWorkspace) -> WorkspaceIndex<'a> {
         }
     }
 
+    let mut file_alias_to_pkg = Vec::with_capacity(ws.files.len());
+    for resolved in &ws.resolved_imports {
+        let mut map: FxHashMap<&str, usize> = FxHashMap::default();
+        for (alias, pkg_idx) in resolved {
+            map.insert(alias.as_str(), *pkg_idx);
+        }
+        file_alias_to_pkg.push(map);
+    }
+
     let mut method_owners: FxHashSet<(usize, &str)> = FxHashSet::default();
-    let mut callback_ifaces: FxHashSet<(usize, &str)> = FxHashSet::default();
-    let mut func_type_defs: FxHashSet<(usize, &str)> = FxHashSet::default();
+    let mut callable_types: FxHashSet<(usize, &str)> = FxHashSet::default();
     for (fidx, file) in ws.files.iter().enumerate() {
         let pkg_idx = file_pkg_idx[fidx];
         for func in &file.facts.funcs {
@@ -54,13 +61,15 @@ fn build_workspace_index<'a>(ws: &'a LoadedGoWorkspace) -> WorkspaceIndex<'a> {
         }
         for iface in &file.facts.interfaces {
             if iface.is_callback_only {
-                callback_ifaces.insert((pkg_idx, iface.name.as_str()));
+                callable_types.insert((pkg_idx, iface.name.as_str()));
             }
         }
         for ft in &file.facts.func_type_defs {
-            func_type_defs.insert((pkg_idx, ft.as_str()));
+            callable_types.insert((pkg_idx, ft.as_str()));
         }
     }
+
+    propagate_callable_type_chains(ws, &file_pkg_idx, &file_alias_to_pkg, &mut callable_types);
 
     let mut structs_by_pkg_name: FxHashMap<(usize, &str), StructIndex<'a>> = FxHashMap::default();
     for (fidx, file) in ws.files.iter().enumerate() {
@@ -78,22 +87,64 @@ fn build_workspace_index<'a>(ws: &'a LoadedGoWorkspace) -> WorkspaceIndex<'a> {
         }
     }
 
-    let mut file_alias_to_pkg = Vec::with_capacity(ws.files.len());
-    for resolved in &ws.resolved_imports {
-        let mut map: FxHashMap<&str, usize> = FxHashMap::default();
-        for (alias, pkg_idx) in resolved {
-            map.insert(alias.as_str(), *pkg_idx);
-        }
-        file_alias_to_pkg.push(map);
-    }
-
     WorkspaceIndex {
         structs_by_pkg_name,
-        callback_ifaces,
-        func_type_defs,
+        callable_types,
         file_alias_to_pkg,
         file_pkg_idx,
     }
+}
+
+/// Propagates callable status across Go type definitions and aliases (`type Base func(); type Hook Base`).
+fn propagate_callable_type_chains<'a>(
+    ws: &'a LoadedGoWorkspace,
+    file_pkg_idx: &[usize],
+    file_alias_to_pkg: &[FxHashMap<&'a str, usize>],
+    callable_types: &mut FxHashSet<(usize, &'a str)>,
+) {
+    loop {
+        let mut changed = false;
+        for (fidx, file) in ws.files.iter().enumerate() {
+            let pkg_idx = file_pkg_idx[fidx];
+            for (name, target_ref) in &file.facts.type_chains {
+                let target_is_callable = is_type_ref_callable(
+                    target_ref,
+                    fidx,
+                    file_pkg_idx,
+                    file_alias_to_pkg,
+                    ws,
+                    callable_types,
+                );
+                if target_is_callable {
+                    changed |= callable_types.insert((pkg_idx, name.as_str()));
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn is_type_ref_callable(
+    tref: &crate::extract::GoTypeRef,
+    file_idx: usize,
+    file_pkg_idx: &[usize],
+    file_alias_to_pkg: &[FxHashMap<&str, usize>],
+    ws: &LoadedGoWorkspace,
+    callable_types: &FxHashSet<(usize, &str)>,
+) -> bool {
+    if let Some(alias) = tref.pkg_alias.as_deref()
+        && ws.files[file_idx].facts.http_aliases.contains(alias)
+        && matches!(tref.type_name.as_str(), "Handler" | "HandlerFunc")
+    {
+        return true;
+    }
+    let target_pkg = match tref.pkg_alias.as_deref() {
+        None => Some(file_pkg_idx[file_idx]),
+        Some(alias) => file_alias_to_pkg[file_idx].get(alias).copied(),
+    };
+    target_pkg.is_some_and(|pkg| callable_types.contains(&(pkg, tref.type_name.as_str())))
 }
 
 fn resolve_target_pkg(
@@ -324,21 +375,14 @@ fn is_declared_callable_field(
     let Some(tref) = &field.type_ref else {
         return false;
     };
-    if let Some(alias) = tref.pkg_alias.as_deref()
-        && ws.files[def_file_idx].facts.http_aliases.contains(alias)
-        && matches!(tref.type_name.as_str(), "Handler" | "HandlerFunc")
-    {
-        return true;
-    }
-    let Some(pkg) = resolve_target_pkg(index, def_file_idx, tref.pkg_alias.as_deref()) else {
-        return false;
-    };
-    index
-        .callback_ifaces
-        .contains(&(pkg, tref.type_name.as_str()))
-        || index
-            .func_type_defs
-            .contains(&(pkg, tref.type_name.as_str()))
+    is_type_ref_callable(
+        tref,
+        def_file_idx,
+        &index.file_pkg_idx,
+        &index.file_alias_to_pkg,
+        ws,
+        &index.callable_types,
+    )
 }
 
 fn run_shared_state(
@@ -564,10 +608,39 @@ fn emit_wide_injection(
     });
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum TypeShape {
+    Struct(Vec<(String, String, Vec<u8>)>),
+    Interface(Vec<String>),
+}
+
+impl TypeShape {
+    fn hash8(&self) -> String {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        match self {
+            TypeShape::Struct(fields) => {
+                fnv1a_update(&mut h, b"struct");
+                for (name, ty, tag) in fields {
+                    fnv1a_len_prefixed(&mut h, name.as_bytes());
+                    fnv1a_len_prefixed(&mut h, ty.as_bytes());
+                    fnv1a_len_prefixed(&mut h, tag);
+                }
+            }
+            TypeShape::Interface(members) => {
+                fnv1a_update(&mut h, b"interface");
+                for m in members {
+                    fnv1a_len_prefixed(&mut h, m.as_bytes());
+                }
+            }
+        }
+        format!("{:08x}", (h >> 32) as u32 ^ (h as u32))
+    }
+}
+
 fn run_duplicate_type(ws: &LoadedGoWorkspace, config: &Config, out: &mut Vec<Finding>) {
     let min_members =
         usize::try_from(config.rule_limit("duplicate-type", "minMembers")).expect("fits");
-    type DupKey = (usize, String, String);
+    type DupKey = (usize, String, TypeShape);
     let mut groups: BTreeMap<DupKey, BTreeMap<String, u32>> = BTreeMap::new();
 
     for file in &ws.files {
@@ -575,16 +648,14 @@ fn run_duplicate_type(ws: &LoadedGoWorkspace, config: &Config, out: &mut Vec<Fin
             if st.fields.len() < min_members {
                 continue;
             }
-            let mut members: Vec<String> = st
+            let mut fields: Vec<(String, String, Vec<u8>)> = st
                 .fields
                 .iter()
-                .map(|f| format!("{}:{}:{}", f.name, f.type_text, f.tag))
+                .map(|f| (f.name.clone(), f.type_text.clone(), f.tag.clone()))
                 .collect();
-            members.sort();
-            let shape = format!("struct:{}", members.join(";"));
-            let hash = fnv1a_hash8(&shape);
+            fields.sort();
             groups
-                .entry((file.module_idx, st.name.clone(), hash))
+                .entry((file.module_idx, st.name.clone(), TypeShape::Struct(fields)))
                 .or_default()
                 .entry(file.rel_path.clone())
                 .and_modify(|l| *l = (*l).min(st.line))
@@ -596,10 +667,12 @@ fn run_duplicate_type(ws: &LoadedGoWorkspace, config: &Config, out: &mut Vec<Fin
             }
             let mut members = iface.members.clone();
             members.sort();
-            let shape = format!("interface:{}", members.join(";"));
-            let hash = fnv1a_hash8(&shape);
             groups
-                .entry((file.module_idx, iface.name.clone(), hash))
+                .entry((
+                    file.module_idx,
+                    iface.name.clone(),
+                    TypeShape::Interface(members),
+                ))
                 .or_default()
                 .entry(file.rel_path.clone())
                 .and_modify(|l| *l = (*l).min(iface.line))
@@ -607,11 +680,15 @@ fn run_duplicate_type(ws: &LoadedGoWorkspace, config: &Config, out: &mut Vec<Fin
         }
     }
 
-    for ((mod_idx, type_name, hash8), copies) in groups {
+    let mut used_keys: FxHashSet<String> = FxHashSet::default();
+    for ((mod_idx, type_name, shape), copies) in groups {
         if copies.len() < 2 {
             continue;
         }
         let mod_label = &ws.modules[mod_idx].rel_dir;
+        let hash8 = shape.hash8();
+        let base_key = scoped_key(Language::Go, "", format!("{mod_label}#{type_name}#{hash8}"));
+        let key = disambiguate_dup_key(base_key, &mut used_keys);
         let (first_file, first_line) = copies.iter().next().expect("at least 2 copies");
         let notes: Vec<String> = copies
             .iter()
@@ -620,7 +697,7 @@ fn run_duplicate_type(ws: &LoadedGoWorkspace, config: &Config, out: &mut Vec<Fin
         out.push(Finding {
             rule: "duplicate-type".to_string(),
             language: Language::Go,
-            key: scoped_key(Language::Go, "", format!("{mod_label}#{type_name}#{hash8}")),
+            key,
             measure: u32::try_from(copies.len()).expect("fits in u32"),
             unit: "copies".to_string(),
             title: format!(
@@ -634,11 +711,29 @@ fn run_duplicate_type(ws: &LoadedGoWorkspace, config: &Config, out: &mut Vec<Fin
     }
 }
 
-fn fnv1a_hash8(input: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in input.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+fn disambiguate_dup_key(base: String, used: &mut FxHashSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
     }
-    format!("{:08x}", (hash >> 32) as u32 ^ (hash as u32))
+    let mut n = 2u32;
+    loop {
+        let candidate = format!("{base}#{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn fnv1a_len_prefixed(hash: &mut u64, data: &[u8]) {
+    let len = u64::try_from(data.len()).unwrap_or(u64::MAX).to_le_bytes();
+    fnv1a_update(hash, &len);
+    fnv1a_update(hash, data);
+}
+
+fn fnv1a_update(hash: &mut u64, data: &[u8]) {
+    for &byte in data {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
 }
