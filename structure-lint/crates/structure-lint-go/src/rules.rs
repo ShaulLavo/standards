@@ -102,28 +102,33 @@ fn propagate_callable_type_chains<'a>(
     file_alias_to_pkg: &[FxHashMap<&'a str, usize>],
     callable_types: &mut FxHashSet<(usize, &'a str)>,
 ) {
-    loop {
-        let mut changed = false;
-        for (fidx, file) in ws.files.iter().enumerate() {
-            let pkg_idx = file_pkg_idx[fidx];
-            for (name, target_ref) in &file.facts.type_chains {
-                let target_is_callable = is_type_ref_callable(
-                    target_ref,
-                    fidx,
-                    file_pkg_idx,
-                    file_alias_to_pkg,
-                    ws,
-                    callable_types,
-                );
-                if target_is_callable {
-                    changed |= callable_types.insert((pkg_idx, name.as_str()));
-                }
+    while run_callable_chain_pass(ws, file_pkg_idx, file_alias_to_pkg, callable_types) {}
+}
+
+fn run_callable_chain_pass<'a>(
+    ws: &'a LoadedGoWorkspace,
+    file_pkg_idx: &[usize],
+    file_alias_to_pkg: &[FxHashMap<&'a str, usize>],
+    callable_types: &mut FxHashSet<(usize, &'a str)>,
+) -> bool {
+    let mut changed = false;
+    for (fidx, file) in ws.files.iter().enumerate() {
+        let pkg_idx = file_pkg_idx[fidx];
+        for (name, target_ref) in &file.facts.type_chains {
+            let target_is_callable = is_type_ref_callable(
+                target_ref,
+                fidx,
+                file_pkg_idx,
+                file_alias_to_pkg,
+                ws,
+                callable_types,
+            );
+            if target_is_callable {
+                changed |= callable_types.insert((pkg_idx, name.as_str()));
             }
         }
-        if !changed {
-            break;
-        }
     }
+    changed
 }
 
 fn is_type_ref_callable(

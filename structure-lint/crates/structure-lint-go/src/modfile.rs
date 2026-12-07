@@ -3,6 +3,7 @@ pub struct ReplaceRule {
     pub old_path: String,
     pub old_version: Option<String>,
     pub new_path: String,
+    pub new_version: Option<String>,
     pub is_local: bool,
 }
 
@@ -117,8 +118,8 @@ fn parse_replace_args(args: &[String], path_label: &str) -> Result<ReplaceRule, 
         None
     };
     let new_path = args[arrow + 1].clone();
-    let has_new_version = arrow + 2 < args.len();
-    let is_local = !has_new_version
+    let new_version = args.get(arrow + 2).cloned();
+    let is_local = new_version.is_none()
         || new_path.starts_with("./")
         || new_path.starts_with("../")
         || new_path.starts_with('/');
@@ -126,6 +127,7 @@ fn parse_replace_args(args: &[String], path_label: &str) -> Result<ReplaceRule, 
         old_path,
         old_version,
         new_path,
+        new_version,
         is_local,
     })
 }

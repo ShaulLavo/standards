@@ -152,6 +152,7 @@ pub fn load_go_workspace(
 
     // Collect every member module's replaces into its workspace so sibling workspace members
     // see each other's replacements while keeping each declaring manifest's base directory.
+    // Validate that no two member go.mod files declare conflicting replacements unless go.work overrides them.
     for seed in &seeds {
         let ws_entry = workspace_replaces.entry(seed.workspace_id).or_default();
         for rule in &seed.modfile.replaces {
@@ -162,6 +163,7 @@ pub fn load_go_workspace(
             });
         }
     }
+    validate_workspace_replaces(&workspace_replaces)?;
 
     let mut modules: Vec<LoadedGoModule> = Vec::with_capacity(seeds.len());
     for seed in seeds {
@@ -236,7 +238,7 @@ pub fn load_go_workspace(
     }
 
     let built = build_packages(&files);
-    let resolved = resolve_workspace_imports(root, &modules, &built, &files);
+    let resolved = resolve_workspace_imports(root, &modules, &built, &files, &target);
 
     Ok(LoadedGoWorkspace {
         modules,
@@ -250,14 +252,24 @@ pub fn load_go_workspace(
 }
 
 fn parse_mod_ignore(mod_dir: &Path, raw: &str) -> Option<ModIgnore> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("./") || trimmed.starts_with('/') || trimmed == "." {
-        return Some(ModIgnore::Anchored(resolve_lexical_dir(mod_dir, trimmed)));
+    // Per Go's `cmd/go/internal/search.NewIgnorePatterns`, ONLY `./` anchors to the module root.
+    // Patterns with or without a leading `/` (like `/generated` or `generated`) match at any depth.
+    if let Some(rel) = trimmed.strip_prefix("./") {
+        let clean = rel.trim_end_matches('/');
+        if clean.is_empty() {
+            return Some(ModIgnore::Anchored(mod_dir.to_path_buf()));
+        }
+        return Some(ModIgnore::Anchored(resolve_lexical_dir(mod_dir, clean)));
+    }
+    if trimmed == "." {
+        return Some(ModIgnore::Anchored(mod_dir.to_path_buf()));
     }
     let parts: Vec<String> = trimmed
+        .trim_matches('/')
         .split('/')
         .filter(|seg| !seg.is_empty() && *seg != ".")
         .map(str::to_string)
@@ -266,6 +278,56 @@ fn parse_mod_ignore(mod_dir: &Path, raw: &str) -> Option<ModIgnore> {
         return None;
     }
     Some(ModIgnore::AnyDepth(parts))
+}
+
+#[derive(PartialEq, Eq)]
+enum NormalizedReplaceTarget {
+    Local(PathBuf),
+    Remote(String, Option<String>),
+}
+
+fn validate_workspace_replaces(ws_replaces: &WorkspaceReplaces) -> Result<(), ScanError> {
+    for replaces in ws_replaces.values() {
+        validate_single_workspace_replaces(replaces)?;
+    }
+    Ok(())
+}
+
+fn validate_single_workspace_replaces(replaces: &[ScopedReplace]) -> Result<(), ScanError> {
+    let overrides: FxHashSet<(&str, Option<&str>)> = replaces
+        .iter()
+        .filter(|r| r.from_workspace)
+        .map(|r| (r.rule.old_path.as_str(), r.rule.old_version.as_deref()))
+        .collect();
+
+    let mut seen: FxHashMap<(&str, Option<&str>), NormalizedReplaceTarget> = FxHashMap::default();
+    for rep in replaces.iter().filter(|r| !r.from_workspace) {
+        let key = (rep.rule.old_path.as_str(), rep.rule.old_version.as_deref());
+        if overrides.contains(&key) {
+            continue;
+        }
+        let target = normalize_replace_target(rep);
+        if let Some(prev) = seen.get(&key) {
+            if *prev != target {
+                return Err(ScanError::Setup(format!(
+                    "conflicting workspace replacements for \"{}\"",
+                    rep.rule.old_path
+                )));
+            }
+            continue;
+        }
+        seen.insert(key, target);
+    }
+    Ok(())
+}
+
+fn normalize_replace_target(rep: &ScopedReplace) -> NormalizedReplaceTarget {
+    if rep.rule.is_local {
+        let resolved = resolve_lexical_dir(&rep.base_dir, &rep.rule.new_path);
+        let canonical = resolved.canonicalize().unwrap_or(resolved);
+        return NormalizedReplaceTarget::Local(canonical);
+    }
+    NormalizedReplaceTarget::Remote(rep.rule.new_path.clone(), rep.rule.new_version.clone())
 }
 
 fn discover_module_seeds(
@@ -358,11 +420,7 @@ fn load_explicit_projects(
             };
             let ws_id = alloc_ws_id(next_ws_id);
             let (work_seeds, work_replaces) = load_go_work_file(root, &work_path, filter, ws_id)?;
-            for seed in work_seeds {
-                if seen_dirs.insert(seed.dir.clone()) {
-                    seeds.push(seed);
-                }
-            }
+            push_unique_seeds(work_seeds, &mut seen_dirs, &mut seeds);
             ws_replaces.insert(ws_id, work_replaces);
             continue;
         }
@@ -387,6 +445,18 @@ fn load_explicit_projects(
         seeds,
         replaces: ws_replaces,
     })
+}
+
+fn push_unique_seeds(
+    incoming: Vec<ModuleSeed>,
+    seen_dirs: &mut FxHashSet<PathBuf>,
+    seeds: &mut Vec<ModuleSeed>,
+) {
+    for seed in incoming {
+        if seen_dirs.insert(seed.dir.clone()) {
+            seeds.push(seed);
+        }
+    }
 }
 
 fn load_go_work_file(
@@ -731,11 +801,12 @@ struct ResolvedImportsOut {
 
 struct ImportResolveCtx<'a> {
     root: &'a Path,
+    target: &'a GoTarget,
     modules: &'a [LoadedGoModule],
     module_by_canonical_dir: &'a FxHashMap<PathBuf, usize>,
     pkg_by_ws_import: &'a FxHashMap<(usize, String), usize>,
     pkg_by_mod_import: &'a FxHashMap<(usize, String), usize>,
-    ws_selected_ver: &'a FxHashMap<usize, FxHashMap<&'a str, &'a str>>,
+    ws_selected_ver: &'a FxHashMap<usize, FxHashMap<String, String>>,
 }
 
 fn resolve_workspace_imports(
@@ -743,6 +814,7 @@ fn resolve_workspace_imports(
     modules: &[LoadedGoModule],
     built: &BuiltPackages,
     files: &[LoadedGoFile],
+    target: &GoTarget,
 ) -> ResolvedImportsOut {
     let mut edges = Vec::new();
     let mut unresolved = Vec::new();
@@ -759,6 +831,7 @@ fn resolve_workspace_imports(
 
     let ctx = ImportResolveCtx {
         root,
+        target,
         modules,
         module_by_canonical_dir: &module_by_canonical_dir,
         pkg_by_ws_import: &built.by_ws_import,
@@ -791,19 +864,94 @@ fn resolve_workspace_imports(
 
 fn select_workspace_versions(
     modules: &[LoadedGoModule],
-) -> FxHashMap<usize, FxHashMap<&str, &str>> {
-    let mut selected: FxHashMap<usize, FxHashMap<&str, &str>> = FxHashMap::default();
+) -> FxHashMap<usize, FxHashMap<String, String>> {
+    let mut by_ws: BTreeMap<usize, Vec<&LoadedGoModule>> = BTreeMap::new();
     for m in modules {
-        let map = selected.entry(m.workspace_id).or_default();
-        for req in &m.requires {
-            let ver = req.version.as_str();
-            let entry = map.entry(req.path.as_str()).or_insert(ver);
-            if compare_go_semver(ver, entry) == Ordering::Greater {
-                *entry = ver;
+        by_ws.entry(m.workspace_id).or_default().push(m);
+    }
+    let mut out = FxHashMap::default();
+    for (ws_id, ws_mods) in by_ws {
+        out.insert(ws_id, select_single_workspace_versions(&ws_mods));
+    }
+    out
+}
+
+fn select_single_workspace_versions(ws_mods: &[&LoadedGoModule]) -> FxHashMap<String, String> {
+    let mut selected: FxHashMap<String, String> = FxHashMap::default();
+    for m in ws_mods {
+        merge_requires(&m.requires, &mut selected);
+    }
+    let replaces: &[ScopedReplace] = ws_mods.first().map_or(&[], |m| m.replaces.as_slice());
+    let mut loaded_local_mods: FxHashSet<PathBuf> = FxHashSet::default();
+    while expand_local_replace_requires(replaces, &mut selected, &mut loaded_local_mods) {}
+    selected
+}
+
+fn expand_local_replace_requires(
+    replaces: &[ScopedReplace],
+    selected: &mut FxHashMap<String, String>,
+    loaded_local_mods: &mut FxHashSet<PathBuf>,
+) -> bool {
+    let snapshot: Vec<(String, String)> = selected
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut changed = false;
+    for (path, ver) in snapshot {
+        let Some(rep) = find_active_local_replace(replaces, &path, &ver) else {
+            continue;
+        };
+        let target_dir = resolve_lexical_dir(&rep.base_dir, &rep.rule.new_path);
+        let canonical = target_dir.canonicalize().unwrap_or(target_dir);
+        if !loaded_local_mods.insert(canonical.clone()) {
+            continue;
+        }
+        if let Some(reqs) = read_local_mod_requires(&canonical) {
+            changed |= merge_requires(&reqs, selected);
+        }
+    }
+    changed
+}
+
+fn find_active_local_replace<'a>(
+    replaces: &'a [ScopedReplace],
+    mod_path: &str,
+    selected_ver: &str,
+) -> Option<&'a ScopedReplace> {
+    replaces
+        .iter()
+        .filter(|r| r.rule.is_local && r.rule.old_path == mod_path)
+        .filter(|r| {
+            r.rule
+                .old_version
+                .as_deref()
+                .is_none_or(|v| v == selected_ver)
+        })
+        .max_by_key(|r| (r.from_workspace, r.rule.old_version.is_some()))
+}
+
+fn read_local_mod_requires(dir: &Path) -> Option<Vec<RequireRule>> {
+    let raw = fs::read_to_string(dir.join("go.mod")).ok()?;
+    let parsed = parse_go_mod(&raw, "go.mod").ok()?;
+    Some(parsed.requires)
+}
+
+fn merge_requires(reqs: &[RequireRule], selected: &mut FxHashMap<String, String>) -> bool {
+    let mut changed = false;
+    for req in reqs {
+        match selected.get_mut(&req.path) {
+            Some(cur) if compare_go_semver(&req.version, cur) == Ordering::Greater => {
+                *cur = req.version.clone();
+                changed = true;
+            }
+            Some(_) => {}
+            None => {
+                selected.insert(req.path.clone(), req.version.clone());
+                changed = true;
             }
         }
     }
-    selected
+    changed
 }
 
 fn resolve_file_imports(
@@ -888,16 +1036,20 @@ fn resolve_single_import(
 
     let matched_workspace = longest_matching_module_in_workspace(ctx.modules, ws_id, spec);
     if let Some(mod_idx) = matched_workspace {
-        let ws_len = ctx.modules[mod_idx].module_path.len();
+        let target_mod = &ctx.modules[mod_idx];
+        let ws_len = target_mod.module_path.len();
         if has_longer_external_prefix(current_mod, spec, ws_len) && direct_ws_pkg.is_none() {
             return ImportResolution::External;
         }
-        return match direct_ws_pkg {
-            Some(pkg_idx) => ImportResolution::Internal(pkg_idx),
-            None => ImportResolution::Broken(format!(
-                "internal Go package \"{spec}\" not found in active build profile"
-            )),
-        };
+        if let Some(pkg_idx) = direct_ws_pkg {
+            return ImportResolution::Internal(pkg_idx);
+        }
+        if is_valid_ignored_module_package(target_mod, spec, ctx.target) {
+            return ImportResolution::External;
+        }
+        return ImportResolution::Broken(format!(
+            "internal Go package \"{spec}\" not found in active build profile"
+        ));
     }
 
     ImportResolution::External
@@ -974,14 +1126,60 @@ fn resolve_via_replace(
 
 fn replace_version_applies(
     rep: &ScopedReplace,
-    ws_selected: Option<&FxHashMap<&str, &str>>,
+    ws_selected: Option<&FxHashMap<String, String>>,
 ) -> bool {
     let Some(ver) = rep.rule.old_version.as_deref() else {
         return true;
     };
     ws_selected
-        .and_then(|sel| sel.get(rep.rule.old_path.as_str()))
-        .is_some_and(|&selected| selected == ver)
+        .and_then(|sel| sel.get(&rep.rule.old_path))
+        .is_some_and(|selected| selected == ver)
+}
+
+fn is_valid_ignored_module_package(module: &LoadedGoModule, spec: &str, target: &GoTarget) -> bool {
+    let rel_sub = spec[module.module_path.len()..].trim_start_matches('/');
+    if rel_sub.is_empty() {
+        return false;
+    }
+    let pkg_dir = module.dir.join(rel_sub);
+    if !is_mod_ignored_path(&module.dir, &pkg_dir, &module.ignores) {
+        return false;
+    }
+    dir_has_active_go_files(&pkg_dir, target)
+}
+
+fn dir_has_active_go_files(dir: &Path, target: &GoTarget) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if is_active_ignored_go_file(&path, &name, target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_active_ignored_go_file(path: &Path, file_name: &str, target: &GoTarget) -> bool {
+    if !file_name.ends_with(".go")
+        || file_name.ends_with("_test.go")
+        || file_name.starts_with('.')
+        || file_name.starts_with('_')
+        || !good_os_arch_file(file_name, target)
+    {
+        return false;
+    }
+    let Ok(source) = fs::read_to_string(path) else {
+        return false;
+    };
+    should_build(&source, target).unwrap_or(false)
 }
 
 /// Compares two Go module semver strings (`vMAJOR.MINOR.PATCH[-pre][+build]`) per `golang.org/x/mod/semver`.
@@ -1037,16 +1235,14 @@ fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> Ordering {
     let mut ia = pa.split('.');
     let mut ib = pb.split('.');
     loop {
-        match (ia.next(), ib.next()) {
+        let ord = match (ia.next(), ib.next()) {
             (None, None) => return Ordering::Equal,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
-            (Some(sa), Some(sb)) => {
-                let ord = compare_pre_ident(sa, sb);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
+            (Some(sa), Some(sb)) => compare_pre_ident(sa, sb),
+        };
+        if ord != Ordering::Equal {
+            return ord;
         }
     }
 }

@@ -1235,11 +1235,12 @@ func (s *Svc) Run() {}
         "package hook\n\nfunc Set(s *Svc) { s.OnHook = func() {} }\n",
     );
 
-    // Aliased HTTP wrappers with `(h.Handler)` and `(out h.Handler)` exempt from shallow-module.
+    // Aliased HTTP wrappers with 3 direct forwards using `(h.Handler)` / `(out h.Handler)` / `(h.HandlerFunc)`
+    // MUST be exempt from shallow-module, while a non-HTTP 3-forward file in the same package still flags.
     write_file(
         rule_dir.path(),
         "internal/httpwrap/target.go",
-        "package httpwrap\n\nimport h \"net/http\"\n\nfunc Make() h.Handler { return nil }\n",
+        "package httpwrap\n\nimport h \"net/http\"\n\nfunc Make1() h.Handler { return nil }\nfunc Make2() h.Handler { return nil }\nfunc Make3() h.HandlerFunc { return nil }\nfunc Plain1() int { return 1 }\nfunc Plain2() int { return 2 }\nfunc Plain3() int { return 3 }\n",
     );
     write_file(
         rule_dir.path(),
@@ -1252,9 +1253,23 @@ import (
     "example.com/r2/internal/scope"
 )
 
-func W1() (h.Handler) { return h.HandlerFunc(func(h.ResponseWriter, *h.Request) { scope.DirectWrite() }) }
+func W1() (h.Handler) { return h.NotFoundHandler() }
 func W2() (out h.Handler) { return h.NotFoundHandler() }
-func W3() (h.HandlerFunc) { return h.NotFound }
+func W3() (out h.HandlerFunc) { return h.NotFound }
+func KeepScope() { scope.DirectWrite() }
+"#,
+    );
+    write_file(
+        rule_dir.path(),
+        "internal/httpwrap/non_http_wrap.go",
+        r#"
+package httpwrap
+
+import "example.com/r2/internal/scope"
+
+func P1() { scope.DirectWrite() }
+func P2() { scope.DirectWrite() }
+func P3() { scope.DirectWrite() }
 "#,
     );
 
@@ -1299,13 +1314,17 @@ func W3() (h.HandlerFunc) { return h.NotFound }
         "transitive `type Hook Base` must be exempt from field-leak"
     );
 
-    assert!(
-        !outcome
-            .report
-            .findings
-            .iter()
-            .any(|f| f.rule == "shallow-module"),
-        "parenthesized/named HTTP handler return wrappers must be exempt from shallow-module"
+    let shallow_keys: Vec<&str> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "shallow-module")
+        .map(|f| f.key.as_str())
+        .collect();
+    assert_eq!(
+        shallow_keys,
+        vec!["[go] internal/httpwrap/non_http_wrap.go"],
+        "HTTP wrappers with 3 direct forwards must be exempt while non-HTTP forwards still trigger"
     );
 
     let dup_keys: Vec<&str> = outcome
@@ -1317,4 +1336,206 @@ func W3() (h.HandlerFunc) { return h.NotFound }
         .collect();
     assert_eq!(dup_keys.len(), 1, "expected only RawDup, got: {dup_keys:?}");
     assert!(dup_keys[0].starts_with("[go] .#RawDup#"));
+}
+
+#[test]
+fn round3_transitive_mvs_conflicts_headers_ignored_imports_named_results_and_deep_blocks() {
+    // 1. Transitive local-replacement MVS: main requires dep v1.0.0 and mid v1.0.0 -> ../mid;
+    //    mid/go.mod requires dep v1.1.0 -> edge MUST resolve to y/y.go (v1.1.0), not x/x.go (v1.0.0).
+    let mvs_dir = tempdir().unwrap();
+    write_file(
+        mvs_dir.path(),
+        "main/go.mod",
+        r#"
+module example.com/main
+
+go 1.26.0
+
+require (
+    example.com/dep v1.0.0
+    example.com/mid v1.0.0
+)
+
+replace example.com/mid v1.0.0 => ../mid
+replace example.com/dep v1.0.0 => ../x
+replace example.com/dep v1.1.0 => ../y
+"#,
+    );
+    write_file(
+        mvs_dir.path(),
+        "main/main.go",
+        "package main\n\nimport \"example.com/dep\"\n\nfunc main() { dep.Run() }\n",
+    );
+    write_file(
+        mvs_dir.path(),
+        "mid/go.mod",
+        "module example.com/mid\n\ngo 1.26.0\n\nrequire example.com/dep v1.1.0\n",
+    );
+    write_file(mvs_dir.path(), "mid/mid.go", "package mid\n");
+    write_file(
+        mvs_dir.path(),
+        "x/go.mod",
+        "module example.com/dep\n\ngo 1.26.0\n",
+    );
+    write_file(mvs_dir.path(), "x/x.go", "package dep\n\nfunc Run() {}\n");
+    write_file(
+        mvs_dir.path(),
+        "y/go.mod",
+        "module example.com/dep\n\ngo 1.26.0\n",
+    );
+    write_file(mvs_dir.path(), "y/y.go", "package dep\n\nfunc Run() {}\n");
+
+    let mvs_model = scan_go(mvs_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(mvs_model.unresolved_imports.is_empty());
+    assert_eq!(mvs_model.edges.len(), 1);
+    assert_eq!(
+        mvs_model.file(mvs_model.edges[0].to_file).rel_path,
+        "y/y.go"
+    );
+
+    // 2. Conflicting workspace replacements fail closed unless overridden by go.work.
+    let conf_dir = tempdir().unwrap();
+    write_file(
+        conf_dir.path(),
+        "go.work",
+        "go 1.26.0\n\nuse (\n\t./a\n\t./b\n)\n",
+    );
+    write_file(
+        conf_dir.path(),
+        "a/go.mod",
+        "module example.com/a\n\ngo 1.26.0\n\nreplace example.com/d => ../x\n",
+    );
+    write_file(conf_dir.path(), "a/a.go", "package a\n");
+    write_file(
+        conf_dir.path(),
+        "b/go.mod",
+        "module example.com/b\n\ngo 1.26.0\n\nreplace example.com/d => ../y\n",
+    );
+    write_file(conf_dir.path(), "b/b.go", "package b\n");
+    write_file(conf_dir.path(), "x/x.go", "package d\n");
+    write_file(conf_dir.path(), "y/y.go", "package d\n");
+    assert!(scan_go(conf_dir.path(), &Config::default(), CollectMode::GraphOnly).is_err());
+
+    // Equivalent targets resolved relative to declaring manifests succeed.
+    write_file(
+        conf_dir.path(),
+        "b/go.mod",
+        "module example.com/b\n\ngo 1.26.0\n\nreplace example.com/d => ../a/../x\n",
+    );
+    assert!(scan_go(conf_dir.path(), &Config::default(), CollectMode::GraphOnly).is_ok());
+
+    // 3. Malformed Go headers (`package p\npackage q`, `import` after `var`) fail closed.
+    let hdr_dir = tempdir().unwrap();
+    write_file(
+        hdr_dir.path(),
+        "go.mod",
+        "module example.com/hdr\n\ngo 1.26.0\n",
+    );
+    write_file(hdr_dir.path(), "dup.go", "package p\npackage q\n");
+    assert!(scan_go(hdr_dir.path(), &Config::default(), CollectMode::GraphOnly).is_err());
+
+    write_file(
+        hdr_dir.path(),
+        "dup.go",
+        "package p\n\nvar X = 1\n\nimport \"fmt\"\n\nfunc F() { fmt.Println(X) }\n",
+    );
+    assert!(scan_go(hdr_dir.path(), &Config::default(), CollectMode::GraphOnly).is_err());
+
+    // 4. `ignore /generated` matches at any depth, AND explicit import of `sub/generated` resolves cleanly.
+    let ign_dir = tempdir().unwrap();
+    write_file(
+        ign_dir.path(),
+        "go.mod",
+        "module example.com/ign\n\ngo 1.26.0\n\nignore /generated\n",
+    );
+    write_file(
+        ign_dir.path(),
+        "main.go",
+        "package main\n\nimport \"example.com/ign/sub/generated\"\n\nfunc main() { generated.Ok() }\n",
+    );
+    write_file(
+        ign_dir.path(),
+        "sub/generated/gen.go",
+        "package generated\n\nfunc Ok() {}\n",
+    );
+    let ign_model = scan_go(ign_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    let ign_files: Vec<&str> = ign_model
+        .files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert_eq!(ign_files, vec!["main.go"]);
+    assert!(
+        ign_model.unresolved_imports.is_empty(),
+        "explicit import into ignored dir must resolve cleanly"
+    );
+
+    // 5. Named results and type-switch variables must NOT trigger false shared-state.
+    let bind_dir = tempdir().unwrap();
+    write_file(
+        bind_dir.path(),
+        "go.mod",
+        "module example.com/bind\n\ngo 1.26.0\n",
+    );
+    write_file(
+        bind_dir.path(),
+        "pkg/vars.go",
+        "package pkg\n\nvar Shared = 0\nvar Switched = 0\n",
+    );
+    write_file(
+        bind_dir.path(),
+        "pkg/real_writer.go",
+        "package pkg\n\nfunc Real() {\n\tShared++\n\tSwitched++\n}\n",
+    );
+    write_file(
+        bind_dir.path(),
+        "pkg/shadows.go",
+        r#"
+package pkg
+
+func NamedResult() (Shared int) {
+    Shared++
+    return
+}
+
+func TypeSwitch(v any) {
+    switch Switched := v.(type) {
+    case int:
+        Switched++
+        _ = Switched
+    }
+}
+"#,
+    );
+    let bind_model = scan_go(bind_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let bind_outcome = evaluate(&bind_model, &Config::default(), &[]);
+    assert!(
+        !bind_outcome
+            .report
+            .findings
+            .iter()
+            .any(|f| f.rule == "shared-state"),
+        "named result and type-switch shadow must not trigger shared-state: {:?}",
+        bind_outcome.report.findings
+    );
+
+    // 6. 10,000 nested blocks must scan cleanly without stack overflow.
+    let deep_dir = tempdir().unwrap();
+    write_file(
+        deep_dir.path(),
+        "go.mod",
+        "module example.com/deep\n\ngo 1.26.0\n",
+    );
+    let mut deep_src = String::with_capacity(25_000);
+    deep_src.push_str("package deep\n\nfunc Deep() {\n");
+    for _ in 0..10_000 {
+        deep_src.push('{');
+    }
+    for _ in 0..10_000 {
+        deep_src.push('}');
+    }
+    deep_src.push_str("\n}\n");
+    write_file(deep_dir.path(), "deep.go", &deep_src);
+    let deep_model = scan_go(deep_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    assert_eq!(deep_model.files.len(), 1);
 }

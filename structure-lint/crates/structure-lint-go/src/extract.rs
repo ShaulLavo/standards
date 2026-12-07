@@ -125,10 +125,86 @@ pub struct GoFileFacts {
 
 type LocalTypeMap = FxHashMap<String, (Option<String>, String)>;
 
-#[derive(Clone)]
-struct LocalBindings {
+enum ScopeUndo {
+    RemoveName(String),
+    RestoreType(String, Option<(Option<String>, String)>),
+}
+
+struct ScopedLocals {
     types: LocalTypeMap,
     names: FxHashSet<String>,
+    undo: Vec<ScopeUndo>,
+    marks: Vec<usize>,
+}
+
+impl ScopedLocals {
+    fn seeded(
+        params: &[GoParam],
+        results: &[GoParam],
+        recv_info: Option<&(Option<String>, String)>,
+        pkg_var_types: &LocalTypeMap,
+    ) -> Self {
+        let mut scope = Self {
+            types: pkg_var_types.clone(),
+            names: FxHashSet::default(),
+            undo: Vec::new(),
+            marks: Vec::new(),
+        };
+        if let Some((Some(rname), rtype)) = recv_info {
+            scope.bind_raw(rname.clone(), Some((None, rtype.clone())));
+        }
+        for param in params.iter().chain(results.iter()) {
+            let Some(pname) = &param.name else {
+                continue;
+            };
+            let ty = param
+                .type_ref
+                .as_ref()
+                .map(|t| (t.pkg_alias.clone(), t.type_name.clone()));
+            scope.bind_raw(pname.clone(), ty);
+        }
+        scope
+    }
+
+    fn push_scope(&mut self) {
+        self.marks.push(self.undo.len());
+    }
+
+    fn pop_scope(&mut self) {
+        let Some(mark) = self.marks.pop() else {
+            return;
+        };
+        while self.undo.len() > mark {
+            match self.undo.pop().expect("len > mark") {
+                ScopeUndo::RemoveName(name) => {
+                    self.names.remove(&name);
+                }
+                ScopeUndo::RestoreType(name, Some(prev)) => {
+                    self.types.insert(name, prev);
+                }
+                ScopeUndo::RestoreType(name, None) => {
+                    self.types.remove(&name);
+                }
+            }
+        }
+    }
+
+    fn bind_raw(&mut self, name: String, ty: Option<(Option<String>, String)>) {
+        if name == "_" {
+            return;
+        }
+        let record_undo = !self.marks.is_empty();
+        if self.names.insert(name.clone()) && record_undo {
+            self.undo.push(ScopeUndo::RemoveName(name.clone()));
+        }
+        let prev = match ty {
+            Some(new_ty) => self.types.insert(name.clone(), new_ty),
+            None => self.types.remove(&name),
+        };
+        if record_undo {
+            self.undo.push(ScopeUndo::RestoreType(name, prev));
+        }
+    }
 }
 
 struct StdAliases {
@@ -166,6 +242,7 @@ pub fn extract_go_file(
     let Some(package_name) = package_name else {
         return Err(format!("{rel_path}: missing initial Go package clause"));
     };
+    validate_file_top_level_header(root, rel_path)?;
 
     let mut facts = GoFileFacts {
         package_name,
@@ -227,6 +304,37 @@ fn find_initial_package_name(root: Node<'_>, src: &[u8]) -> Option<String> {
     let pkg = first_named_of_kind(first, "package_identifier")?;
     let name = node_text(pkg, src);
     (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Validates Go's top-level file structure: one initial `package` clause, followed only by
+/// `import` declarations before any non-import declaration.
+fn validate_file_top_level_header(root: Node<'_>, rel_path: &str) -> Result<(), String> {
+    let mut saw_package = false;
+    let mut saw_decl = false;
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        let kind = child.kind();
+        if kind == "comment" {
+            continue;
+        }
+        if kind == "package_clause" {
+            if saw_package {
+                return Err(format!("{rel_path}: duplicate Go package clause"));
+            }
+            saw_package = true;
+            continue;
+        }
+        if kind == "import_declaration" {
+            if saw_decl {
+                return Err(format!(
+                    "{rel_path}: Go import declaration must precede other declarations"
+                ));
+            }
+            continue;
+        }
+        saw_decl = true;
+    }
+    Ok(())
 }
 
 fn collect_std_aliases(imports: &[GoImport]) -> StdAliases {
@@ -691,13 +799,18 @@ fn extract_func_decl(
         .child_by_field_name("parameters")
         .map(|p| extract_params(p, src))
         .unwrap_or_default();
+    let results = decl
+        .child_by_field_name("result")
+        .filter(|r| r.kind() == "parameter_list")
+        .map(|r| extract_params(r, src))
+        .unwrap_or_default();
     let is_http_handler = is_http_handler_signature(decl, &params, src, &std_aliases.http);
     let body = decl.child_by_field_name("body");
     let forward_target = body.and_then(|b| detect_forward_call(b, &params, None, src));
 
     if let Some(body_node) = body {
-        let mut locals = seed_locals(&params, None, pkg_var_types);
-        scan_scoped_node(body_node, src, None, &mut locals, facts);
+        let mut scope = ScopedLocals::seeded(&params, &results, None, pkg_var_types);
+        scan_body_iteratively(body_node, src, None, &mut scope, facts);
     }
 
     facts.funcs.push(GoFunc {
@@ -733,6 +846,11 @@ fn extract_method_decl(
         .child_by_field_name("parameters")
         .map(|p| extract_params(p, src))
         .unwrap_or_default();
+    let results = decl
+        .child_by_field_name("result")
+        .filter(|r| r.kind() == "parameter_list")
+        .map(|r| extract_params(r, src))
+        .unwrap_or_default();
     let is_http_handler = is_http_handler_signature(decl, &params, src, &std_aliases.http);
     let body = decl.child_by_field_name("body");
     let forward_target = body.and_then(|b| detect_forward_call(b, &params, receiver_name, src));
@@ -751,8 +869,8 @@ fn extract_method_decl(
     }
 
     if let Some(body_node) = body {
-        let mut locals = seed_locals(&params, recv_info.as_ref(), pkg_var_types);
-        scan_scoped_node(body_node, src, receiver_type.as_deref(), &mut locals, facts);
+        let mut scope = ScopedLocals::seeded(&params, &results, recv_info.as_ref(), pkg_var_types);
+        scan_body_iteratively(body_node, src, receiver_type.as_deref(), &mut scope, facts);
     }
 
     facts.funcs.push(GoFunc {
@@ -956,35 +1074,13 @@ fn args_only_forward_params(args: Node<'_>, params: &[GoParam], src: &[u8]) -> b
     true
 }
 
-fn seed_locals(
-    params: &[GoParam],
-    recv_info: Option<&(Option<String>, String)>,
-    pkg_var_types: &LocalTypeMap,
-) -> LocalBindings {
-    let mut local_types = pkg_var_types.clone();
-    let mut local_names = FxHashSet::default();
-    if let Some((Some(rname), rtype)) = recv_info {
-        local_types.insert(rname.clone(), (None, rtype.clone()));
-        local_names.insert(rname.clone());
-    }
-    for param in params {
-        let Some(pname) = &param.name else {
-            continue;
-        };
-        local_names.insert(pname.clone());
-        if let Some(tref) = &param.type_ref {
-            local_types.insert(
-                pname.clone(),
-                (tref.pkg_alias.clone(), tref.type_name.clone()),
-            );
-        } else {
-            local_types.remove(pname);
-        }
-    }
-    LocalBindings {
-        types: local_types,
-        names: local_names,
-    }
+enum WalkOp<'a> {
+    Enter(Node<'a>),
+    PopScope,
+    ApplyShortVar(Node<'a>),
+    ApplyRange(Node<'a>),
+    ApplyVarSpec(Node<'a>),
+    BindTypeSwitchAlias(Node<'a>),
 }
 
 fn creates_lexical_scope(kind: &str) -> bool {
@@ -994,7 +1090,6 @@ fn creates_lexical_scope(kind: &str) -> bool {
             | "if_statement"
             | "for_statement"
             | "expression_switch_statement"
-            | "type_switch_statement"
             | "select_statement"
             | "expression_case"
             | "type_case"
@@ -1004,56 +1099,70 @@ fn creates_lexical_scope(kind: &str) -> bool {
     )
 }
 
-fn scan_scoped_node(
-    node: Node<'_>,
+fn scan_body_iteratively(
+    body: Node<'_>,
     src: &[u8],
     owner_type: Option<&str>,
-    locals: &mut LocalBindings,
+    locals: &mut ScopedLocals,
     facts: &mut GoFileFacts,
 ) {
-    if creates_lexical_scope(node.kind()) {
-        let mut inner = locals.clone();
-        if node.kind() == "func_literal"
-            && let Some(params_node) = node.child_by_field_name("parameters")
-        {
-            bind_closure_params(params_node, src, &mut inner);
+    let mut stack = vec![WalkOp::Enter(body)];
+    while let Some(op) = stack.pop() {
+        match op {
+            WalkOp::PopScope => locals.pop_scope(),
+            WalkOp::ApplyShortVar(node) => record_short_var_types(node, src, locals),
+            WalkOp::ApplyRange(node) => handle_range_clause(node, src, owner_type, locals, facts),
+            WalkOp::ApplyVarSpec(node) => record_local_var_spec(node, src, locals),
+            WalkOp::BindTypeSwitchAlias(node) => bind_type_switch_alias(node, src, locals),
+            WalkOp::Enter(node) => {
+                process_walk_node(node, src, owner_type, locals, facts, &mut stack);
+            }
         }
-        scan_children_in_order(node, src, owner_type, &mut inner, facts);
+    }
+}
+
+fn process_walk_node<'a>(
+    node: Node<'a>,
+    src: &[u8],
+    owner_type: Option<&str>,
+    locals: &mut ScopedLocals,
+    facts: &mut GoFileFacts,
+    stack: &mut Vec<WalkOp<'a>>,
+) {
+    if node.kind() == "type_switch_statement" {
+        schedule_type_switch(node, locals, stack);
+        return;
+    }
+    if creates_lexical_scope(node.kind()) {
+        locals.push_scope();
+        stack.push(WalkOp::PopScope);
+        if node.kind() == "func_literal" {
+            bind_closure_signature(node, src, locals);
+        }
+        push_children_in_order(node, stack);
         return;
     }
 
     match node.kind() {
         "short_var_declaration" => {
-            scan_rhs_before_decl(
-                node.child_by_field_name("right"),
-                src,
-                owner_type,
-                locals,
-                facts,
-            );
-            record_short_var_types(node, src, locals);
+            stack.push(WalkOp::ApplyShortVar(node));
+            if let Some(rhs) = node.child_by_field_name("right") {
+                stack.push(WalkOp::Enter(rhs));
+            }
             return;
         }
         "range_clause" => {
-            scan_rhs_before_decl(
-                node.child_by_field_name("right"),
-                src,
-                owner_type,
-                locals,
-                facts,
-            );
-            handle_range_clause(node, src, owner_type, locals, facts);
+            stack.push(WalkOp::ApplyRange(node));
+            if let Some(rhs) = node.child_by_field_name("right") {
+                stack.push(WalkOp::Enter(rhs));
+            }
             return;
         }
         "var_spec" => {
-            scan_rhs_before_decl(
-                node.child_by_field_name("value"),
-                src,
-                owner_type,
-                locals,
-                facts,
-            );
-            record_local_var_spec(node, src, locals);
+            stack.push(WalkOp::ApplyVarSpec(node));
+            if let Some(rhs) = node.child_by_field_name("value") {
+                stack.push(WalkOp::Enter(rhs));
+            }
             return;
         }
         "assignment_statement" => {
@@ -1074,49 +1183,76 @@ fn scan_scoped_node(
         _ => {}
     }
 
-    scan_children_in_order(node, src, owner_type, locals, facts);
+    push_children_in_order(node, stack);
 }
 
-fn scan_children_in_order(
-    node: Node<'_>,
-    src: &[u8],
-    owner_type: Option<&str>,
-    locals: &mut LocalBindings,
-    facts: &mut GoFileFacts,
+fn schedule_type_switch<'a>(
+    node: Node<'a>,
+    locals: &mut ScopedLocals,
+    stack: &mut Vec<WalkOp<'a>>,
 ) {
+    locals.push_scope();
+    stack.push(WalkOp::PopScope);
+    // Visit initializer and value BEFORE binding `alias` (`switch x := x.(type)`), then cases.
+    let mut cases = Vec::new();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        scan_scoped_node(child, src, owner_type, locals, facts);
+        if matches!(child.kind(), "type_case" | "default_case") {
+            cases.push(child);
+        }
+    }
+    for case_node in cases.into_iter().rev() {
+        stack.push(WalkOp::Enter(case_node));
+    }
+    if node.child_by_field_name("alias").is_some() {
+        stack.push(WalkOp::BindTypeSwitchAlias(node));
+    }
+    if let Some(val) = node.child_by_field_name("value") {
+        stack.push(WalkOp::Enter(val));
+    }
+    if let Some(init) = node.child_by_field_name("initializer") {
+        stack.push(WalkOp::Enter(init));
     }
 }
 
-fn scan_rhs_before_decl(
-    rhs: Option<Node<'_>>,
-    src: &[u8],
-    owner_type: Option<&str>,
-    locals: &mut LocalBindings,
-    facts: &mut GoFileFacts,
-) {
-    if let Some(node) = rhs {
-        scan_scoped_node(node, src, owner_type, locals, facts);
-    }
-}
-
-fn bind_closure_params(params_node: Node<'_>, src: &[u8], locals: &mut LocalBindings) {
-    for param in extract_params(params_node, src) {
-        let Some(pname) = param.name else {
-            continue;
-        };
-        locals.names.insert(pname.clone());
-        if let Some(tref) = param.type_ref {
-            locals.types.insert(pname, (tref.pkg_alias, tref.type_name));
-        } else {
-            locals.types.remove(&pname);
+fn bind_type_switch_alias(node: Node<'_>, src: &[u8], locals: &mut ScopedLocals) {
+    for lnode in collect_expr_list(node.child_by_field_name("alias")) {
+        if lnode.kind() == "identifier" {
+            locals.bind_raw(node_text(lnode, src).to_string(), None);
         }
     }
 }
 
-fn record_short_var_types(node: Node<'_>, src: &[u8], locals: &mut LocalBindings) {
+fn push_children_in_order<'a>(node: Node<'a>, stack: &mut Vec<WalkOp<'a>>) {
+    let mut cursor = node.walk();
+    let children: Vec<Node<'a>> = node.named_children(&mut cursor).collect();
+    for child in children.into_iter().rev() {
+        stack.push(WalkOp::Enter(child));
+    }
+}
+
+fn bind_closure_signature(node: Node<'_>, src: &[u8], locals: &mut ScopedLocals) {
+    if let Some(params_node) = node.child_by_field_name("parameters") {
+        bind_param_list(params_node, src, locals);
+    }
+    if let Some(res_node) = node.child_by_field_name("result")
+        && res_node.kind() == "parameter_list"
+    {
+        bind_param_list(res_node, src, locals);
+    }
+}
+
+fn bind_param_list(param_list: Node<'_>, src: &[u8], locals: &mut ScopedLocals) {
+    for param in extract_params(param_list, src) {
+        let Some(pname) = param.name else {
+            continue;
+        };
+        let ty = param.type_ref.map(|t| (t.pkg_alias, t.type_name));
+        locals.bind_raw(pname, ty);
+    }
+}
+
+fn record_short_var_types(node: Node<'_>, src: &[u8], locals: &mut ScopedLocals) {
     let lhs = collect_expr_list(node.child_by_field_name("left"));
     let rhs = collect_expr_list(node.child_by_field_name("right"));
     for (idx, lnode) in lhs.iter().enumerate() {
@@ -1124,16 +1260,11 @@ fn record_short_var_types(node: Node<'_>, src: &[u8], locals: &mut LocalBindings
             continue;
         }
         let name = node_text(*lnode, src).to_string();
-        if name == "_" {
-            continue;
-        }
-        locals.names.insert(name.clone());
-        let inferred = rhs.get(idx).and_then(|r| infer_expr_type(*r, src));
-        if let Some(tref) = inferred {
-            locals.types.insert(name, (tref.pkg_alias, tref.type_name));
-        } else {
-            locals.types.remove(&name);
-        }
+        let ty = rhs
+            .get(idx)
+            .and_then(|r| infer_expr_type(*r, src))
+            .map(|t| (t.pkg_alias, t.type_name));
+        locals.bind_raw(name, ty);
     }
 }
 
@@ -1141,7 +1272,7 @@ fn handle_range_clause(
     node: Node<'_>,
     src: &[u8],
     owner_type: Option<&str>,
-    locals: &mut LocalBindings,
+    locals: &mut ScopedLocals,
     facts: &mut GoFileFacts,
 ) {
     let is_short_decl = range_uses_short_decl(node, src);
@@ -1154,15 +1285,11 @@ fn handle_range_clause(
     }
 }
 
-fn bind_range_ident(lnode: Node<'_>, src: &[u8], locals: &mut LocalBindings) {
+fn bind_range_ident(lnode: Node<'_>, src: &[u8], locals: &mut ScopedLocals) {
     if lnode.kind() != "identifier" {
         return;
     }
-    let name = node_text(lnode, src);
-    if name != "_" {
-        locals.names.insert(name.to_string());
-        locals.types.remove(name);
-    }
+    locals.bind_raw(node_text(lnode, src).to_string(), None);
 }
 
 fn range_uses_short_decl(range_node: Node<'_>, src: &[u8]) -> bool {
@@ -1175,7 +1302,7 @@ fn range_uses_short_decl(range_node: Node<'_>, src: &[u8]) -> bool {
     false
 }
 
-fn record_local_var_spec(spec: Node<'_>, src: &[u8], locals: &mut LocalBindings) {
+fn record_local_var_spec(spec: Node<'_>, src: &[u8], locals: &mut ScopedLocals) {
     let type_ref = spec
         .child_by_field_name("type")
         .and_then(|t| extract_named_type_ref(t, src));
@@ -1184,18 +1311,11 @@ fn record_local_var_spec(spec: Node<'_>, src: &[u8], locals: &mut LocalBindings)
     let names: Vec<Node<'_>> = spec.children_by_field_name("name", &mut cursor).collect();
     for (idx, n) in names.iter().enumerate() {
         let name = node_text(*n, src).to_string();
-        if name == "_" {
-            continue;
-        }
-        locals.names.insert(name.clone());
-        let inferred = type_ref
+        let ty = type_ref
             .clone()
-            .or_else(|| values.get(idx).and_then(|v| infer_expr_type(*v, src)));
-        if let Some(tref) = inferred {
-            locals.types.insert(name, (tref.pkg_alias, tref.type_name));
-        } else {
-            locals.types.remove(&name);
-        }
+            .or_else(|| values.get(idx).and_then(|v| infer_expr_type(*v, src)))
+            .map(|t| (t.pkg_alias, t.type_name));
+        locals.bind_raw(name, ty);
     }
 }
 
@@ -1203,7 +1323,7 @@ fn record_assignment_writes(
     node: Node<'_>,
     src: &[u8],
     owner_type: Option<&str>,
-    locals: &LocalBindings,
+    locals: &ScopedLocals,
     facts: &mut GoFileFacts,
 ) {
     for lhs in collect_expr_list(node.child_by_field_name("left")) {
@@ -1215,7 +1335,7 @@ fn record_write_lhs(
     lhs: Node<'_>,
     src: &[u8],
     owner_type: Option<&str>,
-    locals: &LocalBindings,
+    locals: &ScopedLocals,
     facts: &mut GoFileFacts,
 ) {
     let target = unwrap_index_lhs(lhs);
@@ -1279,7 +1399,7 @@ fn record_call_facts(
     call: Node<'_>,
     src: &[u8],
     owner_type: Option<&str>,
-    locals: &LocalBindings,
+    locals: &ScopedLocals,
     facts: &mut GoFileFacts,
 ) {
     let Some(func_node) = call.child_by_field_name("function") else {
