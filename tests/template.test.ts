@@ -17,6 +17,7 @@ import {
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { compareSemver, parseSemver } from '../src/compatibility.ts'
 import {
   REPO_ROOT,
   cleanGitEnv,
@@ -25,6 +26,7 @@ import {
   ensureCopierBin,
   mustRun,
   packStandardsTarball,
+  runAsyncCmd,
   runCmd,
   withPrependedPath,
 } from './copier.ts'
@@ -228,26 +230,6 @@ function recordIfDangling(root: string, full: string, dangling: string[]): void 
   if (!existsSync(full)) dangling.push(full.slice(root.length + 1))
 }
 
-async function runAsyncCmd(
-  command: readonly string[],
-  cwd: string,
-  env: Record<string, string>,
-): Promise<{ readonly exitCode: number; readonly output: string }> {
-  const proc = Bun.spawn(command.slice(), {
-    cwd,
-    env,
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'pipe',
-  })
-  const [exitCode, stdout, stderr] = await Promise.all([
-    proc.exited,
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ])
-  return { exitCode, output: stdout + stderr }
-}
-
 describe('Template source tree integrity', () => {
   test('template/CLAUDE.md resolves cleanly on disk and the repository has no dangling symlinks', () => {
     const templateClaude = join(REPO_ROOT, 'template/CLAUDE.md')
@@ -261,12 +243,19 @@ describe('Template source tree integrity', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
       readonly version: string
     }
+    const escapedVersion = pkg.version.replaceAll('.', '\\.')
     const copierYaml = readFileSync(join(REPO_ROOT, 'copier.yml'), 'utf8')
     expect(copierYaml).toMatch(
-      new RegExp(
-        `standards_go_version:[\\s\\S]*?default:\\s*'${pkg.version.replaceAll('.', '\\.')}'`,
-      ),
+      new RegExp(`standards_package:[\\s\\S]*?default:\\s*'${escapedVersion}'`),
     )
+    expect(copierYaml).toMatch(
+      new RegExp(`standards_go_version:[\\s\\S]*?default:\\s*'${escapedVersion}'`),
+    )
+    const ciTemplate = readFileSync(
+      join(REPO_ROOT, 'template/.github/workflows/ci.yml.jinja'),
+      'utf8',
+    )
+    expect(ciTemplate).toContain(`else 'v${pkg.version}'`)
   })
 
   test(
@@ -421,6 +410,184 @@ describe('Template source tree integrity', () => {
       )
       const check = runCmd(['./scripts/check.sh'], scopedDir, copierEnv())
       expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+    },
+    CAP_MS,
+  )
+
+  test(
+    'rust-only library and cli render minimal standards wrapper, pass bun run check, and catch unused deps',
+    () => {
+      const unusedDepDir = join(scratch, 'unused-local-dep')
+      mkdirSync(join(unusedDepDir, 'src'), { recursive: true })
+      writeFileSync(
+        join(unusedDepDir, 'Cargo.toml'),
+        '[package]\nname = "unused_local_dep"\nversion = "0.1.0"\nedition = "2024"\n',
+      )
+      writeFileSync(join(unusedDepDir, 'src/lib.rs'), 'pub fn value() -> u32 {\n    1\n}\n')
+
+      for (const surface of ['library', 'cli'] as const) {
+        const dir = join(scratch, `combo-rust-${surface}`)
+        renderCombination(
+          REPO_ROOT,
+          dir,
+          {
+            name: `sample-rust-${surface}`,
+            languages: '["rust"]',
+            surface,
+            visibility: 'public',
+            hooks: 'true',
+          },
+          'HEAD',
+        )
+        expect(existsSync(join(dir, 'Cargo.toml'))).toBe(true)
+        expect(existsSync(join(dir, 'rustfmt.toml'))).toBe(true)
+        expect(existsSync(join(dir, 'clippy.toml'))).toBe(true)
+        expect(existsSync(join(dir, 'package.json'))).toBe(true)
+        expect(existsSync(join(dir, '.standards.json'))).toBe(true)
+        expect(existsSync(join(dir, 'scripts/check.sh'))).toBe(false)
+        expect(existsSync(join(dir, '.oxlintrc.json'))).toBe(false)
+        expect(existsSync(join(dir, '.golangci.yml'))).toBe(false)
+        expect(existsSync(join(dir, surface === 'cli' ? 'src/main.rs' : 'src/lib.rs'))).toBe(true)
+        expect(existsSync(join(dir, surface === 'cli' ? 'src/lib.rs' : 'src/main.rs'))).toBe(false)
+        const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+        expect(ci).toContain('toolchains: bun node rust')
+        expect(ci).toContain('pull-requests: write')
+        expect(ci).toContain('comment: true')
+        expect(ci).not.toContain('command: ./scripts/check.sh')
+        mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
+        mustRun(['bun', 'install'], dir, copierEnv())
+        mustRun(['cargo', 'generate-lockfile'], dir, copierEnv())
+        const check = runCmd(['bun', 'run', 'check'], dir, copierEnv())
+        expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+        expect(check.output).toContain('standards rust:')
+
+        if (surface === 'library') {
+          const cargoTomlPath = join(dir, 'Cargo.toml')
+          const updatedToml = `${readFileSync(cargoTomlPath, 'utf8')}\n[dependencies]\nunused_local_dep = { path = ${JSON.stringify(unusedDepDir)} }\n`
+          writeFileSync(cargoTomlPath, updatedToml)
+          mustRun(['cargo', 'generate-lockfile'], dir, copierEnv())
+          const withUnused = runCmd(['bun', 'run', 'check'], dir, copierEnv())
+          expect(withUnused.exitCode).toBe(1)
+          expect(withUnused.output).toContain('unused_local_dep')
+        }
+      }
+    },
+    CAP_MS,
+  )
+
+  test(
+    'copier.yml rejects reserved Rust binary target names and renders TOML-safe non-BMP descriptions',
+    () => {
+      for (const surface of ['cli', 'service'] as const) {
+        for (const reserved of ['build', 'deps', 'examples', 'incremental']) {
+          const dir = join(scratch, `bad-rust-bin-${surface}-${reserved}`)
+          const failed = runCmd(
+            [
+              'copier',
+              'copy',
+              '--defaults',
+              '--vcs-ref',
+              'HEAD',
+              '--data',
+              'languages=["rust"]',
+              '--data',
+              `surface=${surface}`,
+              '--data',
+              `name=${reserved}`,
+              REPO_ROOT,
+              dir,
+            ],
+            scratch,
+            copierEnv(),
+          )
+          expect(failed.exitCode).not.toBe(0)
+          expect(failed.output).toContain('valid Cargo crate name')
+        }
+      }
+
+      const keywordFailed = runCmd(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--vcs-ref',
+          'HEAD',
+          '--data',
+          'languages=["rust"]',
+          '--data',
+          'surface=library',
+          '--data',
+          'name=match',
+          REPO_ROOT,
+          join(scratch, 'bad-rust-keyword'),
+        ],
+        scratch,
+        copierEnv(),
+      )
+      expect(keywordFailed.exitCode).not.toBe(0)
+      expect(keywordFailed.output).toContain('valid Cargo crate name')
+
+      const specialDesc = 'Rust 🦀 "quoted" \\ path\tcol\nnext line'
+      const tomlDir = join(scratch, 'rust-toml-escaping')
+      renderCombination(
+        REPO_ROOT,
+        tomlDir,
+        {
+          name: 'toml-escape-demo',
+          description: specialDesc,
+          languages: '["rust"]',
+          surface: 'library',
+          visibility: 'private',
+          hooks: 'false',
+        },
+        'HEAD',
+      )
+      const parsedToml = Bun.TOML.parse(readFileSync(join(tomlDir, 'Cargo.toml'), 'utf8')) as {
+        readonly package: { readonly description: string }
+      }
+      expect(parsedToml.package.description).toBe(specialDesc)
+      mustRun(['git', 'init', '-q'], tomlDir, cleanGitEnv())
+      mustRun(['bun', 'install'], tomlDir, copierEnv())
+      mustRun(['cargo', 'generate-lockfile'], tomlDir, copierEnv())
+      const check = runCmd(['bun', 'run', 'check'], tomlDir, copierEnv())
+      expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+    },
+    CAP_MS,
+  )
+
+  test(
+    'mixed ts+rust template renders both ecosystems and passes bun run check (including standards rust)',
+    () => {
+      const dir = join(scratch, 'combo-ts-rust')
+      renderCombination(
+        REPO_ROOT,
+        dir,
+        {
+          name: 'sample-ts-rust',
+          languages: '["ts", "rust"]',
+          ts_runtime: 'bun',
+          react: 'false',
+          surface: 'library',
+          visibility: 'public',
+          hooks: 'true',
+        },
+        'HEAD',
+      )
+      expect(existsSync(join(dir, 'package.json'))).toBe(true)
+      expect(existsSync(join(dir, 'Cargo.toml'))).toBe(true)
+      expect(existsSync(join(dir, 'rustfmt.toml'))).toBe(true)
+      expect(existsSync(join(dir, 'clippy.toml'))).toBe(true)
+      expect(existsSync(join(dir, 'src/index.ts'))).toBe(true)
+      expect(existsSync(join(dir, 'src/lib.rs'))).toBe(true)
+      expect(existsSync(join(dir, 'scripts/check.sh'))).toBe(false)
+      const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+      expect(ci).toContain('toolchains: bun node rust')
+      mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
+      mustRun(['cargo', 'generate-lockfile'], dir, copierEnv())
+      mustRun(['bun', 'install'], dir, copierEnv())
+      const check = runCmd(['bun', 'run', 'check'], dir, copierEnv())
+      expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+      expect(check.output).toContain('standards rust:')
     },
     CAP_MS,
   )
@@ -679,60 +846,237 @@ describe('Copier template rendering (no Git history)', () => {
     CAP_MS,
   )
 
+  async function startMockNpmRegistry(
+    tgzPath: string,
+    manifest: Readonly<Record<string, unknown>>,
+  ): Promise<{ readonly port: number; readonly close: () => void }> {
+    const version = String(manifest.version)
+    const tgzBytes = readFileSync(tgzPath)
+    const shasum = createHash('sha1').update(tgzBytes).digest('hex')
+    const integrity = `sha512-${createHash('sha512').update(tgzBytes).digest('base64')}`
+    const server = createServer((req, res) => {
+      const url = req.url ?? '/'
+      if (url === `/shaulavo-standards-${version}.tgz`) {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' })
+        res.end(tgzBytes)
+        return
+      }
+      if (url === '/@shaulavo%2fstandards' || url === '/@shaulavo/standards') {
+        const addr = server.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+        const packument = {
+          name: '@shaulavo/standards',
+          'dist-tags': { latest: version },
+          versions: {
+            [version]: {
+              ...manifest,
+              dist: {
+                tarball: `http://127.0.0.1:${port}/shaulavo-standards-${version}.tgz`,
+                shasum,
+                integrity,
+              },
+            },
+          },
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(packument))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    await new Promise<void>((resolveListen) => {
+      server.listen(0, '127.0.0.1', resolveListen)
+    })
+    const addr = server.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+    return { port, close: () => server.close() }
+  }
+
+  async function initAndInstallFromRegistry(
+    dir: string,
+    bunfigPath: string,
+    env: Record<string, string>,
+  ): Promise<void> {
+    mustRun(['git', 'init', '-q'], dir, env)
+    const installed = await runAsyncCmd(
+      ['bun', 'install', `--config=${bunfigPath}`, '--no-cache'],
+      dir,
+      env,
+    )
+    expect({ exitCode: installed.exitCode, output: installed.output }).toMatchObject({
+      exitCode: 0,
+    })
+  }
+
+  function assertUnreleasedRustDefaultsRejected(
+    rustCases: readonly { readonly slug: string; readonly languages: string }[],
+  ): void {
+    for (const item of rustCases) {
+      const dir = join(scratch, `combo-unreleased-${item.slug}`)
+      const rejected = runCmd(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--vcs-ref',
+          'HEAD',
+          '--data',
+          `name=sample-${item.slug}`,
+          '--data',
+          `languages=${item.languages}`,
+          REPO_ROOT,
+          dir,
+        ],
+        scratch,
+        copierEnv(),
+      )
+      expect(rejected.exitCode).not.toBe(0)
+      expect(rejected.output).toContain('Rust templates require @shaulavo/standards >= 0.2.2')
+      expect(existsSync(dir)).toBe(false)
+    }
+    const newTarget = join(scratch, 'unreleased-new-rust')
+    const rejectedNew = runCmd(
+      [
+        'node',
+        join(REPO_ROOT, 'dist/cli.js'),
+        'new',
+        newTarget,
+        '--preset',
+        'rust-library',
+        '--template',
+        REPO_ROOT,
+        '--vcs-ref',
+        'HEAD',
+      ],
+      scratch,
+      copierEnv(),
+    )
+    expect(rejectedNew.exitCode).toBe(2)
+    expect(rejectedNew.stderr).toContain(
+      'preset "rust-library" requires @shaulavo/standards >= 0.2.2',
+    )
+    expect(rejectedNew.stderr).toContain('--template <checkout> --vcs-ref HEAD')
+    expect(existsSync(newTarget)).toBe(false)
+
+    // Passing only --package file:<tarball> without a Rust-capable template ref also fails closed.
+    const tarballOnlyTarget = join(scratch, 'unreleased-new-rust-tarball-only')
+    const tarballOnlyRun = runCmd(
+      [
+        'node',
+        join(REPO_ROOT, 'dist/cli.js'),
+        'new',
+        tarballOnlyTarget,
+        '--preset',
+        'rust-library',
+        '--package',
+        `file:${tarball}`,
+      ],
+      scratch,
+      copierEnv(),
+    )
+    expect(tarballOnlyRun.exitCode).toBe(2)
+    expect(tarballOnlyRun.stderr).toContain('requires a template ref >= v0.2.2')
+    expect(existsSync(tarballOnlyTarget)).toBe(false)
+  }
+
   test(
-    'registry-style copy with no standards_package override installs the current package version and passes bun run check',
+    'registry-style copies with no package override install the current package version and gate unpublished Rust defaults cleanly',
     async () => {
-      const tgzBytes = readFileSync(tarball)
-      const shasum = createHash('sha1').update(tgzBytes).digest('hex')
-      const integrity = `sha512-${createHash('sha512').update(tgzBytes).digest('base64')}`
       const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as Record<
         string,
         unknown
       >
       const version = String(manifest.version)
+      const parsedVersion = parseSemver(version)
+      const rustMin = parseSemver('0.2.2')
+      const rustReleased =
+        parsedVersion !== undefined &&
+        rustMin !== undefined &&
+        compareSemver(parsedVersion, rustMin) >= 0
 
-      const server = createServer((req, res) => {
-        const url = req.url ?? '/'
-        if (url === `/shaulavo-standards-${version}.tgz`) {
-          res.writeHead(200, { 'content-type': 'application/octet-stream' })
-          res.end(tgzBytes)
-          return
-        }
-        if (url === '/@shaulavo%2fstandards' || url === '/@shaulavo/standards') {
-          const addr = server.address()
-          const port = typeof addr === 'object' && addr ? addr.port : 0
-          const packument = {
-            name: '@shaulavo/standards',
-            'dist-tags': { latest: version },
-            versions: {
-              [version]: {
-                ...manifest,
-                dist: {
-                  tarball: `http://127.0.0.1:${port}/shaulavo-standards-${version}.tgz`,
-                  shasum,
-                  integrity,
-                },
-              },
-            },
-          }
-          res.writeHead(200, { 'content-type': 'application/json' })
-          res.end(JSON.stringify(packument))
-          return
-        }
-        res.writeHead(404)
-        res.end('not found')
-      })
+      // Equivalent < 0.2.2, unpinned, malformed, and out-of-range registry specs are always rejected for Rust templates.
+      const badSpecs: readonly string[] = [
+        '0.2.1',
+        'v0.2.1',
+        'latest',
+        '0.2.2-rc.1',
+        '0.2.2+bad build',
+        '0.2.2+build ',
+        '0.2.2+',
+        '00.2.2',
+        '0.3.0-01',
+        '0.2.2٢',
+        '0.3.0-1١',
+        '9007199254740992.0.0',
+        `0.2.2+${'a'.repeat(251)}`,
+      ]
+      for (const [index, badSpec] of badSpecs.entries()) {
+        const oldSpecDir = join(scratch, `rust-old-spec-${index}`)
+        const oldSpecRun = runCmd(
+          [
+            'copier',
+            'copy',
+            '--defaults',
+            '--vcs-ref',
+            'HEAD',
+            '--data',
+            'name=old-spec-rust',
+            '--data',
+            'languages=["ts", "rust"]',
+            '--data',
+            `standards_package=${badSpec}`,
+            REPO_ROOT,
+            oldSpecDir,
+          ],
+          scratch,
+          copierEnv(),
+        )
+        expect(oldSpecRun.exitCode).not.toBe(0)
+        expect(oldSpecRun.output).toContain('Rust templates require @shaulavo/standards >= 0.2.2')
+        expect(existsSync(oldSpecDir)).toBe(false)
 
-      await new Promise<void>((resolveListen) => {
-        server.listen(0, '127.0.0.1', resolveListen)
-      })
+        const badCliTarget = join(scratch, `rust-cli-bad-${index}`)
+        const badCliRun = runCmd(
+          [
+            'node',
+            join(REPO_ROOT, 'dist/cli.js'),
+            'new',
+            badCliTarget,
+            '--preset',
+            'rust-library',
+            '--template',
+            REPO_ROOT,
+            '--vcs-ref',
+            'HEAD',
+            '--package',
+            badSpec,
+          ],
+          scratch,
+          copierEnv(),
+        )
+        expect(badCliRun.exitCode).toBe(2)
+        expect(badCliRun.stderr).toContain(
+          'preset "rust-library" requires @shaulavo/standards >= 0.2.2',
+        )
+        expect(existsSync(badCliTarget)).toBe(false)
+      }
+
+      const registry = await startMockNpmRegistry(tarball, manifest)
       try {
-        const addr = server.address()
-        const port = typeof addr === 'object' && addr ? addr.port : 0
-        const dir = join(scratch, 'combo-registry-copy')
+        const bunfigPath = join(scratch, 'registry-bunfig.toml')
+        const bunfigContent = `[install.scopes]\n"@shaulavo" = "http://127.0.0.1:${registry.port}/"\n`
+        writeFileSync(bunfigPath, bunfigContent)
+        const env: Record<string, string> = {
+          ...copierEnv(),
+          BUN_INSTALL_CACHE_DIR: join(scratch, 'registry-bun-cache'),
+        }
+
+        // 1. Default TS copy.
+        const tsDir = join(scratch, 'combo-registry-copy')
         renderCombination(
           REPO_ROOT,
-          dir,
+          tsDir,
           {
             name: 'sample-registry-copy',
             ts_runtime: 'bun',
@@ -744,18 +1088,17 @@ describe('Copier template rendering (no Git history)', () => {
           'HEAD',
           false,
         )
-
-        const renderedPkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+        const renderedPkg = JSON.parse(readFileSync(join(tsDir, 'package.json'), 'utf8')) as {
           readonly devDependencies: Record<string, string>
         }
         expect(renderedPkg.devDependencies['@shaulavo/standards']).toBe(version)
 
         const renderedStandards = JSON.parse(
-          readFileSync(join(dir, '.standards.json'), 'utf8'),
+          readFileSync(join(tsDir, '.standards.json'), 'utf8'),
         ) as { readonly minVersion: string }
         expect(renderedStandards.minVersion).toBe('0.1.2')
 
-        const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
+        const ci = readFileSync(join(tsDir, '.github/workflows/ci.yml'), 'utf8')
         const escapedVersion = version.replaceAll('.', '\\.')
         expect(ci).toMatch(
           new RegExp(
@@ -765,25 +1108,93 @@ describe('Copier template rendering (no Git history)', () => {
         expect(ci).toContain('pull-requests: write')
         expect(ci).toContain('comment: true')
 
-        const bunfigPath = join(scratch, 'registry-bunfig.toml')
-        writeFileSync(bunfigPath, `[install.scopes]\n"@shaulavo" = "http://127.0.0.1:${port}/"\n`)
-        const env: Record<string, string> = {
-          ...copierEnv(),
-          BUN_INSTALL_CACHE_DIR: join(scratch, 'registry-bun-cache'),
-        }
-        mustRun(['git', 'init', '-q'], dir, env)
-        const installed = await runAsyncCmd(
-          ['bun', 'install', `--config=${bunfigPath}`, '--no-cache'],
-          dir,
-          env,
-        )
-        expect({ exitCode: installed.exitCode, output: installed.output }).toMatchObject({
+        await initAndInstallFromRegistry(tsDir, bunfigPath, env)
+        const tsCheck = await runAsyncCmd(['bun', 'run', 'check'], tsDir, env)
+        expect({ exitCode: tsCheck.exitCode, output: tsCheck.output }).toMatchObject({
           exitCode: 0,
         })
-        const check = await runAsyncCmd(['bun', 'run', 'check'], dir, env)
-        expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+
+        // 2. Default Rust-only, TS+Rust, and `standards new --preset rust-library`:
+        //    before 0.2.2 is cut, fail closed before creating a broken starter; once >= 0.2.2,
+        //    install the unmodified current package tarball and pass `bun run check`.
+        const rustCases: readonly { readonly slug: string; readonly languages: string }[] = [
+          { slug: 'rust-only', languages: '["rust"]' },
+          { slug: 'ts-rust', languages: '["ts", "rust"]' },
+        ]
+        if (!rustReleased) {
+          assertUnreleasedRustDefaultsRejected(rustCases)
+          return
+        }
+
+        for (const item of rustCases) {
+          const dir = join(scratch, `combo-registry-${item.slug}`)
+          renderCombination(
+            REPO_ROOT,
+            dir,
+            {
+              name: `sample-registry-${item.slug}`,
+              languages: item.languages,
+              ts_runtime: 'bun',
+              react: 'false',
+              surface: 'library',
+              visibility: 'public',
+              hooks: 'false',
+            },
+            'HEAD',
+            false,
+          )
+          const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+            readonly devDependencies: Record<string, string>
+          }
+          expect(pkg.devDependencies['@shaulavo/standards']).toBe(version)
+          await initAndInstallFromRegistry(dir, bunfigPath, env)
+          mustRun(['cargo', 'generate-lockfile'], dir, env)
+          const check = await runAsyncCmd(['bun', 'run', 'check'], dir, env)
+          expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+          expect(check.output).toContain('standards rust:')
+        }
+
+        const cliHome = join(scratch, 'registry-new-home')
+        mkdirSync(cliHome, { recursive: true })
+        writeFileSync(join(cliHome, '.bunfig.toml'), bunfigContent)
+        const cliEnv: Record<string, string> = {
+          ...env,
+          HOME: cliHome,
+          XDG_CONFIG_HOME: cliHome,
+          CARGO_HOME: process.env.CARGO_HOME ?? join(process.env.HOME ?? '', '.cargo'),
+          RUSTUP_HOME: process.env.RUSTUP_HOME ?? join(process.env.HOME ?? '', '.rustup'),
+        }
+        const newTarget = join(scratch, 'registry-new-rust')
+        const created = await runAsyncCmd(
+          [
+            'node',
+            join(REPO_ROOT, 'dist/cli.js'),
+            'new',
+            newTarget,
+            '--preset',
+            'rust-library',
+            '--template',
+            REPO_ROOT,
+            '--vcs-ref',
+            'HEAD',
+          ],
+          scratch,
+          cliEnv,
+        )
+        expect({ exitCode: created.exitCode, output: created.output }).toMatchObject({
+          exitCode: 0,
+        })
+        const newPkg = JSON.parse(readFileSync(join(newTarget, 'package.json'), 'utf8')) as {
+          readonly devDependencies: Record<string, string>
+        }
+        expect(newPkg.devDependencies['@shaulavo/standards']).toBe(version)
+        const newCheck = await runAsyncCmd(['bun', 'run', 'check'], newTarget, cliEnv)
+        expect({ exitCode: newCheck.exitCode, output: newCheck.output }).toMatchObject({
+          exitCode: 0,
+        })
+        expect(newCheck.output).toContain('standards rust:')
       } finally {
-        server.close()
+        registry.close()
       }
     },
     CAP_MS,
@@ -896,6 +1307,30 @@ describe('Copier template rendering (no Git history)', () => {
         'public Go templates require a Git template checkout or explicit standards_workflow_sha',
       )
 
+      // Plain non-Git template dirs must reject public Rust starters without a Rust-capable workflow SHA.
+      const plainRustOut = join(scratch, 'direct-plain-rust-rejected')
+      const plainRust = runCmd(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--data',
+          'name=plain-rust-copy',
+          '--data',
+          'languages=["rust"]',
+          '--data',
+          'visibility=public',
+          plainDir,
+          plainRustOut,
+        ],
+        scratch,
+        env,
+      )
+      expect(plainRust.exitCode).not.toBe(0)
+      expect(plainRust.output).toContain(
+        'public Rust templates require a Git template checkout or explicit standards_workflow_sha',
+      )
+
       const plainGoPrivate = join(scratch, 'direct-plain-go-private')
       mustRun(
         [
@@ -936,8 +1371,13 @@ describe('Copier template rendering (no Git history)', () => {
         scratch,
         env,
       )
+      const currentVersion = (
+        JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+          readonly version: string
+        }
+      ).version
       expect(readFileSync(join(plainGoPinned, '.github/workflows/ci.yml'), 'utf8')).toContain(
-        'ShaulLavo/standards/.github/workflows/check.yml@3f94705bf28ff02c59f1b07382fa16b788ad8302 # v0.2.1',
+        `ShaulLavo/standards/.github/workflows/check.yml@3f94705bf28ff02c59f1b07382fa16b788ad8302 # v${currentVersion}`,
       )
 
       // An explicit standards_workflow_sha override may target an older release that predates `comment`.

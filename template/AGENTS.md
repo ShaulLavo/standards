@@ -1,7 +1,7 @@
 # Working in this repository
 
 - Keep nesting at three levels or fewer and avoid nested ternaries. Hand-written web/JS code is TypeScript.
-- Configs extend `@shaulavo/standards` presets (and `.golangci.yml` for Go); never duplicate managed tools.
+- Configs extend `@shaulavo/standards` presets (`.golangci.yml` for Go; `rustfmt.toml` and `clippy.toml` for Rust); never duplicate managed tools.
 
 ## Verification map
 

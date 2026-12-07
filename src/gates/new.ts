@@ -15,10 +15,12 @@ import validateNpmPackageName from 'validate-npm-package-name'
 import { STANDARDS_CONFIG, checkMinVersion, compareSemver, parseSemver } from '../compatibility.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { PACKAGE_VERSION, runProcess } from '../package.ts'
+import { readValueFlag } from './flags.ts'
 
 export const DEFAULT_TEMPLATE = 'https://github.com/ShaulLavo/standards.git'
 const PINNED_COPIER = '9.19.1'
 const MIN_COPIER = '9.6.0'
+const MIN_RUST_STANDARDS_VERSION = '0.2.2'
 
 interface NewOptions {
   readonly dir: string
@@ -48,6 +50,13 @@ const PRESETS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     hooks: 'true',
     adopt_configs_only: 'false',
   },
+  'rust-library': {
+    languages: '["rust"]',
+    surface: 'library',
+    visibility: 'public',
+    hooks: 'true',
+    adopt_configs_only: 'false',
+  },
 }
 
 interface CommandRecord {
@@ -62,14 +71,14 @@ interface CommandRecord {
  */
 export async function newProject(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseArgs(args)
+  const templateSource = options.template ?? DEFAULT_TEMPLATE
+  const vcsRef =
+    options.vcsRef ?? (options.template === undefined ? `v${PACKAGE_VERSION}` : undefined)
+  assertRustPresetSupported(options.preset, options.packageSpec, options.template, vcsRef)
   checkPrerequisites(cwd, options.preset)
   const targetDir = validateTargetDir(cwd, options.dir)
   const projectName = options.name ?? basename(targetDir)
   validatePackageName(projectName)
-
-  const templateSource = options.template ?? DEFAULT_TEMPLATE
-  const vcsRef =
-    options.vcsRef ?? (options.template === undefined ? `v${PACKAGE_VERSION}` : undefined)
 
   const ran: CommandRecord[] = []
   await renderIntoTarget({ cwd, options, templateSource, vcsRef, projectName, targetDir })
@@ -107,19 +116,33 @@ async function installDependencies(targetDir: string, ran: CommandRecord[]): Pro
     }
     ran.push({ command: 'bun install', result: 'installed dependencies and wrote bun.lock' })
   }
-  if (!existsSync(join(targetDir, 'go.mod'))) return
-  if (!probeTool('go', targetDir, ['version']).ok) {
+  if (existsSync(join(targetDir, 'go.mod'))) {
+    if (!probeTool('go', targetDir, ['version']).ok) {
+      throw new GateError(
+        'go is missing from PATH. Install Go from https://go.dev/dl/ or pass --no-install.',
+      )
+    }
+    const tidy = await runProcess('go', 'go', ['mod', 'tidy'], targetDir)
+    if (tidy.exitCode !== 0) {
+      throw new GateError(
+        `go mod tidy failed with exit code ${tidy.exitCode}:\n${(tidy.stderr + tidy.stdout).trim()}`,
+      )
+    }
+    ran.push({ command: 'go mod tidy', result: 'downloaded Go dependencies and wrote go.sum' })
+  }
+  if (!existsSync(join(targetDir, 'Cargo.toml'))) return
+  if (!probeTool('cargo', targetDir).ok) {
     throw new GateError(
-      'go is missing from PATH. Install Go from https://go.dev/dl/ or pass --no-install.',
+      'cargo is missing from PATH. Install Rust from https://rustup.rs/ or pass --no-install.',
     )
   }
-  const tidy = await runProcess('go', 'go', ['mod', 'tidy'], targetDir)
-  if (tidy.exitCode !== 0) {
+  const lock = await runProcess('cargo', 'cargo', ['generate-lockfile'], targetDir)
+  if (lock.exitCode !== 0) {
     throw new GateError(
-      `go mod tidy failed with exit code ${tidy.exitCode}:\n${(tidy.stderr + tidy.stdout).trim()}`,
+      `cargo generate-lockfile failed with exit code ${lock.exitCode}:\n${(lock.stderr + lock.stdout).trim()}`,
     )
   }
-  ran.push({ command: 'go mod tidy', result: 'downloaded Go dependencies and wrote go.sum' })
+  ran.push({ command: 'cargo generate-lockfile', result: 'generated Cargo.lock' })
 }
 
 /** Validates an npm package name for a new package before rendering a template. */
@@ -197,7 +220,10 @@ function parseArgs(args: readonly string[]): NewOptions {
       noInstall = true
       continue
     }
-    const flag = readValueFlag(arg, args[index + 1])
+    const flag = readValueFlag(arg, args[index + 1], VALUE_FLAGS, {
+      allowWhitespace: true,
+      allowLeadingDash: true,
+    })
     if (flag) {
       index += flag.advance
       applyFlag(flags, flag.name, flag.value)
@@ -265,20 +291,6 @@ const VALUE_FLAGS = new Set([
   '--package',
 ])
 
-function readValueFlag(
-  arg: string,
-  next: string | undefined,
-): { readonly name: string; readonly value: string; readonly advance: number } | undefined {
-  const eq = arg.indexOf('=')
-  const name = eq === -1 ? arg : arg.slice(0, eq)
-  if (!VALUE_FLAGS.has(name)) return undefined
-  const value = eq === -1 ? next : arg.slice(eq + 1)
-  if (value === undefined || value === '') {
-    throw new GateError(`${name} needs a value.`)
-  }
-  return { name, value, advance: eq === -1 ? 1 : 0 }
-}
-
 function requireUnique(existing: string | undefined, flag: string, value: string): string {
   if (existing !== undefined) throw new GateError(`duplicate ${flag} flag.`)
   return value
@@ -290,11 +302,47 @@ function validatePreset(value: string): string {
   throw new GateError(`unknown preset "${value}". Supported presets: ${valid}.`)
 }
 
+const RUST_SEMVER_SPEC =
+  /^[\^~]?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+
+function assertRustPresetSupported(
+  preset: string | undefined,
+  packageSpec: string,
+  template: string | undefined,
+  vcsRef: string | undefined,
+): void {
+  if (preset !== 'rust-library') return
+  const required = parseSemver(MIN_RUST_STANDARDS_VERSION)
+  if (!required) return
+  if (!isRustCapablePackageSpec(packageSpec, required)) {
+    throw new GateError(
+      `preset "rust-library" requires @shaulavo/standards >= ${MIN_RUST_STANDARDS_VERSION} or a file:<tarball> spec (got "${packageSpec}"). Before ${MIN_RUST_STANDARDS_VERSION} is released, pass --package file:<tarball> --template <checkout> --vcs-ref HEAD.`,
+    )
+  }
+  if (template !== undefined || vcsRef === undefined || !/^v\d+\.\d+\.\d+$/.test(vcsRef)) return
+  const refVersion = parseSemver(vcsRef.slice(1))
+  if (refVersion && compareSemver(refVersion, required) < 0) {
+    throw new GateError(
+      `preset "rust-library" requires a template ref >= v${MIN_RUST_STANDARDS_VERSION} (got "${vcsRef}"). Before ${MIN_RUST_STANDARDS_VERSION} is released, pass --package file:<tarball> --template <checkout> --vcs-ref HEAD.`,
+    )
+  }
+}
+
+function isRustCapablePackageSpec(
+  packageSpec: string,
+  required: NonNullable<ReturnType<typeof parseSemver>>,
+): boolean {
+  if (packageSpec.startsWith('file:') && packageSpec.length > 'file:'.length) return true
+  if (!RUST_SEMVER_SPEC.test(packageSpec)) return false
+  const parsed = parseSemver(packageSpec.replace(/^[\^~]/, ''))
+  return parsed !== undefined && compareSemver(parsed, required) >= 0
+}
+
 function checkPrerequisites(cwd: string, preset: string | undefined): void {
   const problems: string[] = []
   const copierError = checkCopierPrerequisite(cwd)
   if (copierError) problems.push(copierError)
-  if (preset === 'ts-library' && !probeTool('bun', cwd).ok) {
+  if ((preset === 'ts-library' || preset === 'rust-library') && !probeTool('bun', cwd).ok) {
     problems.push('bun is missing from PATH. Install Bun: curl -fsSL https://bun.sh/install | bash')
   }
   if (!probeTool('git', cwd).ok) {
@@ -422,9 +470,11 @@ function formatCommand(command: string, args: readonly string[]): string {
 function printSummary(targetDir: string, ran: readonly CommandRecord[], noInstall: boolean): void {
   const hasTs = existsSync(join(targetDir, 'package.json'))
   const hasGo = existsSync(join(targetDir, 'go.mod'))
+  const hasRust = existsSync(join(targetDir, 'Cargo.toml'))
   const installSteps: string[] = []
   if (noInstall && hasTs) installSteps.push('  bun install')
   if (noInstall && hasGo) installSteps.push('  go mod tidy')
+  if (noInstall && hasRust) installSteps.push('  cargo generate-lockfile')
   const checkCommand = hasTs ? '  bun run check' : '  ./scripts/check.sh'
   const lines = [`Created project in ${targetDir}`, '', 'Commands run:']
     .concat(ran.map((entry) => `  - ${entry.command} (${entry.result})`))

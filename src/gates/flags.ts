@@ -20,3 +20,29 @@ export function repeatedFlag(args: readonly string[], name: string, gate: string
   }
   return values
 }
+
+export interface ParsedValueFlag {
+  readonly name: string
+  readonly value: string
+  readonly advance: number
+}
+
+/** Parses one `--flag value` or `--flag=value` option whose name belongs to `allowed`. */
+export function readValueFlag(
+  arg: string,
+  next: string | undefined,
+  allowed: ReadonlySet<string>,
+  options: { readonly allowWhitespace?: boolean; readonly allowLeadingDash?: boolean } = {},
+): ParsedValueFlag | undefined {
+  const eq = arg.indexOf('=')
+  const name = eq === -1 ? arg : arg.slice(0, eq)
+  if (!allowed.has(name)) return undefined
+  const value = eq === -1 ? next : arg.slice(eq + 1)
+  if (eq === -1 && !options.allowLeadingDash && value !== undefined && value.startsWith('-')) {
+    throw new GateError(`${name} needs a value (got option "${value}").`)
+  }
+  const empty =
+    value === undefined || (options.allowWhitespace ? value === '' : value.trim() === '')
+  if (empty) throw new GateError(`${name} needs a value.`)
+  return { name, value, advance: eq === -1 ? 1 : 0 }
+}

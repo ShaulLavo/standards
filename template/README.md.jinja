@@ -5,15 +5,18 @@
 ## Develop
 
 ```sh
-{%- if 'ts' in languages and 'go' in languages %}
+{%- if 'ts' in languages or 'rust' in languages %}
 bun install
+{%- endif %}
+{%- if 'go' in languages %}
 go mod tidy
-bun run check
-{%- elif 'ts' in languages %}
-bun install
+{%- endif %}
+{%- if 'rust' in languages %}
+cargo generate-lockfile
+{%- endif %}
+{%- if 'ts' in languages or 'rust' in languages %}
 bun run check
 {%- else %}
-go mod tidy
 ./scripts/check.sh
 {%- endif %}
 ```

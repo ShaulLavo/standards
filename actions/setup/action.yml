@@ -3,7 +3,7 @@ description: Installs the requested toolchains from checksum-verified archives a
 
 inputs:
   toolchains:
-    description: Toolchains to install, separated by spaces or commas. Supported values are bun, node, and go.
+    description: Toolchains to install, separated by spaces or commas. Supported values are bun, node, go, and rust.
     required: true
 
 runs:
@@ -19,6 +19,7 @@ runs:
         bun=false
         node=false
         go=false
+        rust=false
         # `read` splits on commas and whitespace without glob expansion, so each token is validated as typed.
         requested=()
         IFS=$', \t\n' read -r -d '' -a requested <<< "$TOOLCHAINS" || true
@@ -28,19 +29,21 @@ runs:
             bun) bun=true ;;
             node) node=true ;;
             go) go=true ;;
+            rust) rust=true ;;
             *)
-              echo "::error::Unsupported toolchain '$toolchain'. This version of the setup action supports bun, node, and go."
+              echo "::error::Unsupported toolchain '$toolchain'. This version of the setup action supports bun, node, go, and rust."
               exit 1
               ;;
           esac
         done
-        if [ "$bun" = false ] && [ "$node" = false ] && [ "$go" = false ]; then
+        if [ "$bun" = false ] && [ "$node" = false ] && [ "$go" = false ] && [ "$rust" = false ]; then
           echo "::error::The toolchains input selects no toolchain."
           exit 1
         fi
         echo "bun=$bun" >> "$GITHUB_OUTPUT"
         echo "node=$node" >> "$GITHUB_OUTPUT"
         echo "go=$go" >> "$GITHUB_OUTPUT"
+        echo "rust=$rust" >> "$GITHUB_OUTPUT"
 
     # Each archive is checked against a pinned digest before anything in it runs.
     - name: Install Bun 1.4.4
@@ -123,29 +126,53 @@ runs:
         key: go-${{ runner.os }}-${{ hashFiles('**/go.sum', '**/go.mod') }}
         restore-keys: go-${{ runner.os }}-
 
+    - name: Ensure Rust toolchain components
+      if: steps.select.outputs.rust == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v rustup >/dev/null 2>&1; then
+          echo "::error::rustup is missing from PATH."
+          exit 1
+        fi
+        rustup component add rustfmt clippy
+
+    - name: Restore the Cargo cache
+      if: steps.select.outputs.rust == 'true'
+      id: rust-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          target
+        key: rust-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/rust-toolchain.toml') }}
+        restore-keys: rust-${{ runner.os }}-
+
     - name: Report caches
       shell: bash
       env:
         BUN: ${{ steps.select.outputs.bun }}
         BUN_HIT: ${{ steps.bun-cache.outputs.cache-hit }}
-        BUN_MATCHED: ${{ steps.bun-cache.outputs.cache-matched-key }}
         NPM_RAN: ${{ steps.npm-cache.outcome }}
         NPM_HIT: ${{ steps.npm-cache.outputs.cache-hit }}
-        NPM_MATCHED: ${{ steps.npm-cache.outputs.cache-matched-key }}
         GO: ${{ steps.select.outputs.go }}
         GO_HIT: ${{ steps.go-cache.outputs.cache-hit }}
-        GO_MATCHED: ${{ steps.go-cache.outputs.cache-matched-key }}
+        RUST: ${{ steps.select.outputs.rust }}
+        RUST_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
       run: |
         set -euo pipefail
         result() {
-          if [ "$1" = true ]; then echo "hit"; elif [ -n "$2" ]; then echo "partial hit ($2)"; else echo "miss"; fi
+          if [ "$1" = true ]; then echo "hit"; else echo "miss / partial"; fi
         }
         {
           echo "### Dependency caches"
           echo
           echo "| Cache | Result |"
           echo "| --- | --- |"
-          if [ "$BUN" = true ]; then echo "| Bun (bun.lock) | $(result "$BUN_HIT" "$BUN_MATCHED") |"; fi
-          if [ "$NPM_RAN" = success ]; then echo "| npm (package-lock.json) | $(result "$NPM_HIT" "$NPM_MATCHED") |"; fi
-          if [ "$GO" = true ]; then echo "| Go (go.sum/go.mod) | $(result "$GO_HIT" "$GO_MATCHED") |"; fi
+          if [ "$BUN" = true ]; then echo "| Bun (bun.lock) | $(result "$BUN_HIT") |"; fi
+          if [ "$NPM_RAN" = success ]; then echo "| npm (package-lock.json) | $(result "$NPM_HIT") |"; fi
+          if [ "$GO" = true ]; then echo "| Go (go.sum/go.mod) | $(result "$GO_HIT") |"; fi
+          if [ "$RUST" = true ]; then echo "| Rust (Cargo.lock) | $(result "$RUST_HIT") |"; fi
         } >> "$GITHUB_STEP_SUMMARY"

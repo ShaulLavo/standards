@@ -16,14 +16,23 @@ pre-commit:
       glob: '*.go'
       run: out=$(gofmt -l {staged_files}) && test -z "$out"
 {%- endif %}
+{%- if 'rust' in languages %}
+    rustfmt:
+      glob: '*.rs'
+      run: cargo fmt --all --check
+{%- endif %}
 
 pre-push:
   commands:
     fast-gates:
-{%- if 'ts' in languages and 'go' in languages %}
-      run: bunx standards oxfmt --check && bunx standards oxlint && bunx standards suppressions && bunx standards source && bunx standards tsc && go vet ./...
-{%- elif 'go' in languages %}
-      run: go vet ./...
-{%- else %}
-      run: bunx standards oxfmt --check && bunx standards oxlint && bunx standards suppressions && bunx standards source && bunx standards tsc
+{%- set push_checks = [] -%}
+{%- if 'ts' in languages -%}
+{%- set _ = push_checks.append('bunx standards oxfmt --check && bunx standards oxlint && bunx standards suppressions && bunx standards source && bunx standards tsc') -%}
+{%- endif -%}
+{%- if 'go' in languages -%}
+{%- set _ = push_checks.append('go vet ./...') -%}
+{%- endif -%}
+{%- if 'rust' in languages -%}
+{%- set _ = push_checks.append('cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings -D clippy::allow_attributes_without_reason') -%}
 {%- endif %}
+      run: {{ push_checks | join(' && ') }}

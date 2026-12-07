@@ -17,6 +17,6 @@ jobs:
   check:
     uses: ./.github/workflows/check.yml
     with:
-      toolchains: bun node go
+      toolchains: bun node go rust
       comment: true
       codequality: true

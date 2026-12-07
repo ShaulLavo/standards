@@ -60,6 +60,27 @@ const STRUCTURE_LINT_ARCHIVES: Readonly<Record<string, string>> = {
   'darwin-arm64': 'd68cb32563dcbd9109ca7d22607429556d699864270add65ed534d9958d44b56',
 }
 
+export const CARGO_MACHETE_VERSION = '0.9.2'
+// From bnjbvr/cargo-machete v0.9.2 release assets.
+const CARGO_MACHETE_ARCHIVES: Readonly<Record<string, readonly [string, string]>> = {
+  'linux-x64': [
+    'x86_64-unknown-linux-musl',
+    '48200087f54c55aabcd4db4af1e25742b49846c02a1b1bfa134711945b35b2e9',
+  ],
+  'linux-arm64': [
+    'aarch64-unknown-linux-gnu',
+    '6f96c3e6026a5bdd241b6ae600c6fb86c9197c6e189a894f91371baa01fd10f5',
+  ],
+  'darwin-x64': [
+    'x86_64-apple-darwin',
+    '3e8cb936c9b820f84d047a2b5be8b229b2be67bf2467014885376a6faffdcac3',
+  ],
+  'darwin-arm64': [
+    'aarch64-apple-darwin',
+    '63e28fee386d82d33f2d12406c857f98e2d4697f3f7df7f71f34dff07fca0fde',
+  ],
+}
+
 const ACTIONLINT_TOOLS: readonly NativeTool[] = Object.entries(ACTIONLINT_ARCHIVES).map(
   ([platform, [suffix, sha256]]) => ({
     name: 'actionlint',
@@ -93,9 +114,21 @@ const STRUCTURE_LINT_TOOLS: readonly NativeTool[] = Object.entries(STRUCTURE_LIN
   }),
 )
 
+const CARGO_MACHETE_TOOLS: readonly NativeTool[] = Object.entries(CARGO_MACHETE_ARCHIVES).map(
+  ([platform, [target, sha256]]) => ({
+    name: 'cargo-machete',
+    version: CARGO_MACHETE_VERSION,
+    platform,
+    url: `https://github.com/bnjbvr/cargo-machete/releases/download/v${CARGO_MACHETE_VERSION}/cargo-machete-v${CARGO_MACHETE_VERSION}-${target}.tar.gz`,
+    bin: `cargo-machete-v${CARGO_MACHETE_VERSION}-${target}/cargo-machete`,
+    sha256,
+  }),
+)
+
 export const NATIVE_TOOLS: readonly NativeTool[] = ACTIONLINT_TOOLS.concat(
   CCCC_TOOLS,
   STRUCTURE_LINT_TOOLS,
+  CARGO_MACHETE_TOOLS,
 )
 
 /** `standards tools --json`: the native tools, versions and checksums this package owns. */

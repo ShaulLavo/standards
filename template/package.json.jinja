@@ -1,3 +1,4 @@
+{%- if 'ts' in languages -%}
 {
   "name": {{ name | tojson }},
   "version": "0.1.0",
@@ -31,7 +32,7 @@
 {%- endif %}
 {%- endif %}
     "test": "bun test ./test",
-    "check": "{% if surface == 'library' %}bun run build && {% endif %}standards oxfmt --check && standards oxlint && standards suppressions && standards source && standards dupes && standards structure{% if visibility == 'public' %} && standards actionlint{% endif %} && standards knip && standards tsc && standards doctor && bun test ./test{% if 'go' in languages %} && ./scripts/check.sh{% endif %}"
+    "check": "{% if surface == 'library' %}bun run build && {% endif %}standards oxfmt --check && standards oxlint && standards suppressions && standards source && standards dupes && standards structure{% if visibility == 'public' %} && standards actionlint{% endif %} && standards knip && standards tsc && standards doctor && bun test ./test{% if 'go' in languages %} && ./scripts/check.sh{% endif %}{% if 'rust' in languages %} && standards rust && cargo test --locked{% endif %}"
   },
 {%- if react and surface != 'library' %}
   "dependencies": {
@@ -56,3 +57,16 @@
     "react": ">=19"
   }{% endif %}
 }
+{%- else -%}
+{
+  "name": {{ name | tojson }},
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "check": "standards rust && cargo test --locked{% if 'go' in languages %} && ./scripts/check.sh{% endif %}"
+  },
+  "devDependencies": {
+    "@shaulavo/standards": {{ standards_package | tojson }}
+  }
+}
+{%- endif %}

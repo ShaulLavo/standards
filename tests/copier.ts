@@ -43,6 +43,26 @@ export function runCmd(
   }
 }
 
+export async function runAsyncCmd(
+  command: readonly string[],
+  cwd: string,
+  env?: Record<string, string>,
+): Promise<RunResult> {
+  const proc = Bun.spawn(command.slice(), {
+    cwd,
+    env: env ?? cleanEnvWithoutReport(process.env),
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const [exitCode, stdout, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ])
+  return { exitCode, stdout, stderr, output: stdout + stderr }
+}
+
 /** Ensures Copier 9.19.1 is available and returns the directory containing its `copier` binary. */
 export function ensureCopierBin(): string {
   const onPath = runCmd(['copier', '--version'], REPO_ROOT)
