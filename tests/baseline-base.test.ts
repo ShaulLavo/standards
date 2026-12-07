@@ -244,6 +244,17 @@ test('readAtBase resolves local default branch via origin/HEAD before falling ba
       expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(nbspBlob)
     }
 
+    // Tracking refs containing Git-valid non-UTF-8 bytes (0xff) resolve without falling back to origin/main.
+    execFileSync(
+      'python3',
+      [
+        '-c',
+        'import subprocess, sys; ref = b"refs/remotes/origin/raw-\\xff"; subprocess.run([b"git", b"update-ref", ref, b"refs/remotes/origin/master"], check=True); subprocess.run([b"git", b"symbolic-ref", b"refs/remotes/origin/HEAD", ref], check=True)',
+      ],
+      { cwd: dir, stdio: 'pipe' },
+    )
+    expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(masterBlob)
+
     // When origin/HEAD points at an unrelated commit, error cites origin/master.
     git(dir, ['checkout', '-q', '--orphan', 'orphan-branch'])
     writeFileSync(baselineFile, mainBlob)

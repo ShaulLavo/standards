@@ -224,25 +224,28 @@ function localBase(cwd: string): string {
 function resolveLocalDefaultRef(
   cwd: string,
 ): { readonly commit: string; readonly label: string; readonly branch: string } | undefined {
-  const rawOriginHead = git(cwd, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], false)
-  if (rawOriginHead !== undefined) {
-    const originHead = stripLineEnding(rawOriginHead)
-    const commit = exactTrackingRefCommit(cwd, originHead)
-    if (commit !== undefined) {
-      const branch = originHead.slice('refs/remotes/origin/'.length)
-      return { commit, label: `origin/${branch}`, branch }
-    }
-  }
-  const mainCommit = exactTrackingRefCommit(cwd, 'refs/remotes/origin/main')
+  const originHead = resolveOriginHead(cwd)
+  if (originHead !== undefined) return originHead
+  const mainCommit = git(cwd, ['show-ref', '--verify', '--hash', '--', 'refs/remotes/origin/main'])
   if (mainCommit !== undefined) {
     return { commit: mainCommit, label: 'origin/main', branch: 'main' }
   }
   return undefined
 }
 
-function exactTrackingRefCommit(cwd: string, ref: string): string | undefined {
-  if (!ref.startsWith('refs/remotes/origin/')) return undefined
-  return git(cwd, ['show-ref', '--verify', '--hash', '--', ref])
+function resolveOriginHead(
+  cwd: string,
+): { readonly commit: string; readonly label: string; readonly branch: string } | undefined {
+  const rawOriginHead = git(cwd, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], false)
+  if (rawOriginHead === undefined) return undefined
+  const originHead = stripLineEnding(rawOriginHead)
+  if (!originHead.startsWith('refs/remotes/origin/')) return undefined
+  // Resolve refs/remotes/origin/HEAD directly inside Git so non-UTF-8 tracking ref names
+  // stay byte-exact and never pass through decoded CLI arguments.
+  const commit = git(cwd, ['show-ref', '--verify', '--hash', '--', 'refs/remotes/origin/HEAD'])
+  if (commit === undefined) return undefined
+  const branch = originHead.slice('refs/remotes/origin/'.length)
+  return { commit, label: `origin/${branch}`, branch }
 }
 
 function stripLineEnding(value: string): string {

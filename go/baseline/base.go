@@ -304,16 +304,20 @@ func resolveLocalDefaultRef(cwd string) (localDefaultRef, bool, error) {
 	const prefix = "refs/remotes/origin/"
 	if hasOriginHead {
 		originHead := stripLineEnding(rawOriginHead)
-		commit, ok, verifyErr := exactTrackingRefCommit(cwd, originHead)
-		if verifyErr != nil {
-			return localDefaultRef{}, false, verifyErr
-		}
-		if ok {
-			branch := strings.TrimPrefix(originHead, prefix)
-			return localDefaultRef{commit: commit, label: "origin/" + branch, branch: branch}, true, nil
+		if strings.HasPrefix(originHead, prefix) {
+			// Resolve refs/remotes/origin/HEAD directly inside Git so non-UTF-8 tracking ref names
+			// stay byte-exact and match the TypeScript implementation.
+			commit, ok, verifyErr := gitOutput(cwd, []string{"show-ref", "--verify", "--hash", "--", "refs/remotes/origin/HEAD"}, true)
+			if verifyErr != nil {
+				return localDefaultRef{}, false, verifyErr
+			}
+			if ok {
+				branch := strings.TrimPrefix(originHead, prefix)
+				return localDefaultRef{commit: commit, label: "origin/" + branch, branch: branch}, true, nil
+			}
 		}
 	}
-	mainCommit, hasMain, err := exactTrackingRefCommit(cwd, "refs/remotes/origin/main")
+	mainCommit, hasMain, err := gitOutput(cwd, []string{"show-ref", "--verify", "--hash", "--", "refs/remotes/origin/main"}, true)
 	if err != nil {
 		return localDefaultRef{}, false, err
 	}
@@ -321,13 +325,6 @@ func resolveLocalDefaultRef(cwd string) (localDefaultRef, bool, error) {
 		return localDefaultRef{}, false, nil
 	}
 	return localDefaultRef{commit: mainCommit, label: "origin/main", branch: "main"}, true, nil
-}
-
-func exactTrackingRefCommit(cwd, ref string) (string, bool, error) {
-	if !strings.HasPrefix(ref, "refs/remotes/origin/") {
-		return "", false, nil
-	}
-	return gitOutput(cwd, []string{"show-ref", "--verify", "--hash", "--", ref}, true)
 }
 
 func stripLineEnding(value string) string {

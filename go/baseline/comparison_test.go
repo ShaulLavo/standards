@@ -531,6 +531,15 @@ func TestReadAtBaseOriginHeadDefaultBranch(t *testing.T) {
 		}
 	}
 
+	// Tracking refs containing Git-valid non-UTF-8 bytes (0xff) resolve without falling back to origin/main.
+	rawRef := string([]byte("refs/remotes/origin/raw-\xff"))
+	runGit(t, dir, "update-ref", rawRef, "refs/remotes/origin/master")
+	runGit(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", rawRef)
+	got, err = baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
+	if err != nil || string(got) != masterBlob {
+		t.Fatalf("non-utf8 ref: got (%q, %v), want %q", string(got), err, masterBlob)
+	}
+
 	// Unrelated history error cites origin/master.
 	runGit(t, dir, "checkout", "-q", "--orphan", "orphan-branch")
 	runGit(t, dir, "add", ".")
