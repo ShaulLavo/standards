@@ -30,8 +30,7 @@ const PLAYWRIGHT_ROW_PATTERN =
 const PLAYWRIGHT_SUMMARY_LINE_PATTERN =
   /^\s+(\d+)\s+(passed|failed|flaky|skipped|did not run|interrupted)(?:\s+\(([\d.]+)(ms|s|m|h)\))?$/
 
-const CARGO_RUNNING_PATTERN =
-  /^\s*Running\s+(?:unittests\s+)?([^\s(]+)\s+\([^)]*[/\\]deps[/\\][^)]+\)\s*$/
+const CARGO_RUNNING_PATTERN = /^\s*Running\s+(?:unittests\s+)?([^\s(]+)\s+\([^)]*[/\\][^)]+\)\s*$/
 const CARGO_DOCTEST_PATTERN = /^\s{3}Doc-tests\s+([A-Za-z_][A-Za-z0-9_-]*)\s*$/
 const CARGO_RESULT_PATTERN =
   /^test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;\s+\d+\s+measured;\s+\d+\s+filtered out;\s+finished in\s+([\d.]+)s$/
@@ -93,13 +92,15 @@ interface FileDurationEntry {
 interface CargoSplitQueue {
   readonly targets: string[]
   readonly results: { readonly stream: LogStreamName; readonly durationMs: number }[]
+  overflowed: boolean
 }
 
 export function createTestTelemetryCollector(): TestTelemetryCollector {
   const scopes = new Map<string, ScopeState>()
   const cargoCombinedTargets = new Map<string, string>()
   const cargoSplitQueues = new Map<string, CargoSplitQueue>()
-  let queuedCargoSplitEntries = 0
+  let queuedCargoSplitTargets = 0
+  let queuedCargoSplitResults = 0
   const fileDurations = new Map<string, FileDurationEntry>()
   let slowestOmittedDueToCap = false
 
@@ -385,11 +386,9 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     const existing = cargoSplitQueues.get(taskPrefix)
     if (existing !== undefined) return existing
     if (cargoSplitQueues.size >= MAX_TRACKED_SCOPES) {
-      hasUnreconciledRunner = true
-      slowestOmittedDueToCap = true
       return undefined
     }
-    const created: CargoSplitQueue = { targets: [], results: [] }
+    const created: CargoSplitQueue = { targets: [], results: [], overflowed: false }
     cargoSplitQueues.set(taskPrefix, created)
     return created
   }
@@ -400,8 +399,6 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
         !cargoCombinedTargets.has(taskPrefix) &&
         cargoCombinedTargets.size >= MAX_TRACKED_SCOPES
       ) {
-        hasUnreconciledRunner = true
-        slowestOmittedDueToCap = true
         return
       }
       // Chronological log: a new heading ends any prior unmatched (e.g. harness = false) target.
@@ -409,14 +406,13 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
       return
     }
     const queue = getOrCreateCargoSplitQueue(taskPrefix)
-    if (queue === undefined) return
-    if (queuedCargoSplitEntries >= MAX_TRACKED_SCOPES) {
-      hasUnreconciledRunner = true
-      slowestOmittedDueToCap = true
+    if (queue === undefined || queue.overflowed) return
+    if (queuedCargoSplitTargets >= MAX_TRACKED_TEST_FILES) {
+      queue.overflowed = true
       return
     }
     queue.targets.push(target)
-    queuedCargoSplitEntries += 1
+    queuedCargoSplitTargets += 1
   }
 
   function recordCargoResult(stream: LogStreamName, taskPrefix: string, durationMs: number): void {
@@ -429,20 +425,20 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
       return
     }
     const queue = getOrCreateCargoSplitQueue(taskPrefix)
-    if (queue === undefined) return
-    if (queuedCargoSplitEntries >= MAX_TRACKED_SCOPES) {
-      hasUnreconciledRunner = true
+    if (queue === undefined || queue.overflowed) return
+    if (queuedCargoSplitResults >= MAX_TRACKED_TEST_FILES) {
+      queue.overflowed = true
       slowestOmittedDueToCap = true
       return
     }
     queue.results.push({ stream, durationMs })
-    queuedCargoSplitEntries += 1
+    queuedCargoSplitResults += 1
   }
 
   function pairCargoSplitQueue(taskPrefix: string, queue: CargoSplitQueue): void {
     // On split stdout/stderr pipes, only pair timings when heading and result counts match 1:1;
     // otherwise a harness = false target makes pairing ambiguous and timings are omitted.
-    if (queue.targets.length !== queue.results.length) return
+    if (queue.overflowed || queue.targets.length !== queue.results.length) return
     for (let i = 0; i < queue.targets.length; i += 1) {
       const target = queue.targets[i]
       const result = queue.results[i]
@@ -457,7 +453,8 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
       pairCargoSplitQueue(taskPrefix, queue)
     }
     cargoSplitQueues.clear()
-    queuedCargoSplitEntries = 0
+    queuedCargoSplitTargets = 0
+    queuedCargoSplitResults = 0
     cargoCombinedTargets.clear()
   }
 

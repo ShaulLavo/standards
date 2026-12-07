@@ -426,24 +426,51 @@ describe('test runner telemetry extraction', () => {
       ])
     }
 
-    // Chronological Cargo log with harness = false target and non-.rs test path keeps every target aligned.
+    // Chronological Cargo log with harness = false, Cargo 1.100.1 build/out layout, examples layout, and non-.rs path.
     const cargoCustomChronological = scanTests(
       [
-        '     Running tests/a_custom.rs (target/debug/deps/a_custom-111)',
-        '     Running tests/y_non_rs.rust (target/debug/deps/y_non_rs-222)',
+        '     Running tests/a_custom.rs (target/debug/build/demo/111/out/a_custom)',
+        '     Running tests/y_non_rs.rust (target/debug/build/demo/222/out/y_non_rs)',
         'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s',
-        '     Running tests/z_standard.rs (target/debug/deps/z_standard-333)',
+        '     Running examples/demo_ex.rs (target/debug/examples/demo_ex-333)',
+        'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s',
+        '     Running tests/z_standard.rs (target/debug/deps/z_standard-444)',
         'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s',
         '   Doc-tests demo',
         'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s',
       ].join('\n'),
     ).telemetry
-    expect(cargoCustomChronological.derivedInputsCount).toBe(3)
+    expect(cargoCustomChronological.derivedInputsCount).toBe(4)
     expect(cargoCustomChronological.tests?.slowest).toEqual([
       { path: 'tests/z_standard.rs', durationMs: 340 },
       { path: 'tests/y_non_rs.rust', durationMs: 220 },
+      { path: 'examples/demo_ex.rs', durationMs: 150 },
       { path: 'doc-tests:demo', durationMs: 0 },
     ])
+
+    // Split stdout/stderr with 1,001 matched Cargo targets + 1 Playwright test preserves derived inputs and slowest.
+    const manySplitCollector = createTestTelemetryCollector()
+    const manySplitScanner = createLogScanner({ subscribers: [manySplitCollector] })
+    for (let i = 0; i < 1_001; i += 1) {
+      manySplitScanner.pushChunk(
+        'stderr',
+        `     Running tests/t_${i}.rs (target/debug/build/demo/h${i}/out/t_${i})\n`,
+      )
+      manySplitScanner.pushChunk(
+        'stdout',
+        'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n',
+      )
+    }
+    manySplitScanner.pushChunk('stdout', 'Running 1 test using 1 worker\n')
+    manySplitScanner.pushChunk('stdout', '  ✓  1 e2e/slow.spec.ts:2:1 › active (250ms)\n')
+    manySplitScanner.pushChunk('stdout', '  1 passed (300ms)\n')
+    manySplitScanner.endStream('stderr')
+    manySplitScanner.endStream('stdout')
+    const manySplitScan = manySplitScanner.finalize()
+    const manySplit = manySplitCollector.finalize(manySplitScan.scanIncompleteReason !== undefined)
+    expect(manySplit.slowestOmittedDueToCap).toBe(false)
+    expect(manySplit.derivedInputsCount).toBe(1_002)
+    expect(manySplit.tests?.slowest?.[0]).toEqual({ path: 'e2e/slow.spec.ts', durationMs: 250 })
 
     // Split stdout/stderr Cargo run with a harness = false target omits ambiguous timings instead of shifting them.
     const splitAmbiguousCollector = createTestTelemetryCollector()
