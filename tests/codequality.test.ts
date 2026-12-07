@@ -1045,6 +1045,57 @@ test('CLI uses built-in default config when cccc.toml is absent, rejects missing
   })
 })
 
+test('CLI default config excludes minified bundles and vendored directories while analyzing owned source', () => {
+  fixture((root) => {
+    rmSync(join(root, 'cccc.toml'))
+    mkdirSync(join(root, 'bench', 'web'), { recursive: true })
+    mkdirSync(join(root, 'third_party'), { recursive: true })
+    mkdirSync(join(root, 'upstream'), { recursive: true })
+    mkdirSync(join(root, 'packages', 'app', 'third_party'), { recursive: true })
+    mkdirSync(join(root, 'packages', 'app', 'upstream'), { recursive: true })
+    mkdirSync(join(root, 'src'), { recursive: true })
+
+    writeFileSync(
+      join(root, 'bench', 'web', 'lezer.min.js'),
+      'export function minJs() { return 1; }\n',
+    )
+    writeFileSync(join(root, 'foo.min.mjs'), 'export function minMjs() { return 1; }\n')
+    writeFileSync(
+      join(root, 'bar.min.cjs'),
+      'function minCjs() { return 1; }\nmodule.exports = minCjs;\n',
+    )
+    writeFileSync(join(root, 'third_party', 'lib.ts'), simpleSource)
+    writeFileSync(join(root, 'upstream', 'orig.ts'), simpleSource)
+    writeFileSync(join(root, 'packages', 'app', 'third_party', 'nested.ts'), simpleSource)
+    writeFileSync(join(root, 'packages', 'app', 'upstream', 'nested.ts'), simpleSource)
+    writeFileSync(join(root, 'src', 'owned.ts'), simpleSource)
+
+    const noExcludeConfig = join(root, 'temporary', 'no-exclude.toml')
+    writeFileSync(noExcludeConfig, 'languages = ["es", "rust", "go"]\nexclude = []\n')
+    const unfiltered = runCli(root, ['--config', noExcludeConfig, '--json'])
+    expect(unfiltered.exitCode).toBe(0)
+    const unfilteredReport: Report = JSON.parse(unfiltered.stdout)
+    expect(unfilteredReport.files.map((file) => file.path).sort()).toEqual([
+      './bar.min.cjs',
+      './bench/web/lezer.min.js',
+      './foo.min.mjs',
+      './packages/app/third_party/nested.ts',
+      './packages/app/upstream/nested.ts',
+      './src/owned.ts',
+      './third_party/lib.ts',
+      './upstream/orig.ts',
+    ])
+
+    const result = runCli(root, ['--json'])
+    expect(result.exitCode).toBe(0)
+    expect(result.stderr).toBe('')
+    const report: Report = JSON.parse(result.stdout)
+    expect(report.summary.file_count).toBe(1)
+    expect(report.summary.function_count).toBe(1)
+    expect(report.files.map((file) => file.path)).toEqual(['./src/owned.ts'])
+  })
+})
+
 test('CLI does not pair string or numeric computed methods/fields across renamed owners or dotted namespaces', () => {
   fixture((root) => {
     const computedClass = (name: string) => [

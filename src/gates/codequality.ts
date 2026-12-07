@@ -42,7 +42,12 @@ exclude = [
   "**/coverage/**",
   "**/vendor/**",
   "**/third-party/**",
+  "**/third_party/**",
+  "**/upstream/**",
   "**/generated/**",
+  "**/*.min.js",
+  "**/*.min.mjs",
+  "**/*.min.cjs",
 ]
 `
 
