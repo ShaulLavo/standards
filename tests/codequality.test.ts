@@ -1378,20 +1378,26 @@ test('CLI records exact overall, area, language, and module complexity snapshots
   })
 })
 
+function scanSingleGateRecord(root: string) {
+  const reportDir = join(root, '.standards-report')
+  const result = runCli(root, ['--json'], analyzer, undefined, {
+    STANDARDS_REPORT_DIR: reportDir,
+  })
+  expect(result.exitCode).toBe(0)
+  const loaded = readReportDir(reportDir)
+  expect(loaded.invalid).toEqual([])
+  expect(loaded.gates).toHaveLength(1)
+  return loaded.gates[0]
+}
+
 test('codequality preserves leading spaces in real filenames in recorded hotspots', () => {
   fixture((root) => {
-    const reportDir = join(root, '.standards-report')
     writeFileSync(
       join(root, ' spaced.ts'),
       'export function spaced(x: number) { return x > 0 ? 1 : 0 }\n',
     )
-    const result = runCli(root, ['--json'], analyzer, undefined, {
-      STANDARDS_REPORT_DIR: reportDir,
-    })
-    expect(result.exitCode).toBe(0)
-    const loaded = readReportDir(reportDir)
-    expect(loaded.invalid).toEqual([])
-    expect(loaded.gates[0]?.metrics?.hotspots).toEqual([
+    const gate = scanSingleGateRecord(root)
+    expect(gate?.metrics?.hotspots).toEqual([
       {
         path: ' spaced.ts',
         name: 'spaced',
@@ -1410,7 +1416,6 @@ test('codequality preserves leading spaces in real filenames in recorded hotspot
 test('codequality skips unsupported POSIX hotspot paths without dropping the gate record', () => {
   if (process.platform === 'win32') return
   fixture((root) => {
-    const reportDir = join(root, '.standards-report')
     writeFileSync(
       join(root, 'regular.ts'),
       'export function regular(x: number) { return x > 0 ? 1 : 0 }\n',
@@ -1423,16 +1428,10 @@ test('codequality skips unsupported POSIX hotspot paths without dropping the gat
       join(root, 'a\\b.ts'),
       'export function withBackslash(x: number) { if (x > 1) { if (x > 2) return 3 } return 0 }\n',
     )
-    const result = runCli(root, ['--json'], analyzer, undefined, {
-      STANDARDS_REPORT_DIR: reportDir,
-    })
-    expect(result.exitCode).toBe(0)
-    const loaded = readReportDir(reportDir)
-    expect(loaded.invalid).toEqual([])
-    expect(loaded.gates).toHaveLength(1)
-    expect(loaded.gates[0]?.metrics?.inputs).toBe(3)
-    expect(loaded.gates[0]?.metrics?.complexity?.length).toBeGreaterThan(0)
-    expect(loaded.gates[0]?.metrics?.hotspots).toEqual([
+    const gate = scanSingleGateRecord(root)
+    expect(gate?.metrics?.inputs).toBe(3)
+    expect(gate?.metrics?.complexity?.length).toBeGreaterThan(0)
+    expect(gate?.metrics?.hotspots).toEqual([
       {
         path: 'regular.ts',
         name: 'regular',
@@ -1451,7 +1450,6 @@ test('codequality skips unsupported POSIX hotspot paths without dropping the gat
 test('codequality keeps gate records valid for leading-backslash and whitespace-directory files', () => {
   if (process.platform === 'win32') return
   fixture((root) => {
-    const reportDir = join(root, '.standards-report')
     mkdirSync(join(root, '   '), { recursive: true })
     writeFileSync(
       join(root, '\\leading.ts'),
@@ -1461,17 +1459,9 @@ test('codequality keeps gate records valid for leading-backslash and whitespace-
       join(root, '   ', 'spaced.ts'),
       'export function spacedDir(x: number) { return x > 0 ? 1 : 0 }\n',
     )
-    const result = runCli(root, ['--json'], analyzer, undefined, {
-      STANDARDS_REPORT_DIR: reportDir,
-    })
-    expect(result.exitCode).toBe(0)
-    const loaded = readReportDir(reportDir)
-    expect(loaded.invalid).toEqual([])
-    expect(loaded.gates).toHaveLength(1)
-    expect(loaded.gates[0]?.metrics?.inputs).toBe(2)
-    expect(
-      loaded.gates[0]?.metrics?.complexity?.filter((entry) => entry.scopeKind === 'module'),
-    ).toEqual([
+    const gate = scanSingleGateRecord(root)
+    expect(gate?.metrics?.inputs).toBe(2)
+    expect(gate?.metrics?.complexity?.filter((entry) => entry.scopeKind === 'module')).toEqual([
       {
         scopeKind: 'module',
         scopeName: '(root)',
