@@ -2439,15 +2439,17 @@ describe('standards report run and report record --log-file', () => {
         fs.writeFileSync(${JSON.stringify(markerFile)}, 'done');
       }, 200);
     `
-    // Write 256 KiB (> OS pipe + stream highWaterMark), wait 150ms so the wrapper's stdout write
-    // definitely hits backpressure (waitingDrain=true) BEFORE the direct child exits, then spawn
-    // an unref'd descendant that attempts to write 8 MiB.
+    // Pump 4 KiB lines until stdout hits backpressure and stops draining for 120ms, which causally
+    // proves the wrapper's stdout write already returned false (waitingDrain=true) and paused
+    // child.stdout BEFORE the direct child exits and spawns the unref'd 8 MiB descendant.
     const parentCode = `
       const fs = require('node:fs');
       const { spawn } = require('node:child_process');
       const line = 'x'.repeat(4095) + '\\n';
-      for (let i = 0; i < 64; i += 1) fs.writeSync(1, line);
-      setTimeout(() => {
+      let stalled = false;
+      function finish() {
+        if (stalled) return;
+        stalled = true;
         const child = spawn('node', ['-e', ${JSON.stringify(descendantCode)}], {
           stdio: ['ignore', 'inherit', 'inherit'],
           detached: true,
@@ -2455,7 +2457,21 @@ describe('standards report run and report record --log-file', () => {
         fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
         child.unref();
         fs.writeFileSync(${JSON.stringify(parentExitedFile)}, '1');
-      }, 150);
+        process.exit(0);
+      }
+      function pump() {
+        while (!stalled) {
+          if (!process.stdout.write(line)) {
+            const timer = setTimeout(finish, 120);
+            process.stdout.once('drain', () => {
+              clearTimeout(timer);
+              pump();
+            });
+            return;
+          }
+        }
+      }
+      pump();
     `
     const wrapper = spawn(
       'node',
