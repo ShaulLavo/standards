@@ -84,16 +84,16 @@ const ROLLUP_WARNING_ONLY_CODES = new Set<string>([
   'UNUSED_EXTERNAL_IMPORT',
 ])
 
-type LogStreamName = 'stdout' | 'stderr' | 'combined'
+export type LogStreamName = 'stdout' | 'stderr' | 'combined'
 
-interface CleanedLogLine {
+export interface CleanedLogLine {
   readonly stream: LogStreamName
   readonly taskPrefix: string
   readonly displayLine: string
   readonly matchLine: string
 }
 
-interface LogLineSubscriber {
+export interface LogLineSubscriber {
   onLine(line: CleanedLogLine): void
   onStreamEnd?(stream: LogStreamName): void
 }

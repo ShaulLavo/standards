@@ -1,5 +1,16 @@
 import type { GateMetrics, GateRecord, GateStatus, ReportStatus } from './report.ts'
+import type { TestMetrics } from './report-metrics.ts'
 import { redactSecrets } from './report-warnings.ts'
+
+interface IngestTestMetrics {
+  readonly skipped?: number
+  readonly todo?: number
+  readonly retried?: number
+}
+
+interface IngestGateMetrics extends Omit<GateMetrics, 'tests'> {
+  readonly tests?: IngestTestMetrics
+}
 
 interface IngestGatePayload {
   readonly gate: string
@@ -9,7 +20,7 @@ interface IngestGatePayload {
   readonly timestamp: number
   readonly producerJob?: string
   readonly producerAttempt?: number
-  readonly metrics?: GateMetrics
+  readonly metrics?: IngestGateMetrics
 }
 
 export interface IngestReportPayload {
@@ -352,7 +363,36 @@ function earliestTimestamp(gates: readonly GateRecord[]): number {
   return earliest
 }
 
+function projectIngestTests(tests: TestMetrics | undefined): IngestTestMetrics | undefined {
+  if (tests === undefined) return undefined
+  const out: IngestTestMetrics = {
+    ...(tests.skipped !== undefined ? { skipped: tests.skipped } : {}),
+    ...(tests.todo !== undefined ? { todo: tests.todo } : {}),
+    ...(tests.retried !== undefined ? { retried: tests.retried } : {}),
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function projectIngestMetrics(metrics: GateMetrics | undefined): IngestGateMetrics | undefined {
+  if (metrics === undefined) return undefined
+  const tests = projectIngestTests(metrics.tests)
+  const projected: IngestGateMetrics = {
+    ...(metrics.inputs !== undefined ? { inputs: metrics.inputs } : {}),
+    ...(metrics.unit !== undefined ? { unit: metrics.unit } : {}),
+    ...(metrics.findings !== undefined ? { findings: metrics.findings } : {}),
+    ...(metrics.baselineAllowed !== undefined ? { baselineAllowed: metrics.baselineAllowed } : {}),
+    ...(metrics.suppressions !== undefined ? { suppressions: metrics.suppressions } : {}),
+    ...(metrics.warnings !== undefined ? { warnings: metrics.warnings } : {}),
+    ...(tests !== undefined ? { tests } : {}),
+    ...(metrics.complexity !== undefined ? { complexity: metrics.complexity } : {}),
+    ...(metrics.hotspots !== undefined ? { hotspots: metrics.hotspots } : {}),
+    ...(metrics.artifacts !== undefined ? { artifacts: metrics.artifacts } : {}),
+  }
+  return Object.keys(projected).length > 0 ? projected : undefined
+}
+
 function toIngestGate(record: GateRecord): IngestGatePayload {
+  const metrics = projectIngestMetrics(record.metrics)
   return {
     gate: record.gate,
     status: record.status,
@@ -361,7 +401,7 @@ function toIngestGate(record: GateRecord): IngestGatePayload {
     timestamp: record.timestamp,
     ...(record.producerJob !== undefined ? { producerJob: record.producerJob } : {}),
     ...(record.producerAttempt !== undefined ? { producerAttempt: record.producerAttempt } : {}),
-    ...(record.metrics !== undefined ? { metrics: record.metrics } : {}),
+    ...(metrics !== undefined ? { metrics } : {}),
   }
 }
 

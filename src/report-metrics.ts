@@ -35,6 +35,20 @@ export interface ArtifactSize {
   readonly gzipBytes?: number
 }
 
+export interface SlowestTestFile {
+  readonly path: string
+  readonly durationMs: number
+}
+
+export interface TestMetrics {
+  readonly passed?: number
+  readonly failed?: number
+  readonly skipped?: number
+  readonly todo?: number
+  readonly retried?: number
+  readonly slowest?: readonly SlowestTestFile[]
+}
+
 export interface GateMetrics {
   readonly inputs?: number
   readonly unit?: string
@@ -42,6 +56,7 @@ export interface GateMetrics {
   readonly baselineAllowed?: number
   readonly suppressions?: number
   readonly warnings?: number
+  readonly tests?: TestMetrics
   readonly complexity?: readonly ComplexitySnapshot[]
   readonly hotspots?: readonly ComplexityHotspot[]
   readonly artifacts?: readonly ArtifactSize[]
@@ -57,6 +72,8 @@ interface ValidateMetricsOptions {
 
 export const MAX_PRODUCTION_HOTSPOTS = 25
 export const MAX_NON_PRODUCTION_HOTSPOTS = 10
+export const MAX_SLOWEST_TEST_FILES = 5
+export const MAX_TEST_FILE_PATH_LEN = 256
 
 const COMPLEXITY_SCOPE_KINDS = new Set<string>(['overall', 'area', 'language', 'module'])
 const SOURCE_AREAS = new Set<string>(['production', 'tests', 'tooling'])
@@ -68,10 +85,13 @@ const METRICS_KEYS = new Set([
   'baselineAllowed',
   'suppressions',
   'warnings',
+  'tests',
   'complexity',
   'hotspots',
   'artifacts',
 ])
+const TEST_METRICS_KEYS = new Set(['passed', 'failed', 'skipped', 'todo', 'retried', 'slowest'])
+const SLOWEST_TEST_KEYS = new Set(['path', 'durationMs'])
 const COMPLEXITY_KEYS = new Set([
   'scopeKind',
   'scopeName',
@@ -479,6 +499,104 @@ function validateHotspotsArray(
   return { ok: true, value: hotspots }
 }
 
+function validateSlowestTestEntry(
+  raw: unknown,
+  index: number,
+  rejectUnknownKeys: boolean,
+): MetricsValidationResult<SlowestTestFile> {
+  const label = `metrics.tests.slowest[${index}]`
+  if (!isObjectRecord(raw)) {
+    return { ok: false, reason: `${label} must be an object` }
+  }
+  if (rejectUnknownKeys) {
+    const unknownKey = findUnknownKey(raw, SLOWEST_TEST_KEYS)
+    if (unknownKey !== undefined) {
+      return { ok: false, reason: `${label} contains unknown key "${unknownKey}"` }
+    }
+  }
+  const path = trimmedNonEmpty(raw.path)
+  if (path === undefined || path.length > MAX_TEST_FILE_PATH_LEN || hasControlChar(path)) {
+    return {
+      ok: false,
+      reason: `${label}.path must be a non-empty string up to ${MAX_TEST_FILE_PATH_LEN} characters`,
+    }
+  }
+  if (!isNonNegativeInt(raw.durationMs)) {
+    return { ok: false, reason: `${label}.durationMs must be a non-negative integer` }
+  }
+  return { ok: true, value: { path, durationMs: raw.durationMs } }
+}
+
+function validateSlowestTestsArray(
+  raw: unknown,
+  rejectUnknownKeys: boolean,
+): MetricsValidationResult<readonly SlowestTestFile[]> {
+  if (!Array.isArray(raw)) {
+    return { ok: false, reason: 'metrics.tests.slowest must be an array when present' }
+  }
+  if (raw.length > MAX_SLOWEST_TEST_FILES) {
+    return {
+      ok: false,
+      reason: `metrics.tests.slowest may contain at most ${MAX_SLOWEST_TEST_FILES} entries`,
+    }
+  }
+  const slowest: SlowestTestFile[] = []
+  for (let index = 0; index < raw.length; index += 1) {
+    const validated = validateSlowestTestEntry(raw[index], index, rejectUnknownKeys)
+    if (!validated.ok) return validated
+    slowest.push(validated.value)
+  }
+  return { ok: true, value: slowest }
+}
+
+function validateTestMetrics(
+  raw: unknown,
+  rejectUnknownKeys: boolean,
+): MetricsValidationResult<TestMetrics> {
+  if (!isObjectRecord(raw)) {
+    return { ok: false, reason: 'metrics.tests must be an object when present' }
+  }
+  if (rejectUnknownKeys) {
+    const unknownKey = findUnknownKey(raw, TEST_METRICS_KEYS)
+    if (unknownKey !== undefined) {
+      return { ok: false, reason: `metrics.tests contains unknown key "${unknownKey}"` }
+    }
+  }
+  for (const field of ['passed', 'failed', 'skipped', 'todo', 'retried'] as const) {
+    const value = raw[field]
+    if (value !== undefined && !isNonNegativeInt(value)) {
+      return {
+        ok: false,
+        reason: `metrics.tests.${field} must be a non-negative integer when present`,
+      }
+    }
+  }
+  const slowest =
+    raw.slowest !== undefined
+      ? validateSlowestTestsArray(raw.slowest, rejectUnknownKeys)
+      : undefined
+  if (slowest !== undefined && !slowest.ok) return slowest
+  return {
+    ok: true,
+    value: {
+      ...(typeof raw.passed === 'number' ? { passed: raw.passed } : {}),
+      ...(typeof raw.failed === 'number' ? { failed: raw.failed } : {}),
+      ...(typeof raw.skipped === 'number' ? { skipped: raw.skipped } : {}),
+      ...(typeof raw.todo === 'number' ? { todo: raw.todo } : {}),
+      ...(typeof raw.retried === 'number' ? { retried: raw.retried } : {}),
+      ...(slowest !== undefined ? { slowest: slowest.value } : {}),
+    },
+  }
+}
+
+function hasControlChar(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
 function validateArtifactsArray(
   raw: unknown,
   rejectUnknownKeys: boolean,
@@ -537,6 +655,9 @@ export function validateGateMetrics(
   if (raw.unit !== undefined && (typeof raw.unit !== 'string' || raw.unit.trim() === '')) {
     return { ok: false, reason: 'metrics.unit must be a non-empty string when present' }
   }
+  const tests =
+    raw.tests !== undefined ? validateTestMetrics(raw.tests, rejectUnknownKeys) : undefined
+  if (tests !== undefined && !tests.ok) return tests
   const complexity =
     raw.complexity !== undefined
       ? validateComplexityArray(raw.complexity, rejectUnknownKeys)
@@ -561,6 +682,7 @@ export function validateGateMetrics(
       ...(raw.baselineAllowed !== undefined ? { baselineAllowed: raw.baselineAllowed } : {}),
       ...(raw.suppressions !== undefined ? { suppressions: raw.suppressions } : {}),
       ...(raw.warnings !== undefined ? { warnings: raw.warnings } : {}),
+      ...(tests !== undefined ? { tests: tests.value } : {}),
       ...(complexity !== undefined ? { complexity: complexity.value } : {}),
       ...(hotspots !== undefined ? { hotspots: hotspots.value } : {}),
       ...(artifacts !== undefined ? { artifacts: artifacts.value } : {}),
