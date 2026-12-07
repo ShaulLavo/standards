@@ -152,10 +152,6 @@ export function summarizeBreakdowns(report: Pick<Report, 'files'>): Breakdowns {
   }
 }
 
-function resolveHotspotPath(path: string): string {
-  return normalizeHotspotPath(path) ?? path.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '')
-}
-
 function formatHotspotName(entry: FunctionEntry): string {
   const parts = entry.ancestors
     .map((ancestor) => ancestor.name.trim())
@@ -181,25 +177,32 @@ function compareHotspots(left: ComplexityHotspot, right: ComplexityHotspot): num
   )
 }
 
-function toHotspot(entry: FunctionEntry): ComplexityHotspot {
-  const path = resolveHotspotPath(entry.path)
+function toHotspot(entry: FunctionEntry, platform: NodeJS.Platform): ComplexityHotspot[] {
+  const candidate = platform === 'win32' ? entry.path.replaceAll('\\', '/') : entry.path
+  const path = normalizeHotspotPath(candidate)
+  if (path === undefined) return []
   const classification = classifyPath(path)
-  return {
-    path,
-    name: formatHotspotName(entry),
-    kind: entry.kind.trim() || 'function',
-    line: entry.line,
-    area: classification.area,
-    module: classification.module,
-    language: classification.language,
-    cognitive: entry.cognitive,
-    cyclomatic: entry.cyclomatic,
-  }
+  return [
+    {
+      path,
+      name: formatHotspotName(entry),
+      kind: entry.kind.trim() || 'function',
+      line: entry.line,
+      area: classification.area,
+      module: classification.module,
+      language: classification.language,
+      cognitive: entry.cognitive,
+      cyclomatic: entry.cyclomatic,
+    },
+  ]
 }
 
 /** Top 25 production hotspots followed by top 10 non-production hotspots, each sorted by severity. */
-export function summarizeHotspots(report: Pick<Report, 'files'>): ComplexityHotspot[] {
-  const all = flattenFunctions(report).map(toHotspot)
+export function summarizeHotspots(
+  report: Pick<Report, 'files'>,
+  platform: NodeJS.Platform = process.platform,
+): ComplexityHotspot[] {
+  const all = flattenFunctions(report).flatMap((entry) => toHotspot(entry, platform))
   const production = all
     .filter((entry) => entry.area === 'production')
     .sort(compareHotspots)

@@ -421,7 +421,7 @@ describe('structured gate metrics and provenance', () => {
         hotspots: [
           {
             ...validHotspot,
-            path: '.\\src\\engine.ts',
+            path: './src/engine.ts',
             name: ' run / inner ',
             kind: ' arrow ',
             module: ' src ',
@@ -448,6 +448,9 @@ describe('structured gate metrics and provenance', () => {
         hotspots: [validHotspot, { ...validHotspot, path: ' spaced.ts', module: '(root)' }],
       },
     })
+    if (fullValid.ok) {
+      expect(validateGateMetrics(fullValid.value, { rejectUnknownKeys: true })).toEqual(fullValid)
+    }
 
     // Hotspot area caps: exact boundary (25 production + 10 combined tests/tooling) passes;
     // one above either cap fails.
@@ -512,7 +515,14 @@ describe('structured gate metrics and provenance', () => {
       { hotspots: [{ ...validHotspot, path: 'src//engine.ts' }] },
       { hotspots: [{ ...validHotspot, path: 'src/' }] },
       { hotspots: [{ ...validHotspot, path: '/abs/engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: '.\\src\\engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'a\\b.ts' }] },
       { hotspots: [{ ...validHotspot, path: 'C:\\src\\engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'C:/src/engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'C:engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: './C:/src/engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: './C:engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: '././C:/src/engine.ts' }] },
       { hotspots: [{ ...validHotspot, path: '\\\\host\\share\\engine.ts' }] },
       { hotspots: [{ ...validHotspot, path: 'src/a\nb.ts' }] },
       { hotspots: [{ ...validHotspot, path: 'src/a\0b.ts' }] },
@@ -780,6 +790,28 @@ describe('structured gate metrics and provenance', () => {
     )
     expect(nonProdRun.exitCode).toBe(2)
     expect(nonProdRun.stderr).toContain('at most 10 non-production entries')
+
+    for (const badPath of ['./C:/src/task.ts', './C:task.ts']) {
+      const driveRun = await runCliAsync(
+        [
+          'report',
+          'record',
+          '--gate',
+          'codequality',
+          '--status',
+          'pass',
+          '--summary',
+          'drive path',
+          '--metrics-json',
+          JSON.stringify({ hotspots: [{ ...baseHotspot, path: badPath }] }),
+          '--dir',
+          dir,
+        ],
+        REPO_ROOT,
+      )
+      expect(driveRun.exitCode, badPath).toBe(2)
+      expect(driveRun.stderr, badPath).toContain('relative source file path')
+    }
   })
 
   test('suppressions gate records metrics.suppressions for clean and mixed directive runs', async () => {

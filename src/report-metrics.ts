@@ -127,16 +127,24 @@ function trimmedNonEmpty(value: unknown): string | undefined {
 }
 
 /**
- * Normalizes path separators and leading `./` prefixes while preserving significant filename
- * whitespace, rejecting absolute, control-character, directory, or dot-segment paths.
+ * Normalizes leading `./` prefixes while preserving significant filename whitespace, rejecting
+ * backslashes, absolute or Windows drive-prefixed paths, control characters, directories, and
+ * dot segments so every returned path is idempotent across re-validation.
  */
 export function normalizeHotspotPath(value: unknown): string | undefined {
   if (typeof value !== 'string' || value.length === 0) return undefined
-  if (/[\0\r\n]/.test(value)) return undefined
-  const slashes = value.replaceAll('\\', '/')
-  if (slashes.startsWith('/') || /^[A-Za-z]:/.test(slashes)) return undefined
-  const normalized = slashes.replace(/^(?:\.\/)+/, '')
-  if (normalized === '' || normalized.trim() === '' || normalized.endsWith('/')) return undefined
+  if (/[\0\r\n\\]/.test(value)) return undefined
+  if (value.startsWith('/')) return undefined
+  const normalized = value.replace(/^(?:\.\/)+/, '')
+  if (
+    normalized === '' ||
+    normalized.trim() === '' ||
+    normalized.startsWith('/') ||
+    normalized.endsWith('/') ||
+    /^[A-Za-z]:/.test(normalized)
+  ) {
+    return undefined
+  }
   const segments = normalized.split('/')
   if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
     return undefined

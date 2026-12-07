@@ -1406,3 +1406,44 @@ test('codequality preserves leading spaces in real filenames in recorded hotspot
     ])
   })
 })
+
+test('codequality skips unsupported POSIX hotspot paths without dropping the gate record', () => {
+  if (process.platform === 'win32') return
+  fixture((root) => {
+    const reportDir = join(root, '.standards-report')
+    writeFileSync(
+      join(root, 'regular.ts'),
+      'export function regular(x: number) { return x > 0 ? 1 : 0 }\n',
+    )
+    writeFileSync(
+      join(root, 'has\nnewline.ts'),
+      'export function withNewline(x: number) { if (x > 1) { if (x > 2) return 3 } return 0 }\n',
+    )
+    writeFileSync(
+      join(root, 'a\\b.ts'),
+      'export function withBackslash(x: number) { if (x > 1) { if (x > 2) return 3 } return 0 }\n',
+    )
+    const result = runCli(root, ['--json'], analyzer, undefined, {
+      STANDARDS_REPORT_DIR: reportDir,
+    })
+    expect(result.exitCode).toBe(0)
+    const loaded = readReportDir(reportDir)
+    expect(loaded.invalid).toEqual([])
+    expect(loaded.gates).toHaveLength(1)
+    expect(loaded.gates[0]?.metrics?.inputs).toBe(3)
+    expect(loaded.gates[0]?.metrics?.complexity?.length).toBeGreaterThan(0)
+    expect(loaded.gates[0]?.metrics?.hotspots).toEqual([
+      {
+        path: 'regular.ts',
+        name: 'regular',
+        kind: 'function',
+        line: 1,
+        area: 'production',
+        module: '(root)',
+        language: 'TypeScript',
+        cognitive: 1,
+        cyclomatic: 2,
+      },
+    ])
+  })
+})

@@ -276,32 +276,35 @@ test('summarizeHotspots caps production at 25 and non-production at 10, formats 
     'test2:6:3',
   ])
 
-  // Nested ancestors, anonymous fallback, path normalization, and tie-breaking:
+  // Nested ancestors, anonymous fallback, path normalization on win32, and tie-breaking:
   // cognitive DESC, cyclomatic DESC, path ASC, line ASC, name ASC, kind ASC.
-  const nestedAndTies = summarizeHotspots({
-    files: [
-      file('.\\packages\\core\\b.ts', [
-        { name: 'same', kind: 'method', line: 5, cognitive: 10, cyclomatic: 4 },
-        { name: 'same', kind: 'arrow', line: 5, cognitive: 10, cyclomatic: 4 },
-        { name: 'alpha', kind: 'function', line: 5, cognitive: 10, cyclomatic: 4 },
-        { name: 'earlier', kind: 'function', line: 2, cognitive: 10, cyclomatic: 4 },
-      ]),
-      file('././packages/core/a.ts', [
-        {
-          name: 'outer',
-          kind: 'function',
-          line: 10,
-          cognitive: 10,
-          cyclomatic: 4,
-          children: [
-            { name: 'inner', kind: 'arrow', line: 12, cognitive: 10, cyclomatic: 6 },
-            { name: '   ', kind: 'arrow', line: 14, cognitive: 10, cyclomatic: 5 },
-          ],
-        },
-        { name: '  ', kind: 'arrow', line: 20, cognitive: 11, cyclomatic: 2 },
-      ]),
-    ],
-  })
+  const nestedAndTies = summarizeHotspots(
+    {
+      files: [
+        file('.\\packages\\core\\b.ts', [
+          { name: 'same', kind: 'method', line: 5, cognitive: 10, cyclomatic: 4 },
+          { name: 'same', kind: 'arrow', line: 5, cognitive: 10, cyclomatic: 4 },
+          { name: 'alpha', kind: 'function', line: 5, cognitive: 10, cyclomatic: 4 },
+          { name: 'earlier', kind: 'function', line: 2, cognitive: 10, cyclomatic: 4 },
+        ]),
+        file('././packages/core/a.ts', [
+          {
+            name: 'outer',
+            kind: 'function',
+            line: 10,
+            cognitive: 10,
+            cyclomatic: 4,
+            children: [
+              { name: 'inner', kind: 'arrow', line: 12, cognitive: 10, cyclomatic: 6 },
+              { name: '   ', kind: 'arrow', line: 14, cognitive: 10, cyclomatic: 5 },
+            ],
+          },
+          { name: '  ', kind: 'arrow', line: 20, cognitive: 11, cyclomatic: 2 },
+        ]),
+      ],
+    },
+    'win32',
+  )
   expect(nestedAndTies).toEqual([
     {
       path: 'packages/core/a.ts',
@@ -392,4 +395,27 @@ test('summarizeHotspots caps production at 25 and non-production at 10, formats 
       cyclomatic: 4,
     },
   ])
+
+  // Unsupported POSIX paths (newlines, literal backslashes) are excluded before ranking so
+  // they neither misreport as another path nor consume slots out of the 25-entry production cap.
+  const validProd = Array.from({ length: 25 }, (_, index) =>
+    file(`src/valid-${index}.ts`, [
+      { name: `v${index}`, kind: 'function', line: 1, cognitive: index + 1, cyclomatic: 2 },
+    ]),
+  )
+  const filtered = summarizeHotspots(
+    {
+      files: validProd.concat(
+        file('src/has\nnewline.ts', [
+          { name: 'hugeNewline', kind: 'function', line: 1, cognitive: 999, cyclomatic: 999 },
+        ]),
+        file('a\\b.ts', [
+          { name: 'hugeBackslash', kind: 'function', line: 1, cognitive: 998, cyclomatic: 998 },
+        ]),
+      ),
+    },
+    'linux',
+  )
+  expect(filtered).toHaveLength(25)
+  expect(filtered.every((entry) => entry.path.startsWith('src/valid-'))).toBe(true)
 })
