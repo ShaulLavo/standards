@@ -7,24 +7,26 @@ import {
 import type { CleanedLogLine, LogLineSubscriber, LogStreamName } from './report-warnings.ts'
 
 export const MAX_TRACKED_TEST_FILES = 2_000
+const MAX_TRACKED_SCOPES = 2_000
 
 const SHELL_ECHO_PATTERN = /^(?:\$|\+|echo)\s/
 
-const BUN_FILE_HEADER_PATTERN = /^(?:##\[group\])?([^\s:]+\.(?:test|spec)\.[cm]?[jt]sx?):$/
+const BUN_FILE_HEADER_PATTERN =
+  /^(?:##\[group\]|::group::)?([^\s:]+[._](?:test|spec)\.[cm]?[jt]sx?):$/
 const BUN_TEST_LINE_PATTERN = /^(?:\((?:pass|fail|skip|todo)\)|[✓✗])\s+.*\[([\d.]+)(ms|s)\]$/
 const BUN_COUNT_LINE_PATTERN = /^\s+(\d+)\s+(pass|fail|skip|todo)$/
 const BUN_RAN_LINE_PATTERN = /^Ran\s+(\d+)\s+tests?\s+across\s+\d+\s+files?\./
 
 const VITEST_FILE_SUMMARY_PATTERN =
-  /^\s*[✓×❯]\s+(?:\|[^|]+\|\s+)?([^\s>]+\.(?:test|spec)\.[cm]?[jt]sx?)\s+\(\d+(?:\s+tests?)?\).*?([\d.]+)(ms|s)$/
+  /^\s*[✓×❯]\s+(?:\|[^|]+\|\s+)?([^\s>]+[._](?:test|spec)\.[cm]?[jt]sx?)\s+\(\d+(?:\s+tests?)?\).*?([\d.]+)(ms|s)$/
 const VITEST_TEST_LINE_PATTERN =
-  /^\s*[✓×❯]\s+(?:\S+\s+)?([^\s>]+\.(?:test|spec)\.[cm]?[jt]sx?)\s+>.*?\s([\d.]+)(ms|s)$/
+  /^\s*[✓×❯]\s+(?:\S+\s+)?([^\s>]+[._](?:test|spec)\.[cm]?[jt]sx?)\s+>.*?\s([\d.]+)(ms|s)$/
 const VITEST_TESTS_SUMMARY_PATTERN = /^\s*Tests\s+(.+?)\s+\((\d+)\)$/
 const VITEST_SEGMENT_PATTERN = /^(\d+)\s+(passed|failed|skipped|todo|flaky|retried)$/
 
-const PLAYWRIGHT_HEADER_PATTERN = /^Running\s+\d+\s+tests?\s+using\s+\d+\s+workers?$/
+const PLAYWRIGHT_HEADER_PATTERN = /^Running\s+(\d+)\s+tests?\s+using\s+\d+\s+workers?$/
 const PLAYWRIGHT_ROW_PATTERN =
-  /^\s*[✓✘×°↻]\s+\d+\s+\[[^\]]+\]\s+›\s+([^:\s]+):.*?\(([\d.]+)(ms|s|m)\)$/
+  /^\s*[✓✘×°↻]\s+\d+\s+(?:\[[^\]]+\]\s+›\s+)?([^:\s]+):.*?\(([\d.]+)(ms|s|m)\)$/
 const PLAYWRIGHT_SUMMARY_LINE_PATTERN =
   /^\s+(\d+)\s+(passed|failed|flaky|skipped|did not run|interrupted)(?:\s+\(([\d.]+)(ms|s|m|h)\))?$/
 
@@ -67,6 +69,7 @@ interface ScopeState {
   bunFile?: string
   bunPending: BunPendingCounts
   playwrightSeen: boolean
+  playwrightPlannedTotal?: number
   playwrightPending: PlaywrightPendingCounts
   cargoTarget?: string
   goVerboseSeen: boolean
@@ -76,14 +79,16 @@ interface ScopeState {
 }
 
 interface FileDurationEntry {
+  readonly displayPath: string
   durationMs: number
   fromFileSummary: boolean
 }
 
 /**
  * Streaming test-runner telemetry collector for `bun test`, Vitest, Playwright, `cargo test`,
- * and `go test`. Keeps unknown counters distinct from zero, scopes multi-line state by
- * `(stream, taskPrefix)`, and omits `slowest` if tracked files exceed 2,000.
+ * and `go test`. Keeps unknown counters distinct from zero, scopes multi-line state lazily by
+ * `(stream, taskPrefix)`, keys file timing by `(stream, taskPrefix, fullPath)`, and omits
+ * `slowest` if tracked files exceed 2,000.
  */
 export function createTestTelemetryCollector(): TestTelemetryCollector {
   const scopes = new Map<string, ScopeState>()
@@ -99,10 +104,23 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
   let hasUnreconciledRunner = false
   let reconciledTotal = 0
 
-  function getScope(line: CleanedLogLine): ScopeState {
-    const key = `${line.stream}\0${line.taskPrefix}`
+  function scopeKey(line: CleanedLogLine): string {
+    return `${line.stream}\0${line.taskPrefix}`
+  }
+
+  function peekScope(line: CleanedLogLine): ScopeState | undefined {
+    return scopes.get(scopeKey(line))
+  }
+
+  function ensureScope(line: CleanedLogLine): ScopeState | undefined {
+    const key = scopeKey(line)
     const existing = scopes.get(key)
     if (existing !== undefined) return existing
+    if (scopes.size >= MAX_TRACKED_SCOPES) {
+      hasUnreconciledRunner = true
+      slowestOmittedDueToCap = true
+      return undefined
+    }
     const created: ScopeState = {
       bunPending: {},
       playwrightSeen: false,
@@ -116,19 +134,26 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     return created
   }
 
+  function pruneIfIdle(key: string, scope: ScopeState): void {
+    if (!isScopeIdle(scope)) return
+    scopes.delete(key)
+  }
+
   function addCount(current: number | undefined, delta: number): number {
     return (current ?? 0) + delta
   }
 
   function recordFileDuration(
+    stream: LogStreamName,
     taskPrefix: string,
     rawPath: string,
     durationMs: number,
     fromFileSummary: boolean,
   ): void {
-    const cleanPath = sanitizeFilePath(taskPrefix, rawPath)
-    if (cleanPath === undefined) return
-    const existing = fileDurations.get(cleanPath)
+    const cleanPath = rawPath.trim()
+    if (cleanPath === '') return
+    const key = `${stream}\0${taskPrefix}\0${cleanPath}`
+    const existing = fileDurations.get(key)
     if (existing !== undefined) {
       if (fromFileSummary && !existing.fromFileSummary) {
         existing.durationMs = durationMs
@@ -143,7 +168,11 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
       slowestOmittedDueToCap = true
       return
     }
-    fileDurations.set(cleanPath, { durationMs, fromFileSummary })
+    fileDurations.set(key, {
+      displayPath: formatDisplayPath(taskPrefix, cleanPath),
+      durationMs,
+      fromFileSummary,
+    })
   }
 
   function commitPlaywrightPending(scope: ScopeState): void {
@@ -156,67 +185,88 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     const pFlaky = pending.flaky ?? 0
     const pDidNotRun = pending.didNotRun ?? 0
     const pInterrupted = pending.interrupted ?? 0
+    const observed = pPassed + pFailed + pSkipped + pFlaky
     passed = addCount(passed, pPassed)
     failed = addCount(failed, pFailed)
     skipped = addCount(skipped, pSkipped)
     retried = addCount(retried, pFlaky)
     // Playwright counts flaky tests separately from passed.
-    reconciledTotal += pPassed + pFailed + pSkipped + pFlaky
-    if (pDidNotRun > 0 || pInterrupted > 0) {
+    reconciledTotal += observed
+    const plannedMismatch =
+      scope.playwrightPlannedTotal !== undefined && observed !== scope.playwrightPlannedTotal
+    if (pDidNotRun > 0 || pInterrupted > 0 || plannedMismatch) {
       hasUnreconciledRunner = true
     }
     scope.playwrightPending = { hasAny: false }
+    scope.playwrightPlannedTotal = undefined
+    scope.playwrightSeen = false
   }
 
-  function commitGoVerbose(scope: ScopeState): void {
+  function commitGoVerbose(scope: ScopeState, reconciled: boolean): void {
     if (!scope.goVerboseSeen) return
     sawAnySummary = true
     passed = addCount(passed, scope.goVerbosePassed)
     failed = addCount(failed, scope.goVerboseFailed)
     skipped = addCount(skipped, scope.goVerboseSkipped)
-    reconciledTotal += scope.goVerbosePassed + scope.goVerboseFailed + scope.goVerboseSkipped
+    if (reconciled) {
+      reconciledTotal += scope.goVerbosePassed + scope.goVerboseFailed + scope.goVerboseSkipped
+    } else {
+      hasUnreconciledRunner = true
+    }
     scope.goVerboseSeen = false
     scope.goVerbosePassed = 0
     scope.goVerboseFailed = 0
     scope.goVerboseSkipped = 0
   }
 
-  function handleBunLine(line: CleanedLogLine, scope: ScopeState): boolean {
-    const { matchLine, taskPrefix } = line
-    if (matchLine === '##[endgroup]') {
-      scope.bunFile = undefined
+  function handleBunLine(line: CleanedLogLine): boolean {
+    const { stream, matchLine, taskPrefix } = line
+    if (matchLine === '##[endgroup]' || matchLine === '::endgroup::') {
+      const scope = peekScope(line)
+      if (scope !== undefined) {
+        scope.bunFile = undefined
+        pruneIfIdle(scopeKey(line), scope)
+      }
       return true
     }
     const header = BUN_FILE_HEADER_PATTERN.exec(matchLine)
     if (header?.[1] !== undefined) {
-      scope.bunFile = header[1]
+      const scope = ensureScope(line)
+      if (scope !== undefined) scope.bunFile = header[1]
       return true
     }
     const testRow = BUN_TEST_LINE_PATTERN.exec(matchLine)
-    if (testRow !== null && scope.bunFile !== undefined) {
+    if (testRow !== null) {
+      const scope = peekScope(line)
+      if (scope?.bunFile === undefined) return false
       const ms = parseDurationToMs(testRow[1], testRow[2])
-      if (ms !== undefined) recordFileDuration(taskPrefix, scope.bunFile, ms, false)
+      if (ms !== undefined) recordFileDuration(stream, taskPrefix, scope.bunFile, ms, false)
       return true
     }
     const countMatch = BUN_COUNT_LINE_PATTERN.exec(matchLine)
     if (countMatch !== null) {
-      const n = Number(countMatch[1])
-      const kind = countMatch[2]
-      if (kind === 'pass') scope.bunPending.pass = n
-      if (kind === 'fail') scope.bunPending.fail = n
-      if (kind === 'skip') scope.bunPending.skip = n
-      if (kind === 'todo') scope.bunPending.todo = n
+      const scope = ensureScope(line)
+      if (scope !== undefined) applyBunCount(scope.bunPending, countMatch[2], Number(countMatch[1]))
       return true
     }
     const ranMatch = BUN_RAN_LINE_PATTERN.exec(matchLine)
     if (ranMatch === null) return false
-    const ranTotal = Number(ranMatch[1])
-    const bPass = scope.bunPending.pass ?? 0
-    const bFail = scope.bunPending.fail ?? 0
-    const bSkip = scope.bunPending.skip ?? 0
-    const bTodo = scope.bunPending.todo ?? 0
-    scope.bunPending = {}
-    scope.bunFile = undefined
+    commitBunRun(line, Number(ranMatch[1]))
+    return true
+  }
+
+  function commitBunRun(line: CleanedLogLine, ranTotal: number): void {
+    const scope = peekScope(line)
+    const pending = scope?.bunPending
+    const bPass = pending?.pass ?? 0
+    const bFail = pending?.fail ?? 0
+    const bSkip = pending?.skip ?? 0
+    const bTodo = pending?.todo ?? 0
+    if (scope !== undefined) {
+      scope.bunPending = {}
+      scope.bunFile = undefined
+      pruneIfIdle(scopeKey(line), scope)
+    }
     sawAnySummary = true
     passed = addCount(passed, bPass)
     failed = addCount(failed, bFail)
@@ -226,27 +276,29 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     if (bPass + bFail + bSkip + bTodo !== ranTotal) {
       hasUnreconciledRunner = true
     }
-    return true
   }
 
   function handleVitestLine(line: CleanedLogLine): boolean {
-    const { matchLine, taskPrefix } = line
+    const { stream, matchLine, taskPrefix } = line
     const fileRow = VITEST_FILE_SUMMARY_PATTERN.exec(matchLine)
     if (fileRow?.[1] !== undefined) {
       const ms = parseDurationToMs(fileRow[2], fileRow[3])
-      if (ms !== undefined) recordFileDuration(taskPrefix, fileRow[1], ms, true)
+      if (ms !== undefined) recordFileDuration(stream, taskPrefix, fileRow[1], ms, true)
       return true
     }
     const testRow = VITEST_TEST_LINE_PATTERN.exec(matchLine)
     if (testRow?.[1] !== undefined) {
       const ms = parseDurationToMs(testRow[2], testRow[3])
-      if (ms !== undefined) recordFileDuration(taskPrefix, testRow[1], ms, false)
+      if (ms !== undefined) recordFileDuration(stream, taskPrefix, testRow[1], ms, false)
       return true
     }
     const summary = VITEST_TESTS_SUMMARY_PATTERN.exec(matchLine)
     if (summary?.[1] === undefined || summary[2] === undefined) return false
-    const expectedTotal = Number(summary[2])
-    const segments = summary[1].split('|').map((part) => part.trim())
+    return commitVitestSummary(summary[1], Number(summary[2]))
+  }
+
+  function commitVitestSummary(rawSegments: string, expectedTotal: number): boolean {
+    const segments = rawSegments.split('|').map((part) => part.trim())
     let vPass = 0
     let vFail = 0
     let vSkip = 0
@@ -279,48 +331,49 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     return true
   }
 
-  function handlePlaywrightLine(line: CleanedLogLine, scope: ScopeState): boolean {
-    const { matchLine, taskPrefix } = line
-    if (PLAYWRIGHT_HEADER_PATTERN.test(matchLine)) {
-      scope.playwrightSeen = true
+  function handlePlaywrightLine(line: CleanedLogLine): boolean {
+    const { stream, matchLine, taskPrefix } = line
+    const header = PLAYWRIGHT_HEADER_PATTERN.exec(matchLine)
+    if (header?.[1] !== undefined) {
+      const scope = ensureScope(line)
+      if (scope !== undefined) {
+        scope.playwrightSeen = true
+        scope.playwrightPlannedTotal = Number(header[1])
+      }
       return true
     }
     const row = PLAYWRIGHT_ROW_PATTERN.exec(matchLine)
     if (row?.[1] !== undefined) {
-      scope.playwrightSeen = true
+      const scope = ensureScope(line)
+      if (scope !== undefined) scope.playwrightSeen = true
       const ms = parseDurationToMs(row[2], row[3])
-      if (ms !== undefined) recordFileDuration(taskPrefix, row[1], ms, false)
+      if (ms !== undefined) recordFileDuration(stream, taskPrefix, row[1], ms, false)
       return true
     }
     const summary = PLAYWRIGHT_SUMMARY_LINE_PATTERN.exec(matchLine)
     if (summary === null) return false
-    const n = Number(summary[1])
-    const kind = summary[2]
-    const hasDuration = summary[3] !== undefined
-    const pending = scope.playwrightPending
-    pending.hasAny = true
-    if (kind === 'passed') pending.passed = (pending.passed ?? 0) + n
-    if (kind === 'failed') pending.failed = (pending.failed ?? 0) + n
-    if (kind === 'flaky') pending.flaky = (pending.flaky ?? 0) + n
-    if (kind === 'skipped') pending.skipped = (pending.skipped ?? 0) + n
-    if (kind === 'did not run') pending.didNotRun = (pending.didNotRun ?? 0) + n
-    if (kind === 'interrupted') pending.interrupted = (pending.interrupted ?? 0) + n
-    if (hasDuration) {
+    const scope = ensureScope(line)
+    if (scope === undefined) return true
+    applyPlaywrightCount(scope.playwrightPending, summary[2], Number(summary[1]))
+    if (summary[3] !== undefined) {
       commitPlaywrightPending(scope)
+      pruneIfIdle(scopeKey(line), scope)
     }
     return true
   }
 
-  function handleCargoLine(line: CleanedLogLine, scope: ScopeState): boolean {
-    const { matchLine, taskPrefix } = line
+  function handleCargoLine(line: CleanedLogLine): boolean {
+    const { stream, matchLine, taskPrefix } = line
     const running = CARGO_RUNNING_PATTERN.exec(matchLine)
     if (running?.[1] !== undefined) {
-      scope.cargoTarget = running[1]
+      const scope = ensureScope(line)
+      if (scope !== undefined) scope.cargoTarget = running[1]
       return true
     }
     const docTest = CARGO_DOCTEST_PATTERN.exec(matchLine)
     if (docTest?.[1] !== undefined) {
-      scope.cargoTarget = `doc-tests:${docTest[1]}`
+      const scope = ensureScope(line)
+      if (scope !== undefined) scope.cargoTarget = `doc-tests:${docTest[1]}`
       return true
     }
     const result = CARGO_RESULT_PATTERN.exec(matchLine)
@@ -334,17 +387,23 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     failed = addCount(failed, cFail)
     skipped = addCount(skipped, cIgnored)
     reconciledTotal += cPass + cFail + cIgnored
-    if (ms !== undefined && scope.cargoTarget !== undefined) {
-      recordFileDuration(taskPrefix, scope.cargoTarget, ms, true)
+    const scope = peekScope(line)
+    if (ms !== undefined && scope?.cargoTarget !== undefined) {
+      recordFileDuration(stream, taskPrefix, scope.cargoTarget, ms, true)
     }
-    scope.cargoTarget = undefined
+    if (scope !== undefined) {
+      scope.cargoTarget = undefined
+      pruneIfIdle(scopeKey(line), scope)
+    }
     return true
   }
 
-  function handleGoLine(line: CleanedLogLine, scope: ScopeState): boolean {
-    const { matchLine, taskPrefix } = line
+  function handleGoLine(line: CleanedLogLine): boolean {
+    const { stream, matchLine, taskPrefix } = line
     const verbose = GO_VERBOSE_TEST_PATTERN.exec(matchLine)
     if (verbose !== null) {
+      const scope = ensureScope(line)
+      if (scope === undefined) return true
       scope.goVerboseSeen = true
       if (verbose[1] === 'PASS') scope.goVerbosePassed += 1
       if (verbose[1] === 'FAIL') scope.goVerboseFailed += 1
@@ -356,16 +415,23 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     const isCached = pkg[3] !== undefined
     if (!isCached) {
       const ms = parseDurationToMs(pkg[2], 's')
-      if (ms !== undefined) recordFileDuration(taskPrefix, pkg[1], ms, true)
+      if (ms !== undefined) recordFileDuration(stream, taskPrefix, pkg[1], ms, true)
+    }
+    const scope = peekScope(line)
+    if (scope !== undefined) {
+      commitGoVerbose(scope, true)
+      pruneIfIdle(scopeKey(line), scope)
     }
     return true
   }
 
   function flushStreamScopes(stream: LogStreamName): void {
-    for (const [key, scope] of scopes) {
-      if (!key.startsWith(`${stream}\0`)) continue
+    const prefix = `${stream}\0`
+    for (const [key, scope] of Array.from(scopes.entries())) {
+      if (!key.startsWith(prefix)) continue
       if (scope.playwrightSeen) commitPlaywrightPending(scope)
-      commitGoVerbose(scope)
+      commitGoVerbose(scope, false)
+      scopes.delete(key)
     }
   }
 
@@ -373,12 +439,11 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     onLine(line) {
       const trimmed = line.matchLine.trim()
       if (trimmed === '' || SHELL_ECHO_PATTERN.test(trimmed)) return
-      const scope = getScope(line)
-      if (handleBunLine(line, scope)) return
+      if (handleBunLine(line)) return
       if (handleVitestLine(line)) return
-      if (handlePlaywrightLine(line, scope)) return
-      if (handleCargoLine(line, scope)) return
-      handleGoLine(line, scope)
+      if (handlePlaywrightLine(line)) return
+      if (handleCargoLine(line)) return
+      handleGoLine(line)
     },
 
     onStreamEnd(stream) {
@@ -388,8 +453,9 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     finalize(scanIncomplete) {
       for (const scope of scopes.values()) {
         if (scope.playwrightSeen) commitPlaywrightPending(scope)
-        commitGoVerbose(scope)
+        commitGoVerbose(scope, false)
       }
+      scopes.clear()
       const slowest = slowestOmittedDueToCap ? undefined : selectTopSlowest(fileDurations)
       const hasCounts = sawAnySummary
       const hasSlowest = slowest !== undefined && slowest.length > 0
@@ -420,18 +486,61 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
   }
 }
 
+function isScopeIdle(scope: ScopeState): boolean {
+  const hasBunCounts =
+    scope.bunPending.pass !== undefined ||
+    scope.bunPending.fail !== undefined ||
+    scope.bunPending.skip !== undefined ||
+    scope.bunPending.todo !== undefined
+  return (
+    scope.bunFile === undefined &&
+    !hasBunCounts &&
+    !scope.playwrightSeen &&
+    scope.playwrightPlannedTotal === undefined &&
+    !scope.playwrightPending.hasAny &&
+    scope.cargoTarget === undefined &&
+    !scope.goVerboseSeen
+  )
+}
+
+function applyBunCount(pending: BunPendingCounts, kind: string | undefined, value: number): void {
+  if (kind === 'pass') pending.pass = value
+  if (kind === 'fail') pending.fail = value
+  if (kind === 'skip') pending.skip = value
+  if (kind === 'todo') pending.todo = value
+}
+
+function applyPlaywrightCount(
+  pending: PlaywrightPendingCounts,
+  kind: string | undefined,
+  value: number,
+): void {
+  pending.hasAny = true
+  if (kind === 'passed') pending.passed = (pending.passed ?? 0) + value
+  if (kind === 'failed') pending.failed = (pending.failed ?? 0) + value
+  if (kind === 'flaky') pending.flaky = (pending.flaky ?? 0) + value
+  if (kind === 'skipped') pending.skipped = (pending.skipped ?? 0) + value
+  if (kind === 'did not run') pending.didNotRun = (pending.didNotRun ?? 0) + value
+  if (kind === 'interrupted') pending.interrupted = (pending.interrupted ?? 0) + value
+}
+
 function selectTopSlowest(
   durations: ReadonlyMap<string, FileDurationEntry>,
 ): readonly SlowestTestFile[] {
-  const entries = Array.from(durations.entries(), ([path, entry]) => ({
-    path,
+  const entries = Array.from(durations.entries(), ([key, entry]) => ({
+    key,
+    path: entry.displayPath,
     durationMs: Math.max(0, Math.round(entry.durationMs)),
   }))
   entries.sort((left, right) => {
     if (left.durationMs !== right.durationMs) return right.durationMs - left.durationMs
-    return left.path.localeCompare(right.path)
+    const byDisplay = left.path.localeCompare(right.path)
+    return byDisplay !== 0 ? byDisplay : left.key.localeCompare(right.key)
   })
-  return entries.slice(0, MAX_SLOWEST_TEST_FILES)
+  return entries.slice(0, MAX_SLOWEST_TEST_FILES).map(({ path, durationMs }) => ({
+    path,
+    durationMs,
+  }))
 }
 
 function parseDurationToMs(
@@ -448,10 +557,8 @@ function parseDurationToMs(
   return undefined
 }
 
-function sanitizeFilePath(taskPrefix: string, rawPath: string): string | undefined {
-  const clean = rawPath.trim()
-  if (clean === '') return undefined
-  const scoped = taskPrefix !== '' ? `${taskPrefix.replace(/:$/, '')} ${clean}` : clean
+function formatDisplayPath(taskPrefix: string, cleanPath: string): string {
+  const scoped = taskPrefix !== '' ? `${taskPrefix.replace(/:$/, '')} ${cleanPath}` : cleanPath
   if (scoped.length <= MAX_TEST_FILE_PATH_LEN) return scoped
   return `${scoped.slice(0, MAX_TEST_FILE_PATH_LEN - 3)}...`
 }

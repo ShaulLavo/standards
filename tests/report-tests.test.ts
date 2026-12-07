@@ -1,9 +1,20 @@
-import { describe, expect, test } from 'bun:test'
-import { renderReport } from '../src/report.ts'
+import { afterAll, describe, expect, test } from 'bun:test'
+import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { readReportDir, renderReport } from '../src/report.ts'
 import { buildIngestPayload } from '../src/report-ingest.ts'
 import { validateGateMetrics } from '../src/report-metrics.ts'
 import { MAX_TRACKED_TEST_FILES, createTestTelemetryCollector } from '../src/report-tests.ts'
 import { createLogScanner } from '../src/report-warnings.ts'
+import { CLI, REPO_ROOT } from './report-helpers.ts'
+
+const scratch = mkdtempSync(join(tmpdir(), 'standards-report-tests-'))
+
+afterAll(() => {
+  rmSync(scratch, { recursive: true, force: true })
+})
 
 function scanTests(text: string) {
   const collector = createTestTelemetryCollector()
@@ -254,5 +265,137 @@ describe('test runner telemetry extraction', () => {
     )
     expect(rendered).toContain('<summary>Slowest tests: unit</summary>')
     expect(rendered).toContain('| tests/slow\\|pipe.test.ts | 1.8s |')
+  })
+
+  test('preserves Turbo indentation for Bun and Playwright footers, supports Bun ::group:: and _test.ts, and Playwright rows without project brackets', () => {
+    // Turbo-prefixed Bun output with native ::group:: / ::endgroup:: and both .test.ts and _test.ts.
+    const turboBun = scanTests(
+      [
+        'pkg:test: ::group::tests/a.test.ts:',
+        'pkg:test: ✓ alpha [12.00ms]',
+        'pkg:test: ::endgroup::',
+        'pkg:test: tests/b_test.ts:',
+        'pkg:test: ✓ beta [45.00ms]',
+        'pkg:test:  1 pass',
+        'pkg:test:  1 skip',
+        'pkg:test:  1 todo',
+        'pkg:test:  0 fail',
+        'pkg:test: Ran 3 tests across 2 files. [60.00ms]',
+      ].join('\n'),
+    ).telemetry
+    expect(turboBun.derivedInputsCount).toBe(3)
+    expect(turboBun.tests).toEqual({
+      passed: 1,
+      failed: 0,
+      skipped: 1,
+      todo: 1,
+      slowest: [
+        { path: 'pkg:test tests/b_test.ts', durationMs: 45 },
+        { path: 'pkg:test tests/a.test.ts', durationMs: 12 },
+      ],
+    })
+
+    // Turbo-prefixed Playwright list output without optional [project] › prefix.
+    const turboPw = scanTests(
+      [
+        'pkg:e2e: Running 3 tests using 1 worker',
+        'pkg:e2e:   ✓  1 e2e/status.spec.ts:2:1 › active (31ms)',
+        'pkg:e2e:   1 flaky',
+        'pkg:e2e:   1 skipped',
+        'pkg:e2e:   1 passed (1.2s)',
+      ].join('\n'),
+    ).telemetry
+    expect(turboPw.derivedInputsCount).toBe(3)
+    expect(turboPw.tests).toEqual({
+      passed: 1,
+      failed: 0,
+      skipped: 1,
+      retried: 1,
+      slowest: [{ path: 'pkg:e2e e2e/status.spec.ts', durationMs: 31 }],
+    })
+  })
+
+  test('omits derived inputs for partial Playwright runs and truncated go test -v logs', () => {
+    const partialPw = scanTests(
+      ['Running 10 tests using 2 workers', '  1 failed'].join('\n'),
+    ).telemetry
+    expect(partialPw.derivedInputsCount).toBeUndefined()
+    expect(partialPw.tests).toEqual({ passed: 0, failed: 1, skipped: 0, retried: 0 })
+
+    const truncatedGo = scanTests('--- PASS: TestFirst (0.01s)\n').telemetry
+    expect(truncatedGo.derivedInputsCount).toBeUndefined()
+    expect(truncatedGo.tests).toEqual({ passed: 1, failed: 0, skipped: 0 })
+  })
+
+  test('keys file timings by stream and full untruncated path, and keeps scope allocation lazy for unrecognized prefixes', () => {
+    // Same path on stdout and stderr stays distinct rather than summing into one 300ms row.
+    const collector = createTestTelemetryCollector()
+    const scanner = createLogScanner({ subscribers: [collector] })
+    scanner.pushChunk('stdout', ' ✓ test/a.test.ts (1 test) 100ms\n')
+    scanner.pushChunk('stderr', ' ✓ test/a.test.ts (1 test) 200ms\n')
+    scanner.endStream('stdout')
+    scanner.endStream('stderr')
+    const scan = scanner.finalize()
+    const split = collector.finalize(scan.scanIncompleteReason !== undefined)
+    expect(split.tests?.slowest).toEqual([
+      { path: 'test/a.test.ts', durationMs: 200 },
+      { path: 'test/a.test.ts', durationMs: 100 },
+    ])
+
+    // 2,001 distinct long paths sharing the same 253-char prefix trip the 2,000-file cap.
+    const sharedPrefix = `${'a'.repeat(250)}/`
+    const longPaths = Array.from(
+      { length: MAX_TRACKED_TEST_FILES + 1 },
+      (_, i) => `ok  \t${sharedPrefix}pkg-${i}\t0.010s`,
+    ).join('\n')
+    const longCapped = scanTests(longPaths).telemetry
+    expect(longCapped.slowestOmittedDueToCap).toBe(true)
+    expect(longCapped.tests).toBeUndefined()
+
+    // 50,000 unrecognized Turbo task prefixes allocate zero scopes and do not trip caps.
+    const noiseCollector = createTestTelemetryCollector()
+    const noiseScanner = createLogScanner({ subscribers: [noiseCollector] })
+    for (let i = 0; i < 5_000; i += 1) {
+      noiseScanner.pushChunk('combined', `pkg-${i}:build: compiling\n`)
+    }
+    noiseScanner.pushChunk('combined', 'ok  \tgithub.com/example/real\t0.420s\n')
+    noiseScanner.endStream('combined')
+    const noiseScan = noiseScanner.finalize()
+    const noiseResult = noiseCollector.finalize(noiseScan.scanIncompleteReason !== undefined)
+    expect(noiseResult.slowestOmittedDueToCap).toBe(false)
+    expect(noiseResult.tests?.slowest).toEqual([
+      { path: 'github.com/example/real', durationMs: 420 },
+    ])
+  })
+
+  test('report record --log-file survives closed stderr pipe when emitting the 2000-file cap note', async () => {
+    const dir = join(scratch, 'closed-stderr-record')
+    const logPath = join(scratch, 'many-go-pkgs.log')
+    const lines = Array.from(
+      { length: MAX_TRACKED_TEST_FILES + 1 },
+      (_, i) => `ok  \tgithub.com/example/pkg${i}\t0.010s`,
+    ).join('\n')
+    writeFileSync(logPath, `${lines}\n`)
+
+    const proc = spawn(
+      'bash',
+      [
+        '-c',
+        `set +e; node "$1" report record --gate go --status pass --summary checked --log-file "$2" --dir "$3" 2>&1 >/dev/null | head -c 0; printf '%s' "\${PIPESTATUS[0]}"`,
+        '--',
+        CLI,
+        logPath,
+        dir,
+      ],
+      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    const stdoutChunks: Buffer[] = []
+    proc.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk))
+    await new Promise<void>((resolveDone, rejectDone) => {
+      proc.once('error', rejectDone)
+      proc.once('close', () => resolveDone())
+    })
+    expect(Buffer.concat(stdoutChunks).toString('utf8')).toBe('0')
+    expect(readReportDir(dir).gates).toHaveLength(1)
   })
 })

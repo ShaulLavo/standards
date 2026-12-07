@@ -806,12 +806,12 @@ async function recordCustomGate(cwd: string, args: readonly string[]): Promise<n
     }
     const { scan, tests } = await scanRecordLogFile(cwd, options.logFile)
     if (scan.scanIncompleteReason !== undefined) {
-      process.stderr.write(
+      safeWriteStderr(
         `standards report record: warning: incomplete log scan (${scan.scanIncompleteReason}).\n`,
       )
     }
     if (tests.slowestOmittedDueToCap) {
-      process.stderr.write(
+      safeWriteStderr(
         `standards report record: note: omitted slowest test files for ${options.gate} (exceeded 2000 tracked files).\n`,
       )
     }

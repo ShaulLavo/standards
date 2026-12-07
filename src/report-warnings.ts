@@ -18,7 +18,7 @@ const URL_CREDENTIALS_PATTERN = /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s@:]+:[^/\s@]*|[
 const KNOWN_TOKEN_PATTERN = /\b(?:ghp|gho|ghs|ghu|github_pat|npm)_[A-Za-z0-9_]{8,}\b/g
 const LEADING_TIMESTAMP_PATTERN =
   /^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})|\d{2}:\d{2}:\d{2})\s+/
-const TASK_PREFIX_PATTERN = /^((?:@[a-z0-9._-]+\/)?[a-z0-9._-]+:[a-z0-9._-]+:)\s+/
+const TASK_PREFIX_PATTERN = /^((?:@[a-z0-9._-]+\/)?[a-z0-9._-]+:[a-z0-9._-]+:) /
 
 const SHELL_ECHO_PATTERN = /^(?:\$|\+|echo)\s/
 const CARGO_SUMMARY_PATTERNS: readonly RegExp[] = [
