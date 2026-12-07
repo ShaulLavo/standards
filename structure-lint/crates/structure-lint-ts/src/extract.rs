@@ -89,7 +89,7 @@ pub fn extract_file(
     };
 
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &source_text, source_type).parse();
+    let mut parsed = Parser::new(&allocator, &source_text, source_type).parse();
     if parsed.fatal_error || !parsed.diagnostics.is_empty() {
         let first = parsed
             .diagnostics
@@ -139,7 +139,7 @@ pub fn extract_file(
         state_mutations: Vec::new(),
         fn_return_types: FxHashMap::default(),
         component_wrappers: FxHashMap::default(),
-        string_domains: extract_string_domains(&parsed.program, &lines),
+        string_domains: Default::default(),
     };
 
     let literal_spans = collect_literal_spans(&parsed.program);
@@ -152,6 +152,7 @@ pub fn extract_file(
         &mut facts,
     );
     analyze_file_body(&parsed.program, &source_text, &lines, &semantic, &mut facts);
+    facts.string_domains = extract_string_domains(&mut parsed.program, &lines);
     if !facts.is_module {
         facts.type_shapes.clear();
     }

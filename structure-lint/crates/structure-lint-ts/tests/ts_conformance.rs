@@ -2595,6 +2595,7 @@ export function route(
   k: number,
   a: {{ kind: string }} | undefined,
   deep: any,
+  pick: () => string,
 ): number {{
   switch (kind) {{
     case "open":
@@ -2630,6 +2631,7 @@ export function route(
   if ((val as Foo) === "cast_same_a" || (/* ok */ val as Foo) === "cast_same_b") return 68;
   if ((val as Foo) === "cast_diff_a" || (val as Bar) === "cast_diff_b") return 69;
   if ((val as Box<Box<string>>) === "generic_a" || (val as Box<Box<string> >) === "generic_b") return 70;
+  if (pick() === "pure_a" || (/*#__PURE__*/ pick()) === "pure_b") return 701;
   if ((() => {{ return val; }})() === "asi_one" || (() => {{
     return
     val;
@@ -2700,6 +2702,7 @@ export function check(
   if (step === "deep_one") return true;
   if (step === "cast_same_a") return true;
   if (step === "generic_a") return true;
+  if (step === "pure_a") return true;
   if (step === "esc_sp_one") return true;
   if (step !== "retry" && step !== "abort") return false;
   if (step === `escaped`) return true;
@@ -2798,6 +2801,7 @@ export function checkB(mode: string): boolean {
             (".::nest_a".to_string(), 2),
             (".::nested_in_typeof".to_string(), 2),
             (".::open".to_string(), 3),
+            (".::pure_a".to_string(), 2),
             (".::retry".to_string(), 2),
             ("[ts] [go]::shared".to_string(), 2),
         ]

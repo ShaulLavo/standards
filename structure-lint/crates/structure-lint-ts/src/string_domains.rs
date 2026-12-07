@@ -1,6 +1,6 @@
 use crate::extract::LineIndex;
 use oxc_ast::ast::*;
-use oxc_ast_visit::{Visit, walk};
+use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
 use oxc_span::ContentEq;
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -20,7 +20,8 @@ pub struct TsStringDomainFacts {
     pub cluster_evidenced: FxHashSet<String>,
 }
 
-pub fn extract_string_domains(program: &Program<'_>, lines: &LineIndex) -> TsStringDomainFacts {
+pub fn extract_string_domains(program: &mut Program<'_>, lines: &LineIndex) -> TsStringDomainFacts {
+    StripOptimizerMetadata.visit_program(program);
     let mut visitor = DomainVisitor {
         lines,
         facts: TsStringDomainFacts::default(),
@@ -29,6 +30,34 @@ pub fn extract_string_domains(program: &Program<'_>, lines: &LineIndex) -> TsStr
     };
     visitor.visit_program(program);
     visitor.facts
+}
+
+/// Clears comment-derived and optimizer-only metadata (`pure`, `pife`) so `ContentEq` compares
+/// pure AST structure without splitting identical targets on `/*#__PURE__*/` or `/*@__NO_SIDE_EFFECTS__*/`.
+struct StripOptimizerMetadata;
+
+impl<'a> VisitMut<'a> for StripOptimizerMetadata {
+    fn visit_call_expression(&mut self, it: &mut CallExpression<'a>) {
+        it.pure = false;
+        walk_mut::walk_call_expression(self, it);
+    }
+
+    fn visit_new_expression(&mut self, it: &mut NewExpression<'a>) {
+        it.pure = false;
+        walk_mut::walk_new_expression(self, it);
+    }
+
+    fn visit_function(&mut self, it: &mut Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+        it.pure = false;
+        it.pife = false;
+        walk_mut::walk_function(self, it, flags);
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &mut ArrowFunctionExpression<'a>) {
+        it.pure = false;
+        it.pife = false;
+        walk_mut::walk_arrow_function_expression(self, it);
+    }
 }
 
 struct DomainVisitor<'a> {
@@ -163,13 +192,11 @@ impl DomainVisitor<'_> {
             vals.insert(val.as_str());
             group.push((expr, vals));
         }
-        for group in buckets.into_values() {
-            for (_, vals) in group {
-                if vals.len() >= 2 {
-                    self.facts
-                        .cluster_evidenced
-                        .extend(vals.into_iter().map(str::to_string));
-                }
+        for (_, vals) in buckets.into_values().flatten() {
+            if vals.len() >= 2 {
+                self.facts
+                    .cluster_evidenced
+                    .extend(vals.into_iter().map(str::to_string));
             }
         }
     }
