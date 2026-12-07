@@ -219,7 +219,10 @@ function parseArgs(args: readonly string[]): NewOptions {
       noInstall = true
       continue
     }
-    const flag = readValueFlag(arg, args[index + 1], VALUE_FLAGS, { allowWhitespace: true })
+    const flag = readValueFlag(arg, args[index + 1], VALUE_FLAGS, {
+      allowWhitespace: true,
+      allowLeadingDash: true,
+    })
     if (flag) {
       index += flag.advance
       applyFlag(flags, flag.name, flag.value)
@@ -302,7 +305,7 @@ function checkPrerequisites(cwd: string, preset: string | undefined): void {
   const problems: string[] = []
   const copierError = checkCopierPrerequisite(cwd)
   if (copierError) problems.push(copierError)
-  if (preset === 'ts-library' && !probeTool('bun', cwd).ok) {
+  if ((preset === 'ts-library' || preset === 'rust-library') && !probeTool('bun', cwd).ok) {
     problems.push('bun is missing from PATH. Install Bun: curl -fsSL https://bun.sh/install | bash')
   }
   if (!probeTool('git', cwd).ok) {

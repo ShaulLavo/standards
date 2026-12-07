@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { isRecord } from '../files.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { extractBinary, platformTool, verifiedArchive } from '../native-tool.ts'
 import { runProcess, type ToolRun } from '../package.ts'
@@ -35,20 +36,29 @@ interface SectionFailure {
   readonly output: string
 }
 
+interface WorkspacePackageMetadata {
+  readonly id: string
+  readonly name: string
+  readonly version: string
+  readonly manifestPath: string
+}
+
 /**
  * `standards rust`: checks Rust formatting (`cargo fmt --all --check`), locked Clippy with
  * warnings and unreasoned `#[allow]` denied (`-D warnings -D clippy::allow_attributes_without_reason`),
- * and unused dependencies via pinned `cargo-machete` with offline metadata (`CARGO_NET_OFFLINE=true`).
+ * locked `cargo metadata` to resolve workspace members and ensure cross-platform lockfile crates are
+ * cached, and unused dependencies across the selected workspace members via pinned `cargo-machete`
+ * with `CARGO_NET_OFFLINE=true`.
  */
 export async function rust(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseArgs(cwd, args)
   assertManifestExists(options.manifestPath)
-  const manifestDir = dirname(options.manifestPath)
+  const projectDir = dirname(options.manifestPath)
 
   const machete = await resolveMachete(options.macheteBin, cwd)
   try {
-    await verifyMacheteVersion(machete.bin, cwd)
-    const failures = await runRustChecks(cwd, options, manifestDir, machete.bin)
+    await verifyMacheteVersion(machete.bin, projectDir)
+    const failures = await runRustChecks(projectDir, options, machete.bin)
     return emitResult(options.targets.length, failures)
   } finally {
     if (machete.tempDir) rmSync(machete.tempDir, { recursive: true, force: true })
@@ -56,21 +66,22 @@ export async function rust(cwd: string, args: readonly string[]): Promise<number
 }
 
 async function runRustChecks(
-  cwd: string,
+  projectDir: string,
   options: RustOptions,
-  manifestDir: string,
   macheteBin: string,
 ): Promise<readonly SectionFailure[]> {
   const failures: SectionFailure[] = []
-  const fmtFailure = await runRustfmt(cwd, options.manifestPath)
+  const fmtFailure = await runRustfmt(projectDir, options.manifestPath)
   if (fmtFailure) failures.push(fmtFailure)
 
-  const clippyFailures = await runClippyTargets(cwd, options)
+  const clippyFailures = await runClippyTargets(projectDir, options)
   failures.push(...clippyFailures)
   if (clippyFailures.length > 0) return failures
 
-  // Locked Clippy validates Cargo.lock before cargo-machete runs offline metadata.
-  const macheteFailure = await runMachete(macheteBin, manifestDir, cwd)
+  // Locked metadata resolves the exact workspace members and ensures cross-platform lockfile crates
+  // are cached so offline cargo-machete analyzes every selected member without touching nested crates.
+  const memberManifests = await resolveMemberManifests(projectDir, options)
+  const macheteFailure = await runMachete(macheteBin, memberManifests, projectDir)
   if (macheteFailure) failures.push(macheteFailure)
   return failures
 }
@@ -125,12 +136,15 @@ export function parseMacheteVersion(stdout: string): string {
   return trimmed
 }
 
-async function runRustfmt(cwd: string, manifestPath: string): Promise<SectionFailure | undefined> {
+async function runRustfmt(
+  projectDir: string,
+  manifestPath: string,
+): Promise<SectionFailure | undefined> {
   const run = await runProcess(
     'cargo fmt',
     'cargo',
     ['fmt', '--manifest-path', manifestPath, '--all', '--check'],
-    cwd,
+    projectDir,
   )
   if (run.exitCode === 0) return undefined
   const output = combinedOutput(run)
@@ -144,13 +158,13 @@ async function runRustfmt(cwd: string, manifestPath: string): Promise<SectionFai
 }
 
 async function runClippyTargets(
-  cwd: string,
+  projectDir: string,
   options: RustOptions,
 ): Promise<readonly SectionFailure[]> {
   const failures: SectionFailure[] = []
   for (const target of options.targets) {
     const args = buildClippyArgs(options, target)
-    const run = await runProcess('cargo clippy', 'cargo', args, cwd)
+    const run = await runProcess('cargo clippy', 'cargo', args, projectDir)
     if (run.exitCode === 0) continue
     const output = combinedOutput(run)
     if (isMissingCargoSubcommand(output, 'clippy') || isMissingRustupComponent(output, 'clippy')) {
@@ -182,19 +196,120 @@ export function buildClippyArgs(options: RustOptions, target: string | undefined
   )
 }
 
+async function resolveMemberManifests(
+  projectDir: string,
+  options: RustOptions,
+): Promise<readonly string[]> {
+  const run = await runProcess(
+    'cargo metadata',
+    'cargo',
+    ['metadata', '--locked', '--format-version', '1', '--manifest-path', options.manifestPath],
+    projectDir,
+  )
+  if (run.exitCode !== 0) {
+    throw new GateError(
+      `cargo metadata --locked failed with exit code ${run.exitCode}:\n${combinedOutput(run)}`,
+    )
+  }
+  const members = parseWorkspaceMembers(run.stdout)
+  const selected = selectRequestedMembers(members, options.packages)
+  const manifests = Array.from(new Set(selected.map((member) => member.manifestPath))).toSorted()
+  if (manifests.length === 0) {
+    throw new GateError(`cargo metadata found no workspace members for ${options.manifestPath}.`)
+  }
+  return manifests
+}
+
+function parseWorkspaceMembers(stdout: string): readonly WorkspacePackageMetadata[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(stdout)
+  } catch {
+    throw new GateError('cargo metadata printed malformed JSON.')
+  }
+  if (
+    !isRecord(parsed) ||
+    !Array.isArray(parsed.workspace_members) ||
+    !Array.isArray(parsed.packages)
+  ) {
+    throw new GateError('cargo metadata output is missing workspace_members or packages.')
+  }
+  const memberIds = new Set(
+    parsed.workspace_members.filter((entry): entry is string => typeof entry === 'string'),
+  )
+  const members: WorkspacePackageMetadata[] = []
+  for (const pkg of parsed.packages) {
+    const entry = readWorkspacePackage(pkg)
+    if (entry && memberIds.has(entry.id)) members.push(entry)
+  }
+  return members
+}
+
+function readWorkspacePackage(value: unknown): WorkspacePackageMetadata | undefined {
+  if (!isRecord(value)) return undefined
+  if (
+    typeof value.id !== 'string' ||
+    typeof value.name !== 'string' ||
+    typeof value.version !== 'string' ||
+    typeof value.manifest_path !== 'string'
+  ) {
+    return undefined
+  }
+  return {
+    id: value.id,
+    name: value.name,
+    version: value.version,
+    manifestPath: value.manifest_path,
+  }
+}
+
+function selectRequestedMembers(
+  members: readonly WorkspacePackageMetadata[],
+  packages: readonly string[],
+): readonly WorkspacePackageMetadata[] {
+  if (packages.length === 0) return members
+  const selected: WorkspacePackageMetadata[] = []
+  for (const spec of packages) {
+    const matched = members.filter(
+      (member) =>
+        member.name === spec ||
+        `${member.name}@${member.version}` === spec ||
+        `${member.name}:${member.version}` === spec,
+    )
+    if (matched.length === 0) {
+      throw new GateError(`package "${spec}" does not match any workspace member.`)
+    }
+    selected.push(...matched)
+  }
+  return selected
+}
+
 async function runMachete(
   bin: string,
-  manifestDir: string,
-  cwd: string,
+  memberManifests: readonly string[],
+  projectDir: string,
 ): Promise<SectionFailure | undefined> {
   const env = { ...process.env, CARGO_NET_OFFLINE: 'true' }
-  const run = await runProcess('cargo-machete', bin, ['--with-metadata', manifestDir], cwd, env)
-  if (run.exitCode === 0) return undefined
+  const args = ['--with-metadata'].concat(memberManifests)
+  const run = await runProcess('cargo-machete', bin, args, projectDir, env)
   const output = combinedOutput(run)
+  if (hasMacheteAnalysisError(run.stderr)) {
+    throw new GateError(`cargo-machete could not complete analysis:\n${output}`)
+  }
+  if (run.exitCode === 0) return undefined
   if (run.exitCode === 1) {
     return { label: `cargo-machete ${CARGO_MACHETE_VERSION}`, output }
   }
   throw new GateError(`cargo-machete failed with exit code ${run.exitCode}:\n${output}`)
+}
+
+/** Detects per-manifest analysis errors that cargo-machete logs to stderr before exiting 0. */
+export function hasMacheteAnalysisError(stderr: string): boolean {
+  return (
+    stderr.includes('error when handling ') ||
+    stderr.includes('`cargo metadata` exited with an error') ||
+    /^error:/m.test(stderr)
+  )
 }
 
 function emitResult(targetCount: number, failures: readonly SectionFailure[]): number {
@@ -219,6 +334,7 @@ interface MutableRustFlags {
   manifestPath: string | undefined
   readonly targets: string[]
   readonly packages: string[]
+  readonly seenPackages: Set<string>
   jobs: string | undefined
   macheteBin: string | undefined
 }
@@ -229,6 +345,7 @@ export function parseArgs(cwd: string, args: readonly string[]): RustOptions {
     manifestPath: undefined,
     targets: [],
     packages: [],
+    seenPackages: new Set(),
     jobs: undefined,
     macheteBin: undefined,
   }
@@ -254,11 +371,12 @@ export function parseArgs(cwd: string, args: readonly string[]): RustOptions {
 function resolveTargets(rawTargets: readonly string[]): readonly (string | undefined)[] {
   if (rawTargets.length === 0) return [undefined]
   const seen = new Set<string>()
-  const targets: (string | undefined)[] = []
+  const targets: string[] = []
   for (const raw of rawTargets) {
-    if (seen.has(raw)) throw new GateError(`duplicate --target "${raw}".`)
-    seen.add(raw)
-    targets.push(raw === 'host' ? undefined : raw)
+    const normalized = raw === 'host' ? 'host-tuple' : raw
+    if (seen.has(normalized)) throw new GateError(`duplicate --target "${raw}".`)
+    seen.add(normalized)
+    targets.push(normalized)
   }
   return targets
 }
@@ -274,6 +392,8 @@ function applyFlag(flags: MutableRustFlags, name: string, value: string): void {
     return
   }
   if (name === '-p' || name === '--package') {
+    if (flags.seenPackages.has(value)) throw new GateError(`duplicate --package "${value}".`)
+    flags.seenPackages.add(value)
     flags.packages.push(value)
     return
   }

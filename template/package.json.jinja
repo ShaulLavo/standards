@@ -1,3 +1,4 @@
+{%- if 'ts' in languages -%}
 {
   "name": {{ name | tojson }},
   "version": "0.1.0",
@@ -56,3 +57,16 @@
     "react": ">=19"
   }{% endif %}
 }
+{%- else -%}
+{
+  "name": {{ name | tojson }},
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "check": "standards rust && cargo test --locked{% if 'go' in languages %} && ./scripts/check.sh{% endif %}"
+  },
+  "devDependencies": {
+    "@shaulavo/standards": {{ standards_package | tojson }}
+  }
+}
+{%- endif %}

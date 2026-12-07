@@ -62,7 +62,7 @@ jobs:
       - if: steps.version.outputs.publish == 'true'
         uses: ./actions/setup
         with:
-          toolchains: bun node go
+          toolchains: bun node go rust
 
       - if: steps.version.outputs.publish == 'true'
         name: Install dependencies

@@ -681,7 +681,7 @@ describe('standards new', () => {
   )
 
   test(
-    'scaffolds --preset rust-library, generates Cargo.lock, and passes ./scripts/check.sh',
+    'scaffolds --preset rust-library, installs standards, generates Cargo.lock, and passes bun run check',
     () => {
       const target = join(scratch, 'my-rust-lib')
       const env = envWithCopier()
@@ -697,6 +697,8 @@ describe('standards new', () => {
           templateRepo,
           '--vcs-ref',
           'v0.1.1',
+          '--package',
+          `file:${tarball}`,
         ],
         scratch,
         env,
@@ -707,12 +709,17 @@ describe('standards new', () => {
       expect(existsSync(join(target, 'src/lib.rs'))).toBe(true)
       expect(existsSync(join(target, 'rustfmt.toml'))).toBe(true)
       expect(existsSync(join(target, 'clippy.toml'))).toBe(true)
-      expect(existsSync(join(target, 'package.json'))).toBe(false)
-      expect(existsSync(join(target, '.standards.json'))).toBe(false)
+      expect(existsSync(join(target, 'package.json'))).toBe(true)
+      expect(existsSync(join(target, '.standards.json'))).toBe(true)
+      expect(existsSync(join(target, '.oxlintrc.json'))).toBe(false)
+      expect(existsSync(join(target, 'scripts/check.sh'))).toBe(false)
+      expect(created.stdout).toContain('bun install')
       expect(created.stdout).toContain('cargo generate-lockfile')
-      expect(created.stdout).toContain('./scripts/check.sh')
-      const check = runCmd(['./scripts/check.sh'], target, env)
+      expect(created.stdout).toContain('bun run check')
+      expect(created.stdout).not.toContain('./scripts/check.sh')
+      const check = runCmd(['bun', 'run', 'check'], target, env)
       expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+      expect(check.output).toContain('standards rust:')
     },
     CAP_MS,
   )

@@ -25,6 +25,7 @@ import {
   ensureCopierBin,
   mustRun,
   packStandardsTarball,
+  runAsyncCmd,
   runCmd,
   withPrependedPath,
 } from './copier.ts'
@@ -228,26 +229,6 @@ function recordIfDangling(root: string, full: string, dangling: string[]): void 
   if (!existsSync(full)) dangling.push(full.slice(root.length + 1))
 }
 
-async function runAsyncCmd(
-  command: readonly string[],
-  cwd: string,
-  env: Record<string, string>,
-): Promise<{ readonly exitCode: number; readonly output: string }> {
-  const proc = Bun.spawn(command.slice(), {
-    cwd,
-    env,
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'pipe',
-  })
-  const [exitCode, stdout, stderr] = await Promise.all([
-    proc.exited,
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ])
-  return { exitCode, output: stdout + stderr }
-}
-
 describe('Template source tree integrity', () => {
   test('template/CLAUDE.md resolves cleanly on disk and the repository has no dangling symlinks', () => {
     const templateClaude = join(REPO_ROOT, 'template/CLAUDE.md')
@@ -426,8 +407,16 @@ describe('Template source tree integrity', () => {
   )
 
   test(
-    'rust-only library and cli render without TS files and pass ./scripts/check.sh with zero commits',
+    'rust-only library and cli render minimal standards wrapper, pass bun run check, and catch unused deps',
     () => {
+      const unusedDepDir = join(scratch, 'unused-local-dep')
+      mkdirSync(join(unusedDepDir, 'src'), { recursive: true })
+      writeFileSync(
+        join(unusedDepDir, 'Cargo.toml'),
+        '[package]\nname = "unused_local_dep"\nversion = "0.1.0"\nedition = "2024"\n',
+      )
+      writeFileSync(join(unusedDepDir, 'src/lib.rs'), 'pub fn value() -> u32 {\n    1\n}\n')
+
       for (const surface of ['library', 'cli'] as const) {
         const dir = join(scratch, `combo-rust-${surface}`)
         renderCombination(
@@ -441,25 +430,119 @@ describe('Template source tree integrity', () => {
             hooks: 'true',
           },
           'HEAD',
-          false,
         )
         expect(existsSync(join(dir, 'Cargo.toml'))).toBe(true)
         expect(existsSync(join(dir, 'rustfmt.toml'))).toBe(true)
         expect(existsSync(join(dir, 'clippy.toml'))).toBe(true)
-        expect(existsSync(join(dir, 'scripts/check.sh'))).toBe(true)
-        expect(existsSync(join(dir, 'package.json'))).toBe(false)
+        expect(existsSync(join(dir, 'package.json'))).toBe(true)
+        expect(existsSync(join(dir, '.standards.json'))).toBe(true)
+        expect(existsSync(join(dir, 'scripts/check.sh'))).toBe(false)
         expect(existsSync(join(dir, '.oxlintrc.json'))).toBe(false)
         expect(existsSync(join(dir, '.golangci.yml'))).toBe(false)
         expect(existsSync(join(dir, surface === 'cli' ? 'src/main.rs' : 'src/lib.rs'))).toBe(true)
         expect(existsSync(join(dir, surface === 'cli' ? 'src/lib.rs' : 'src/main.rs'))).toBe(false)
         const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
-        expect(ci).toContain('toolchains: rust')
-        expect(ci).toContain('command: ./scripts/check.sh')
+        expect(ci).toContain('toolchains: bun node rust')
+        expect(ci).toContain('pull-requests: write')
+        expect(ci).toContain('comment: true')
+        expect(ci).not.toContain('command: ./scripts/check.sh')
         mustRun(['git', 'init', '-q'], dir, cleanGitEnv())
+        mustRun(['bun', 'install'], dir, copierEnv())
         mustRun(['cargo', 'generate-lockfile'], dir, copierEnv())
-        const check = runCmd(['./scripts/check.sh'], dir, copierEnv())
+        const check = runCmd(['bun', 'run', 'check'], dir, copierEnv())
         expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+        expect(check.output).toContain('standards rust:')
+
+        if (surface === 'library') {
+          const cargoTomlPath = join(dir, 'Cargo.toml')
+          const updatedToml = `${readFileSync(cargoTomlPath, 'utf8')}\n[dependencies]\nunused_local_dep = { path = ${JSON.stringify(unusedDepDir)} }\n`
+          writeFileSync(cargoTomlPath, updatedToml)
+          mustRun(['cargo', 'generate-lockfile'], dir, copierEnv())
+          const withUnused = runCmd(['bun', 'run', 'check'], dir, copierEnv())
+          expect(withUnused.exitCode).toBe(1)
+          expect(withUnused.output).toContain('unused_local_dep')
+        }
       }
+    },
+    CAP_MS,
+  )
+
+  test(
+    'copier.yml rejects reserved Rust binary target names and renders TOML-safe non-BMP descriptions',
+    () => {
+      for (const surface of ['cli', 'service'] as const) {
+        for (const reserved of ['build', 'deps', 'examples', 'incremental']) {
+          const dir = join(scratch, `bad-rust-bin-${surface}-${reserved}`)
+          const failed = runCmd(
+            [
+              'copier',
+              'copy',
+              '--defaults',
+              '--vcs-ref',
+              'HEAD',
+              '--data',
+              'languages=["rust"]',
+              '--data',
+              `surface=${surface}`,
+              '--data',
+              `name=${reserved}`,
+              REPO_ROOT,
+              dir,
+            ],
+            scratch,
+            copierEnv(),
+          )
+          expect(failed.exitCode).not.toBe(0)
+          expect(failed.output).toContain('valid Cargo crate name')
+        }
+      }
+
+      const keywordFailed = runCmd(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--vcs-ref',
+          'HEAD',
+          '--data',
+          'languages=["rust"]',
+          '--data',
+          'surface=library',
+          '--data',
+          'name=match',
+          REPO_ROOT,
+          join(scratch, 'bad-rust-keyword'),
+        ],
+        scratch,
+        copierEnv(),
+      )
+      expect(keywordFailed.exitCode).not.toBe(0)
+      expect(keywordFailed.output).toContain('valid Cargo crate name')
+
+      const specialDesc = 'Rust 🦀 "quoted" \\ path\tcol\nnext line'
+      const tomlDir = join(scratch, 'rust-toml-escaping')
+      renderCombination(
+        REPO_ROOT,
+        tomlDir,
+        {
+          name: 'toml-escape-demo',
+          description: specialDesc,
+          languages: '["rust"]',
+          surface: 'library',
+          visibility: 'private',
+          hooks: 'false',
+        },
+        'HEAD',
+      )
+      const parsedToml = Bun.TOML.parse(readFileSync(join(tomlDir, 'Cargo.toml'), 'utf8')) as {
+        readonly package: { readonly description: string }
+      }
+      expect(parsedToml.package.description).toBe(specialDesc)
+      mustRun(['git', 'init', '-q'], tomlDir, cleanGitEnv())
+      mustRun(['bun', 'install'], tomlDir, copierEnv())
+      mustRun(['cargo', 'generate-lockfile'], tomlDir, copierEnv())
+      const check = runCmd(['bun', 'run', 'check'], tomlDir, copierEnv())
+      expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
     },
     CAP_MS,
   )
@@ -755,56 +838,79 @@ describe('Copier template rendering (no Git history)', () => {
     CAP_MS,
   )
 
+  async function startMockNpmRegistry(
+    tgzPath: string,
+    manifest: Readonly<Record<string, unknown>>,
+  ): Promise<{ readonly port: number; readonly close: () => void }> {
+    const version = String(manifest.version)
+    const tgzBytes = readFileSync(tgzPath)
+    const shasum = createHash('sha1').update(tgzBytes).digest('hex')
+    const integrity = `sha512-${createHash('sha512').update(tgzBytes).digest('base64')}`
+    const server = createServer((req, res) => {
+      const url = req.url ?? '/'
+      if (url === `/shaulavo-standards-${version}.tgz`) {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' })
+        res.end(tgzBytes)
+        return
+      }
+      if (url === '/@shaulavo%2fstandards' || url === '/@shaulavo/standards') {
+        const addr = server.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+        const packument = {
+          name: '@shaulavo/standards',
+          'dist-tags': { latest: version },
+          versions: {
+            [version]: {
+              ...manifest,
+              dist: {
+                tarball: `http://127.0.0.1:${port}/shaulavo-standards-${version}.tgz`,
+                shasum,
+                integrity,
+              },
+            },
+          },
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(packument))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    await new Promise<void>((resolveListen) => {
+      server.listen(0, '127.0.0.1', resolveListen)
+    })
+    const addr = server.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+    return { port, close: () => server.close() }
+  }
+
+  async function initAndInstallFromRegistry(
+    dir: string,
+    bunfigPath: string,
+    env: Record<string, string>,
+  ): Promise<void> {
+    mustRun(['git', 'init', '-q'], dir, env)
+    const installed = await runAsyncCmd(
+      ['bun', 'install', `--config=${bunfigPath}`, '--no-cache'],
+      dir,
+      env,
+    )
+    expect({ exitCode: installed.exitCode, output: installed.output }).toMatchObject({
+      exitCode: 0,
+    })
+  }
+
   test(
     'registry-style copy with no standards_package override installs the current package version and passes bun run check',
     async () => {
-      const tgzBytes = readFileSync(tarball)
-      const shasum = createHash('sha1').update(tgzBytes).digest('hex')
-      const integrity = `sha512-${createHash('sha512').update(tgzBytes).digest('base64')}`
       const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as Record<
         string,
         unknown
       >
       const version = String(manifest.version)
-
-      const server = createServer((req, res) => {
-        const url = req.url ?? '/'
-        if (url === `/shaulavo-standards-${version}.tgz`) {
-          res.writeHead(200, { 'content-type': 'application/octet-stream' })
-          res.end(tgzBytes)
-          return
-        }
-        if (url === '/@shaulavo%2fstandards' || url === '/@shaulavo/standards') {
-          const addr = server.address()
-          const port = typeof addr === 'object' && addr ? addr.port : 0
-          const packument = {
-            name: '@shaulavo/standards',
-            'dist-tags': { latest: version },
-            versions: {
-              [version]: {
-                ...manifest,
-                dist: {
-                  tarball: `http://127.0.0.1:${port}/shaulavo-standards-${version}.tgz`,
-                  shasum,
-                  integrity,
-                },
-              },
-            },
-          }
-          res.writeHead(200, { 'content-type': 'application/json' })
-          res.end(JSON.stringify(packument))
-          return
-        }
-        res.writeHead(404)
-        res.end('not found')
-      })
-
-      await new Promise<void>((resolveListen) => {
-        server.listen(0, '127.0.0.1', resolveListen)
-      })
+      const registry = await startMockNpmRegistry(tarball, manifest)
       try {
-        const addr = server.address()
-        const port = typeof addr === 'object' && addr ? addr.port : 0
         const dir = join(scratch, 'combo-registry-copy')
         renderCombination(
           REPO_ROOT,
@@ -842,24 +948,104 @@ describe('Copier template rendering (no Git history)', () => {
         expect(ci).toContain('comment: true')
 
         const bunfigPath = join(scratch, 'registry-bunfig.toml')
-        writeFileSync(bunfigPath, `[install.scopes]\n"@shaulavo" = "http://127.0.0.1:${port}/"\n`)
+        writeFileSync(
+          bunfigPath,
+          `[install.scopes]\n"@shaulavo" = "http://127.0.0.1:${registry.port}/"\n`,
+        )
         const env: Record<string, string> = {
           ...copierEnv(),
           BUN_INSTALL_CACHE_DIR: join(scratch, 'registry-bun-cache'),
         }
-        mustRun(['git', 'init', '-q'], dir, env)
-        const installed = await runAsyncCmd(
-          ['bun', 'install', `--config=${bunfigPath}`, '--no-cache'],
-          dir,
-          env,
-        )
-        expect({ exitCode: installed.exitCode, output: installed.output }).toMatchObject({
-          exitCode: 0,
-        })
+        await initAndInstallFromRegistry(dir, bunfigPath, env)
         const check = await runAsyncCmd(['bun', 'run', 'check'], dir, env)
         expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
       } finally {
-        server.close()
+        registry.close()
+      }
+    },
+    CAP_MS,
+  )
+
+  test(
+    'registry-style Rust and TS+Rust copies with no standards_package override resolve a Rust-capable version and pass bun run check',
+    async () => {
+      const rustVersion = '0.2.2'
+      const repackedTgz = join(scratch, `shaulavo-standards-${rustVersion}.tgz`)
+      const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as Record<
+        string,
+        unknown
+      >
+      const versionedManifest = { ...manifest, version: rustVersion }
+      mustRun(
+        [
+          'python3',
+          '-c',
+          [
+            'import io, json, sys, tarfile',
+            'src, dst, ver = sys.argv[1], sys.argv[2], sys.argv[3]',
+            'with tarfile.open(src, "r:gz") as zin, tarfile.open(dst, "w:gz") as zout:',
+            '  for member in zin.getmembers():',
+            '    data = zin.extractfile(member).read() if member.isfile() else None',
+            '    if member.name == "package/package.json" and data is not None:',
+            '      parsed = json.loads(data.decode("utf-8"))',
+            '      parsed["version"] = ver',
+            '      data = (json.dumps(parsed, indent=2) + "\\n").encode("utf-8")',
+            '      member.size = len(data)',
+            '    zout.addfile(member, io.BytesIO(data) if data is not None else None)',
+          ].join('\n'),
+          tarball,
+          repackedTgz,
+          rustVersion,
+        ],
+        scratch,
+        copierEnv(),
+      )
+
+      const registry = await startMockNpmRegistry(repackedTgz, versionedManifest)
+      try {
+        const bunfigPath = join(scratch, 'registry-rust-bunfig.toml')
+        writeFileSync(
+          bunfigPath,
+          `[install.scopes]\n"@shaulavo" = "http://127.0.0.1:${registry.port}/"\n`,
+        )
+        const env: Record<string, string> = {
+          ...copierEnv(),
+          BUN_INSTALL_CACHE_DIR: join(scratch, 'registry-rust-bun-cache'),
+        }
+
+        const cases: readonly { readonly slug: string; readonly languages: string }[] = [
+          { slug: 'rust-only', languages: '["rust"]' },
+          { slug: 'ts-rust', languages: '["ts", "rust"]' },
+        ]
+        for (const item of cases) {
+          const dir = join(scratch, `combo-registry-${item.slug}`)
+          renderCombination(
+            REPO_ROOT,
+            dir,
+            {
+              name: `sample-registry-${item.slug}`,
+              languages: item.languages,
+              ts_runtime: 'bun',
+              react: 'false',
+              surface: 'library',
+              visibility: 'public',
+              hooks: 'false',
+            },
+            'HEAD',
+            false,
+          )
+          const renderedPkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+            readonly devDependencies: Record<string, string>
+          }
+          expect(renderedPkg.devDependencies['@shaulavo/standards']).toBe(rustVersion)
+          await initAndInstallFromRegistry(dir, bunfigPath, env)
+          mustRun(['cargo', 'generate-lockfile'], dir, env)
+          const check = await runAsyncCmd(['bun', 'run', 'check'], dir, env)
+          expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
+          expect(check.output).toContain('standards rust:')
+        }
+      } finally {
+        registry.close()
       }
     },
     CAP_MS,

@@ -10,7 +10,7 @@
 {%- set workflow_tag = default_workflow_tag -%}
 {%- endif -%}
 {%- set toolchains = [] -%}
-{%- if 'ts' in languages -%}
+{%- if 'ts' in languages or 'rust' in languages -%}
 {%- set _ = toolchains.extend(['bun', 'node']) -%}
 {%- endif -%}
 {%- if 'go' in languages -%}
@@ -19,6 +19,7 @@
 {%- if 'rust' in languages -%}
 {%- set _ = toolchains.append('rust') -%}
 {%- endif -%}
+{%- set has_package_json = 'ts' in languages or 'rust' in languages -%}
 name: CI
 
 on:
@@ -32,7 +33,7 @@ concurrency:
 
 permissions:
   contents: read
-{%- if supports_comments and 'ts' in languages %}
+{%- if supports_comments and has_package_json %}
   pull-requests: write
 {%- endif %}
 
@@ -41,9 +42,9 @@ jobs:
     uses: ShaulLavo/standards/.github/workflows/check.yml@{{ workflow_sha }} # {{ workflow_tag }}
     with:
       toolchains: {{ toolchains | join(' ') }}
-{%- if 'ts' not in languages %}
+{%- if not has_package_json %}
       command: ./scripts/check.sh
 {%- endif %}
-{%- if supports_comments and 'ts' in languages %}
+{%- if supports_comments and has_package_json %}
       comment: true
 {%- endif %}

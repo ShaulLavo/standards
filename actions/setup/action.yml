@@ -155,28 +155,24 @@ runs:
       env:
         BUN: ${{ steps.select.outputs.bun }}
         BUN_HIT: ${{ steps.bun-cache.outputs.cache-hit }}
-        BUN_MATCHED: ${{ steps.bun-cache.outputs.cache-matched-key }}
         NPM_RAN: ${{ steps.npm-cache.outcome }}
         NPM_HIT: ${{ steps.npm-cache.outputs.cache-hit }}
-        NPM_MATCHED: ${{ steps.npm-cache.outputs.cache-matched-key }}
         GO: ${{ steps.select.outputs.go }}
         GO_HIT: ${{ steps.go-cache.outputs.cache-hit }}
-        GO_MATCHED: ${{ steps.go-cache.outputs.cache-matched-key }}
         RUST: ${{ steps.select.outputs.rust }}
         RUST_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
-        RUST_MATCHED: ${{ steps.rust-cache.outputs.cache-matched-key }}
       run: |
         set -euo pipefail
         result() {
-          if [ "$1" = true ]; then echo "hit"; elif [ -n "$2" ]; then echo "partial hit ($2)"; else echo "miss"; fi
+          if [ "$1" = true ]; then echo "hit"; else echo "miss / partial"; fi
         }
         {
           echo "### Dependency caches"
           echo
           echo "| Cache | Result |"
           echo "| --- | --- |"
-          if [ "$BUN" = true ]; then echo "| Bun (bun.lock) | $(result "$BUN_HIT" "$BUN_MATCHED") |"; fi
-          if [ "$NPM_RAN" = success ]; then echo "| npm (package-lock.json) | $(result "$NPM_HIT" "$NPM_MATCHED") |"; fi
-          if [ "$GO" = true ]; then echo "| Go (go.sum/go.mod) | $(result "$GO_HIT" "$GO_MATCHED") |"; fi
-          if [ "$RUST" = true ]; then echo "| Rust (Cargo.lock) | $(result "$RUST_HIT" "$RUST_MATCHED") |"; fi
+          if [ "$BUN" = true ]; then echo "| Bun (bun.lock) | $(result "$BUN_HIT") |"; fi
+          if [ "$NPM_RAN" = success ]; then echo "| npm (package-lock.json) | $(result "$NPM_HIT") |"; fi
+          if [ "$GO" = true ]; then echo "| Go (go.sum/go.mod) | $(result "$GO_HIT") |"; fi
+          if [ "$RUST" = true ]; then echo "| Rust (Cargo.lock) | $(result "$RUST_HIT") |"; fi
         } >> "$GITHUB_STEP_SUMMARY"

@@ -1,12 +1,17 @@
 import { afterAll, describe, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
-import { buildClippyArgs, parseArgs, parseMacheteVersion } from '../src/gates/rust.ts'
+import {
+  buildClippyArgs,
+  hasMacheteAnalysisError,
+  parseArgs,
+  parseMacheteVersion,
+} from '../src/gates/rust.ts'
 import { CARGO_MACHETE_VERSION, NATIVE_TOOLS } from '../src/gates/tools.ts'
 import { platformTool } from '../src/native-tool.ts'
 import { readReportDir } from '../src/report.ts'
-import { cleanGitEnv, runCmd } from './copier.ts'
+import { cleanGitEnv, runAsyncCmd, runCmd } from './copier.ts'
 
 const REPO_ROOT = resolve(import.meta.dir, '..')
 const CLI = join(REPO_ROOT, 'dist/cli.js')
@@ -38,18 +43,38 @@ function createCrate(
   return dir
 }
 
-function makeFakeMachete(name: string, versionOutput: string, exitCode = 0): string {
+function makeFakeMachete(
+  name: string,
+  versionOutput: string,
+  options: {
+    readonly versionExit?: number
+    readonly runStderr?: string
+    readonly runExit?: number
+  } = {},
+): string {
   const path = join(scratch, name)
+  const vExit = options.versionExit ?? 0
+  const rExit = options.runExit ?? 0
+  const rStderr = options.runStderr ?? ''
   writeFileSync(
     path,
-    `#!/usr/bin/env bash\nif [ "$1" = "--version" ]; then\n  printf '%s\\n' ${JSON.stringify(versionOutput)}\n  exit ${exitCode}\nfi\nexit 0\n`,
+    [
+      '#!/usr/bin/env bash',
+      'if [ "$1" = "--version" ]; then',
+      `  printf '%s\\n' ${JSON.stringify(versionOutput)}`,
+      `  exit ${vExit}`,
+      'fi',
+      ...(rStderr ? [`printf '%s\\n' ${JSON.stringify(rStderr)} >&2`] : []),
+      `exit ${rExit}`,
+      '',
+    ].join('\n'),
   )
   chmodSync(path, 0o755)
   return path
 }
 
 describe('standards rust unit helpers', () => {
-  test('parseArgs handles defaults, targets, packages, jobs, and manifest path', () => {
+  test('parseArgs handles defaults, explicit host target, packages, jobs, and manifest path', () => {
     const defaults = parseArgs('/repo', [])
     expect(defaults).toEqual({
       manifestPath: '/repo/Cargo.toml',
@@ -75,21 +100,26 @@ describe('standards rust unit helpers', () => {
     ])
     expect(full).toEqual({
       manifestPath: '/repo/shell/Cargo.toml',
-      targets: [undefined, 'wasm32-wasip1'],
+      targets: ['host-tuple', 'wasm32-wasip1'],
       packages: ['alpha', 'beta'],
       jobs: '2',
       macheteBin: '/opt/cargo-machete',
     })
   })
 
-  test('parseArgs rejects unknown, weakening, duplicate, or invalid arguments', () => {
+  test('parseArgs rejects unknown, weakening, duplicate, missing-value, or invalid arguments', () => {
     expect(() => parseArgs('/repo', ['--allow', 'dead_code'])).toThrow(/rejected argument/)
     expect(() => parseArgs('/repo', ['--no-locked'])).toThrow(/rejected argument/)
     expect(() => parseArgs('/repo', ['extra'])).toThrow(/rejected argument/)
     expect(() => parseArgs('/repo', ['--jobs', '0'])).toThrow(/positive integer/)
-    expect(() => parseArgs('/repo', ['--target', 'host', '--target', 'host'])).toThrow(
+    expect(() => parseArgs('/repo', ['--target', 'host', '--target', 'host-tuple'])).toThrow(
       /duplicate --target/,
     )
+    expect(() => parseArgs('/repo', ['-p', 'alpha', '--package', 'alpha'])).toThrow(
+      /duplicate --package/,
+    )
+    expect(() => parseArgs('/repo', ['--manifest-path', '--jobs', '2'])).toThrow(/needs a value/)
+    expect(() => parseArgs('/repo', ['--target', '-p', 'alpha'])).toThrow(/needs a value/)
     expect(() =>
       parseArgs('/repo', ['--manifest-path', 'a/Cargo.toml', '--manifest-path', 'b/Cargo.toml']),
     ).toThrow(/duplicate --manifest-path/)
@@ -113,6 +143,9 @@ describe('standards rust unit helpers', () => {
       '-D',
       'clippy::allow_attributes_without_reason',
     ])
+
+    const explicitHost = parseArgs('/repo', ['--target', 'host'])
+    expect(buildClippyArgs(explicitHost, explicitHost.targets[0])).toContain('host-tuple')
 
     const scoped = parseArgs('/repo', ['-p', 'demo', '--target', 'wasm32-wasip1'])
     expect(buildClippyArgs(scoped, 'wasm32-wasip1')).toEqual([
@@ -138,6 +171,14 @@ describe('standards rust unit helpers', () => {
     expect(parseMacheteVersion('0.9.2\n')).toBe('0.9.2')
     expect(parseMacheteVersion('cargo-machete 0.9.2\n')).toBe('0.9.2')
     expect(parseMacheteVersion('   ')).toBe('')
+  })
+
+  test('hasMacheteAnalysisError detects skipped-manifest stderr diagnostics', () => {
+    expect(hasMacheteAnalysisError('Analyzing dependencies of crates...\nDone!\n')).toBe(false)
+    expect(
+      hasMacheteAnalysisError('error when handling /tmp/a/Cargo.toml: `cargo metadata` exited'),
+    ).toBe(true)
+    expect(hasMacheteAnalysisError('error: failed to select a version')).toBe(true)
   })
 
   test('NATIVE_TOOLS pins cargo-machete across all four platforms', () => {
@@ -221,6 +262,178 @@ describe('standards rust integration', () => {
       const run = runCmd(['node', CLI, 'rust'], dir, cleanGitEnv())
       expect(run.exitCode).toBe(1)
       expect(run.output).toContain('dep_unused_lib')
+    },
+    CAP_MS,
+  )
+
+  test(
+    'scans sibling workspace members when given a member manifest and ignores nested standalone crates',
+    () => {
+      const ws = createCrate('workspace-scope', {
+        'Cargo.toml': `[workspace]\nresolver = "3"\nmembers = ["alpha", "beta", "shared"]\nexclude = ["beta/standalone"]\n`,
+        'shared/Cargo.toml': `[package]\nname = "shared"\nversion = "0.1.0"\nedition = "2024"\n`,
+        'shared/src/lib.rs': `pub fn value() -> u32 {\n    1\n}\n`,
+        'alpha/Cargo.toml': `[package]\nname = "alpha"\nversion = "0.1.0"\nedition = "2024"\n\n[dependencies]\nshared = { path = "../shared" }\n`,
+        'alpha/src/lib.rs': `pub fn a() -> u32 {\n    2\n}\n`,
+        'beta/Cargo.toml': `[package]\nname = "beta"\nversion = "0.1.0"\nedition = "2024"\n`,
+        'beta/src/lib.rs': `pub fn b() -> u32 {\n    3\n}\n`,
+        'beta/standalone/Cargo.toml': `[workspace]\n\n[package]\nname = "standalone"\nversion = "0.1.0"\nedition = "2024"\n`,
+        'beta/standalone/src/lib.rs': `pub fn s() -> u32 {\n    4\n}\n`,
+      })
+      const nestedLock = join(ws, 'beta/standalone/Cargo.lock')
+      expect(existsSync(nestedLock)).toBe(false)
+
+      // Member manifest without -p checks the whole workspace, catching alpha's unused dep.
+      const whole = runCmd(
+        ['node', CLI, 'rust', '--manifest-path', 'beta/Cargo.toml'],
+        ws,
+        cleanGitEnv(),
+      )
+      expect(whole.exitCode).toBe(1)
+      expect(whole.output).toContain('shared')
+      expect(existsSync(nestedLock)).toBe(false)
+
+      // Selecting -p beta checks only beta and still leaves the nested standalone crate untouched.
+      const onlyBeta = runCmd(
+        ['node', CLI, 'rust', '--manifest-path', 'beta/Cargo.toml', '-p', 'beta'],
+        ws,
+        cleanGitEnv(),
+      )
+      expect({ exitCode: onlyBeta.exitCode, output: onlyBeta.output }).toMatchObject({
+        exitCode: 0,
+      })
+      expect(existsSync(nestedLock)).toBe(false)
+    },
+    CAP_MS,
+  )
+
+  test(
+    'honors nested .cargo/config.toml and lets explicit --target host override it with host-tuple',
+    () => {
+      const parent = join(scratch, 'nested-config-parent')
+      createCrate('nested-config-parent/sub', {
+        '.cargo/config.toml': `[build]\ntarget = "nonexistent-custom-target"\n`,
+        'Cargo.toml': `[package]\nname = "nested_cfg"\nversion = "0.1.0"\nedition = "2024"\n`,
+        'src/lib.rs': `pub fn ok() -> u32 {\n    1\n}\n`,
+      })
+      // Without --target, running from parent honors sub/.cargo/config.toml (fails on unknown target).
+      const usesNestedConfig = runCmd(
+        ['node', CLI, 'rust', '--manifest-path', 'sub/Cargo.toml'],
+        parent,
+        cleanGitEnv(),
+      )
+      expect(usesNestedConfig.exitCode).not.toBe(0)
+      expect(usesNestedConfig.output).toContain('nonexistent-custom-target')
+
+      // Explicit --target host passes --target host-tuple, overriding sub/.cargo/config.toml.
+      const hostOverride = runCmd(
+        ['node', CLI, 'rust', '--manifest-path', 'sub/Cargo.toml', '--target', 'host'],
+        parent,
+        cleanGitEnv(),
+      )
+      expect({ exitCode: hostOverride.exitCode, output: hostOverride.output }).toMatchObject({
+        exitCode: 0,
+      })
+    },
+    CAP_MS,
+  )
+
+  test(
+    'fails with exit 2 when cargo metadata cannot resolve a cold platform-specific dependency or machete logs a manifest error',
+    async () => {
+      const server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch(req, srv): Response {
+          const { pathname } = new URL(req.url)
+          if (pathname === '/index/config.json') {
+            return Response.json({
+              dl: `http://127.0.0.1:${srv.port}/dl/{crate}/{version}/download`,
+            })
+          }
+          if (pathname === '/index/on/ly/only_target_dep') {
+            const entry = JSON.stringify({
+              name: 'only_target_dep',
+              vers: '0.1.0',
+              deps: [],
+              cksum: '0000000000000000000000000000000000000000000000000000000000000000',
+              features: {},
+              yanked: false,
+            })
+            return new Response(`${entry}\n`, { headers: { 'content-type': 'application/json' } })
+          }
+          return new Response('not found', { status: 404 })
+        },
+      })
+      try {
+        const indexUrl = `sparse+http://127.0.0.1:${server.port}/index/`
+        const dir = createCrate(
+          'crate-cold-platform-dep',
+          {
+            '.cargo/config.toml': `[registries.local-test]\nindex = ${JSON.stringify(indexUrl)}\n`,
+            'Cargo.toml': [
+              '[package]',
+              'name = "cold_platform_dep"',
+              'version = "0.1.0"',
+              'edition = "2024"',
+              '',
+              '[target.\'cfg(target_os = "none")\'.dependencies]',
+              'only_target_dep = { version = "0.1.0", registry = "local-test" }',
+              '',
+            ].join('\n'),
+            'Cargo.lock': [
+              'version = 4',
+              '',
+              '[[package]]',
+              'name = "cold_platform_dep"',
+              'version = "0.1.0"',
+              'dependencies = [',
+              ' "only_target_dep",',
+              ']',
+              '',
+              '[[package]]',
+              'name = "only_target_dep"',
+              'version = "0.1.0"',
+              `source = ${JSON.stringify(indexUrl)}`,
+              'checksum = "0000000000000000000000000000000000000000000000000000000000000000"',
+              '',
+            ].join('\n'),
+            'src/lib.rs': `pub fn ok() -> u32 {\n    1\n}\n`,
+          },
+          { generateLock: false },
+        )
+        const coldCargoHome = join(scratch, 'cold-cargo-home')
+        mkdirSync(coldCargoHome, { recursive: true })
+        // Locked host Clippy skips downloading the cfg(target_os = "none") crate, while cargo
+        // metadata needs it to inspect all targets and fails closed (exit 2) when unavailable.
+        const coldRun = await runAsyncCmd(['node', CLI, 'rust'], dir, {
+          ...cleanGitEnv(),
+          CARGO_HOME: coldCargoHome,
+        })
+        expect({ exitCode: coldRun.exitCode, output: coldRun.output }).toMatchObject({
+          exitCode: 2,
+        })
+        expect(coldRun.stderr).toContain('cargo metadata --locked failed')
+      } finally {
+        await server.stop(true)
+      }
+
+      // Even if a machete binary exits 0 while logging a per-manifest analysis error, fail closed (exit 2).
+      const cleanDir = createCrate('crate-machete-stderr-error', {
+        'Cargo.toml': `[package]\nname = "stderr_err_demo"\nversion = "0.1.0"\nedition = "2024"\n`,
+        'src/lib.rs': `pub fn ok() -> u32 {\n    1\n}\n`,
+      })
+      const skippingMachete = makeFakeMachete('fake-machete-skip', CARGO_MACHETE_VERSION, {
+        runExit: 0,
+        runStderr: 'error when handling Cargo.toml: `cargo metadata` exited with an error',
+      })
+      const skippedRun = runCmd(
+        ['node', CLI, 'rust', '--machete-bin', skippingMachete],
+        cleanDir,
+        cleanGitEnv(),
+      )
+      expect(skippedRun.exitCode).toBe(2)
+      expect(skippedRun.stderr).toContain('could not complete analysis')
     },
     CAP_MS,
   )

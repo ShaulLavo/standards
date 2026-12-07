@@ -2,7 +2,6 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-{%- if 'go' in languages %}
 
 unformatted=$(gofmt -l .)
 if [ -n "$unformatted" ]; then
@@ -13,14 +12,3 @@ fi
 go vet ./...
 go test ./...
 go tool checkgate golangci
-{%- endif %}
-{%- if 'rust' in languages and 'ts' not in languages %}
-
-if command -v standards >/dev/null 2>&1; then
-  standards rust
-else
-  cargo fmt --all --check
-  cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings -D clippy::allow_attributes_without_reason
-fi
-cargo test --locked
-{%- endif %}
