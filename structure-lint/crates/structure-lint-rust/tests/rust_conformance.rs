@@ -3475,3 +3475,102 @@ fn round11_explicit_std_beats_glob_offset_of_unix_epoch_and_reexport_glob() {
         "unknown external re-export in b must still follow b's visible glob exports to a::item"
     );
 }
+
+#[test]
+fn round12_std_io_pipe_value_import_and_std_string_reexport_over_glob() {
+    // 1. Explicit `use std::io::pipe as item;` in the same block as `use crate::a::*;` is a value
+    //    function: it must preserve `caller -> a/item/leaf.rs` and fail closed on `item::leaf::typo()`.
+    let pipe_ok = tempdir().unwrap();
+    write_files(
+        pipe_ok.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r12-pipe-ok\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod leaf;\n"),
+            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::a::*; use std::io::pipe as item; item::leaf::g(); }\n",
+            ),
+        ],
+    );
+    let (m_po, out_po) = run_rust(pipe_ok.path(), &Config::default()).unwrap();
+    assert!(out_po.report.complete);
+    let cid = m_po
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/caller.rs")
+        .unwrap()
+        .id;
+    let lid = m_po
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/a/item/leaf.rs")
+        .unwrap()
+        .id;
+    assert!(
+        m_po.edges
+            .iter()
+            .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
+        "std::io::pipe value import must not hide local glob a::item"
+    );
+
+    let pipe_typo = tempdir().unwrap();
+    write_files(
+        pipe_typo.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r12-pipe-typo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod leaf;\n"),
+            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::a::*; use std::io::pipe as item; item::leaf::typo(); }\n",
+            ),
+        ],
+    );
+    let (_m_pt, out_pt) = run_rust(pipe_typo.path(), &Config::default()).unwrap();
+    assert_eq!(out_pt.exit_code, EXIT_ERROR);
+    assert!(
+        !out_pt.report.complete,
+        "item::leaf::typo() must fail closed alongside `use std::io::pipe as item;`"
+    );
+
+    // 2. `pub use std::string::String as item; pub use crate::a::*;` in `b.rs` must select
+    //    `String` (not look past it into `a::*` and reject `item::new()`).
+    let str_reexp = tempdir().unwrap();
+    write_files(
+        str_reexp.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r12-str\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod leaf;\n"),
+            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+            (
+                "src/b.rs",
+                "pub use std::string::String as item;\npub use crate::a::*;\n",
+            ),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::b::*; let _ = item::new(); }\n",
+            ),
+        ],
+    );
+    let (_m_sr, out_sr) = run_rust(str_reexp.path(), &Config::default()).unwrap();
+    assert!(
+        out_sr.report.complete,
+        "explicit `pub use std::string::String as item;` must win over `pub use crate::a::*;`"
+    );
+}
