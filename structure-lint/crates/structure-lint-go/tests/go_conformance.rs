@@ -1844,4 +1844,144 @@ fn round4_exact_literal_go_mod_ignore_patterns() {
             .map(|f| f.rel_path.as_str())
             .collect::<Vec<_>>()
     );
+
+    // Quoted empty `ignore ""` also normalizes to `/` and excludes the whole module.
+    let dir3 = tempdir().unwrap();
+    write_file(
+        dir3.path(),
+        "go.mod",
+        "module example.com/emptyign\n\ngo 1.26.0\n\nignore \"\"\n",
+    );
+    write_file(dir3.path(), "main.go", "package main\n\nfunc main() {}\n");
+    let model3 = scan_go(dir3.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(
+        model3.files.is_empty(),
+        "ignore \"\" must exclude the entire module"
+    );
+}
+
+#[test]
+fn round5_versioned_go_work_override_and_conflicting_ignored_packages() {
+    // 1. Versioned `go.work` replace skips member conflict check by module path while
+    //    still applying version matching during resolution.
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "go.work",
+        "go 1.26.0\n\nuse (\n\t./a\n\t./b\n\t./z\n)\n\nreplace example.com/dep v1.1.0 => ./z\n",
+    );
+    write_file(
+        dir.path(),
+        "a/go.mod",
+        "module example.com/a\n\ngo 1.26.0\n\nrequire example.com/dep v1.1.0\n\nreplace example.com/dep v1.0.0 => ../x\n",
+    );
+    write_file(
+        dir.path(),
+        "a/a.go",
+        "package a\n\nimport \"example.com/dep\"\n\nfunc Run() { dep.Z() }\n",
+    );
+    write_file(
+        dir.path(),
+        "b/go.mod",
+        "module example.com/b\n\ngo 1.26.0\n\nrequire example.com/dep v1.1.0\n\nreplace example.com/dep v1.0.0 => ../y\n",
+    );
+    write_file(dir.path(), "b/b.go", "package b\n\nfunc B() {}\n");
+    write_file(
+        dir.path(),
+        "z/go.mod",
+        "module example.com/z\n\ngo 1.26.0\n",
+    );
+    write_file(dir.path(), "z/z.go", "package dep\n\nfunc Z() {}\n");
+
+    let model = scan_go(dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(model.unresolved_imports.is_empty());
+    let targets: Vec<&str> = model
+        .edges
+        .iter()
+        .map(|e| model.file(e.to_file).rel_path.as_str())
+        .collect();
+    assert_eq!(targets, vec!["z/z.go"]);
+
+    // 2. Ignored directory with conflicting package names (`package a` vs `package b`) must fail closed
+    //    both for direct imports and through a local replace alias.
+    let conflict_dir = tempdir().unwrap();
+    write_file(
+        conflict_dir.path(),
+        "go.mod",
+        "module example.com/root\n\ngo 1.26.0\n\nignore ./ignored\n",
+    );
+    write_file(
+        conflict_dir.path(),
+        "main.go",
+        "package main\n\nimport \"example.com/root/ignored\"\n\nfunc main() { ignored.Ok() }\n",
+    );
+    write_file(
+        conflict_dir.path(),
+        "ignored/a.go",
+        "package a\n\nfunc Ok() {}\n",
+    );
+    write_file(
+        conflict_dir.path(),
+        "ignored/b.go",
+        "package b\n\nfunc Other() {}\n",
+    );
+    let conflict_model = scan_go(
+        conflict_dir.path(),
+        &Config::default(),
+        CollectMode::GraphOnly,
+    )
+    .unwrap();
+    assert_eq!(
+        conflict_model.unresolved_imports.len(),
+        1,
+        "ignored dir with conflicting package names must fail closed"
+    );
+
+    let rep_conflict = tempdir().unwrap();
+    write_file(
+        rep_conflict.path(),
+        "go.work",
+        "go 1.26.0\n\nuse (\n\t./a\n\t./dep\n)\n",
+    );
+    write_file(
+        rep_conflict.path(),
+        "a/go.mod",
+        "module example.com/a\n\ngo 1.26.0\n\nreplace example.com/dep => ../dep\n",
+    );
+    write_file(
+        rep_conflict.path(),
+        "a/a.go",
+        "package a\n\nimport \"example.com/dep/ignored\"\n\nfunc Run() { ignored.Ok() }\n",
+    );
+    write_file(
+        rep_conflict.path(),
+        "dep/go.mod",
+        "module example.com/dep-real\n\ngo 1.26.0\n\nignore ./ignored\n",
+    );
+    write_file(
+        rep_conflict.path(),
+        "dep/dep.go",
+        "package dep\n\nfunc D() {}\n",
+    );
+    write_file(
+        rep_conflict.path(),
+        "dep/ignored/a.go",
+        "package a\n\nfunc Ok() {}\n",
+    );
+    write_file(
+        rep_conflict.path(),
+        "dep/ignored/b.go",
+        "package b\n\nfunc Other() {}\n",
+    );
+    let rep_conflict_model = scan_go(
+        rep_conflict.path(),
+        &Config::default(),
+        CollectMode::GraphOnly,
+    )
+    .unwrap();
+    assert_eq!(
+        rep_conflict_model.unresolved_imports.len(),
+        1,
+        "replaced ignored dir with conflicting package names must fail closed"
+    );
 }

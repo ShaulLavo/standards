@@ -178,7 +178,7 @@ pub fn load_go_workspace(
             .modfile
             .ignores
             .iter()
-            .filter_map(|entry| parse_mod_ignore(entry))
+            .map(|entry| parse_mod_ignore(entry))
             .collect();
         modules.push(LoadedGoModule {
             workspace_id: seed.workspace_id,
@@ -251,17 +251,14 @@ pub fn load_go_workspace(
     })
 }
 
-fn parse_mod_ignore(raw: &str) -> Option<ModIgnore> {
-    if raw.is_empty() {
-        return None;
-    }
+fn parse_mod_ignore(raw: &str) -> ModIgnore {
     // Matches Go's `cmd/go/internal/search.NewIgnorePatterns` verbatim:
     // only a literal `./` prefix anchors to the module root; patterns are normalized
-    // solely by ensuring leading and trailing `/` without lexical cleaning.
+    // solely by ensuring leading and trailing `/` without lexical cleaning (so `""` -> `/`).
     if let Some(rest) = raw.strip_prefix("./") {
-        return Some(ModIgnore::Relative(normalize_ignore_pattern(rest)));
+        return ModIgnore::Relative(normalize_ignore_pattern(rest));
     }
-    Some(ModIgnore::Any(normalize_ignore_pattern(raw)))
+    ModIgnore::Any(normalize_ignore_pattern(raw))
 }
 
 fn normalize_ignore_pattern(raw: &str) -> String {
@@ -290,26 +287,29 @@ fn validate_workspace_replaces(ws_replaces: &WorkspaceReplaces) -> Result<(), Sc
 }
 
 fn validate_single_workspace_replaces(replaces: &[ScopedReplace]) -> Result<(), ScanError> {
-    let overrides: FxHashSet<(&str, Option<&str>)> = replaces
+    // Matches `cmd/go/internal/modload/init.go`: skip member conflict checks by module path
+    // whenever `go.work` declares any replacement for that module path; version matching still
+    // applies during replacement resolution.
+    let overridden_paths: FxHashSet<&str> = replaces
         .iter()
         .filter(|r| r.from_workspace)
-        .map(|r| (r.rule.old_path.as_str(), r.rule.old_version.as_deref()))
+        .map(|r| r.rule.old_path.as_str())
         .collect();
 
     let mut seen: FxHashMap<(&str, Option<&str>), NormalizedReplaceTarget> = FxHashMap::default();
     for rep in replaces.iter().filter(|r| !r.from_workspace) {
-        record_member_replace(rep, &overrides, &mut seen)?;
+        record_member_replace(rep, &overridden_paths, &mut seen)?;
     }
     Ok(())
 }
 
 fn record_member_replace<'a>(
     rep: &'a ScopedReplace,
-    overrides: &FxHashSet<(&str, Option<&str>)>,
+    overridden_paths: &FxHashSet<&str>,
     seen: &mut FxHashMap<(&'a str, Option<&'a str>), NormalizedReplaceTarget>,
 ) -> Result<(), ScanError> {
     let key = (rep.rule.old_path.as_str(), rep.rule.old_version.as_deref());
-    if overrides.contains(&key) || overrides.contains(&(key.0, None)) {
+    if overridden_paths.contains(key.0) {
         return Ok(());
     }
     let target = normalize_replace_target(rep);
@@ -621,11 +621,7 @@ fn collect_module_candidates(
     out: &mut Vec<CandidateFile>,
 ) -> Result<(), ScanError> {
     if dir != ctx.mod_root && dir.join("go.mod").is_file() {
-        if let Ok(raw) = fs::read_to_string(dir.join("go.mod"))
-            && let Ok(parsed) = parse_go_mod(&raw, "go.mod")
-        {
-            nested_mods.push(parsed.module_path);
-        }
+        record_nested_mod_path(dir, nested_mods);
         return Ok(());
     }
     if is_mod_ignored_dir(ctx.mod_root, dir, ctx.mod_ignores) {
@@ -635,39 +631,56 @@ fn collect_module_candidates(
     let entries = read_sorted_dir_entries(dir)?;
     let mut subdirs = Vec::new();
     for entry in entries {
-        let path = entry.path();
-        let raw_name = entry.file_name();
-        let Some(name_str) = raw_name.to_str() else {
-            if let Ok(rel) = path.strip_prefix(ctx.root)
-                && ctx
-                    .filter
-                    .is_ignored_path_with_kind(rel, is_real_dir(&path))
-            {
-                continue;
-            }
-            return Err(ScanError::Setup(format!(
-                "non-UTF-8 path cannot be represented in model: {}",
-                path.display()
-            )));
-        };
-        if is_real_dir(&path) {
-            if !should_skip_module_dir_name(name_str)
-                && !is_ignored_dir(ctx.root, &path, ctx.filter)
-            {
-                subdirs.push(path);
-            }
-            continue;
-        }
-        if !path.is_file() {
-            continue;
-        }
-        maybe_admit_go_file(ctx, &path, name_str, out)?;
+        process_module_dir_entry(ctx, entry, &mut subdirs, out)?;
     }
 
     for sub in subdirs {
         collect_module_candidates(ctx, &sub, nested_mods, out)?;
     }
     Ok(())
+}
+
+fn record_nested_mod_path(dir: &Path, nested_mods: &mut Vec<String>) {
+    if let Ok(raw) = fs::read_to_string(dir.join("go.mod"))
+        && let Ok(parsed) = parse_go_mod(&raw, "go.mod")
+    {
+        nested_mods.push(parsed.module_path);
+    }
+}
+
+fn process_module_dir_entry(
+    ctx: &ModuleWalkCtx<'_>,
+    entry: fs::DirEntry,
+    subdirs: &mut Vec<PathBuf>,
+    out: &mut Vec<CandidateFile>,
+) -> Result<(), ScanError> {
+    let path = entry.path();
+    let raw_name = entry.file_name();
+    let Some(name_str) = raw_name.to_str() else {
+        return handle_non_utf8_entry(ctx, &path);
+    };
+    if is_real_dir(&path) {
+        if !should_skip_module_dir_name(name_str) && !is_ignored_dir(ctx.root, &path, ctx.filter) {
+            subdirs.push(path);
+        }
+        return Ok(());
+    }
+    if !path.is_file() {
+        return Ok(());
+    }
+    maybe_admit_go_file(ctx, &path, name_str, out)
+}
+
+fn handle_non_utf8_entry(ctx: &ModuleWalkCtx<'_>, path: &Path) -> Result<(), ScanError> {
+    if let Ok(rel) = path.strip_prefix(ctx.root)
+        && ctx.filter.is_ignored_path_with_kind(rel, is_real_dir(path))
+    {
+        return Ok(());
+    }
+    Err(ScanError::Setup(format!(
+        "non-UTF-8 path cannot be represented in model: {}",
+        path.display()
+    )))
 }
 
 fn is_mod_ignored_dir(mod_root: &Path, dir: &Path, mod_ignores: &[ModIgnore]) -> bool {
@@ -692,14 +705,10 @@ fn is_mod_ignored_dir(mod_root: &Path, dir: &Path, mod_ignores: &[ModIgnore]) ->
 }
 
 fn matches_mod_ignore(norm_dir: &str, mod_ignores: &[ModIgnore]) -> bool {
-    for rule in mod_ignores {
-        match rule {
-            ModIgnore::Relative(pat) if norm_dir.starts_with(pat.as_str()) => return true,
-            ModIgnore::Any(pat) if norm_dir.contains(pat.as_str()) => return true,
-            _ => {}
-        }
-    }
-    false
+    mod_ignores.iter().any(|rule| match rule {
+        ModIgnore::Relative(pat) => norm_dir.starts_with(pat.as_str()),
+        ModIgnore::Any(pat) => norm_dir.contains(pat.as_str()),
+    })
 }
 
 fn maybe_admit_go_file(
@@ -957,6 +966,14 @@ fn read_local_mod_requires(dir: &Path) -> Option<Vec<RequireRule>> {
     Some(parsed.requires)
 }
 
+struct FileImportAcc<'a> {
+    seen_targets: FxHashSet<usize>,
+    file_resolved: Vec<(String, usize)>,
+    file_ext_aliases: FxHashSet<String>,
+    edges: &'a mut Vec<ResolvedGoEdge>,
+    unresolved: &'a mut Vec<UnresolvedImport>,
+}
+
 fn resolve_file_imports(
     ctx: &ImportResolveCtx<'_>,
     module: &LoadedGoModule,
@@ -966,45 +983,73 @@ fn resolve_file_imports(
     edges: &mut Vec<ResolvedGoEdge>,
     unresolved: &mut Vec<UnresolvedImport>,
 ) -> (Vec<(String, usize)>, FxHashSet<String>) {
-    let mut seen_targets: FxHashSet<usize> = FxHashSet::default();
-    let mut file_resolved: Vec<(String, usize)> = Vec::new();
-    let mut file_ext_aliases: FxHashSet<String> = FxHashSet::default();
+    let mut acc = FileImportAcc {
+        seen_targets: FxHashSet::default(),
+        file_resolved: Vec::new(),
+        file_ext_aliases: FxHashSet::default(),
+        edges,
+        unresolved,
+    };
 
     for imp in &file.facts.imports {
-        let named = !imp.is_blank && !imp.is_dot;
-        match resolve_single_import(ctx, module, &imp.path) {
-            ImportResolution::Internal(pkg_idx) => {
-                if named {
-                    let effective = imp
-                        .explicit_alias
-                        .clone()
-                        .unwrap_or_else(|| packages[pkg_idx].package_name.clone());
-                    file_resolved.push((effective, pkg_idx));
-                }
-                if packages[pkg_idx].rel_dir != file.pkg_rel_dir && seen_targets.insert(pkg_idx) {
-                    edges.push(ResolvedGoEdge {
-                        from_file_idx: file_idx,
-                        to_pkg_idx: pkg_idx,
-                        line: imp.line,
-                    });
-                }
-            }
-            ImportResolution::External if named => {
-                file_ext_aliases.insert(imp.local_name.clone());
-            }
-            ImportResolution::External => {}
-            ImportResolution::Broken(reason) => {
-                unresolved.push(UnresolvedImport {
-                    file: file.rel_path.clone(),
-                    line: imp.line,
-                    specifier: imp.path.clone(),
-                    reason,
-                });
-            }
-        }
+        apply_resolved_import(ctx, module, packages, file_idx, file, imp, &mut acc);
     }
 
-    (file_resolved, file_ext_aliases)
+    (acc.file_resolved, acc.file_ext_aliases)
+}
+
+fn apply_resolved_import(
+    ctx: &ImportResolveCtx<'_>,
+    module: &LoadedGoModule,
+    packages: &[LoadedGoPackage],
+    file_idx: usize,
+    file: &LoadedGoFile,
+    imp: &crate::extract::GoImport,
+    acc: &mut FileImportAcc<'_>,
+) {
+    let named = !imp.is_blank && !imp.is_dot;
+    match resolve_single_import(ctx, module, &imp.path) {
+        ImportResolution::Internal(pkg_idx) => {
+            record_internal_import(packages, file_idx, file, imp, named, pkg_idx, acc);
+        }
+        ImportResolution::External if named => {
+            acc.file_ext_aliases.insert(imp.local_name.clone());
+        }
+        ImportResolution::External => {}
+        ImportResolution::Broken(reason) => {
+            acc.unresolved.push(UnresolvedImport {
+                file: file.rel_path.clone(),
+                line: imp.line,
+                specifier: imp.path.clone(),
+                reason,
+            });
+        }
+    }
+}
+
+fn record_internal_import(
+    packages: &[LoadedGoPackage],
+    file_idx: usize,
+    file: &LoadedGoFile,
+    imp: &crate::extract::GoImport,
+    named: bool,
+    pkg_idx: usize,
+    acc: &mut FileImportAcc<'_>,
+) {
+    if named {
+        let effective = imp
+            .explicit_alias
+            .clone()
+            .unwrap_or_else(|| packages[pkg_idx].package_name.clone());
+        acc.file_resolved.push((effective, pkg_idx));
+    }
+    if packages[pkg_idx].rel_dir != file.pkg_rel_dir && acc.seen_targets.insert(pkg_idx) {
+        acc.edges.push(ResolvedGoEdge {
+            from_file_idx: file_idx,
+            to_pkg_idx: pkg_idx,
+            line: imp.line,
+        });
+    }
 }
 
 enum ImportResolution {
@@ -1178,44 +1223,75 @@ fn crosses_nested_go_mod(mod_root: &Path, pkg_dir: &Path) -> bool {
     false
 }
 
+enum IgnoredGoFile {
+    Skip,
+    Invalid,
+    Package(String),
+}
+
 fn dir_has_active_go_files(dir: &Path, target: &GoTarget) -> bool {
     let Ok(rd) = fs::read_dir(dir) else {
         return false;
     };
+    let mut seen_pkg: Option<String> = None;
     for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if is_active_ignored_go_file(&path, &name, target) {
-            return true;
+        if !record_ignored_dir_entry(&entry, target, &mut seen_pkg) {
+            return false;
         }
     }
-    false
+    seen_pkg.is_some()
 }
 
-fn is_active_ignored_go_file(path: &Path, file_name: &str, target: &GoTarget) -> bool {
+fn record_ignored_dir_entry(
+    entry: &fs::DirEntry,
+    target: &GoTarget,
+    seen_pkg: &mut Option<String>,
+) -> bool {
+    let path = entry.path();
+    if !path.is_file() {
+        return true;
+    }
+    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+        return true;
+    };
+    match inspect_ignored_go_file(&path, &name, target) {
+        IgnoredGoFile::Skip => true,
+        IgnoredGoFile::Invalid => false,
+        IgnoredGoFile::Package(pkg) => match seen_pkg {
+            Some(existing) => *existing == pkg,
+            None => {
+                *seen_pkg = Some(pkg);
+                true
+            }
+        },
+    }
+}
+
+fn inspect_ignored_go_file(path: &Path, file_name: &str, target: &GoTarget) -> IgnoredGoFile {
     if !file_name.ends_with(".go")
         || file_name.ends_with("_test.go")
         || file_name.starts_with('.')
         || file_name.starts_with('_')
         || !good_os_arch_file(file_name, target)
     {
-        return false;
+        return IgnoredGoFile::Skip;
     }
     let Ok(source) = fs::read_to_string(path) else {
-        return false;
+        return IgnoredGoFile::Invalid;
     };
-    if !should_build(&source, target).unwrap_or(false) {
-        return false;
+    let Ok(admitted) = should_build(&source, target) else {
+        return IgnoredGoFile::Invalid;
+    };
+    if !admitted {
+        return IgnoredGoFile::Skip;
     }
     let Ok(facts) = extract_go_file(&source, file_name, CollectMode::GraphOnly) else {
-        return false;
+        return IgnoredGoFile::Invalid;
     };
-    facts.package_name != "documentation"
+    if facts.package_name == "documentation" {
+        return IgnoredGoFile::Skip;
+    }
+    IgnoredGoFile::Package(facts.package_name)
 }
 
 /// Compares two Go module semver strings (`vMAJOR.MINOR.PATCH[-pre][+build]`) per `golang.org/x/mod/semver`.

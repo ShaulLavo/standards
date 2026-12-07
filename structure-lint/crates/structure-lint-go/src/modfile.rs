@@ -70,7 +70,7 @@ fn apply_go_mod_directive(
             out.replaces.push(parse_replace_args(args, path_label)?);
         }
         "ignore" => {
-            if args.len() != 1 || args[0].is_empty() {
+            if args.len() != 1 {
                 return Err(format!("{path_label}: invalid `ignore` directive"));
             }
             out.ignores.push(args[0].clone());

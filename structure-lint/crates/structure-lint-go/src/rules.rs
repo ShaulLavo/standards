@@ -1,5 +1,5 @@
 use crate::extract::{ForwardTarget, GoFileFacts, GoStruct};
-use crate::loader::LoadedGoWorkspace;
+use crate::loader::{LoadedGoFile, LoadedGoWorkspace};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use structure_lint_core::config::Config;
@@ -208,41 +208,17 @@ fn run_wide_package(ws: &LoadedGoWorkspace, config: &Config, out: &mut Vec<Findi
     }
 }
 
+type TangleTypeId<'a> = (usize, &'a str);
+type TangleEdgeMap<'a> = BTreeMap<(TangleTypeId<'a>, TangleTypeId<'a>), (usize, u32)>;
+
 fn run_tangle(ws: &LoadedGoWorkspace, index: &WorkspaceIndex<'_>, out: &mut Vec<Finding>) {
-    type TypeId<'a> = (usize, &'a str);
-    let mut edges: BTreeMap<(TypeId<'_>, TypeId<'_>), (usize, u32)> = BTreeMap::new();
+    let mut edges: TangleEdgeMap<'_> = BTreeMap::new();
 
     for (fidx, file) in ws.files.iter().enumerate() {
-        let src_pkg = index.file_pkg_idx[fidx];
-        for edge in &file.facts.type_edges {
-            let Some(src_info) = index
-                .structs_by_pkg_name
-                .get(&(src_pkg, edge.from_type.as_str()))
-            else {
-                continue;
-            };
-            let Some(dst_pkg) = resolve_target_pkg(index, fidx, edge.to_pkg.as_deref()) else {
-                continue;
-            };
-            let Some(dst_info) = index
-                .structs_by_pkg_name
-                .get(&(dst_pkg, edge.to_type.as_str()))
-            else {
-                continue;
-            };
-            if src_info.file_idx == dst_info.file_idx {
-                continue;
-            }
-            let from_id = (src_info.pkg_idx, src_info.def.name.as_str());
-            let to_id = (dst_info.pkg_idx, dst_info.def.name.as_str());
-            edges
-                .entry((from_id, to_id))
-                .and_modify(|existing| *existing = (*existing).min((fidx, edge.line)))
-                .or_insert((fidx, edge.line));
-        }
+        collect_file_tangle_edges(index, fidx, file, &mut edges);
     }
 
-    let mut emitted: BTreeSet<(TypeId<'_>, TypeId<'_>)> = BTreeSet::new();
+    let mut emitted: BTreeSet<(TangleTypeId<'_>, TangleTypeId<'_>)> = BTreeSet::new();
     for (&(a, b), &(a_file, a_line)) in &edges {
         let Some(&(b_file, b_line)) = edges.get(&(b, a)) else {
             continue;
@@ -289,6 +265,51 @@ fn run_tangle(ws: &LoadedGoWorkspace, index: &WorkspaceIndex<'_>, out: &mut Vec<
             )],
         });
     }
+}
+
+fn collect_file_tangle_edges<'a>(
+    index: &WorkspaceIndex<'a>,
+    fidx: usize,
+    file: &'a LoadedGoFile,
+    edges: &mut TangleEdgeMap<'a>,
+) {
+    let src_pkg = index.file_pkg_idx[fidx];
+    for edge in &file.facts.type_edges {
+        record_tangle_edge(index, src_pkg, fidx, edge, edges);
+    }
+}
+
+fn record_tangle_edge<'a>(
+    index: &WorkspaceIndex<'a>,
+    src_pkg: usize,
+    fidx: usize,
+    edge: &'a crate::extract::GoTypeEdge,
+    edges: &mut TangleEdgeMap<'a>,
+) {
+    let Some(src_info) = index
+        .structs_by_pkg_name
+        .get(&(src_pkg, edge.from_type.as_str()))
+    else {
+        return;
+    };
+    let Some(dst_pkg) = resolve_target_pkg(index, fidx, edge.to_pkg.as_deref()) else {
+        return;
+    };
+    let Some(dst_info) = index
+        .structs_by_pkg_name
+        .get(&(dst_pkg, edge.to_type.as_str()))
+    else {
+        return;
+    };
+    if src_info.file_idx == dst_info.file_idx {
+        return;
+    }
+    let from_id = (src_info.pkg_idx, src_info.def.name.as_str());
+    let to_id = (dst_info.pkg_idx, dst_info.def.name.as_str());
+    edges
+        .entry((from_id, to_id))
+        .and_modify(|existing| *existing = (*existing).min((fidx, edge.line)))
+        .or_insert((fidx, edge.line));
 }
 
 fn run_field_leak(
