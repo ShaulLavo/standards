@@ -655,7 +655,7 @@ fn lookup_block_scope_chain(
 
 fn overlay_has_definite_type_shadow(scopes: &[ModuleScope], ov: &LocalOverlay, name: &str) -> bool {
     if ov.external_bindings.contains(name)
-        && external_binding_is_type_ns(&ov.external_sym_targets, name)
+        && external_may_be_type_ns(&ov.external_sym_targets, name)
     {
         return true;
     }
@@ -750,7 +750,7 @@ fn module_exports_type_to(
             .pub_external_reexport_vis
             .get(name)
             .is_some_and(|&scope_mod| item_visible_from(target, origin_mod, via_mod, scope_mod));
-    has_visible_ext && external_binding_is_type_ns(&scopes[m].external_sym_targets, name)
+    has_visible_ext && external_may_be_type_ns(&scopes[m].external_sym_targets, name)
 }
 
 fn push_visible_globs(
@@ -775,38 +775,67 @@ fn push_visible_globs(
     }
 }
 
-fn external_binding_is_type_ns(targets: &FxHashMap<String, Vec<String>>, name: &str) -> bool {
-    let Some(segs) = targets.get(name) else {
-        return false;
-    };
-    external_target_is_type_ns(segs)
+enum ExternalNamespace {
+    Type,
+    NonType,
+    Unknown,
 }
 
-fn external_target_is_type_ns(target_segs: &[String]) -> bool {
+fn external_may_be_type_ns(targets: &FxHashMap<String, Vec<String>>, name: &str) -> bool {
+    let Some(segs) = targets.get(name) else {
+        return true;
+    };
+    !matches!(
+        classify_external_namespace(segs),
+        ExternalNamespace::NonType
+    )
+}
+
+fn classify_external_namespace(target_segs: &[String]) -> ExternalNamespace {
     let Some(last) = target_segs.last() else {
-        return false;
+        return ExternalNamespace::Unknown;
     };
     if target_segs.len() == 1 {
-        return true;
+        return ExternalNamespace::Type;
     }
-    if is_camel_case_type_name(last) {
-        return true;
+    if !matches!(target_segs[0].as_str(), "std" | "core" | "alloc") {
+        return ExternalNamespace::Unknown;
     }
-    if is_upper_const_name(last) {
-        return false;
+    let rest = &target_segs[1..];
+    if is_known_std_type_or_mod_path(rest) {
+        return ExternalNamespace::Type;
     }
-    if matches!(target_segs[0].as_str(), "std" | "core" | "alloc") {
-        return is_known_std_type_or_mod_path(&target_segs[1..]);
+    if is_known_std_non_type_path(rest, last) {
+        return ExternalNamespace::NonType;
     }
-    false
+    ExternalNamespace::Unknown
 }
 
-fn is_camel_case_type_name(ident: &str) -> bool {
-    let mut chars = ident.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_uppercase() && chars.any(|c| c.is_ascii_lowercase())
+fn is_known_std_non_type_path(rest: &[String], last: &str) -> bool {
+    let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+    if matches!(
+        refs.as_slice(),
+        ["option", "Option", "Some" | "None"]
+            | ["result", "Result", "Ok" | "Err"]
+            | ["prelude", _, "Some" | "None" | "Ok" | "Err"]
+    ) {
+        return true;
+    }
+    is_lower_ident(last) || is_upper_const_name(last)
+}
+
+fn is_lower_ident(ident: &str) -> bool {
+    let mut has_lower = false;
+    for ch in ident.chars() {
+        if ch.is_ascii_lowercase() {
+            has_lower = true;
+            continue;
+        }
+        if !ch.is_ascii_digit() && ch != '_' {
+            return false;
+        }
+    }
+    has_lower
 }
 
 fn is_upper_const_name(ident: &str) -> bool {
@@ -831,6 +860,7 @@ fn is_known_std_type_or_mod_path(rest: &[String]) -> bool {
         ["ffi", leaf] => *leaf == "c_str" || is_std_c_type(leaf),
         ["os", sub] => is_std_os_module(sub),
         ["os", "raw", leaf] => is_std_c_type(leaf),
+        ["os", "unix", "raw", leaf] => is_std_unix_raw_type(leaf),
         ["os", "unix", sub] => matches!(
             *sub,
             "ffi" | "fs" | "io" | "net" | "prelude" | "process" | "raw" | "thread"
@@ -861,6 +891,24 @@ fn is_known_std_type_or_mod_path(rest: &[String]) -> bool {
         ["arch", sub] => is_std_arch_module(sub),
         _ => false,
     }
+}
+
+fn is_std_unix_raw_type(name: &str) -> bool {
+    matches!(
+        name,
+        "blkcnt_t"
+            | "blksize_t"
+            | "dev_t"
+            | "gid_t"
+            | "ino_t"
+            | "mode_t"
+            | "nlink_t"
+            | "off_t"
+            | "pid_t"
+            | "pthread_t"
+            | "time_t"
+            | "uid_t"
+    )
 }
 
 fn is_rust_primitive_type(name: &str) -> bool {

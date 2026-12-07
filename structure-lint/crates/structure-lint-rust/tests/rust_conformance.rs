@@ -3158,3 +3158,104 @@ fn round8_explicit_type_beats_private_glob_and_arch_macro_does_not_shadow() {
         "item::leaf::typo() must fail closed with std::arch macro alias"
     );
 }
+
+#[test]
+fn round9_external_module_alias_shadows_without_false_edge_and_std_variant_does_not_shadow() {
+    // 1. `pub use syn::parse as item;` (unknown third-party external) shadows outer `a::item`:
+    //    succeeds when `a::item` lacks `discouraged`, and emits no false edge when it has it.
+    for with_local_discouraged in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut files = vec![
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r9-syn\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsyn = \"=2.0.119\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            (
+                "src/a/item.rs",
+                if with_local_discouraged {
+                    "pub mod discouraged;\n"
+                } else {
+                    "pub fn g() {}\n"
+                },
+            ),
+            ("src/b.rs", "pub use syn::parse as item;\n"),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::a::item; { use crate::b::*; fn needs<T: item::discouraged::Speculative>() {} } }\n",
+            ),
+        ];
+        if with_local_discouraged {
+            files.push(("src/a/item/discouraged.rs", "pub trait Speculative {}\n"));
+        }
+        write_files(dir.path(), &files);
+        let (m, out) = run_rust(dir.path(), &Config::default()).unwrap();
+        assert!(
+            out.report.complete,
+            "syn::parse alias must complete cleanly (with_local={with_local_discouraged})"
+        );
+        if with_local_discouraged {
+            let cid = m
+                .files
+                .iter()
+                .find(|f| f.rel_path == "src/caller.rs")
+                .unwrap()
+                .id;
+            let did = m
+                .files
+                .iter()
+                .find(|f| f.rel_path == "src/a/item/discouraged.rs")
+                .unwrap()
+                .id;
+            assert!(
+                !m.edges
+                    .iter()
+                    .any(|e| e.from_file == cid && e.to_file == did),
+                "syn::parse alias must not emit a false runtime edge to a/item/discouraged.rs"
+            );
+        }
+    }
+
+    // 2. `pub use core::option::Option::Some as item;` is a value-namespace variant (even though
+    //    UpperCamelCase): it must NOT shadow outer `a::item`.
+    let variant_dir = tempdir().unwrap();
+    write_files(
+        variant_dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r9-variant\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod leaf;\n"),
+            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+            ("src/b.rs", "pub use core::option::Option::Some as item;\n"),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::g(); } }\n",
+            ),
+        ],
+    );
+    let (m_v, out_v) = run_rust(variant_dir.path(), &Config::default()).unwrap();
+    assert!(out_v.report.complete);
+    let cid = m_v
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/caller.rs")
+        .unwrap()
+        .id;
+    let lid = m_v
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/a/item/leaf.rs")
+        .unwrap()
+        .id;
+    assert!(
+        m_v.edges
+            .iter()
+            .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
+        "core::option::Option::Some variant alias must not shadow outer module a::item"
+    );
+}
