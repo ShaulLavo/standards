@@ -1,6 +1,6 @@
 {
   "name": "@shaulavo/standards",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Shared code-quality gates, CI, project template and engineering skills",
   "license": "MIT",
   "repository": {
