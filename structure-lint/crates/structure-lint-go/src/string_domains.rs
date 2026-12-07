@@ -257,18 +257,15 @@ fn binary_op<'a>(bin: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
     bin.child_by_field_name("operator")?.utf8_text(src).ok()
 }
 
-/// Normalizes a target expression by emitting non-extra AST tokens in order while preserving
-/// verbatim literal contents (e.g., `m["a b"]` stays distinct from `m["a  b"]`).
+/// Normalizes a target expression by stripping outer parentheses and emitting non-extra AST tokens
+/// in order, preserving nested grouping parentheses and verbatim literal contents (e.g.,
+/// `m[(i+j)*k]` stays distinct from `m[i+j*k]`, and `m["a b"]` stays distinct from `m["a  b"]`).
 fn normalize_target(node: Node<'_>, src: &[u8]) -> Option<String> {
     let root = unwrap_parens(node);
     let mut tokens: Vec<&str> = Vec::new();
     let mut stack: Vec<Node<'_>> = vec![root];
     while let Some(cur) = stack.pop() {
         if cur.is_extra() {
-            continue;
-        }
-        if cur.kind() == "parenthesized_expression" {
-            stack.push(unwrap_parens(cur));
             continue;
         }
         if is_atomic_literal(cur.kind()) || cur.child_count() == 0 {

@@ -2031,14 +2031,17 @@ func Route(step string, a, b, user string) int {
 	return 0
 }
 
-func DistinctTargets(m map[string]string, x, y string) int {
+func DistinctTargets(m map[string]string, nums map[int]string, i, j, k int, x, y string) int {
 	if m["a b"] == "space_one" || m["a  b"] == "space_two" {
 		return 1
 	}
-	if state := x; state == "shadow_one" {
+	if nums[(i+j)*k] == "group_one" || nums[i+j*k] == "group_two" {
 		return 2
-	} else if state := y; state == "shadow_two" {
+	}
+	if state := x; state == "shadow_one" {
 		return 3
+	} else if state := y; state == "shadow_two" {
+		return 4
 	}
 	return 0
 }
@@ -2064,7 +2067,7 @@ func Check(step string, a, b, user string) bool {
 	if user == "brine" {
 		return true
 	}
-	if step == "space_one" || user == "shadow_one" {
+	if step == "space_one" || user == "shadow_one" || a == "group_one" {
 		return true
 	}
 	return step == "completed"
