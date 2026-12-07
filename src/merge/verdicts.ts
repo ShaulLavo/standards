@@ -1,4 +1,4 @@
-import { parseDocument } from 'htmlparser2'
+import { ElementType, parseDocument } from 'htmlparser2'
 import { marked } from 'marked'
 import { isRecord } from '../files.ts'
 import { isReportOwnedComment } from '../report.ts'
@@ -299,10 +299,10 @@ function extractBodyVerdicts(body: string): BodyVerdict[] {
 function verdictFromNode(
   node: ReturnType<typeof parseDocument>['children'][number],
 ): BodyVerdict | null {
-  if (node.type !== 'tag' || node.name !== 'p') return null
+  if (node.type !== ElementType.Tag || node.name !== 'p') return null
   if (Object.keys(node.attribs).length > 0 || node.children.length !== 1) return null
   const sole = node.children[0]
-  if (sole === undefined || sole.type !== 'text') return null
+  if (sole === undefined || sole.type !== ElementType.Text) return null
   const match = VERDICT_LINE.exec(sole.data.trim())
   if (!match) return null
   return {

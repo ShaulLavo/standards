@@ -114,9 +114,14 @@ function tryRealpath(target: string): string | undefined {
   }
 }
 
+export const FS_ERROR_CODE = {
+  ENOENT: 'ENOENT',
+  ENOTDIR: 'ENOTDIR',
+} as const
+
 function isMissingOrNotDirError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('code' in error)) return false
-  return error.code === 'ENOENT' || error.code === 'ENOTDIR'
+  return error.code === FS_ERROR_CODE.ENOENT || error.code === FS_ERROR_CODE.ENOTDIR
 }
 
 function resolveBase(cwd: string, env: Env): string {

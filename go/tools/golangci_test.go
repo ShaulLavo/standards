@@ -19,22 +19,36 @@ func TestManifestJSONMatchesSchema(t *testing.T) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		t.Fatalf("unmarshal manifest: %v", err)
 	}
-	if len(parsed.Tools) != 4 {
-		t.Fatalf("expected 4 platform entries, got %d", len(parsed.Tools))
+	if len(parsed.Tools) != 8 {
+		t.Fatalf("expected 8 platform entries (4 golangci-lint + 4 structure-lint), got %d", len(parsed.Tools))
 	}
-	seen := make(map[string]bool)
+	seenByTool := map[string]map[string]bool{
+		"golangci-lint":  {},
+		"structure-lint": {},
+	}
 	for _, tool := range parsed.Tools {
-		if tool.Name != "golangci-lint" || tool.Version != tools.GolangciLintVersion {
-			t.Fatalf("unexpected tool metadata: %+v", tool)
+		wantVersion := ""
+		switch tool.Name {
+		case "golangci-lint":
+			wantVersion = tools.GolangciLintVersion
+		case "structure-lint":
+			wantVersion = tools.StructureLintVersion()
+		default:
+			t.Fatalf("unexpected tool name: %+v", tool)
+		}
+		if tool.Version != wantVersion {
+			t.Fatalf("unexpected tool version: %+v (want %s)", tool, wantVersion)
 		}
 		if len(tool.SHA256) != 64 || !strings.HasPrefix(tool.URL, "https://") {
 			t.Fatalf("invalid archive metadata: %+v", tool)
 		}
-		seen[tool.Platform] = true
+		seenByTool[tool.Name][tool.Platform] = true
 	}
-	for _, want := range []string{"linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"} {
-		if !seen[want] {
-			t.Fatalf("missing platform %s", want)
+	for name, seen := range seenByTool {
+		for _, want := range []string{"linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"} {
+			if !seen[want] {
+				t.Fatalf("missing %s platform %s", name, want)
+			}
 		}
 	}
 }

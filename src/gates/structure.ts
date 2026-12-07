@@ -1,48 +1,21 @@
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { parse as parseToml } from 'smol-toml'
 import { judgeBaseline, type Produced } from '../baseline/gate.ts'
 import { isRecord } from '../files.ts'
 import { agreeingExit, GateError, isCount } from '../gate.ts'
 import { extractBinary, platformTool, verifiedArchive } from '../native-tool.ts'
 import { runProcess, type ToolRun } from '../package.ts'
 
-// `structure-lint.toml` may only select scope. Rule settings are allowances, and allowances live in a baseline.
-const SCOPE_KEYS = new Set(['projects', 'ignore'])
-const CONFIG_FILE = 'structure-lint.toml'
-const LEGACY_CONFIG_FILE = '.unknot.json'
-const EXEMPTION_FILE = '.unknot.allow'
 const STRUCTURE_BASELINE = join('.baselines', 'structure.json')
 const DEFAULT_LANGUAGES = ['ts'] as const
 const SHIPPED_LANGUAGES = new Set<string>(DEFAULT_LANGUAGES)
 
-interface RuleSpec {
-  readonly unit: string
-  readonly languages: readonly string[]
-}
-
-const RULE_SPEC: Readonly<Record<string, RuleSpec>> = {
-  'module-cycle': { unit: 'edges', languages: ['ts', 'rust', 'zig'] },
-  'import-cycle': { unit: 'files', languages: ['rust', 'zig'] },
-  tangle: { unit: 'pair', languages: ['ts'] },
-  'field-leak': { unit: 'files', languages: ['ts'] },
-  'shared-state': { unit: 'files', languages: ['ts'] },
-  'shallow-module': { unit: 'forwards', languages: ['ts'] },
-  'wide-injection': { unit: 'collaborators', languages: ['ts'] },
-  'forward-ref': { unit: 'occurrences', languages: ['ts'] },
-  'prop-drilling': { unit: 'hops', languages: ['ts'] },
-  'wide-component': { unit: 'hooks', languages: ['ts'] },
-  'duplicate-type': { unit: 'copies', languages: ['ts'] },
-  'wide-directory': { unit: 'entries', languages: ['ts', 'rust', 'go', 'zig'] },
-  'long-file': { unit: 'lines', languages: ['ts', 'rust', 'go', 'zig'] },
-}
-
 /**
- * `standards structure [dir] [--shrink]`: runs the pinned native `structure-lint` binary with its
- * default rules and compares its findings with `<dir>/.baselines/structure.json`, or requires zero
- * findings when that file doesn't exist. A record's key is `<rule> <finding.key>` and its measure
- * comes directly from the schema v2 JSON report.
+ * `standards structure [dir] [--shrink]`: runs the pinned native `structure-lint` binary in
+ * `--managed` mode and compares its findings with `<dir>/.baselines/structure.json`, or requires
+ * zero findings when that file doesn't exist. A record's key is `<rule> <finding.key>` and its
+ * measure comes directly from the schema v2 JSON report.
  * Every analyzer flag is rejected: they narrow rules, change output, or bypass the shared contract.
  */
 export async function structure(cwd: string, args: readonly string[]): Promise<number> {
@@ -51,71 +24,14 @@ export async function structure(cwd: string, args: readonly string[]): Promise<n
     cwd,
     args.filter((arg) => arg !== '--shrink'),
   )
-  structurePreflight(dir)
   const produced = await scanStructure(dir)
   return judgeBaseline(produced, dir, join(dir, STRUCTURE_BASELINE), shrinking)
 }
 
-export function structurePreflight(dir: string): string {
+/** Offline doctor readiness check: reports pinned version and host platform availability only. */
+export function structurePreflight(_dir: string): string {
   const tool = platformTool('structure-lint')
-  if (entryExists(join(dir, EXEMPTION_FILE))) {
-    throw new GateError(
-      `${EXEMPTION_FILE} is an exemption file. standards structure requires zero findings; fix them instead.`,
-    )
-  }
-  if (entryExists(join(dir, LEGACY_CONFIG_FILE))) {
-    throw new GateError(
-      `${LEGACY_CONFIG_FILE} is no longer read by structure-lint. Migrate scope settings ("projects", "ignore") to ${CONFIG_FILE} and remove ${LEGACY_CONFIG_FILE}.`,
-    )
-  }
-  const config = join(dir, CONFIG_FILE)
-  if (!entryExists(config)) {
-    return `structure-lint ${tool.version} (${tool.platform}), default rules, no exemption files`
-  }
-  const parsed = readTomlRecord(config)
-  for (const [name, value] of Object.entries(parsed)) {
-    validateScopeSetting(name, value)
-  }
-  return `structure-lint ${tool.version} (${tool.platform}), default rules, ${CONFIG_FILE} selects scope only`
-}
-
-function entryExists(path: string): boolean {
-  return lstatSync(path, { throwIfNoEntry: false }) !== undefined
-}
-
-function validateScopeSetting(name: string, value: unknown): void {
-  if (!SCOPE_KEYS.has(name)) {
-    throw new GateError(
-      `${CONFIG_FILE} sets "${name}". It may only select scope ("projects", "ignore").`,
-    )
-  }
-  if (!isStringList(value)) {
-    throw new GateError(`${CONFIG_FILE} "${name}" must be an array of strings.`)
-  }
-  if (name === 'projects' && value.length === 0) {
-    throw new GateError(`${CONFIG_FILE} "projects" must not be empty.`)
-  }
-}
-
-const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
-
-function readTomlRecord(path: string): Record<string, unknown> {
-  let text: string
-  try {
-    text = UTF8_DECODER.decode(readFileSync(path))
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    throw new GateError(`cannot read ${CONFIG_FILE}: ${detail}`)
-  }
-  let raw: unknown
-  try {
-    raw = parseToml(text)
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    throw new GateError(`${CONFIG_FILE} is not valid TOML: ${detail}`)
-  }
-  if (isRecord(raw)) return raw
-  throw new GateError(`${CONFIG_FILE} must be a TOML table.`)
+  return `structure-lint ${tool.version} (${tool.platform}), managed mode, default rules`
 }
 
 function scanDir(cwd: string, args: readonly string[]): string {
@@ -145,7 +61,7 @@ async function scanStructure(dir: string): Promise<Produced> {
     const run = await runProcess(
       'structure-lint',
       bin,
-      [dir, '--lang', DEFAULT_LANGUAGES.join(','), '--json'],
+      [dir, '--managed', '--lang', DEFAULT_LANGUAGES.join(','), '--json'],
       dir,
     )
     return parseReport(run, `structure-lint ${tool.version}`, DEFAULT_LANGUAGES)
@@ -167,8 +83,8 @@ interface Finding {
 }
 
 /**
- * Turns a `structure-lint --json` run into a baseline `Produced` scan. Exported for unit tests
- * covering malformed, incomplete, or inconsistent report shapes the real binary never emits.
+ * Turns a `structure-lint --managed --json` run into a baseline `Produced` scan. Exported for unit
+ * tests covering malformed, incomplete, or inconsistent report shapes the real binary never emits.
  */
 export function parseReport(
   run: ToolRun,
@@ -232,13 +148,18 @@ function parseLanguages(
     if (!requestedSet.has(lang)) {
       throw new GateError(`structure-lint reported language "${lang}" outside the requested scope.`)
     }
-    if (!isCount(count)) {
+    if (!isCount(count) || count <= 0) {
       throw new GateError(
         `structure-lint reported an invalid file count for language "${lang}": ${String(count)}.`,
       )
     }
     parsed[lang] = count
     total += count
+  }
+  for (const lang of requestedSet) {
+    if (parsed[lang] === undefined) {
+      throw new GateError(`structure-lint report is missing requested language "${lang}".`)
+    }
   }
   if (total !== expectedFiles) {
     throw new GateError(
@@ -274,20 +195,9 @@ function validateFinding(
   requestedSet: ReadonlySet<string>,
   languages: Readonly<Record<string, number>>,
 ): void {
-  const spec = RULE_SPEC[finding.rule]
-  if (spec === undefined) {
+  if (!requestedSet.has(finding.language)) {
     throw new GateError(
-      `structure-lint reported rule ${finding.rule}, which standards structure has no spec for.`,
-    )
-  }
-  if (finding.unit !== spec.unit) {
-    throw new GateError(
-      `structure-lint reported rule ${finding.rule} with unit "${finding.unit}", expected "${spec.unit}".`,
-    )
-  }
-  if (!spec.languages.includes(finding.language) || !requestedSet.has(finding.language)) {
-    throw new GateError(
-      `structure-lint reported rule ${finding.rule} for unsupported or out-of-scope language "${finding.language}".`,
+      `structure-lint reported rule ${finding.rule} for out-of-scope language "${finding.language}".`,
     )
   }
   if ((languages[finding.language] ?? 0) <= 0) {
@@ -348,5 +258,5 @@ function isFinding(value: unknown): value is Finding {
 function render(finding: Finding): string {
   const notes = (finding.notes ?? []).map((note) => `\n  note: ${note}`).join('')
   const body = (finding.body ?? []).map((line) => `\n  ${line}`).join('')
-  return `${finding.at}: error[${finding.rule}]: ${finding.title}${notes}${body}`
+  return `  ${finding.title} at ${finding.at}${notes}${body}`
 }

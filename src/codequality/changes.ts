@@ -12,10 +12,20 @@ export interface DiffHunk {
   readonly newCount: number
 }
 
+export const CHANGED_FILE_STATUS = {
+  modified: 'modified',
+  replaced: 'replaced',
+  added: 'added',
+  deleted: 'deleted',
+  untracked: 'untracked',
+} as const
+
+type ChangedFileStatus = (typeof CHANGED_FILE_STATUS)[keyof typeof CHANGED_FILE_STATUS]
+
 export interface ChangedFile {
   readonly path: string
   /** `replaced`: present on both sides without a usable line map (type change, or deleted then recreated untracked). */
-  readonly status: 'modified' | 'replaced' | 'added' | 'deleted' | 'untracked'
+  readonly status: ChangedFileStatus
   readonly hunks?: readonly DiffHunk[]
   /** Both revisions' text, read for TypeScript and JavaScript files that have a line map. */
   readonly sources?: { readonly base: string; readonly current: string }
@@ -470,7 +480,10 @@ export function summarizeChanges(
       baseFunctions: before.length,
       currentFunctions: after.length,
     })
-    if (file.status === 'modified' || file.status === 'replaced') {
+    if (
+      file.status === CHANGED_FILE_STATUS.modified ||
+      file.status === CHANGED_FILE_STATUS.replaced
+    ) {
       compareModifiedFile(path, before, after, file, summary)
       continue
     }

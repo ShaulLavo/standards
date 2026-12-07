@@ -24,8 +24,8 @@ func TestCLIToolsJSON(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &manifest); err != nil {
 		t.Fatalf("unmarshal tools --json: %v", err)
 	}
-	if len(manifest.Tools) != 4 {
-		t.Fatalf("expected 4 tools, got %d", len(manifest.Tools))
+	if len(manifest.Tools) != 8 {
+		t.Fatalf("expected 8 tools (4 golangci-lint + 4 structure-lint), got %d", len(manifest.Tools))
 	}
 
 	stdout.Reset()
@@ -409,4 +409,195 @@ func TestCLICompareDotDotAfterSymlink(t *testing.T) {
 			t.Fatalf("%s: expected pass against actual/gates.json and actual/scan.json, got code=%d stdout=%q stderr=%q", tc.name, code, stdout.String(), stderr.String())
 		}
 	}
+}
+
+func TestCLIStructureEndToEnd(t *testing.T) {
+	tool, err := tools.StructureLintToolForHost()
+	if err != nil {
+		t.Skip(err)
+	}
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("GITHUB_ACTIONS", "")
+
+	// 1. Clean Go module passes in zero mode.
+	cleanDir := t.TempDir()
+	writeTestFiles(t, cleanDir, map[string]string{
+		"go.mod":  "module example.com/clean\n\ngo 1.26.0\n",
+		"main.go": "package main\n\nfunc main() {}\n",
+	})
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"structure", "--cwd", cleanDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != baseline.ExitPass || !strings.Contains(stdout.String(), "structure-lint "+tool.Version+" checked 1 file, no findings.") {
+		t.Fatalf("expected clean pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 2. Disallowed structure-lint.toml and .unknot.allow fail closed under --managed.
+	badCfgDir := t.TempDir()
+	writeTestFiles(t, badCfgDir, map[string]string{
+		"go.mod":              "module example.com/badcfg\n\ngo 1.26.0\n",
+		"main.go":             "package main\n\nfunc main() {}\n",
+		"structure-lint.toml": "[rules]\nlong-file = false\n",
+	})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", badCfgDir}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitError {
+		t.Fatalf("expected exit 2 on disallowed structure-lint.toml, got code=%d stderr=%q", code, stderr.String())
+	}
+
+	// 3. Reject unexpected positional args.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", cleanDir, "extra"}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitError {
+		t.Fatalf("expected exit 2 on positional args, got code=%d", code)
+	}
+
+	// 4. Go scattered-string-domain finding, baseline allow, growth rejection, and --shrink.
+	repo := t.TempDir()
+	writeTestFiles(t, repo, map[string]string{
+		"go.mod": "module example.com/domains\n\ngo 1.26.0\n",
+		"a.go": `package domains
+
+func Route(state string) int {
+	switch state {
+	case "open":
+		return 1
+	case "closed":
+		return 2
+	}
+	return 0
+}
+`,
+		"b.go": `package domains
+
+func IsOpen(state string) bool {
+	if state == "open" {
+		return true
+	}
+	return state == "open"
+}
+`,
+	})
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"structure", "--cwd", repo}, strings.NewReader(""), &stdout, &stderr)
+	if code != baseline.ExitFindings || !strings.Contains(stdout.String(), "scattered-string-domain [go] .::open: measures 3 and has no baseline entry") {
+		t.Fatalf("expected unbaselined finding of 3 sites, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	baselinePath := filepath.Join(repo, ".baselines", "structure-go.json")
+	writeTestFiles(t, repo, map[string]string{
+		".baselines/structure-go.json": "{\n  \"entries\": [\n    {\n      \"key\": \"scattered-string-domain [go] .::open\",\n      \"allowance\": 3,\n      \"reason\": \"migrate state strings to typed const\"\n    }\n  ]\n}\n",
+	})
+	initTestGitRepo(t, repo)
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", repo}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
+		t.Fatalf("expected baselined pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Growing from 3 -> 4 sites fails above allowance.
+	writeTestFiles(t, repo, map[string]string{
+		"b.go": `package domains
+
+func IsOpen(state string) bool {
+	if state == "open" {
+		return true
+	}
+	if state == "open" {
+		return true
+	}
+	return state == "open"
+}
+`,
+	})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", repo}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitFindings || !strings.Contains(stdout.String(), "measures 4, above its allowance of 3") {
+		t.Fatalf("expected growth failure, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Dropping 3 -> 2 sites ratchets .baselines/structure-go.json cleanly with --shrink.
+	writeTestFiles(t, repo, map[string]string{
+		"b.go": `package domains
+
+func IsOpen(state string) bool {
+	return state == "open"
+}
+`,
+	})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", repo, "--shrink"}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
+		t.Fatalf("expected --shrink pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	shrunkBytes, err := os.ReadFile(baselinePath) // #nosec G304 -- Test-owned baseline path.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(shrunkBytes), `"allowance": 2`) {
+		t.Fatalf("expected shrunk allowance 2, got:\n%s", string(shrunkBytes))
+	}
+
+	// 5. Corrupt cached archive fails closed (exit 2) and leaves baseline untouched.
+	badCache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", badCache)
+	if err := os.MkdirAll(filepath.Join(badCache, "standards"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	corruptArchive := filepath.Join(badCache, "standards", "structure-lint_"+tool.Version+"_"+tool.Platform+".tar.gz")
+	if err := os.WriteFile(corruptArchive, []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", repo, "--shrink"}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitError || !strings.Contains(stderr.String(), "digest check") {
+		t.Fatalf("expected corrupt cache exit 2, got code=%d stderr=%q", code, stderr.String())
+	}
+	afterCorrupt, err := os.ReadFile(baselinePath) // #nosec G304 -- Test-owned baseline path.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterCorrupt, shrunkBytes) {
+		t.Fatalf("corrupt cache run mutated baseline")
+	}
+}
+
+func writeTestFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func initTestGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...) // #nosec G204 -- Test helper invokes git with fixed arguments.
+		cmd.Dir = dir
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.invalid",
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	gitRun("init", "-q", "-b", "main")
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init")
+	gitRun("update-ref", "refs/remotes/origin/main", "HEAD")
 }

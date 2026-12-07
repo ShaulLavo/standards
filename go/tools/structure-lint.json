@@ -1,0 +1,9 @@
+{
+  "version": "0.1.3",
+  "archives": {
+    "linux-x64": "0476595592bb494e12e64806c5416a37896d5f81b2d7f18e990b3ec7befe8082",
+    "linux-arm64": "443ef02c25455f08d17ab29ce35b54247ee9a90b7d0ab0ff1b772140c6d09f64",
+    "darwin-x64": "07c0649b9069d214168bdbb6ee01a28feaa5501c50334f803af882a99c290137",
+    "darwin-arm64": "5257eccb92cd4fc77035704618f879d86a968beec39121f80c570aeeb08c159f"
+  }
+}

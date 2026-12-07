@@ -31,8 +31,9 @@ If you want Copier to manage only the config files going forward without ever ad
 
 1. Point `package.json`'s `check` script at the shared gates while keeping your build and product tests intact.
 2. Before deleting any local wrapper script (custom jscpd, source-language, or Unknot checks), confirm every invariant it enforced has a test in `@shaulavo/standards` and grep the repository to confirm no remaining caller reads the deleted files.
-3. If the repository carries existing duplicate or structure debt, land the baseline file in a data pull request first, then enable the gate in a second pull request ([baselines](baselines.md)).
-4. Update any aggregate CI verdict job to read the new job IDs, and verify the emitted status check context before retiring an old required check.
+3. If the repository carries existing duplicate or structure debt, land the baseline file (`.baselines/dupes.json`, `.baselines/structure.json`, or `.baselines/structure-go.json` for `checkgate structure`) in a data pull request first, then enable the gate in a second pull request ([baselines](baselines.md)).
+4. When upgrading an already-gated repository onto a `@shaulavo/standards` release that adds a new default `structure-lint` rule (such as `scattered-string-domain`), note that the baseline judge forbids both adding allowances alongside the upgrade and landing stale allowances under the old binary. Fix the new findings in the upgrade pull request whenever practical; for large repositories that must carry temporary allowances, stage the upgrade with an explicit reviewed baseline migration PR rather than appending entries directly during a gated bump.
+5. Update any aggregate CI verdict job to read the new job IDs, and verify the emitted status check context before retiring an old required check.
 
 ## 4. Verify
 
