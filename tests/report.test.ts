@@ -10,13 +10,17 @@ import { parseCandidateVerdicts } from '../src/merge/verdicts.ts'
 import {
   MAX_DETAILS_CHARS,
   MAX_DETAILS_LINES,
+  MAX_WARNINGS_CHARS,
+  MAX_WARNINGS_LINES,
   capExcerpt,
+  capWarnings,
   escapeTableCell,
   fencedCodeBlock,
   formatDuration,
   markerComment,
   readReportDir,
   renderReport,
+  writeGateRecord,
   type GateRecord,
 } from '../src/report.ts'
 import { isolatedPath } from './harness/case.ts'
@@ -1758,5 +1762,148 @@ describe('rich gate details and standards report record', () => {
     expect(run.exitCode).toBe(2)
     expect(run.stderr).toContain('cannot write gate record')
     expect(run.stderr).not.toContain('at writeGateRecord')
+  })
+
+  test('enforces warnings text/count consistency on write and read, caps warnings, and renders cleanly', () => {
+    const dir = join(scratch, 'warnings-consistency-dir')
+    mkdirSync(dir, { recursive: true })
+
+    expect(() =>
+      writeGateRecord(dir, {
+        gate: 'build',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 1000,
+        timestamp: 1000,
+        warnings: 'go: warning: missing count',
+      }),
+    ).toThrow('warnings text requires a positive metrics.warnings count')
+
+    expect(() =>
+      writeGateRecord(dir, {
+        gate: 'build',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 1000,
+        timestamp: 1000,
+        warnings: 'go: warning: zero count',
+        metrics: { warnings: 0 },
+      }),
+    ).toThrow('warnings text requires a positive metrics.warnings count')
+
+    // Count-only metrics without text are valid.
+    writeGateRecord(dir, {
+      gate: 'count-only',
+      status: 'pass',
+      exitCode: 0,
+      durationMs: 500,
+      timestamp: 1001,
+      summary: 'built',
+      metrics: { warnings: 2 },
+    })
+
+    // Valid record with warnings text and positive count (including unsafe HTML/fence content).
+    writeGateRecord(dir, {
+      gate: 'build',
+      status: 'pass',
+      exitCode: 0,
+      durationMs: 1500,
+      timestamp: 1002,
+      summary: 'packages built',
+      warnings: '```</details> @reviewer\n[INEFFECTIVE_DYNAMIC_IMPORT] src/a.ts',
+      metrics: { warnings: 3 },
+    })
+
+    // Malformed on-disk record with warnings text and warnings: 0 is rejected by readReportDir.
+    writeFileSync(
+      join(dir, '9999-invalid-warnings.json'),
+      JSON.stringify({
+        kind: 'gate',
+        gate: 'bad',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 100,
+        timestamp: 1003,
+        warnings: 'go: warning: sneaky',
+        metrics: { warnings: 0 },
+      }),
+    )
+
+    const loaded = readReportDir(dir)
+    expect(loaded.gates).toHaveLength(2)
+    expect(loaded.invalid).toHaveLength(1)
+    expect(loaded.invalid[0]?.reason).toContain('positive metrics.warnings')
+
+    // Zero warnings renders byte-for-byte identically to omitted warnings.
+    const baseGate: GateRecord = {
+      kind: 'gate',
+      gate: 'build',
+      status: 'pass',
+      exitCode: 0,
+      durationMs: 1200,
+      timestamp: 1000,
+      summary: 'built cleanly',
+    }
+    const withoutWarnings = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: [baseGate],
+      invalid: [],
+    })
+    const withZeroWarnings = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: [{ ...baseGate, metrics: { warnings: 0 } }],
+      invalid: [],
+    })
+    expect(withZeroWarnings).toBe(withoutWarnings)
+
+    // Positive warnings appear in heading, table Result cell, and collapsed <details> fence.
+    const rendered = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: loaded.gates,
+      invalid: [],
+    })
+    expect(rendered).toContain('### ✅ CI Passed · 2/2 gates · 5 warnings')
+    expect(rendered).toContain('| ✅ | **count-only** | built · ⚠️ 2 warnings | 500ms |')
+    expect(rendered).toContain('| ✅ | **build** | packages built · ⚠️ 3 warnings | 1.5s |')
+    expect(rendered).toContain('<summary>Warnings: build (3)</summary>')
+    expect(rendered).toContain('````text\n```</details> @reviewer')
+    expect(rendered).not.toContain('<summary>Warnings: count-only')
+
+    // Warning blocks take priority ahead of rich detail blocks when fitting within maxChars.
+    const bigDetails = 'line\n'.repeat(120)
+    const prioritized = renderReport({
+      status: 'success',
+      marker: 'check',
+      gates: [
+        {
+          kind: 'gate',
+          gate: 'build',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 1000,
+          timestamp: 1000,
+          summary: 'built',
+          warnings: 'go: warning: must fit',
+          details: bigDetails,
+          metrics: { warnings: 1 },
+        },
+      ],
+      invalid: [],
+      maxChars: 500,
+    })
+    expect(prioritized.length).toBeLessThanOrEqual(500)
+    expect(prioritized).toContain('<summary>Warnings: build (1)</summary>')
+    expect(prioritized).not.toContain('<summary>Details: build</summary>')
+
+    // capWarnings caps at MAX_WARNINGS_LINES and MAX_WARNINGS_CHARS.
+    const manyLines = Array.from({ length: MAX_WARNINGS_LINES + 10 }, (_, i) => `warn ${i}`).join(
+      '\n',
+    )
+    expect(capWarnings(manyLines)?.endsWith('... (truncated)')).toBe(true)
+    const hugeChars = 'w'.repeat(MAX_WARNINGS_CHARS + 200)
+    expect((capWarnings(hugeChars) ?? '').length).toBeLessThanOrEqual(MAX_WARNINGS_CHARS)
   })
 })

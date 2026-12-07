@@ -41,6 +41,7 @@ export interface GateMetrics {
   readonly findings?: number
   readonly baselineAllowed?: number
   readonly suppressions?: number
+  readonly warnings?: number
   readonly complexity?: readonly ComplexitySnapshot[]
   readonly hotspots?: readonly ComplexityHotspot[]
   readonly artifacts?: readonly ArtifactSize[]
@@ -66,6 +67,7 @@ const METRICS_KEYS = new Set([
   'findings',
   'baselineAllowed',
   'suppressions',
+  'warnings',
   'complexity',
   'hotspots',
   'artifacts',
@@ -526,6 +528,12 @@ export function validateGateMetrics(
       reason: 'metrics.suppressions must be a non-negative integer when present',
     }
   }
+  if (raw.warnings !== undefined && !isNonNegativeInt(raw.warnings)) {
+    return {
+      ok: false,
+      reason: 'metrics.warnings must be a non-negative integer when present',
+    }
+  }
   if (raw.unit !== undefined && (typeof raw.unit !== 'string' || raw.unit.trim() === '')) {
     return { ok: false, reason: 'metrics.unit must be a non-empty string when present' }
   }
@@ -552,6 +560,7 @@ export function validateGateMetrics(
       ...(raw.findings !== undefined ? { findings: raw.findings } : {}),
       ...(raw.baselineAllowed !== undefined ? { baselineAllowed: raw.baselineAllowed } : {}),
       ...(raw.suppressions !== undefined ? { suppressions: raw.suppressions } : {}),
+      ...(raw.warnings !== undefined ? { warnings: raw.warnings } : {}),
       ...(complexity !== undefined ? { complexity: complexity.value } : {}),
       ...(hotspots !== undefined ? { hotspots: hotspots.value } : {}),
       ...(artifacts !== undefined ? { artifacts: artifacts.value } : {}),

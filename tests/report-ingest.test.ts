@@ -1737,4 +1737,38 @@ describe('standards report OIDC metrics ingest', () => {
       '${{ inputs.report-source || vars.STANDARDS_REPORT_SOURCE }}',
     )
   })
+
+  test('validates metrics.warnings and strips free-text record.warnings from ingest payloads', () => {
+    expect(validateGateMetrics({ warnings: 0 }, { rejectUnknownKeys: true })).toEqual({
+      ok: true,
+      value: { warnings: 0 },
+    })
+    expect(validateGateMetrics({ warnings: 4 }, { rejectUnknownKeys: true })).toEqual({
+      ok: true,
+      value: { warnings: 4 },
+    })
+    for (const bad of [null, -1, 1.5, Number.NaN, '2']) {
+      expect(validateGateMetrics({ warnings: bad }).ok).toBe(false)
+    }
+
+    const payload = buildIngestPayload({
+      reportSource: 'workflow-rollup',
+      status: 'success',
+      gates: [
+        {
+          kind: 'gate',
+          gate: 'build',
+          status: 'pass',
+          exitCode: 0,
+          durationMs: 1200,
+          timestamp: 1000,
+          summary: 'built',
+          warnings: 'SECRET_WARNING_BODY_MUST_STAY_LOCAL',
+          metrics: { warnings: 3 },
+        },
+      ],
+    })
+    expect(payload.gates[0]?.metrics).toEqual({ warnings: 3 })
+    expect(JSON.stringify(payload)).not.toContain('SECRET_WARNING_BODY_MUST_STAY_LOCAL')
+  })
 })
