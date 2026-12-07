@@ -28,6 +28,7 @@
     "prefer-const": "error",
     "no-duplicate-imports": "error",
     "import/no-cycle": "error",
+    "oxc/no-const-enum": "error",
     "typescript/ban-ts-comment": [
       "error",
       {

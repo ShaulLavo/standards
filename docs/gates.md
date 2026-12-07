@@ -29,7 +29,7 @@ Each adapter runs the binary from this package's own dependencies, at the versio
 - Always on: `--deny-warnings`, stale disable directives as errors, and the JSON report the adapter counts files from.
 - Rejected: `-c`/`--config`, `-A`/`--allow`, `--quiet`, `--silent`, `--max-warnings`, `--report-unused-disable-directives[-severity]`, `--disable-{unicorn,oxc,typescript}-plugin`, `--no-error-on-unmatched-pattern`, `-f`/`--format`, and the modes that don't lint (`--print-config`, `--rules`, `--init`, `--lsp`, `--debug`, `--help`, `--version`).
 
-The base preset allows three levels of nesting counting the function body (`max-depth` 2, since oxlint does not count the body itself; each nested function starts its own count), no nested ternaries, no else after return, unused bindings, strict equality, import cycles and `ban-ts-comment` with descriptions. `eslint-disable` comments are ignored, so only `oxlint-disable` directives suppress anything. The React preset adds the hooks rules and the React Compiler rules. It loads the compiler plugin from this package, so the project needs no plugin dependency.
+The base preset allows three levels of nesting counting the function body (`max-depth` 2, since oxlint does not count the body itself; each nested function starts its own count), no nested ternaries, no else after return, no `const enum` (`oxc/no-const-enum`, preferring `as const` objects or regular enums as preset policy), unused bindings, strict equality, import cycles and `ban-ts-comment` with descriptions. `eslint-disable` comments are ignored, so only `oxlint-disable` directives suppress anything. The React preset adds the hooks rules and the React Compiler rules. It loads the compiler plugin from this package, so the project needs no plugin dependency.
 
 ### `standards oxfmt`
 
@@ -64,6 +64,10 @@ The base preset allows three levels of nesting counting the function body (`max-
 - `standards merge <pr> [--repo <owner/repo>] [--dry-run]` verifies PR state, effective writer approval at `head` (or Markdown-only commits on top of it), merge-queue absence, and required status checks from branch protection, rulesets and GraphQL `statusCheckRollup` before running `gh pr merge <pr> --squash --match-head-commit <head>` ([merge guard](merge.md)).
 - `standards skills <validate|install>` validates `skills/sources.json`, Agent Skills frontmatter, `.claude-plugin/` manifests, and skill dependencies, or installs local and pinned upstream skills into a destination directory ([skills](skills.md)).
 - `standards tools --json` lists the native tools this package owns, one archive per platform with its pinned SHA-256.
+
+## Go gates (`go tool checkgate`)
+
+- `checkgate golangci` runs the pinned `golangci-lint` binary against the checkout's `.golangci.yml`. The shared config (`go/.golangci.yml` and `template/.golangci.yml`) enables `usestdlibvars` (standard-library HTTP/time constants), `iotamixing` (no mixed `iota` and explicit values in one `const` block), and `exhaustive` with `default-signifies-exhaustive: true` (enum switches without a `default:` branch must cover every named constant; switches with an explicit `default:` branch pass so defensive fallbacks over open/external enums stay ergonomic). Existing Go repositories adopt config additions by updating their local `.golangci.yml`.
 
 Every gate command except `tools` and `new` checks `.standards.json` first when present and fails closed with exit 2 if the file is malformed or requires a newer `@shaulavo/standards` version.
 

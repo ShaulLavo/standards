@@ -137,6 +137,144 @@ func TestCLIGolangciPassAndFail(t *testing.T) {
 	}
 }
 
+func TestCLIGolangciTypedDomainRules(t *testing.T) {
+	goRoot, err := os.OpenRoot(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("open go module root: %v", err)
+	}
+	defer func() { _ = goRoot.Close() }()
+	sharedCfg, err := goRoot.ReadFile(".golangci.yml")
+	if err != nil {
+		t.Fatalf("read shared .golangci.yml: %v", err)
+	}
+
+	writeModule := func(t *testing.T, src string) string {
+		t.Helper()
+		dir := t.TempDir()
+		modRoot, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = modRoot.Close() }()
+		if err := modRoot.WriteFile("go.mod", []byte("module example.com/domains\n\ngo 1.26.0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := modRoot.WriteFile(".golangci.yml", sharedCfg, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := modRoot.WriteFile("domains.go", []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	cases := []struct {
+		name     string
+		src      string
+		wantCode int
+		wantOut  string
+	}{
+		{
+			name: "usestdlibvars rejects raw HTTP method literal",
+			src: `// Package domains exercises shared golangci-lint rules.
+package domains
+
+import "net/http"
+
+func IsGet(req *http.Request) bool {
+	return req.Method == "GET"
+}
+`,
+			wantCode: baseline.ExitFindings,
+			wantOut:  "usestdlibvars",
+		},
+		{
+			name: "iotamixing rejects mixed iota and explicit const block",
+			src: `// Package domains exercises shared golangci-lint rules.
+package domains
+
+type Mode int
+
+const (
+	ModeAuto Mode = iota
+	ModeManual
+	ModeCustom = 99
+)
+`,
+			wantCode: baseline.ExitFindings,
+			wantOut:  "iotamixing",
+		},
+		{
+			name: "exhaustive rejects missing enum variant without default",
+			src: `// Package domains exercises shared golangci-lint rules.
+package domains
+
+type State int
+
+const (
+	StatePending State = iota
+	StateRunning
+	StateDone
+)
+
+func Label(s State) string {
+	switch s {
+	case StatePending:
+		return "pending"
+	case StateRunning:
+		return "running"
+	}
+	return ""
+}
+`,
+			wantCode: baseline.ExitFindings,
+			wantOut:  "exhaustive",
+		},
+		{
+			name: "exhaustive allows switch with explicit default branch",
+			src: `// Package domains exercises shared golangci-lint rules.
+package domains
+
+import "net/http"
+
+type State int
+
+const (
+	StatePending State = iota
+	StateRunning
+	StateDone
+)
+
+func Label(s State) string {
+	switch s {
+	case StatePending:
+		return "pending"
+	default:
+		return "other"
+	}
+}
+
+func IsGet(req *http.Request) bool {
+	return req.Method == http.MethodGet
+}
+`,
+			wantCode: baseline.ExitPass,
+			wantOut:  "passed, no findings",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := writeModule(t, tc.src)
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"golangci", "--cwd", dir}, strings.NewReader(""), &stdout, &stderr)
+			if code != tc.wantCode || !strings.Contains(stdout.String(), tc.wantOut) {
+				t.Fatalf("got code=%d (want %d), want %q in stdout=%q stderr=%q", code, tc.wantCode, tc.wantOut, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
 func TestCLICompareRelativeBaselineWithDefaultCwd(t *testing.T) {
 	repo := t.TempDir()
 	gitRun := func(args ...string) {

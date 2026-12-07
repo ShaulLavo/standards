@@ -19,7 +19,12 @@ linters:
     - gocritic
     - revive
     - nolintlint
+    - usestdlibvars
+    - iotamixing
+    - exhaustive
   settings:
+    exhaustive:
+      default-signifies-exhaustive: true
     staticcheck:
       checks: [all, -QF1001, -QF1003, -ST1005]
     gocritic:
