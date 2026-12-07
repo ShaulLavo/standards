@@ -214,13 +214,14 @@ fn collect_explicit_file(
             "explicit Zig project \"{entry}\" is not a .zig file or directory"
         )));
     }
+    let empty_filter = IgnoreFilter::build(&[]).expect("empty globset");
     let rel = normalize_rel_path(root, canonical)
         .map_err(|e| ScanError::Setup(e.to_string()))?
         .ok_or_else(|| {
             ScanError::Setup(format!("explicit Zig project \"{entry}\" escapes root"))
         })?;
     if !is_admittable_zig_name(name)
-        || is_excluded_rel_path(name, filter)
+        || is_excluded_rel_path(name, &empty_filter)
         || filter.is_ignored(&rel)
         || has_generated_header(canonical)
     {
@@ -268,6 +269,7 @@ fn process_explicit_dir_entry(
     if !path.is_file() || !is_admittable_zig_name(name) {
         return Ok(());
     }
+    let empty_filter = IgnoreFilter::build(&[]).expect("empty globset");
     let rel = normalize_rel_path(root, &path)
         .map_err(|e| ScanError::Setup(e.to_string()))?
         .ok_or_else(|| ScanError::Setup(format!("path escapes root: {}", path.display())))?;
@@ -275,7 +277,7 @@ fn process_explicit_dir_entry(
         .map_err(|e| ScanError::Setup(e.to_string()))?
         .unwrap_or_else(|| name.to_string());
     if filter.is_ignored(&rel)
-        || is_excluded_rel_path(&rel_in_project, filter)
+        || is_excluded_rel_path(&rel_in_project, &empty_filter)
         || has_generated_header(&path)
     {
         return Ok(());

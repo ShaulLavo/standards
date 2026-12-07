@@ -924,3 +924,162 @@ pub const Widget = struct {
         enum_outcome.report.findings
     );
 }
+
+#[test]
+fn round2_annotated_bound_import_root_gitignore_static_tangle_and_tagged_union() {
+    // 1. Missing literal @import inside the type annotation of a bound import fails closed
+    //    without double-counting the RHS import.
+    let ann_dir = tempdir().unwrap();
+    write_file(
+        ann_dir.path(),
+        "main.zig",
+        "pub const Module: @TypeOf(@import(\"missing.zig\")) = @import(\"std\");\n",
+    );
+    let ann_model = scan_zig(ann_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert_eq!(ann_model.unresolved_imports.len(), 1);
+    assert_eq!(ann_model.unresolved_imports[0].specifier, "missing.zig");
+    assert_eq!(ann_model.external_unresolved, 0);
+
+    // 2. Root-anchored `/skip.zig` in `.gitignore` must NOT drop `src/skip.zig` under `projects = ["src"]`
+    //    or under explicit `projects = ["src/skip.zig"]`.
+    let gi_dir = tempdir().unwrap();
+    write_file(gi_dir.path(), ".gitignore", "/skip.zig\n");
+    write_file(gi_dir.path(), "skip.zig", "pub fn root_ignored() void {}\n");
+    write_file(gi_dir.path(), "src/main.zig", "pub fn main_ok() void {}\n");
+    write_file(gi_dir.path(), "src/skip.zig", "pub fn kept() void {}\n");
+
+    let cfg_dir = Config {
+        projects: Some(vec!["src".to_string()]),
+        ..Config::default()
+    };
+    let gi_model = scan_zig(gi_dir.path(), &cfg_dir, CollectMode::GraphOnly).unwrap();
+    let gi_files: Vec<&str> = gi_model.files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(gi_files, vec!["src/main.zig", "src/skip.zig"]);
+
+    let cfg_file = Config {
+        projects: Some(vec!["src/skip.zig".to_string()]),
+        ..Config::default()
+    };
+    let gi_file_model = scan_zig(gi_dir.path(), &cfg_file, CollectMode::GraphOnly).unwrap();
+    let gi_single: Vec<&str> = gi_file_model
+        .files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert_eq!(gi_single, vec!["src/skip.zig"]);
+
+    // 3a. `initialCount()` returning `u32` (non-constructor with `init` prefix) MUST still trigger tangle.
+    let ic_dir = tempdir().unwrap();
+    write_file(
+        ic_dir.path(),
+        "a.zig",
+        r#"
+const b = @import("b.zig");
+pub const A = struct {
+    pub fn run() u32 { return b.B.initialCount(); }
+    pub fn initialCount() u32 { return 1; }
+};
+"#,
+    );
+    write_file(
+        ic_dir.path(),
+        "b.zig",
+        r#"
+const a = @import("a.zig");
+pub const B = struct {
+    pub fn run() u32 { return a.A.initialCount(); }
+    pub fn initialCount() u32 { return 2; }
+};
+"#,
+    );
+    let ic_model = scan_zig(ic_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let ic_outcome = evaluate(&ic_model, &Config::default(), &["tangle".to_string()]);
+    assert_eq!(ic_outcome.report.findings.len(), 1);
+    assert_eq!(ic_outcome.report.findings[0].key, "[zig] a.zig#A ~ b.zig#B");
+
+    // 3b. Pure constructor `init()` returning `Self` stays exempt from tangle (negative control).
+    let ctor_dir = tempdir().unwrap();
+    write_file(
+        ctor_dir.path(),
+        "a.zig",
+        r#"
+const b = @import("b.zig");
+pub const A = struct {
+    pub fn make() void { _ = b.B.init(); }
+    pub fn init() A { return .{}; }
+};
+"#,
+    );
+    write_file(
+        ctor_dir.path(),
+        "b.zig",
+        r#"
+const a = @import("a.zig");
+pub const B = struct {
+    pub fn make() void { _ = a.A.init(); }
+    pub fn init() B { return .{}; }
+};
+"#,
+    );
+    let ctor_model = scan_zig(ctor_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let ctor_outcome = evaluate(&ctor_model, &Config::default(), &["tangle".to_string()]);
+    assert!(
+        ctor_outcome.report.findings.is_empty(),
+        "pure constructor wiring must not trigger tangle: {:?}",
+        ctor_outcome.report.findings
+    );
+
+    // 3c. Parameterless top-level functions inside `@This()` file-structs calling each other trigger tangle.
+    let fs_dir = tempdir().unwrap();
+    write_file(
+        fs_dir.path(),
+        "fa.zig",
+        r#"
+const fb = @import("fb.zig");
+const Self = @This();
+pub fn run() u32 { _ = Self; return fb.value(); }
+pub fn value() u32 { return 1; }
+"#,
+    );
+    write_file(
+        fs_dir.path(),
+        "fb.zig",
+        r#"
+const fa = @import("fa.zig");
+const Self = @This();
+pub fn run() u32 { _ = Self; return fa.value(); }
+pub fn value() u32 { return 2; }
+"#,
+    );
+    let fs_model = scan_zig(fs_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let fs_outcome = evaluate(&fs_model, &Config::default(), &["tangle".to_string()]);
+    assert_eq!(fs_outcome.report.findings.len(), 1);
+    assert_eq!(
+        fs_outcome.report.findings[0].key,
+        "[zig] fa.zig#fa ~ fb.zig#fb"
+    );
+
+    // 4. Tagged unions `union(enum(u8))` vs `union(enum(u16))` must NOT be conflated by duplicate-type.
+    let union_dir = tempdir().unwrap();
+    write_file(
+        union_dir.path(),
+        "u1.zig",
+        "pub const Val = union(enum(u8)) { a: u32, b: u64, c: bool, d: f32 };\n",
+    );
+    write_file(
+        union_dir.path(),
+        "u2.zig",
+        "pub const Val = union(enum(u16)) { a: u32, b: u64, c: bool, d: f32 };\n",
+    );
+    let union_model = scan_zig(union_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let union_outcome = evaluate(
+        &union_model,
+        &Config::default(),
+        &["duplicate-type".to_string()],
+    );
+    assert!(
+        union_outcome.report.findings.is_empty(),
+        "tagged unions with different backing types must not match: {:?}",
+        union_outcome.report.findings
+    );
+}

@@ -218,6 +218,11 @@ fn record_tangle_edge<'a>(
     if src_info.file_idx == dst_info.file_idx {
         return;
     }
+    if let Some(method) = &edge.called_method
+        && dst_info.def.constructor_methods.contains(method)
+    {
+        return;
+    }
     let from_id = (src_info.file_idx, src_info.def.name.as_str());
     let to_id = (dst_info.file_idx, dst_info.def.name.as_str());
     edges
