@@ -404,7 +404,7 @@ describe('comparable gate timing deltas and cache status', () => {
     expect(byGate.get('measured-zero')?.durationMeasured).toBeUndefined()
 
     // Fractional 9999.5 median from ingest keeps an 8000ms run below the 20% threshold,
-    // and a failed spawn (`durationMeasured: false`) suppresses `-100%`.
+    // and failed spawns / signaled runs (`durationMeasured: false`) suppress `-100%`.
     const spawnDir = join(scratch, 'spawn-and-fractional-dir')
     const spawnRun = await runCliAsync(
       [
@@ -421,6 +421,23 @@ describe('comparable gate timing deltas and cache status', () => {
       scratch,
     )
     expect(spawnRun.exitCode).toBe(2)
+    const signaledRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'interrupted',
+        '--dir',
+        spawnDir,
+        '--',
+        'sh',
+        '-c',
+        'kill -TERM $$',
+      ],
+      REPO_ROOT,
+      scratch,
+    )
+    expect(signaledRun.exitCode).toBe(143)
     const fastRun = await runCliAsync(
       [
         'report',
@@ -442,7 +459,9 @@ describe('comparable gate timing deltas and cache status', () => {
     expect(fastRun.exitCode).toBe(0)
     const fractionalServer = await startJsonServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end('{"ok":true,"baselineGateP50Ms":{"missing-bin":10000,"lint":9999.5}}')
+      res.end(
+        '{"ok":true,"baselineGateP50Ms":{"missing-bin":10000,"interrupted":10000,"lint":9999.5}}',
+      )
     })
     try {
       const summaryOut = join(scratch, 'spawn-fractional-summary.md')
@@ -466,7 +485,11 @@ describe('comparable gate timing deltas and cache status', () => {
       expect(repOut.exitCode).toBe(0)
       const rendered = readFileSync(summaryOut, 'utf8')
       expect(rendered).toContain('| ✅ | **lint** | ok | 8.0s |')
+      expect(rendered).toContain('| ⚠️ | **interrupted** | killed by SIGTERM |')
       expect(rendered).not.toContain('(-100%)')
+      const spawnLoaded = readReportDir(spawnDir)
+      const signaledRecord = spawnLoaded.gates.find((g) => g.gate === 'interrupted')
+      expect(signaledRecord?.durationMeasured).toBe(false)
     } finally {
       await fractionalServer.close()
     }

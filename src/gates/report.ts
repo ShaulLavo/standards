@@ -724,6 +724,7 @@ function resolveRunOutcome(
       returnCode: code,
       record: {
         ...base,
+        durationMeasured: false,
         status: GATE_STATUS.failed,
         exitCode: code,
         summary: `killed by ${sig}`,
