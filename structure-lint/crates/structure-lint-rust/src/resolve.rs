@@ -659,16 +659,15 @@ fn lookup_single_overlay(
     if overlay_has_internal_type_sym(scopes, ov, first) {
         return Some(RootModLookup::NotInternalMod);
     }
-    let ext_ns = overlay_external_namespace(ov, first);
-    if matches!(ext_ns, Some(ExternalNamespace::Type)) {
+    if matches!(
+        overlay_external_namespace(ov, first),
+        Some(ExternalNamespace::Type | ExternalNamespace::Unknown)
+    ) {
         return Some(RootModLookup::NotInternalMod);
     }
     match lookup_overlay_glob_type_ns(target, scopes, origin_mod, &ov.glob_sources, first) {
         GlobLookupResult::Definite(hit) => Some(hit),
         GlobLookupResult::UnknownExternal => Some(RootModLookup::NotInternalMod),
-        GlobLookupResult::None if matches!(ext_ns, Some(ExternalNamespace::Unknown)) => {
-            Some(RootModLookup::NotInternalMod)
-        }
         GlobLookupResult::None => None,
     }
 }
@@ -844,7 +843,7 @@ fn classify_external_namespace(target_segs: &[String]) -> ExternalNamespace {
     if is_known_std_type_or_mod_path(rest) || is_std_camel_case(last) {
         return ExternalNamespace::Type;
     }
-    if is_upper_const_name(last) || is_lower_ident(last) {
+    if is_upper_const_name(last) || is_known_std_non_type_path(rest) {
         return ExternalNamespace::NonType;
     }
     ExternalNamespace::Unknown
@@ -856,20 +855,6 @@ fn is_std_camel_case(ident: &str) -> bool {
         return false;
     };
     first.is_ascii_uppercase() && chars.any(|c| c.is_ascii_lowercase())
-}
-
-fn is_lower_ident(ident: &str) -> bool {
-    let mut has_lower = false;
-    for ch in ident.chars() {
-        if ch.is_ascii_lowercase() {
-            has_lower = true;
-            continue;
-        }
-        if !ch.is_ascii_digit() && ch != '_' {
-            return false;
-        }
-    }
-    has_lower
 }
 
 fn is_upper_const_name(ident: &str) -> bool {
@@ -899,7 +884,7 @@ fn is_known_std_type_or_mod_path(rest: &[String]) -> bool {
         ["os", "hermit", "io"] | ["os", "xous", "ffi" | "services"] => true,
         ["os", sub] => is_std_os_module(sub),
         ["os", "raw", leaf] => is_std_c_type(leaf),
-        ["os", "unix", "raw", leaf] => is_std_unix_raw_type(leaf),
+        ["os", os_mod, "raw", _] => is_std_os_module(os_mod),
         ["os", "unix", sub] => matches!(
             *sub,
             "ffi" | "fs" | "io" | "net" | "prelude" | "process" | "raw" | "thread"
@@ -932,6 +917,237 @@ fn is_known_std_type_or_mod_path(rest: &[String]) -> bool {
         ["arch", sub] => is_std_arch_module(sub),
         _ => false,
     }
+}
+
+fn is_known_std_non_type_path(rest: &[String]) -> bool {
+    let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        [mac] => is_known_std_top_macro(mac),
+        ["arch", item] => is_known_std_arch_macro(item),
+        ["mem", item] => is_known_std_mem_fn(item),
+        ["ptr", item] => is_known_std_ptr_fn(item),
+        ["hint", item] => matches!(
+            *item,
+            "assert_unchecked" | "black_box" | "spin_loop" | "unreachable_unchecked"
+        ),
+        ["cmp", item] => matches!(
+            *item,
+            "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key"
+        ),
+        ["convert", "identity"] | ["pin", "pin"] | ["task", "ready"] => true,
+        [
+            "fmt",
+            "format" | "format_args" | "from_fn" | "write" | "writeln",
+        ] => true,
+        ["any", "type_name" | "type_name_of_val"] => true,
+        ["array", "from_fn" | "from_mut" | "from_ref"] => true,
+        [
+            "char",
+            "decode_utf16" | "from_digit" | "from_u32" | "from_u32_unchecked",
+        ] => true,
+        ["future", "pending" | "poll_fn" | "ready"] => true,
+        ["iter", item] => matches!(
+            *item,
+            "empty"
+                | "from_fn"
+                | "once"
+                | "once_with"
+                | "repeat"
+                | "repeat_n"
+                | "repeat_with"
+                | "successors"
+                | "zip"
+        ),
+        ["fs", item] => is_known_std_fs_fn(item),
+        ["env", item] => is_known_std_env_fn(item),
+        ["thread", item] => matches!(
+            *item,
+            "available_parallelism"
+                | "current"
+                | "panicking"
+                | "park"
+                | "park_timeout"
+                | "scope"
+                | "sleep"
+                | "spawn"
+                | "yield_now"
+        ),
+        ["process", "abort" | "exit" | "id"] => true,
+        [
+            "panic",
+            "catch_unwind" | "panic_any" | "resume_unwind" | "set_hook" | "take_hook",
+        ] => true,
+        [
+            "io",
+            "copy" | "empty" | "pipe" | "read_to_string" | "repeat" | "sink" | "stderr" | "stdin"
+            | "stdout",
+        ] => true,
+        [
+            "str",
+            "from_utf8" | "from_utf8_mut" | "from_utf8_unchecked" | "from_utf8_unchecked_mut",
+        ] => true,
+        [
+            "slice",
+            "from_mut" | "from_raw_parts" | "from_raw_parts_mut" | "from_ref",
+        ] => true,
+        ["sync", "atomic", "compiler_fence" | "fence"] => true,
+        ["sync", "mpsc", "channel" | "sync_channel"] => true,
+        [
+            "os",
+            "unix",
+            "fs",
+            "chown" | "chroot" | "lchown" | "symlink",
+        ] => true,
+        ["os", "windows", "fs", "symlink_dir" | "symlink_file"] => true,
+        ["path", "absolute" | "is_separator"] => true,
+        _ => false,
+    }
+}
+
+fn is_known_std_top_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "cfg"
+            | "column"
+            | "compile_error"
+            | "concat"
+            | "dbg"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "eprint"
+            | "eprintln"
+            | "file"
+            | "format"
+            | "format_args"
+            | "include"
+            | "include_bytes"
+            | "include_str"
+            | "is_x86_feature_detected"
+            | "line"
+            | "matches"
+            | "module_path"
+            | "option_env"
+            | "print"
+            | "println"
+            | "stringify"
+            | "thread_local"
+            | "todo"
+            | "unimplemented"
+            | "unreachable"
+            | "write"
+            | "writeln"
+    )
+}
+
+fn is_known_std_arch_macro(name: &str) -> bool {
+    matches!(name, "asm" | "global_asm" | "naked_asm")
+        || (name.starts_with("is_") && name.ends_with("_feature_detected"))
+}
+
+fn is_known_std_mem_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "align_of"
+            | "align_of_val"
+            | "discriminant"
+            | "drop"
+            | "forget"
+            | "needs_drop"
+            | "offset_of"
+            | "replace"
+            | "size_of"
+            | "size_of_val"
+            | "swap"
+            | "take"
+            | "transmute"
+            | "transmute_copy"
+            | "variant_count"
+            | "zeroed"
+    )
+}
+
+fn is_known_std_ptr_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "addr_of"
+            | "addr_of_mut"
+            | "copy"
+            | "copy_nonoverlapping"
+            | "dangling"
+            | "dangling_mut"
+            | "drop_in_place"
+            | "eq"
+            | "fn_addr_eq"
+            | "from_mut"
+            | "from_ref"
+            | "null"
+            | "null_mut"
+            | "read"
+            | "read_unaligned"
+            | "read_volatile"
+            | "replace"
+            | "slice_from_raw_parts"
+            | "slice_from_raw_parts_mut"
+            | "swap"
+            | "swap_nonoverlapping"
+            | "with_exposed_provenance"
+            | "with_exposed_provenance_mut"
+            | "without_provenance"
+            | "without_provenance_mut"
+            | "write"
+            | "write_bytes"
+            | "write_unaligned"
+            | "write_volatile"
+    )
+}
+
+fn is_known_std_fs_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "canonicalize"
+            | "copy"
+            | "create_dir"
+            | "create_dir_all"
+            | "exists"
+            | "hard_link"
+            | "metadata"
+            | "read"
+            | "read_dir"
+            | "read_link"
+            | "read_to_string"
+            | "remove_dir"
+            | "remove_dir_all"
+            | "remove_file"
+            | "rename"
+            | "set_permissions"
+            | "soft_link"
+            | "symlink_metadata"
+            | "write"
+    )
+}
+
+fn is_known_std_env_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "args"
+            | "args_os"
+            | "current_dir"
+            | "current_exe"
+            | "join_paths"
+            | "remove_var"
+            | "set_current_dir"
+            | "set_var"
+            | "split_paths"
+            | "temp_dir"
+            | "var"
+            | "var_os"
+            | "vars"
+            | "vars_os"
+    )
 }
 
 fn is_rust_primitive_type(name: &str) -> bool {
@@ -979,24 +1195,6 @@ fn is_std_c_type(name: &str) -> bool {
             | "c_ulonglong"
             | "c_ushort"
             | "c_void"
-    )
-}
-
-fn is_std_unix_raw_type(name: &str) -> bool {
-    matches!(
-        name,
-        "blkcnt_t"
-            | "blksize_t"
-            | "dev_t"
-            | "gid_t"
-            | "ino_t"
-            | "mode_t"
-            | "nlink_t"
-            | "off_t"
-            | "pid_t"
-            | "pthread_t"
-            | "time_t"
-            | "uid_t"
     )
 }
 

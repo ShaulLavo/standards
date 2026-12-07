@@ -3574,3 +3574,57 @@ fn round12_std_io_pipe_value_import_and_std_string_reexport_over_glob() {
         "explicit `pub use std::string::String as item;` must win over `pub use crate::a::*;`"
     );
 }
+
+#[test]
+fn round13_opaque_explicit_import_and_linux_raw_mode_t_beat_same_block_glob() {
+    // 1. Explicit opaque third-party imports (`syn::punctuated::Punctuated`, `syn::parse`)
+    //    must beat a same-block glob `use crate::a::*;`.
+    for caller_src in [
+        "pub fn call() { use crate::a::*; use syn::punctuated::Punctuated as item; let _ = item::<syn::Ident, syn::Token![,]>::new(); }\n",
+        "pub fn call() { use crate::a::*; use syn::parse as item; fn needs<T: item::discouraged::Speculative>() {} }\n",
+    ] {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"r13-syn\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsyn = \"=2.0.119\"\n",
+                ),
+                ("src/lib.rs", "pub mod a;\npub mod caller;\n"),
+                ("src/a.rs", "pub mod item;\n"),
+                ("src/a/item.rs", ""),
+                ("src/caller.rs", caller_src),
+            ],
+        );
+        let (_m, out) = run_rust(dir.path(), &Config::default()).unwrap();
+        assert!(
+            out.report.complete,
+            "explicit opaque import must beat same-block glob: {caller_src}"
+        );
+    }
+
+    // 2. `use std::os::linux::raw::mode_t as item;` is a type and must beat `use crate::a::*;`.
+    let raw_dir = tempdir().unwrap();
+    write_files(
+        raw_dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r13-linux-raw\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", ""),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::a::*; use std::os::linux::raw::mode_t as item; let _ = item::MAX; }\n",
+            ),
+        ],
+    );
+    let (_m_raw, out_raw) = run_rust(raw_dir.path(), &Config::default()).unwrap();
+    assert!(
+        out_raw.report.complete,
+        "std::os::linux::raw::mode_t must beat same-block glob a::*"
+    );
+}
