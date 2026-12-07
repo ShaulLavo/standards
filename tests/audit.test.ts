@@ -1,5 +1,13 @@
 import { afterAll, describe, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import {
@@ -111,6 +119,22 @@ describe('standards audit parsers (captured native output shapes)', () => {
               cvss: null,
             },
           },
+          {
+            advisory: {
+              id: 'RUSTSEC-2026-0006',
+              package: 'incomplete-v31',
+              title: 'Incomplete CVSS 3.1 vector',
+              cvss: 'CVSS:3.1/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H',
+            },
+          },
+          {
+            advisory: {
+              id: 'RUSTSEC-2026-0007',
+              package: 'incomplete-v30',
+              title: 'Incomplete CVSS 3.0 vector',
+              cvss: 'CVSS:3.0/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H',
+            },
+          },
         ],
       },
     })
@@ -152,6 +176,20 @@ describe('standards audit parsers (captured native output shapes)', () => {
           pkg: 'time',
           severity: 'unknown',
           title: 'Unspecified severity issue',
+        },
+        {
+          ecosystem: 'cargo',
+          id: 'RUSTSEC-2026-0006',
+          pkg: 'incomplete-v31',
+          severity: 'unknown',
+          title: 'Incomplete CVSS 3.1 vector',
+        },
+        {
+          ecosystem: 'cargo',
+          id: 'RUSTSEC-2026-0007',
+          pkg: 'incomplete-v30',
+          severity: 'unknown',
+          title: 'Incomplete CVSS 3.0 vector',
         },
       ],
     })
@@ -286,6 +324,33 @@ describe('standards audit CLI behavior', () => {
     const crit = await runAuditCli(['--eco', 'cargo', '--fail-on', 'critical'], project, binDir)
     expect(crit.exitCode).toBe(1)
     expect(crit.stderr).toContain('1 critical (cargo)')
+
+    // Incomplete CVSS v3 vector must map to unknown (failing --fail-on high), never low.
+    writeFakeBin(
+      binDir,
+      'cargo',
+      `console.log(JSON.stringify({
+        vulnerabilities: {
+          found: true,
+          count: 1,
+          list: [{
+            advisory: {
+              id: 'RUSTSEC-2026-9998',
+              package: 'openssl',
+              title: 'Incomplete CVSS vector',
+              cvss: 'CVSS:3.1/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H'
+            }
+          }]
+        }
+      })); process.exit(1);`,
+    )
+    const incompleteHigh = await runAuditCli(
+      ['--eco', 'cargo', '--fail-on', 'high'],
+      project,
+      binDir,
+    )
+    expect(incompleteHigh.exitCode).toBe(1)
+    expect(incompleteHigh.stderr).toContain('1 unknown (cargo)')
   })
 
   test('govulncheck exit 0 deduplicates OSV across modules, ignores import-only findings, and fails closed on malformed frames or nonzero exits', async () => {
@@ -351,6 +416,30 @@ describe('standards audit CLI behavior', () => {
     expect(
       (await runAuditCli(['--eco', 'go', '--fail-on', 'high'], project, binDir)).exitCode,
     ).toBe(2)
+
+    // Empty finding trace and non-string osv.summary fail closed with exit 2 and diagnostics.
+    writeFakeBin(
+      binDir,
+      'govulncheck',
+      `console.log(JSON.stringify({ config: { protocol_version: 'v1.0.0' } }));
+       console.log(JSON.stringify({ osv: { id: 'GO-FIXTURE', summary: 'Empty trace' } }));
+       console.log(JSON.stringify({ finding: { osv: 'GO-FIXTURE', trace: [] } }));
+       process.exit(0);`,
+    )
+    const emptyTrace = await runAuditCli(['--eco', 'go', '--fail-on', 'high'], project, binDir)
+    expect(emptyTrace.exitCode).toBe(2)
+    expect(emptyTrace.stderr).toContain('finding trace must be non-empty')
+
+    writeFakeBin(
+      binDir,
+      'govulncheck',
+      `console.log(JSON.stringify({ config: { protocol_version: 'v1.0.0' } }));
+       console.log(JSON.stringify({ osv: { id: 'GO-FIXTURE', summary: 42 } }));
+       process.exit(0);`,
+    )
+    const badSummary = await runAuditCli(['--eco', 'go', '--fail-on', 'high'], project, binDir)
+    expect(badSummary.exitCode).toBe(2)
+    expect(badSummary.stderr).toContain('invalid osv summary')
   })
 
   test('redacts credentials in scanner diagnostics across advisory details, blocking stderr, and failure excerpts', async () => {
@@ -469,6 +558,8 @@ describe('standards audit CLI behavior', () => {
       assertProcessDead(timeoutPidFile)
     } finally {
       process.env.PATH = origPath
+      cleanupPidFile(overflowPidFile)
+      cleanupPidFile(timeoutPidFile)
     }
     expect(CLI).toContain('dist/cli.js')
   })
@@ -485,4 +576,15 @@ function assertProcessDead(pidFile: string): void {
     alive = false
   }
   expect(alive).toBe(false)
+}
+
+function cleanupPidFile(pidFile: string): void {
+  if (!existsSync(pidFile)) return
+  const pid = Number(readFileSync(pidFile, 'utf8').trim())
+  if (!Number.isInteger(pid) || pid <= 0) return
+  try {
+    process.kill(pid, 'SIGKILL')
+  } catch {
+    // Already exited.
+  }
 }

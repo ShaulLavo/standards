@@ -471,10 +471,9 @@ function processGovulncheckFrame(
     return { ok: false, reason: 'malformed govulncheck JSON: invalid config frame' }
   }
   if (frame.osv !== undefined) {
-    if (!isRecord(frame.osv) || typeof frame.osv.id !== 'string' || frame.osv.id.trim() === '') {
-      return { ok: false, reason: 'malformed govulncheck JSON: invalid osv frame' }
-    }
-    osvById.set(frame.osv.id.trim(), frame.osv)
+    const validOsv = validateGoOsvFrame(frame.osv)
+    if (!validOsv.ok) return validOsv
+    osvById.set(validOsv.id, validOsv.osv)
   }
   if (frame.finding !== undefined) {
     const parsedFinding = parseGoFindingFrame(frame.finding)
@@ -482,6 +481,39 @@ function processGovulncheckFrame(
     if (parsedFinding.reachable !== undefined) reachableFindings.push(parsedFinding.reachable)
   }
   return { ok: true }
+}
+
+function validateGoOsvFrame(
+  raw: unknown,
+):
+  | { readonly ok: true; readonly id: string; readonly osv: Record<string, unknown> }
+  | { readonly ok: false; readonly reason: string } {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || raw.id.trim() === '') {
+    return { ok: false, reason: 'malformed govulncheck JSON: invalid osv frame' }
+  }
+  if (raw.summary !== undefined && typeof raw.summary !== 'string') {
+    return { ok: false, reason: 'malformed govulncheck JSON: invalid osv summary' }
+  }
+  if (!isValidGoOsvSeverityFields(raw)) {
+    return { ok: false, reason: 'malformed govulncheck JSON: invalid osv severity metadata' }
+  }
+  return { ok: true, id: raw.id.trim(), osv: raw }
+}
+
+function isValidGoOsvSeverityFields(osv: Record<string, unknown>): boolean {
+  if (osv.database_specific !== undefined) {
+    if (!isRecord(osv.database_specific)) return false
+    if (!isOptionalString(osv.database_specific.severity)) return false
+  }
+  if (osv.severity === undefined) return true
+  if (!Array.isArray(osv.severity)) return false
+  return osv.severity.every(isValidGoOsvSeverityEntry)
+}
+
+function isValidGoOsvSeverityEntry(entry: unknown): boolean {
+  if (!isRecord(entry)) return false
+  const score = entry.score
+  return score === undefined || typeof score === 'string' || typeof score === 'number'
 }
 
 function parseGoFindingFrame(
@@ -492,21 +524,29 @@ function parseGoFindingFrame(
   if (!isRecord(raw) || typeof raw.osv !== 'string' || raw.osv.trim() === '') {
     return { ok: false, reason: 'malformed govulncheck JSON: invalid finding osv id' }
   }
-  if (!Array.isArray(raw.trace)) {
-    return { ok: false, reason: 'malformed govulncheck JSON: finding trace must be an array' }
+  if (!Array.isArray(raw.trace) || raw.trace.length === 0) {
+    return { ok: false, reason: 'malformed govulncheck JSON: finding trace must be non-empty' }
   }
   for (const entry of raw.trace) {
     if (!isValidGoTraceEntry(entry)) {
       return { ok: false, reason: 'malformed govulncheck JSON: invalid finding trace entry' }
     }
   }
-  if (raw.trace.length === 0) return { ok: true }
   const topFrame = raw.trace[0] as Record<string, unknown>
+  if (!hasGoTraceIdentity(topFrame)) {
+    return { ok: false, reason: 'malformed govulncheck JSON: finding trace missing module/package' }
+  }
   // Symbol-level reachability requires non-empty trace[0].function; module-only and import-only findings omit it.
   if (typeof topFrame.function !== 'string' || topFrame.function.trim() === '') {
     return { ok: true }
   }
   return { ok: true, reachable: { osvId: raw.osv.trim(), pkg: resolveGoTracePackage(topFrame) } }
+}
+
+function hasGoTraceIdentity(frame: Record<string, unknown>): boolean {
+  const hasModule = typeof frame.module === 'string' && frame.module.trim() !== ''
+  const hasPackage = typeof frame.package === 'string' && frame.package.trim() !== ''
+  return hasModule || hasPackage
 }
 
 function isValidGoTraceEntry(entry: unknown): boolean {
@@ -637,7 +677,7 @@ function scoreFromCvssVector(vector: string): number | undefined {
 }
 
 function severityFromScore(score: number): AuditSeverity {
-  if (score < 0 || score > 10) return 'unknown'
+  if (!Number.isFinite(score) || score < 0 || score > 10) return 'unknown'
   if (score >= 9.0) return 'critical'
   if (score >= 7.0) return 'high'
   if (score >= 4.0) return 'moderate'

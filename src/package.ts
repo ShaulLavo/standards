@@ -159,7 +159,6 @@ function runBoundedProcess(
     let settled = false
     let abortReason: string | undefined
     let killTimer: ReturnType<typeof setTimeout> | undefined
-    let forceTimer: ReturnType<typeof setTimeout> | undefined
     const stdoutChunks: Buffer[] = []
     const stderrChunks: Buffer[] = []
     let stdoutBytes = 0
@@ -169,9 +168,7 @@ function runBoundedProcess(
     const clearTimers = () => {
       if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
       if (killTimer !== undefined) clearTimeout(killTimer)
-      if (forceTimer !== undefined) clearTimeout(forceTimer)
       killTimer = undefined
-      forceTimer = undefined
     }
 
     const rejectOnce = (message: string) => {
@@ -194,8 +191,6 @@ function runBoundedProcess(
       signalChild(child, 'SIGTERM')
       killTimer = setTimeout(() => {
         signalChild(child, 'SIGKILL')
-        forceTimer = setTimeout(() => rejectOnce(message), killGraceMs)
-        forceTimer.unref()
       }, killGraceMs)
     }
 
