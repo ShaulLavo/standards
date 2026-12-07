@@ -566,165 +566,197 @@ describe('structured gate metrics and provenance', () => {
     ).toThrow(GateError)
   })
 
+  const GITHUB_CI_ENV_KEYS = [
+    'GITHUB_ACTIONS',
+    'GITHUB_EVENT_NAME',
+    'GITHUB_SHA',
+    'GITHUB_EVENT_PATH',
+  ] as const
+
+  function restoreEnv(saved: ReadonlyMap<string, string | undefined>): void {
+    for (const [key, value] of saved) {
+      if (value === undefined) {
+        delete process.env[key]
+        continue
+      }
+      process.env[key] = value
+    }
+  }
+
+  function withoutGitHubEnv<T>(fn: () => T): T {
+    const saved = new Map<string, string | undefined>()
+    for (const key of GITHUB_CI_ENV_KEYS) {
+      saved.set(key, process.env[key])
+      delete process.env[key]
+    }
+    try {
+      return fn()
+    } finally {
+      restoreEnv(saved)
+    }
+  }
+
   test('judgeBaseline records baselineAllowed in baseline and zero modes and omits it on zero-input failure', () => {
-    const repo = join(scratch, 'baseline-allowed-metrics')
-    const baselineFile = join(repo, '.baselines', 'dupes.json')
-    mkdirSync(join(repo, '.baselines'), { recursive: true })
-    writeFileSync(
-      baselineFile,
-      `${JSON.stringify({
-        entries: [
-          { key: 'dup-a', allowance: 2, reason: 'tracked debt a' },
-          { key: 'dup-b', allowance: 1, reason: 'tracked debt b' },
-        ],
-      })}\n`,
-    )
-    const gitEnv = {
-      GIT_AUTHOR_NAME: 'test',
-      GIT_AUTHOR_EMAIL: 'test@example.com',
-      GIT_COMMITTER_NAME: 'test',
-      GIT_COMMITTER_EMAIL: 'test@example.com',
-    }
-    for (const gitArgs of [
-      ['init', '-q', '-b', 'main'],
-      ['add', '-A'],
-      ['commit', '-q', '-m', 'base'],
-      ['update-ref', 'refs/remotes/origin/main', 'HEAD'],
-    ]) {
-      const res = Bun.spawnSync(['git'].concat(gitArgs), { cwd: repo, env: gitEnv })
-      expect(res.exitCode).toBe(0)
-    }
+    withoutGitHubEnv(() => {
+      const repo = join(scratch, 'baseline-allowed-metrics')
+      const baselineFile = join(repo, '.baselines', 'dupes.json')
+      mkdirSync(join(repo, '.baselines'), { recursive: true })
+      writeFileSync(
+        baselineFile,
+        `${JSON.stringify({
+          entries: [
+            { key: 'dup-a', allowance: 2, reason: 'tracked debt a' },
+            { key: 'dup-b', allowance: 1, reason: 'tracked debt b' },
+          ],
+        })}\n`,
+      )
+      const gitEnv = {
+        GIT_AUTHOR_NAME: 'test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      }
+      for (const gitArgs of [
+        ['init', '-q', '-b', 'main'],
+        ['add', '-A'],
+        ['commit', '-q', '-m', 'base'],
+        ['update-ref', 'refs/remotes/origin/main', 'HEAD'],
+      ]) {
+        const res = Bun.spawnSync(['git'].concat(gitArgs), { cwd: repo, env: gitEnv })
+        expect(res.exitCode).toBe(0)
+      }
 
-    // Baseline mode with 2 allowed records and 1 unlisted finding -> baselineAllowed = 2.
-    const mixedProduced: Produced = {
-      command: 'dupes',
-      tool: 'jscpd 5.4.3',
-      unit: 'files',
-      scan: {
+      // Baseline mode with 2 allowed records and 1 unlisted finding -> baselineAllowed = 2.
+      const mixedProduced: Produced = {
+        command: 'dupes',
+        tool: 'jscpd 5.4.3',
+        unit: 'files',
+        scan: {
+          inputs: 5,
+          coverage: 'full',
+          records: [
+            { key: 'dup-a', measure: 2 },
+            { key: 'dup-b', measure: 1 },
+            { key: 'dup-new', measure: 1 },
+          ],
+        },
+        details: new Map(),
+      }
+      resetGateNote()
+      const mixedExit = judgeBaseline(mixedProduced, repo, baselineFile, false)
+      const mixedNote = consumeGateNote()
+      expect(mixedExit).toBe(EXIT.findings)
+      expect(mixedNote?.metrics).toEqual({
         inputs: 5,
-        coverage: 'full',
-        records: [
-          { key: 'dup-a', measure: 2 },
-          { key: 'dup-b', measure: 1 },
-          { key: 'dup-new', measure: 1 },
-        ],
-      },
-      details: new Map(),
-    }
-    resetGateNote()
-    const mixedExit = judgeBaseline(mixedProduced, repo, baselineFile, false)
-    const mixedNote = consumeGateNote()
-    expect(mixedExit).toBe(EXIT.findings)
-    expect(mixedNote?.metrics).toEqual({
-      inputs: 5,
-      unit: 'files',
-      findings: 1,
-      baselineAllowed: 2,
-    })
+        unit: 'files',
+        findings: 1,
+        baselineAllowed: 2,
+      })
 
-    // Zero mode (no baseline file) -> baselineAllowed = 0.
-    const zeroProduced: Produced = {
-      command: 'dupes',
-      tool: 'jscpd 5.4.3',
-      unit: 'files',
-      scan: { inputs: 4, coverage: 'full', records: [] },
-      details: new Map(),
-    }
-    resetGateNote()
-    const zeroExit = judgeBaseline(
-      zeroProduced,
-      repo,
-      join(repo, '.baselines', 'missing.json'),
-      false,
-    )
-    const zeroNote = consumeGateNote()
-    expect(zeroExit).toBe(EXIT.pass)
-    expect(zeroNote?.metrics).toEqual({
-      inputs: 4,
-      unit: 'files',
-      findings: 0,
-      baselineAllowed: 0,
-    })
+      // Zero mode (no baseline file) -> baselineAllowed = 0.
+      const zeroProduced: Produced = {
+        command: 'dupes',
+        tool: 'jscpd 5.4.3',
+        unit: 'files',
+        scan: { inputs: 4, coverage: 'full', records: [] },
+        details: new Map(),
+      }
+      resetGateNote()
+      const zeroExit = judgeBaseline(
+        zeroProduced,
+        repo,
+        join(repo, '.baselines', 'missing.json'),
+        false,
+      )
+      const zeroNote = consumeGateNote()
+      expect(zeroExit).toBe(EXIT.pass)
+      expect(zeroNote?.metrics).toEqual({
+        inputs: 4,
+        unit: 'files',
+        findings: 0,
+        baselineAllowed: 0,
+      })
 
-    // Zero-input scan failure -> baselineAllowed must NOT be emitted.
-    const emptyProduced: Produced = {
-      command: 'dupes',
-      tool: 'jscpd 5.4.3',
-      unit: 'files',
-      scan: { inputs: 0, coverage: 'full', records: [] },
-      details: new Map(),
-    }
-    resetGateNote()
-    const emptyExit = judgeBaseline(emptyProduced, repo, baselineFile, false)
-    const emptyNote = consumeGateNote()
-    expect(emptyExit).toBe(EXIT.failed)
-    expect(emptyNote?.metrics).toEqual({ inputs: 0, unit: 'files', findings: 0 })
-    expect(emptyNote?.metrics?.baselineAllowed).toBeUndefined()
+      // Zero-input scan failure -> baselineAllowed must NOT be emitted.
+      const emptyProduced: Produced = {
+        command: 'dupes',
+        tool: 'jscpd 5.4.3',
+        unit: 'files',
+        scan: { inputs: 0, coverage: 'full', records: [] },
+        details: new Map(),
+      }
+      resetGateNote()
+      const emptyExit = judgeBaseline(emptyProduced, repo, baselineFile, false)
+      const emptyNote = consumeGateNote()
+      expect(emptyExit).toBe(EXIT.failed)
+      expect(emptyNote?.metrics).toEqual({ inputs: 0, unit: 'files', findings: 0 })
+      expect(emptyNote?.metrics?.baselineAllowed).toBeUndefined()
 
-    // Base-policy enforcement: entries missing at base or raised above base are NOT counted
-    // as allowed debt, while valid base-permitted entries still are.
-    writeFileSync(
-      baselineFile,
-      `${JSON.stringify({
-        entries: [
-          { key: 'dup-a', allowance: 2, reason: 'unchanged valid debt' },
-          { key: 'dup-b', allowance: 2, reason: 'illegally raised from 1 to 2' },
-          { key: 'dup-added', allowance: 1, reason: 'missing at comparison base' },
-        ],
-      })}\n`,
-    )
-    const policyProduced: Produced = {
-      command: 'dupes',
-      tool: 'jscpd 5.4.3',
-      unit: 'files',
-      scan: {
+      // Base-policy enforcement: entries missing at base or raised above base are NOT counted
+      // as allowed debt, while valid base-permitted entries still are.
+      writeFileSync(
+        baselineFile,
+        `${JSON.stringify({
+          entries: [
+            { key: 'dup-a', allowance: 2, reason: 'unchanged valid debt' },
+            { key: 'dup-b', allowance: 2, reason: 'illegally raised from 1 to 2' },
+            { key: 'dup-added', allowance: 1, reason: 'missing at comparison base' },
+          ],
+        })}\n`,
+      )
+      const policyProduced: Produced = {
+        command: 'dupes',
+        tool: 'jscpd 5.4.3',
+        unit: 'files',
+        scan: {
+          inputs: 6,
+          coverage: 'full',
+          records: [
+            { key: 'dup-a', measure: 2 },
+            { key: 'dup-b', measure: 2 },
+            { key: 'dup-added', measure: 1 },
+            { key: 'dup-unlisted', measure: 1 },
+          ],
+        },
+        details: new Map(),
+      }
+      resetGateNote()
+      const policyExit = judgeBaseline(policyProduced, repo, baselineFile, false)
+      const policyNote = consumeGateNote()
+      expect(policyExit).toBe(EXIT.findings)
+      expect(policyNote?.metrics).toEqual({
         inputs: 6,
-        coverage: 'full',
-        records: [
-          { key: 'dup-a', measure: 2 },
-          { key: 'dup-b', measure: 2 },
-          { key: 'dup-added', measure: 1 },
-          { key: 'dup-unlisted', measure: 1 },
-        ],
-      },
-      details: new Map(),
-    }
-    resetGateNote()
-    const policyExit = judgeBaseline(policyProduced, repo, baselineFile, false)
-    const policyNote = consumeGateNote()
-    expect(policyExit).toBe(EXIT.findings)
-    expect(policyNote?.metrics).toEqual({
-      inputs: 6,
-      unit: 'files',
-      findings: 3,
-      baselineAllowed: 1,
-    })
+        unit: 'files',
+        findings: 3,
+        baselineAllowed: 1,
+      })
 
-    // Shrinking evaluates against the post-shrink baseline: lowering a raised allowance back
-    // to its base allowance restores it as allowed debt.
-    const shrinkProduced: Produced = {
-      command: 'dupes',
-      tool: 'jscpd 5.4.3',
-      unit: 'files',
-      scan: {
+      // Shrinking evaluates against the post-shrink baseline: lowering a raised allowance back
+      // to its base allowance restores it as allowed debt.
+      const shrinkProduced: Produced = {
+        command: 'dupes',
+        tool: 'jscpd 5.4.3',
+        unit: 'files',
+        scan: {
+          inputs: 6,
+          coverage: 'full',
+          records: [
+            { key: 'dup-a', measure: 2 },
+            { key: 'dup-b', measure: 1 },
+          ],
+        },
+        details: new Map(),
+      }
+      resetGateNote()
+      const shrinkExit = judgeBaseline(shrinkProduced, repo, baselineFile, true)
+      const shrinkNote = consumeGateNote()
+      expect(shrinkExit).toBe(EXIT.pass)
+      expect(shrinkNote?.metrics).toEqual({
         inputs: 6,
-        coverage: 'full',
-        records: [
-          { key: 'dup-a', measure: 2 },
-          { key: 'dup-b', measure: 1 },
-        ],
-      },
-      details: new Map(),
-    }
-    resetGateNote()
-    const shrinkExit = judgeBaseline(shrinkProduced, repo, baselineFile, true)
-    const shrinkNote = consumeGateNote()
-    expect(shrinkExit).toBe(EXIT.pass)
-    expect(shrinkNote?.metrics).toEqual({
-      inputs: 6,
-      unit: 'files',
-      findings: 0,
-      baselineAllowed: 2,
+        unit: 'files',
+        findings: 0,
+        baselineAllowed: 2,
+      })
     })
   })
 
