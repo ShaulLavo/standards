@@ -995,8 +995,17 @@ describe('Copier template rendering (no Git history)', () => {
         rustMin !== undefined &&
         compareSemver(parsedVersion, rustMin) >= 0
 
-      // Equivalent < 0.2.2 and unpinned registry specs are always rejected for Rust templates.
-      for (const badSpec of ['0.2.1', 'v0.2.1', 'latest', '0.2.2-rc.1']) {
+      // Equivalent < 0.2.2, unpinned, and malformed registry specs are always rejected for Rust templates.
+      for (const badSpec of [
+        '0.2.1',
+        'v0.2.1',
+        'latest',
+        '0.2.2-rc.1',
+        '0.2.2+bad build',
+        '0.2.2+',
+        '00.2.2',
+        '0.3.0-01',
+      ]) {
         const oldSpecDir = join(scratch, `rust-old-spec-${badSpec.replace(/[^a-z0-9]/gi, '_')}`)
         const oldSpecRun = runCmd(
           [
