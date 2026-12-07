@@ -659,17 +659,15 @@ fn lookup_single_overlay(
     if overlay_has_internal_type_sym(scopes, ov, first) {
         return Some(RootModLookup::NotInternalMod);
     }
-    let ext_ns = overlay_external_namespace(ov, first);
-    if matches!(ext_ns, Some(ExternalNamespace::Type)) {
+    if matches!(
+        overlay_external_namespace(ov, first),
+        Some(ExternalNamespace::Type | ExternalNamespace::Unknown)
+    ) {
         return Some(RootModLookup::NotInternalMod);
     }
-    let glob_hit = lookup_overlay_glob_type_ns(target, scopes, origin_mod, &ov.glob_sources, first);
-    match glob_hit {
+    match lookup_overlay_glob_type_ns(target, scopes, origin_mod, &ov.glob_sources, first) {
         GlobLookupResult::Definite(hit) => Some(hit),
         GlobLookupResult::UnknownExternal => Some(RootModLookup::NotInternalMod),
-        GlobLookupResult::None if matches!(ext_ns, Some(ExternalNamespace::Unknown)) => {
-            Some(RootModLookup::NotInternalMod)
-        }
         GlobLookupResult::None => None,
     }
 }
@@ -708,13 +706,14 @@ fn lookup_overlay_glob_type_ns(
         if !visited.insert((m, via_mod)) {
             continue;
         }
-        match module_direct_type_ns_binding(target, scopes, origin_mod, m, via_mod, name) {
-            GlobLookupResult::Definite(hit) => return GlobLookupResult::Definite(hit),
-            GlobLookupResult::UnknownExternal => saw_unknown_external = true,
-            GlobLookupResult::None => {
-                push_visible_globs(target, scopes, origin_mod, m, via_mod, &mut queue);
-            }
+        let direct = module_direct_type_ns_binding(target, scopes, origin_mod, m, via_mod, name);
+        if let GlobLookupResult::Definite(hit) = direct {
+            return GlobLookupResult::Definite(hit);
         }
+        if matches!(direct, GlobLookupResult::UnknownExternal) {
+            saw_unknown_external = true;
+        }
+        push_visible_globs(target, scopes, origin_mod, m, via_mod, &mut queue);
     }
     if saw_unknown_external {
         return GlobLookupResult::UnknownExternal;
@@ -831,18 +830,217 @@ fn external_binding_namespace(
 }
 
 fn classify_external_namespace(target_segs: &[String]) -> ExternalNamespace {
-    if target_segs.is_empty() {
+    let Some(last) = target_segs.last() else {
         return ExternalNamespace::Unknown;
-    }
+    };
     if target_segs.len() == 1 {
         return ExternalNamespace::Type;
     }
-    if matches!(target_segs[0].as_str(), "std" | "core" | "alloc")
-        && is_known_std_non_type_path(&target_segs[1..])
-    {
+    if !matches!(target_segs[0].as_str(), "std" | "core" | "alloc") {
+        return ExternalNamespace::Unknown;
+    }
+    let rest = &target_segs[1..];
+    if is_known_std_mod_path(rest) {
+        return ExternalNamespace::Type;
+    }
+    if is_upper_const_name(last) || is_known_std_non_type_path(rest) {
         return ExternalNamespace::NonType;
     }
     ExternalNamespace::Unknown
+}
+
+fn is_upper_const_name(ident: &str) -> bool {
+    let mut has_upper = false;
+    for ch in ident.chars() {
+        if ch.is_ascii_uppercase() {
+            has_upper = true;
+            continue;
+        }
+        if !ch.is_ascii_digit() && ch != '_' {
+            return false;
+        }
+    }
+    has_upper
+}
+
+fn is_known_std_mod_path(rest: &[String]) -> bool {
+    let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        [top] => is_std_top_module(top),
+        ["env", "consts"] | ["f16" | "f32" | "f64" | "f128", "consts"] => true,
+        ["ffi", "c_str"] | ["io", "prelude"] | ["os", "fd", "raw"] => true,
+        ["os", sub] => is_std_os_module(sub),
+        ["os", "unix", sub] => matches!(
+            *sub,
+            "ffi" | "fs" | "io" | "net" | "prelude" | "process" | "raw" | "thread"
+        ),
+        ["os", "linux", sub] => matches!(*sub, "fs" | "net" | "process" | "raw"),
+        ["os", "windows", sub] => {
+            matches!(*sub, "ffi" | "fs" | "io" | "prelude" | "process" | "raw")
+        }
+        ["os", "wasi", sub] => matches!(*sub, "ffi" | "fs" | "io" | "net" | "prelude"),
+        ["collections", sub] => matches!(
+            *sub,
+            "binary_heap"
+                | "btree_map"
+                | "btree_set"
+                | "hash_map"
+                | "hash_set"
+                | "linked_list"
+                | "vec_deque"
+        ),
+        ["sync", sub] => matches!(*sub, "atomic" | "mpsc" | "nonpoison" | "poison"),
+        ["prelude", sub] => matches!(
+            *sub,
+            "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024" | "v1"
+        ),
+        ["arch", sub] => is_std_arch_module(sub),
+        _ => false,
+    }
+}
+
+fn is_std_top_module(name: &str) -> bool {
+    matches!(
+        name,
+        "alloc"
+            | "any"
+            | "arch"
+            | "array"
+            | "ascii"
+            | "async_iter"
+            | "backtrace"
+            | "borrow"
+            | "boxed"
+            | "cell"
+            | "char"
+            | "clone"
+            | "cmp"
+            | "collections"
+            | "convert"
+            | "default"
+            | "env"
+            | "error"
+            | "f16"
+            | "f32"
+            | "f64"
+            | "f128"
+            | "ffi"
+            | "fmt"
+            | "fs"
+            | "future"
+            | "hash"
+            | "hint"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "intrinsics"
+            | "io"
+            | "isize"
+            | "iter"
+            | "marker"
+            | "mem"
+            | "net"
+            | "num"
+            | "ops"
+            | "option"
+            | "os"
+            | "panic"
+            | "path"
+            | "pin"
+            | "prelude"
+            | "primitive"
+            | "process"
+            | "ptr"
+            | "range"
+            | "rc"
+            | "result"
+            | "slice"
+            | "str"
+            | "string"
+            | "sync"
+            | "task"
+            | "thread"
+            | "time"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "vec"
+    )
+}
+
+fn is_std_os_module(name: &str) -> bool {
+    matches!(
+        name,
+        "android"
+            | "darwin"
+            | "dragonfly"
+            | "emscripten"
+            | "espidf"
+            | "fd"
+            | "fortanix_sgx"
+            | "freebsd"
+            | "fuchsia"
+            | "haiku"
+            | "hermit"
+            | "horizon"
+            | "hurd"
+            | "illumos"
+            | "ios"
+            | "l4re"
+            | "linux"
+            | "macos"
+            | "netbsd"
+            | "nto"
+            | "openbsd"
+            | "raw"
+            | "redox"
+            | "solaris"
+            | "solid"
+            | "unix"
+            | "vita"
+            | "vxworks"
+            | "wasi"
+            | "windows"
+            | "xous"
+    )
+}
+
+fn is_std_arch_module(name: &str) -> bool {
+    matches!(
+        name,
+        "aarch64"
+            | "arm"
+            | "arm64ec"
+            | "avr"
+            | "bpf"
+            | "csky"
+            | "hexagon"
+            | "loongarch32"
+            | "loongarch64"
+            | "m68k"
+            | "mips"
+            | "mips32r6"
+            | "mips64"
+            | "mips64r6"
+            | "msp430"
+            | "nvptx64"
+            | "powerpc"
+            | "powerpc64"
+            | "riscv32"
+            | "riscv64"
+            | "s390x"
+            | "sparc"
+            | "sparc64"
+            | "wasm32"
+            | "wasm64"
+            | "x86"
+            | "x86_64"
+    )
 }
 
 fn is_known_std_non_type_path(rest: &[String]) -> bool {
@@ -860,8 +1058,18 @@ fn is_known_std_non_type_path(rest: &[String]) -> bool {
             *item,
             "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key"
         ),
-        ["convert", "identity"] | ["fmt", "format"] => true,
+        ["convert", "identity"] | ["pin", "pin"] | ["task", "ready"] => true,
+        [
+            "fmt",
+            "format" | "format_args" | "from_fn" | "write" | "writeln",
+        ] => true,
         ["any", "type_name" | "type_name_of_val"] => true,
+        ["array", "from_fn" | "from_mut" | "from_ref"] => true,
+        [
+            "char",
+            "decode_utf16" | "from_digit" | "from_u32" | "from_u32_unchecked",
+        ] => true,
+        ["future", "pending" | "poll_fn" | "ready"] => true,
         ["iter", item] => matches!(
             *item,
             "empty"
@@ -876,7 +1084,6 @@ fn is_known_std_non_type_path(rest: &[String]) -> bool {
         ),
         ["fs", item] => is_known_std_fs_fn(item),
         ["env", item] => is_known_std_env_fn(item),
-        ["env", "consts", _] | ["f16" | "f32" | "f64" | "f128", "consts", _] => true,
         ["thread", item] => matches!(
             *item,
             "available_parallelism"
@@ -907,11 +1114,15 @@ fn is_known_std_non_type_path(rest: &[String]) -> bool {
             "from_mut" | "from_raw_parts" | "from_raw_parts_mut" | "from_ref",
         ] => true,
         ["sync", "atomic", "compiler_fence" | "fence"] => true,
+        ["sync", "mpsc", "channel" | "sync_channel"] => true,
         [
-            "path",
-            "MAIN_SEPARATOR" | "MAIN_SEPARATOR_STR" | "absolute" | "is_separator",
+            "os",
+            "unix",
+            "fs",
+            "chown" | "chroot" | "lchown" | "symlink",
         ] => true,
-        [num, item] => is_known_std_num_const(num, item),
+        ["os", "windows", "fs", "symlink_dir" | "symlink_file"] => true,
+        ["path", "absolute" | "is_separator"] => true,
         _ => false,
     }
 }
@@ -969,6 +1180,7 @@ fn is_known_std_mem_fn(name: &str) -> bool {
             | "drop"
             | "forget"
             | "needs_drop"
+            | "offset_of"
             | "replace"
             | "size_of"
             | "size_of_val"
@@ -976,6 +1188,7 @@ fn is_known_std_mem_fn(name: &str) -> bool {
             | "take"
             | "transmute"
             | "transmute_copy"
+            | "variant_count"
             | "zeroed"
     )
 }
@@ -987,8 +1200,11 @@ fn is_known_std_ptr_fn(name: &str) -> bool {
             | "addr_of_mut"
             | "copy"
             | "copy_nonoverlapping"
+            | "dangling"
+            | "dangling_mut"
             | "drop_in_place"
             | "eq"
+            | "fn_addr_eq"
             | "from_mut"
             | "from_ref"
             | "null"
@@ -1001,6 +1217,10 @@ fn is_known_std_ptr_fn(name: &str) -> bool {
             | "slice_from_raw_parts_mut"
             | "swap"
             | "swap_nonoverlapping"
+            | "with_exposed_provenance"
+            | "with_exposed_provenance_mut"
+            | "without_provenance"
+            | "without_provenance_mut"
             | "write"
             | "write_bytes"
             | "write_unaligned"
@@ -1050,39 +1270,6 @@ fn is_known_std_env_fn(name: &str) -> bool {
             | "var_os"
             | "vars"
             | "vars_os"
-    )
-}
-
-fn is_known_std_num_const(num: &str, item: &str) -> bool {
-    matches!(
-        num,
-        "i8" | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "f16"
-            | "f32"
-            | "f64"
-            | "f128"
-    ) && matches!(
-        item,
-        "BITS"
-            | "DIGITS"
-            | "EPSILON"
-            | "INFINITY"
-            | "MANTISSA_DIGITS"
-            | "MAX"
-            | "MIN"
-            | "NAN"
-            | "NEG_INFINITY"
-            | "RADIX"
     )
 }
 

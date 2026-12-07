@@ -3329,3 +3329,149 @@ fn round9_and_10_external_aliases_std_env_consts_variant_and_glob_order() {
         );
     }
 }
+
+#[test]
+fn round11_explicit_std_beats_glob_offset_of_unix_epoch_and_reexport_glob() {
+    // 1. Explicit `use std::io as item;` in the same block beats `use crate::a::*;`.
+    let explicit_std = tempdir().unwrap();
+    write_files(
+        explicit_std.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r11-std-io\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod leaf;\n"),
+            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::a::*; use std::io as item; let _ = item::stdout(); }\n",
+            ),
+        ],
+    );
+    let (_m_io, out_io) = run_rust(explicit_std.path(), &Config::default()).unwrap();
+    assert!(
+        out_io.report.complete,
+        "explicit `use std::io as item;` must beat `use crate::a::*;`"
+    );
+
+    // 2. `core::mem::offset_of` and `std::time::UNIX_EPOCH` preserve `caller -> a/item/leaf.rs`
+    //    and fail closed on `item::leaf::typo()`.
+    for (label, b_src) in [
+        ("offset_of", "pub use core::mem::offset_of as item;\n"),
+        ("unix_epoch", "pub use std::time::UNIX_EPOCH as item;\n"),
+    ] {
+        let ok_dir = tempdir().unwrap();
+        write_files(
+            ok_dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"r11-ok\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                ),
+                ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+                ("src/a.rs", "pub mod item;\n"),
+                ("src/a/item.rs", "pub mod leaf;\n"),
+                ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+                ("src/b.rs", b_src),
+                (
+                    "src/caller.rs",
+                    "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::g(); } }\n",
+                ),
+            ],
+        );
+        let (m_ok, out_ok) = run_rust(ok_dir.path(), &Config::default()).unwrap();
+        assert!(out_ok.report.complete, "{label} valid call must complete");
+        let cid = m_ok
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/caller.rs")
+            .unwrap()
+            .id;
+        let lid = m_ok
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/a/item/leaf.rs")
+            .unwrap()
+            .id;
+        assert!(
+            m_ok.edges
+                .iter()
+                .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
+            "{label} must preserve runtime edge to a/item/leaf.rs"
+        );
+
+        let typo_dir = tempdir().unwrap();
+        write_files(
+            typo_dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"r11-typo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                ),
+                ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+                ("src/a.rs", "pub mod item;\n"),
+                ("src/a/item.rs", "pub mod leaf;\n"),
+                ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+                ("src/b.rs", b_src),
+                (
+                    "src/caller.rs",
+                    "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::typo(); } }\n",
+                ),
+            ],
+        );
+        let (_m_t, out_t) = run_rust(typo_dir.path(), &Config::default()).unwrap();
+        assert_eq!(out_t.exit_code, EXIT_ERROR);
+        assert!(
+            !out_t.report.complete,
+            "{label} must fail closed on item::leaf::typo()"
+        );
+    }
+
+    // 3. Re-export glob alongside unknown external (`b.rs`: `pub use syn::parse_str as item; pub use crate::a::*;`)
+    //    must still reach `a::item` and emit `caller.rs -> a/item/leaf.rs`.
+    let reexp_glob = tempdir().unwrap();
+    write_files(
+        reexp_glob.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r11-reexp\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsyn = \"=2.0.119\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod leaf;\n"),
+            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+            (
+                "src/b.rs",
+                "pub use syn::parse_str as item;\npub use crate::a::*;\n",
+            ),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::b::*; item::leaf::g(); }\n",
+            ),
+        ],
+    );
+    let (m_rg, out_rg) = run_rust(reexp_glob.path(), &Config::default()).unwrap();
+    assert!(out_rg.report.complete);
+    let cid = m_rg
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/caller.rs")
+        .unwrap()
+        .id;
+    let lid = m_rg
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/a/item/leaf.rs")
+        .unwrap()
+        .id;
+    assert!(
+        m_rg.edges
+            .iter()
+            .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
+        "unknown external re-export in b must still follow b's visible glob exports to a::item"
+    );
+}
