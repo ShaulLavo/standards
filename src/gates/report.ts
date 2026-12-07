@@ -510,7 +510,8 @@ function safeWriteStderr(text: string): void {
   }
 }
 
-function attachPipeStream(
+/** Streams child stdout/stderr to a destination while scanning and preserving backpressure. */
+export function attachPipeStream(
   src: NodeJS.ReadableStream | null,
   dest: NodeJS.WritableStream,
   streamName: 'stdout' | 'stderr',

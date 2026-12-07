@@ -1,22 +1,16 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { spawn } from 'node:child_process'
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough, Writable } from 'node:stream'
 import { marked } from 'marked'
 import { renderCodequalityDetails, renderCodequalityReport } from '../src/codequality/render.ts'
 import type { Report as CodequalityReport } from '../src/codequality/report.ts'
-import { runReportedCommand } from '../src/gates/report.ts'
+import { attachPipeStream, runReportedCommand } from '../src/gates/report.ts'
 import { parseCandidateVerdicts } from '../src/merge/verdicts.ts'
+import { createLogScanner } from '../src/report-warnings.ts'
 import {
   MAX_DETAILS_CHARS,
   MAX_DETAILS_LINES,
@@ -2420,154 +2414,65 @@ describe('standards report run and report record --log-file', () => {
     expect(rec?.excerpt).not.toContain(token)
   })
 
-  test('report run maintains stdout backpressure across direct child exit with an unread reader', async () => {
-    const dir = join(scratch, 'report-run-backpressure')
-    const markerFile = join(scratch, 'bp-marker.txt')
-    const backpressureFile = join(scratch, 'bp-hit.txt')
-    const descendantStartedFile = join(scratch, 'bp-descendant-started.txt')
-    const parentExitedFile = join(scratch, 'bp-parent-exited.txt')
-    const pidFile = join(scratch, 'bp-descendant.pid')
-    const preloadFile = join(scratch, 'bp-preload.mjs')
-    writeFileSync(
-      preloadFile,
-      [
-        "import { writeFileSync } from 'node:fs'",
-        'const origWrite = process.stdout.write.bind(process.stdout)',
-        'let signaled = false',
-        'process.stdout.write = (...args) => {',
-        '  const ok = origWrite(...args)',
-        '  if (!ok && !signaled) {',
-        '    signaled = true',
-        `    writeFileSync(${JSON.stringify(backpressureFile)}, '1')`,
-        '  }',
-        '  return ok',
-        '}',
-      ].join('\n'),
-    )
-    const descendantCode = `
-      const fs = require('node:fs');
-      setTimeout(() => {
-        fs.writeFileSync(${JSON.stringify(descendantStartedFile)}, '1');
-        const chunk = Buffer.from(('a'.repeat(4095) + '\\n').repeat(16));
-        for (let i = 0; i < 128; i += 1) {
-          try {
-            fs.writeSync(1, chunk);
-          } catch {
-            process.exit(0);
-          }
+  test('attachPipeStream reasserts pause on backpressure after external resume while deduplicating drain listeners', () => {
+    const src = new PassThrough()
+    const received: string[] = []
+    let releasePending: (() => void) | undefined
+    let holdWrites = true
+    const dest = new Writable({
+      highWaterMark: 16,
+      write(chunk: Buffer, _encoding, callback) {
+        received.push(chunk.toString('utf8'))
+        if (holdWrites) {
+          releasePending = () => callback()
+          return
         }
-        fs.writeFileSync(${JSON.stringify(markerFile)}, 'done');
-      }, 200);
-    `
-    // Pump 4 KiB lines until the wrapper explicitly signals that process.stdout.write returned
-    // false (waitingDrain=true), guaranteeing pre-exit backpressure independent of scheduling.
-    const parentCode = `
-      const fs = require('node:fs');
-      const { spawn } = require('node:child_process');
-      const line = 'x'.repeat(4095) + '\\n';
-      let finished = false;
-      function finish() {
-        if (finished) return;
-        finished = true;
-        const child = spawn('node', ['-e', ${JSON.stringify(descendantCode)}], {
-          stdio: ['ignore', 'inherit', 'inherit'],
-          detached: true,
-        });
-        fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
-        child.unref();
-        fs.writeFileSync(${JSON.stringify(parentExitedFile)}, '1');
-        process.exit(0);
-      }
-      const checkTimer = setInterval(() => {
-        if (fs.existsSync(${JSON.stringify(backpressureFile)})) {
-          clearInterval(checkTimer);
-          finish();
-        }
-      }, 10);
-      function pump() {
-        while (!finished) {
-          if (fs.existsSync(${JSON.stringify(backpressureFile)})) {
-            clearInterval(checkTimer);
-            finish();
-            return;
-          }
-          if (!process.stdout.write(line)) {
-            process.stdout.once('drain', pump);
-            return;
-          }
-        }
-      }
-      pump();
-    `
-    const wrapper = spawn(
-      'node',
-      [
-        '--import',
-        preloadFile,
-        CLI,
-        'report',
-        'run',
-        '--gate',
-        'bp',
-        '--dir',
-        dir,
-        '--',
-        'node',
-        '-e',
-        parentCode,
-      ],
-      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
-    )
-    wrapper.stderr.resume()
-    const exitPromise = new Promise<number | null>((resolveExit, rejectExit) => {
-      wrapper.once('error', rejectExit)
-      wrapper.once('exit', (code) => resolveExit(code))
+        callback()
+      },
     })
+    const scanner = createLogScanner()
+    const detach = attachPipeStream(src, dest, 'stdout', scanner)
     try {
-      // Wait for pre-exit backpressure, direct child exit, and the descendant entering its 8 MiB
-      // write loop before asserting the descendant stays blocked while stdout is unread.
-      await waitForFile(backpressureFile, 3_000)
-      await waitForFile(parentExitedFile, 3_000)
-      await waitForFile(descendantStartedFile, 3_000)
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 250))
-      expect(existsSync(markerFile)).toBe(false)
+      // Chunk 1 exceeds dest highWaterMark while write is held -> backpressure pauses src and registers one drain listener.
+      src.write('a'.repeat(32) + '\n')
+      expect(src.isPaused()).toBe(true)
+      expect(dest.listenerCount('drain')).toBe(1)
 
-      // Once the reader consumes stdout, backpressure releases and the wrapper exits cleanly.
-      wrapper.stdout.resume()
-      const exitCode = await exitPromise
-      expect(exitCode).toBe(0)
-      expect(existsSync(markerFile)).toBe(true)
+      // Simulate Node resuming child stdio on direct child exit while drain is still pending.
+      src.resume()
+      expect(src.isPaused()).toBe(false)
+
+      // Chunk 2 arrives from a descendant while drain is still pending -> src must pause again and keep exactly one drain listener.
+      src.write('go: warning: post-exit warning\n')
+      expect(src.isPaused()).toBe(true)
+      expect(dest.listenerCount('drain')).toBe(1)
+
+      // Releasing the destination drains pending chunks, resumes src, and delivers subsequent chunks cleanly.
+      holdWrites = false
+      const release = releasePending
+      releasePending = undefined
+      release?.()
+      expect(src.isPaused()).toBe(false)
+      expect(dest.listenerCount('drain')).toBe(0)
+
+      src.write('after-drain\n')
+      src.end()
+      expect(received.join('')).toBe(
+        `${'a'.repeat(32)}\ngo: warning: post-exit warning\nafter-drain\n`,
+      )
+      const scanned = scanner.finalize()
+      expect(scanned.totalWarnings).toBe(1)
+      expect(scanned.warningsText).toContain('post-exit warning')
     } finally {
-      wrapper.stdout.destroy()
-      wrapper.kill('SIGKILL')
-      killPidFile(pidFile)
+      detach()
     }
   })
 })
-
-async function waitForFile(path: string, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!existsSync(path)) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`)
-    await new Promise((resolveTick) => setTimeout(resolveTick, 20))
-  }
-}
 
 async function waitForRecordCount(dir: string, count: number, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (readReportDir(dir).gates.length < count) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} gate record(s)`)
     await new Promise((resolveTick) => setTimeout(resolveTick, 20))
-  }
-}
-
-function killPidFile(pidFile: string): void {
-  if (!existsSync(pidFile)) return
-  const pid = Number(readFileSync(pidFile, 'utf8').trim())
-  if (!Number.isInteger(pid) || pid <= 0) return
-  try {
-    process.kill(pid, 'SIGKILL')
-  } catch {
-    // Already exited.
   }
 }
