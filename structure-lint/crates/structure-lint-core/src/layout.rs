@@ -193,7 +193,7 @@ mod tests {
             );
             model.add_file(format!("scripts/z{i}.zig"), Language::Zig, PackageId(1), 10);
         }
-        let outcome = crate::engine::evaluate(&model, &config, &[]);
+        let outcome = crate::engine::evaluate(&model, &config, &[], &[]);
         let mut keys: Vec<String> = outcome
             .report
             .findings

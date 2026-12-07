@@ -371,3 +371,225 @@ fn explicit_projects_route_by_language_and_reject_unowned_entries() {
             .contains("is not owned by any selected language frontend")
     );
 }
+
+#[test]
+fn managed_mode_enforces_scope_only_config_mixed_projects_and_per_lang_completeness() {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("web/src")).unwrap();
+    std::fs::create_dir_all(dir.path().join("api")).unwrap();
+    std::fs::write(
+        dir.path().join("structure-lint.toml"),
+        "projects = [\"web/tsconfig.json\", \"api/go.mod\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("web/tsconfig.json"),
+        r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("web/src/index.ts"), "export const x = 1;\n").unwrap();
+    std::fs::write(
+        dir.path().join("api/go.mod"),
+        "module example.com/api\n\ngo 1.26.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("api/main.go"),
+        "package main\n\nfunc main() {}\n",
+    )
+    .unwrap();
+
+    // 1. Mixed-repo shared `projects` works under both `--managed --lang ts` and `--managed --lang go`.
+    let ts_run = bin()
+        .args([
+            dir.path().to_str().unwrap(),
+            "--managed",
+            "--lang",
+            "ts",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ts_run.status.code(), Some(0));
+    let ts_json: serde_json::Value = serde_json::from_slice(&ts_run.stdout).unwrap();
+    assert_eq!(ts_json["complete"], true);
+    assert_eq!(ts_json["files"], 1);
+    assert_eq!(ts_json["languages"]["ts"], 1);
+
+    let go_run = bin()
+        .args([
+            dir.path().to_str().unwrap(),
+            "--managed",
+            "--lang",
+            "go",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(go_run.status.code(), Some(0));
+    let go_json: serde_json::Value = serde_json::from_slice(&go_run.stdout).unwrap();
+    assert_eq!(go_json["complete"], true);
+    assert_eq!(go_json["files"], 1);
+    assert_eq!(go_json["languages"]["go"], 1);
+
+    // 2. Requesting a language absent from explicit `projects` fails closed.
+    let missing_proj = bin()
+        .args([
+            dir.path().to_str().unwrap(),
+            "--managed",
+            "--lang",
+            "rust",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_proj.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&missing_proj.stderr)
+            .contains("no entries owned by requested language \"rust\"")
+    );
+
+    // 3. Per-language completeness fails closed in `--json`, `--graph json`, and text output, naming the missing language.
+    let partial_lang = bin()
+        .args([
+            dir.path().join("api").to_str().unwrap(),
+            "--lang",
+            "go,rust",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(partial_lang.status.code(), Some(2));
+    let partial_json: serde_json::Value = serde_json::from_slice(&partial_lang.stdout).unwrap();
+    assert_eq!(partial_json["complete"], false);
+
+    let partial_graph = bin()
+        .args([
+            dir.path().join("api").to_str().unwrap(),
+            "--lang",
+            "go,rust",
+            "--graph",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(partial_graph.status.code(), Some(2));
+    assert!(partial_graph.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&partial_graph.stderr).contains("rust"));
+
+    let partial_text = bin()
+        .args([
+            dir.path().join("api").to_str().unwrap(),
+            "--lang",
+            "go,rust",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(partial_text.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&partial_text.stdout).contains("rust"));
+
+    // 4. Managed CLI rejects missing --lang, metadata flags, and overriding flags.
+    for bad_args in [
+        vec!["--managed", "--json"],
+        vec!["--managed", "--list-rules"],
+        vec![
+            "--managed",
+            "--lang",
+            "go",
+            "--rule",
+            "long-file",
+            "--explain",
+            "long-file",
+        ],
+        vec!["--managed", "--lang", "go", "--rule", "long-file", "--json"],
+        vec![
+            "--managed",
+            "--lang",
+            "go",
+            "--go-target",
+            "darwin/arm64",
+            "--json",
+        ],
+        vec!["--managed", "--lang", "go", "--graph", "json"],
+    ] {
+        let mut args = vec![dir.path().to_str().unwrap()];
+        args.extend(bad_args);
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+
+    // 5. Managed mode rejects missing sibling-looking entries and unowned entries in `projects`.
+    for bad_projects in [
+        "projects = [\"api/go.mod\", \"web/typo.json\"]\n",
+        "projects = [\"web/tsconfig.json\", \"api/go.mod\", \"bogus.py\"]\n",
+    ] {
+        std::fs::write(dir.path().join("structure-lint.toml"), bad_projects).unwrap();
+        let out = bin()
+            .args([
+                dir.path().to_str().unwrap(),
+                "--managed",
+                "--lang",
+                "go",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_projects:?}"
+        );
+    }
+
+    // 6. Managed mode rejects non-scope config keys and empty `projects`.
+    for bad_toml in [
+        "projects = []\n",
+        "[rules]\nlong-file = false\n",
+        "languages = [\"go\"]\n",
+        "go_target = \"darwin/arm64\"\n",
+    ] {
+        std::fs::write(dir.path().join("structure-lint.toml"), bad_toml).unwrap();
+        let out = bin()
+            .args([
+                dir.path().to_str().unwrap(),
+                "--managed",
+                "--lang",
+                "go",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_toml:?}"
+        );
+    }
+
+    // 7. Managed mode rejects `.unknot.allow` and `.unknot.json`.
+    std::fs::write(
+        dir.path().join("structure-lint.toml"),
+        "projects = [\"web/tsconfig.json\", \"api/go.mod\"]\n",
+    )
+    .unwrap();
+    for forbidden in [".unknot.allow", ".unknot.json"] {
+        let path = dir.path().join(forbidden);
+        std::fs::write(&path, "{}\n").unwrap();
+        let out = bin()
+            .args([
+                dir.path().to_str().unwrap(),
+                "--managed",
+                "--lang",
+                "go",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {forbidden}"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+}

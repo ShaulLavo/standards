@@ -31,7 +31,7 @@ fn run_rust(
     RustFrontend
         .collect(root, config, &mut model, CollectMode::Full)
         .map_err(|err| err.to_string())?;
-    let outcome = evaluate(&model, config, &[]);
+    let outcome = evaluate(&model, config, &[], &[]);
     Ok((model, outcome))
 }
 
@@ -40,7 +40,7 @@ fn scan_rust(root: &Path, config: &Config) -> (Model, structure_lint_core::engin
     RustFrontend
         .collect(root, config, &mut model, CollectMode::Full)
         .expect("rust collect should succeed");
-    let outcome = evaluate(&model, config, &[]);
+    let outcome = evaluate(&model, config, &[], &[]);
     (model, outcome)
 }
 

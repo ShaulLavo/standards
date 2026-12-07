@@ -1654,7 +1654,7 @@ mod tests {
             line: 2,
         });
 
-        let outcome = crate::engine::evaluate(&model, &crate::config::Config::default(), &[]);
+        let outcome = crate::engine::evaluate(&model, &crate::config::Config::default(), &[], &[]);
         let mut keys: Vec<String> = outcome
             .report
             .findings
@@ -1711,7 +1711,7 @@ mod tests {
             line: 2,
         });
 
-        let outcome = crate::engine::evaluate(&model, &crate::config::Config::default(), &[]);
+        let outcome = crate::engine::evaluate(&model, &crate::config::Config::default(), &[], &[]);
         let mut keys: Vec<String> = outcome
             .report
             .findings
@@ -1768,7 +1768,7 @@ mod tests {
             line: 2,
         });
 
-        let outcome = crate::engine::evaluate(&model, &crate::config::Config::default(), &[]);
+        let outcome = crate::engine::evaluate(&model, &crate::config::Config::default(), &[], &[]);
         let zig_imports: Vec<_> = outcome
             .report
             .findings
@@ -2262,7 +2262,8 @@ mod tests {
                 });
             }
             crate::report::render_json(
-                &crate::engine::evaluate(&model, &crate::config::Config::default(), &[]).report,
+                &crate::engine::evaluate(&model, &crate::config::Config::default(), &[], &[])
+                    .report,
             )
         };
 

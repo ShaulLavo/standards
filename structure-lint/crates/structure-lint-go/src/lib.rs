@@ -3,6 +3,7 @@ pub mod extract;
 pub mod loader;
 pub mod modfile;
 pub mod rules;
+pub mod string_domains;
 pub mod syslist;
 
 use crate::loader::{load_go_workspace, owns_go_project};

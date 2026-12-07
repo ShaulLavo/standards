@@ -1,3 +1,4 @@
+use crate::engine::missing_required_languages;
 use crate::model::{EdgeKind, Finding, Model, UnresolvedImport};
 use crate::rules::Language;
 use crate::{SCHEMA_VERSION, TOOL_NAME, TOOL_VERSION};
@@ -56,7 +57,7 @@ fn edge_kind_label(kind: EdgeKind) -> &'static str {
     }
 }
 
-pub fn build_graph_report(model: &Model) -> GraphReport {
+pub fn build_graph_report(model: &Model, required_languages: &[Language]) -> GraphReport {
     let mut files: Vec<GraphFile> = model
         .files
         .iter()
@@ -87,7 +88,8 @@ pub fn build_graph_report(model: &Model) -> GraphReport {
     unresolved_imports.sort();
     unresolved_imports.dedup();
     let unresolved_internal = unresolved_imports.len();
-    let complete = !files.is_empty() && unresolved_internal == 0;
+    let missing_langs = missing_required_languages(&model.language_counts(), required_languages);
+    let complete = !files.is_empty() && unresolved_internal == 0 && missing_langs.is_empty();
 
     GraphReport {
         schema_version: SCHEMA_VERSION,
@@ -109,7 +111,11 @@ pub fn render_graph_json(graph: &GraphReport) -> String {
     serde_json::to_string_pretty(graph).expect("GraphReport serialization is infallible")
 }
 
-pub fn format_incomplete_diagnostics(files: usize, unresolved: &[UnresolvedImport]) -> String {
+pub fn format_incomplete_diagnostics(
+    files: usize,
+    unresolved: &[UnresolvedImport],
+    missing_languages: &[Language],
+) -> String {
     let mut lines = Vec::new();
     for item in unresolved {
         lines.push(format!(
@@ -117,8 +123,22 @@ pub fn format_incomplete_diagnostics(files: usize, unresolved: &[UnresolvedImpor
             item.file, item.line, item.specifier, item.reason
         ));
     }
+    if !missing_languages.is_empty() {
+        let names = missing_languages
+            .iter()
+            .map(|l| l.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "error[missing-language]: requested language(s) scanned zero files: {names}"
+        ));
+    }
     if files == 0 {
         lines.push(format!("{TOOL_NAME}: no in-scope source files found"));
+    } else if !missing_languages.is_empty() && unresolved.is_empty() {
+        lines.push(format!(
+            "{TOOL_NAME}: incomplete scan ({files} files, missing requested language coverage)"
+        ));
     } else {
         lines.push(format!(
             "{TOOL_NAME}: incomplete scan ({files} files, {} unresolved internal imports)",
@@ -178,7 +198,7 @@ pub fn render_json(report: &JsonReport) -> String {
     serde_json::to_string_pretty(report).expect("JsonReport serialization is infallible")
 }
 
-pub fn render_text(report: &JsonReport) -> String {
+pub fn render_text(report: &JsonReport, missing_languages: &[Language]) -> String {
     let mut blocks = Vec::new();
     for finding in &report.findings {
         let mut lines = vec![
@@ -201,11 +221,29 @@ pub fn render_text(report: &JsonReport) -> String {
         ));
     }
 
+    if !missing_languages.is_empty() {
+        let names = missing_languages
+            .iter()
+            .map(|l| l.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        blocks.push(format!(
+            "error[missing-language]: requested language(s) scanned zero files: {names}"
+        ));
+    }
+
     let status = if !report.complete {
-        format!(
-            "{TOOL_NAME}: incomplete scan ({} files, {} unresolved internal imports)",
-            report.files, report.unresolved_internal
-        )
+        if !missing_languages.is_empty() && report.unresolved_internal == 0 {
+            format!(
+                "{TOOL_NAME}: incomplete scan ({} files, missing requested language coverage)",
+                report.files
+            )
+        } else {
+            format!(
+                "{TOOL_NAME}: incomplete scan ({} files, {} unresolved internal imports)",
+                report.files, report.unresolved_internal
+            )
+        }
     } else {
         format!(
             "{TOOL_NAME}: {} files, {} findings",

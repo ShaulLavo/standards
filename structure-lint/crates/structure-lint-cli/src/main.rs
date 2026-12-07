@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use structure_lint_core::config::Config;
 use structure_lint_core::engine::{
-    CollectMode, EXIT_CLEAN, EXIT_ERROR, LanguageFrontend, evaluate,
+    CollectMode, EXIT_CLEAN, EXIT_ERROR, LanguageFrontend, evaluate, missing_required_languages,
 };
 use structure_lint_core::model::Model;
 use structure_lint_core::report::{
@@ -64,6 +64,10 @@ struct Cli {
     #[arg(long, value_name = "GOOS/GOARCH")]
     go_target: Option<String>,
 
+    /// Enforce managed gate policy (scope-only config, no exemptions, explicit --lang, default rules).
+    #[arg(long)]
+    managed: bool,
+
     /// Comma-separated rule IDs to run.
     #[arg(long, value_delimiter = ',')]
     rule: Vec<String>,
@@ -101,6 +105,9 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<i32, String> {
+    if cli.managed {
+        validate_managed_cli(&cli)?;
+    }
     if cli.list_rules {
         println!("{}", format_rule_list());
         return Ok(EXIT_CLEAN);
@@ -127,7 +134,11 @@ fn run(cli: Cli) -> Result<i32, String> {
         return Err(format!("{}: not a directory", root.display()));
     }
 
-    let mut config = Config::load(&root).map_err(|err| err.to_string())?;
+    let mut config = if cli.managed {
+        Config::load_managed(&root).map_err(|err| err.to_string())?
+    } else {
+        Config::load(&root).map_err(|err| err.to_string())?
+    };
     if let Some(target) = cli.rust_target {
         if target.trim().is_empty() {
             return Err("--rust-target must not be empty".to_string());
@@ -142,6 +153,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         config.go_target = Some(target);
     }
     let effective_langs = requested_langs
+        .clone()
         .or_else(|| config.languages.clone())
         .unwrap_or_else(|| Language::ALL.to_vec());
 
@@ -195,19 +207,29 @@ fn run(cli: Cli) -> Result<i32, String> {
             .map_err(|err| err.to_string())?;
     }
 
+    let required_langs: Vec<Language> = requested_langs
+        .clone()
+        .or_else(|| config.languages.clone())
+        .unwrap_or_default();
+    let missing_langs = missing_required_languages(&model.language_counts(), &required_langs);
+
     if let Some(GraphFormat::Json) = cli.graph {
-        let graph = build_graph_report(&model);
+        let graph = build_graph_report(&model, &required_langs);
         if !graph.complete {
             eprintln!(
                 "{}",
-                format_incomplete_diagnostics(graph.files.len(), &graph.unresolved_imports)
+                format_incomplete_diagnostics(
+                    graph.files.len(),
+                    &graph.unresolved_imports,
+                    &missing_langs,
+                )
             );
             return Ok(EXIT_ERROR);
         }
         println!("{}", render_graph_json(&graph));
         return Ok(EXIT_CLEAN);
     }
-    let outcome = evaluate(&model, &config, &cli.rule);
+    let outcome = evaluate(&model, &config, &cli.rule, &required_langs);
     let format = if cli.json {
         OutputFormat::Json
     } else {
@@ -217,7 +239,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         }
     };
     let rendered = match format {
-        OutputFormat::Text => render_text(&outcome.report),
+        OutputFormat::Text => render_text(&outcome.report, &missing_langs),
         OutputFormat::Json => render_json(&outcome.report),
     };
     println!("{rendered}");
@@ -253,6 +275,34 @@ fn frontend_config(
     Some(cloned)
 }
 
+fn validate_managed_cli(cli: &Cli) -> Result<(), String> {
+    if cli.list_rules {
+        return Err("--list-rules is not allowed with --managed".to_string());
+    }
+    if cli.explain.is_some() {
+        return Err("--explain is not allowed with --managed".to_string());
+    }
+    if cli.lang.is_empty() {
+        return Err("--managed requires an explicit --lang selection".to_string());
+    }
+    if !cli.rule.is_empty() {
+        return Err("--rule is not allowed with --managed".to_string());
+    }
+    if cli.rust_target.is_some() {
+        return Err("--rust-target is not allowed with --managed".to_string());
+    }
+    if !cli.rust_cfg.is_empty() {
+        return Err("--rust-cfg is not allowed with --managed".to_string());
+    }
+    if cli.go_target.is_some() {
+        return Err("--go-target is not allowed with --managed".to_string());
+    }
+    if cli.graph.is_some() {
+        return Err("--graph is not allowed with --managed".to_string());
+    }
+    Ok(())
+}
+
 fn route_explicit_projects(
     root: &Path,
     entries: &[String],
@@ -278,6 +328,15 @@ fn route_explicit_projects(
             routed.entry(lang).or_default().push(entry.clone());
         }
     }
+    if explicit_lang_selected {
+        for lang in &selected_langs {
+            if !routed.contains_key(lang) {
+                return Err(format!(
+                    "explicit projects list has no entries owned by requested language \"{lang}\""
+                ));
+            }
+        }
+    }
     Ok(routed)
 }
 
@@ -294,23 +353,47 @@ fn resolve_entry_owners(
         .map(|fe| fe.language())
         .collect();
     if owners.is_empty() {
-        if explicit_lang_selected && selected_langs.len() == 1 {
-            return Ok(selected_langs.to_vec());
-        }
         return Err(format!(
             "explicit project \"{entry}\" is not owned by any selected language frontend"
         ));
     }
+    verify_project_entry_exists_in_root(root, entry)?;
     let matched: Vec<Language> = owners
         .into_iter()
         .filter(|lang| selected_langs.contains(lang))
         .collect();
     if matched.is_empty() {
+        if explicit_lang_selected {
+            return Ok(Vec::new());
+        }
         return Err(format!(
             "explicit project \"{entry}\" is not owned by any selected language frontend"
         ));
     }
     Ok(matched)
+}
+
+fn verify_project_entry_exists_in_root(root: &Path, entry: &str) -> Result<(), String> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return Err("explicit project entry must not be empty".to_string());
+    }
+    let raw = Path::new(trimmed);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
+    let resolved = candidate
+        .canonicalize()
+        .map_err(|err| format!("explicit project \"{entry}\" cannot be resolved: {err}"))?;
+    if !resolved.starts_with(root) {
+        return Err(format!(
+            "explicit project \"{entry}\" escapes scan root {}",
+            root.display()
+        ));
+    }
+    Ok(())
 }
 
 fn registered_frontends() -> Vec<Box<dyn LanguageFrontend>> {

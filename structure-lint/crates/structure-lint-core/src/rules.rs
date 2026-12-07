@@ -207,6 +207,14 @@ pub const RULES: &[RuleSpec] = &[
         fix: "Split cohesive responsibilities into separate Go packages with narrow exported APIs.",
     },
     RuleSpec {
+        id: "scattered-string-domain",
+        unit: "sites",
+        languages: GO_ONLY,
+        options: &[],
+        summary: "An identifier-like string literal participating in a multi-value comparison or switch is scattered across multiple files of the same Go package.",
+        fix: "Define a typed string or iota const enum in the owning package and reference its constants instead of raw string literals.",
+    },
+    RuleSpec {
         id: "wide-directory",
         unit: "entries",
         languages: ALL_LANGS,
