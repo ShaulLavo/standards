@@ -36,6 +36,7 @@ interface UpsertCommentInput {
   readonly apiUrl: string
   readonly repo: string
   readonly pr: number
+  readonly expectedHeadSha?: string
   readonly marker: string
   readonly body: string
   readonly token: string
@@ -69,7 +70,9 @@ export async function report(cwd: string, args: readonly string[]): Promise<numb
   const serverUrl = trimTrailingSlashes(nonEmpty(env.GITHUB_SERVER_URL) ?? DEFAULT_SERVER_URL)
   const runUrl = options.runUrl ?? defaultRunUrl(env)
   const pr = options.pr ?? event.pr
-  const sha = options.sha ?? event.sha ?? nonEmpty(env.GITHUB_SHA)
+  const eventSha = pr !== undefined && pr === event.pr ? event.sha : undefined
+  const expectedHeadSha = options.sha ?? eventSha
+  const sha = expectedHeadSha ?? nonEmpty(env.GITHUB_SHA)
 
   const loaded = readReportDir(dir)
   for (const problem of loaded.invalid) {
@@ -109,12 +112,19 @@ export async function report(cwd: string, args: readonly string[]): Promise<numb
     )
     return EXIT.pass
   }
+  if (event.pr !== undefined && pr === event.pr && expectedHeadSha === undefined) {
+    process.stderr.write(
+      `standards report: warning: skipping PR #${pr} comment (missing pull_request.head.sha in event payload); continuing.\n`,
+    )
+    return EXIT.pass
+  }
   const apiUrl = trimTrailingSlashes(nonEmpty(env.GITHUB_API_URL) ?? DEFAULT_API_URL)
   const commentMarkdown = renderReport({ ...renderInput, maxChars: MAX_COMMENT_CHARS })
   await upsertStickyComment({
     apiUrl,
     repo,
     pr,
+    expectedHeadSha,
     marker: options.marker,
     body: commentMarkdown,
     token,
@@ -390,7 +400,7 @@ function assignFlag(flag: string, value: string, target: MutableOptions): void {
     return
   }
   if (flag === '--sha') {
-    target.sha = value
+    target.sha = requireNonBlank(value, '--sha')
     return
   }
   if (flag === '--run-url') {
@@ -449,8 +459,7 @@ function readPullRequestEvent(env: NodeJS.ProcessEnv): PullRequestEvent {
       : undefined
   const head = isRecord(pullRequest.head) ? pullRequest.head : undefined
   const base = isRecord(pullRequest.base) ? pullRequest.base : undefined
-  const sha =
-    head !== undefined && typeof head.sha === 'string' && head.sha !== '' ? head.sha : undefined
+  const sha = head !== undefined && typeof head.sha === 'string' ? nonEmpty(head.sha) : undefined
   return { pr, sha, isFork: isForkPullRequest(head, base) }
 }
 
@@ -484,6 +493,8 @@ function readJsonObjectQuietly(path: string): Record<string, unknown> | undefine
 async function upsertStickyComment(input: UpsertCommentInput): Promise<void> {
   const headers = githubHeaders(input.token)
   try {
+    const headCheck = await checkPullRequestHead(input, headers)
+    if (!headCheck.shouldComment) return
     const existing = await findStickyCommentId(input, headers)
     if (!existing.ok) {
       warnCommentApi(`failed to list comments on PR #${input.pr}`, existing.detail, input.token)
@@ -494,6 +505,52 @@ async function upsertStickyComment(input: UpsertCommentInput): Promise<void> {
     const detail = error instanceof Error ? error.message : String(error)
     warnCommentApi(`failed to update comment on PR #${input.pr}`, detail, input.token)
   }
+}
+
+async function checkPullRequestHead(
+  input: UpsertCommentInput,
+  headers: Readonly<Record<string, string>>,
+): Promise<{ readonly shouldComment: boolean }> {
+  if (input.expectedHeadSha === undefined) return { shouldComment: true }
+  const liveHead = await fetchPullRequestHeadSha(input, headers)
+  if (!liveHead.ok) {
+    warnCommentApi(`failed to verify current head of PR #${input.pr}`, liveHead.detail, input.token)
+    return { shouldComment: false }
+  }
+  if (liveHead.sha.toLowerCase() !== input.expectedHeadSha.toLowerCase()) {
+    process.stdout.write(
+      `standards report: skipping PR #${input.pr} comment (stale head ${input.expectedHeadSha.slice(0, 7)}; current PR head is ${liveHead.sha.slice(0, 7)}).\n`,
+    )
+    return { shouldComment: false }
+  }
+  return { shouldComment: true }
+}
+
+async function fetchPullRequestHeadSha(
+  input: UpsertCommentInput,
+  headers: Readonly<Record<string, string>>,
+): Promise<
+  { readonly ok: true; readonly sha: string } | { readonly ok: false; readonly detail: string }
+> {
+  const url = `${input.apiUrl}/repos/${input.repo}/pulls/${input.pr}`
+  const response = await fetch(url, { method: 'GET', headers })
+  if (!response.ok) {
+    return { ok: false, detail: await describeHttpError(response) }
+  }
+  const payload: unknown = await response.json()
+  const sha = readPullRequestHeadSha(payload)
+  if (sha === undefined) {
+    return {
+      ok: false,
+      detail: 'unexpected response from pull request endpoint (missing head.sha)',
+    }
+  }
+  return { ok: true, sha }
+}
+
+function readPullRequestHeadSha(payload: unknown): string | undefined {
+  if (!isRecord(payload) || !isRecord(payload.head)) return undefined
+  return typeof payload.head.sha === 'string' ? nonEmpty(payload.head.sha) : undefined
 }
 
 async function findStickyCommentId(
