@@ -40,6 +40,8 @@ pub struct Config {
     pub rust_target: Option<String>,
     pub rust_features: Vec<String>,
     pub rust_cfgs: Vec<String>,
+    pub go_target: Option<String>,
+    pub go_build_tags: Vec<String>,
     pub rules: FxHashMap<String, RuleSetting>,
 }
 
@@ -78,6 +80,8 @@ impl Config {
                 "languages" => cfg.languages = Some(parse_languages(&val)?),
                 "rust_target" => cfg.rust_target = Some(parse_non_empty_string(&key, &val)?),
                 "rust_features" => cfg.rust_features = parse_string_list(&key, &val)?,
+                "go_target" => cfg.go_target = Some(parse_non_empty_string(&key, &val)?),
+                "go_build_tags" => cfg.go_build_tags = parse_string_list(&key, &val)?,
                 "rules" => cfg.rules = parse_rules(&val)?,
                 other => {
                     return Err(ConfigError::Invalid(format!(
@@ -206,6 +210,8 @@ mod tests {
             languages = ["ts", "rust"]
             rust_target = "wasm32-wasip1"
             rust_features = ["simd", "extra"]
+            go_target = "darwin/arm64"
+            go_build_tags = ["custom", "extra"]
 
             [rules]
             wide-directory = false
@@ -223,6 +229,8 @@ mod tests {
         assert_eq!(cfg.languages, Some(vec![Language::Ts, Language::Rust]));
         assert_eq!(cfg.rust_target.as_deref(), Some("wasm32-wasip1"));
         assert_eq!(cfg.rust_features, vec!["simd", "extra"]);
+        assert_eq!(cfg.go_target.as_deref(), Some("darwin/arm64"));
+        assert_eq!(cfg.go_build_tags, vec!["custom", "extra"]);
         assert_eq!(cfg.rule_limit("long-file", "max"), 900);
         assert_eq!(cfg.rule_limit("wide-directory", "max"), 40);
         assert!(!cfg.is_rule_enabled("wide-directory"));
