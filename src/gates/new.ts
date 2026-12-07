@@ -71,15 +71,14 @@ interface CommandRecord {
  */
 export async function newProject(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseArgs(args)
-  assertRustPresetSupported(options.preset, options.packageSpec)
+  const templateSource = options.template ?? DEFAULT_TEMPLATE
+  const vcsRef =
+    options.vcsRef ?? (options.template === undefined ? `v${PACKAGE_VERSION}` : undefined)
+  assertRustPresetSupported(options.preset, options.packageSpec, options.template, vcsRef)
   checkPrerequisites(cwd, options.preset)
   const targetDir = validateTargetDir(cwd, options.dir)
   const projectName = options.name ?? basename(targetDir)
   validatePackageName(projectName)
-
-  const templateSource = options.template ?? DEFAULT_TEMPLATE
-  const vcsRef =
-    options.vcsRef ?? (options.template === undefined ? `v${PACKAGE_VERSION}` : undefined)
 
   const ran: CommandRecord[] = []
   await renderIntoTarget({ cwd, options, templateSource, vcsRef, projectName, targetDir })
@@ -303,17 +302,39 @@ function validatePreset(value: string): string {
   throw new GateError(`unknown preset "${value}". Supported presets: ${valid}.`)
 }
 
-function assertRustPresetSupported(preset: string | undefined, packageSpec: string): void {
+const RUST_SEMVER_SPEC = /^[\^~]?\d+\.\d+\.\d+(?:[-+].*)?$/
+
+function assertRustPresetSupported(
+  preset: string | undefined,
+  packageSpec: string,
+  template: string | undefined,
+  vcsRef: string | undefined,
+): void {
   if (preset !== 'rust-library') return
-  const normalized = packageSpec.replace(/^[\^~]/, '')
-  const parsed = parseSemver(normalized)
   const required = parseSemver(MIN_RUST_STANDARDS_VERSION)
-  if (!parsed || !required) return
-  if (compareSemver(parsed, required) < 0) {
+  if (!required) return
+  if (!isRustCapablePackageSpec(packageSpec, required)) {
     throw new GateError(
-      `preset "rust-library" requires @shaulavo/standards >= ${MIN_RUST_STANDARDS_VERSION} (got "${packageSpec}"). Pass --package file:<tarball> before ${MIN_RUST_STANDARDS_VERSION} is released.`,
+      `preset "rust-library" requires @shaulavo/standards >= ${MIN_RUST_STANDARDS_VERSION} or a file:<tarball> spec (got "${packageSpec}"). Before ${MIN_RUST_STANDARDS_VERSION} is released, pass --package file:<tarball> --template <checkout> --vcs-ref HEAD.`,
     )
   }
+  if (template !== undefined || vcsRef === undefined || !/^v\d+\.\d+\.\d+$/.test(vcsRef)) return
+  const refVersion = parseSemver(vcsRef.slice(1))
+  if (refVersion && compareSemver(refVersion, required) < 0) {
+    throw new GateError(
+      `preset "rust-library" requires a template ref >= v${MIN_RUST_STANDARDS_VERSION} (got "${vcsRef}"). Before ${MIN_RUST_STANDARDS_VERSION} is released, pass --package file:<tarball> --template <checkout> --vcs-ref HEAD.`,
+    )
+  }
+}
+
+function isRustCapablePackageSpec(
+  packageSpec: string,
+  required: NonNullable<ReturnType<typeof parseSemver>>,
+): boolean {
+  if (packageSpec.startsWith('file:') && packageSpec.length > 'file:'.length) return true
+  if (!RUST_SEMVER_SPEC.test(packageSpec)) return false
+  const parsed = parseSemver(packageSpec.replace(/^[\^~]/, ''))
+  return parsed !== undefined && compareSemver(parsed, required) >= 0
 }
 
 function checkPrerequisites(cwd: string, preset: string | undefined): void {

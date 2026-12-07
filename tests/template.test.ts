@@ -956,7 +956,28 @@ describe('Copier template rendering (no Git history)', () => {
     expect(rejectedNew.stderr).toContain(
       'preset "rust-library" requires @shaulavo/standards >= 0.2.2',
     )
+    expect(rejectedNew.stderr).toContain('--template <checkout> --vcs-ref HEAD')
     expect(existsSync(newTarget)).toBe(false)
+
+    // Passing only --package file:<tarball> without a Rust-capable template ref also fails closed.
+    const tarballOnlyTarget = join(scratch, 'unreleased-new-rust-tarball-only')
+    const tarballOnlyRun = runCmd(
+      [
+        'node',
+        join(REPO_ROOT, 'dist/cli.js'),
+        'new',
+        tarballOnlyTarget,
+        '--preset',
+        'rust-library',
+        '--package',
+        `file:${tarball}`,
+      ],
+      scratch,
+      copierEnv(),
+    )
+    expect(tarballOnlyRun.exitCode).toBe(2)
+    expect(tarballOnlyRun.stderr).toContain('requires a template ref >= v0.2.2')
+    expect(existsSync(tarballOnlyTarget)).toBe(false)
   }
 
   test(
@@ -974,30 +995,57 @@ describe('Copier template rendering (no Git history)', () => {
         rustMin !== undefined &&
         compareSemver(parsedVersion, rustMin) >= 0
 
-      // An explicit < 0.2.2 version spec is always rejected for Rust templates.
-      const oldSpecDir = join(scratch, 'rust-old-spec-rejected')
-      const oldSpecRun = runCmd(
-        [
-          'copier',
-          'copy',
-          '--defaults',
-          '--vcs-ref',
-          'HEAD',
-          '--data',
-          'name=old-spec-rust',
-          '--data',
-          'languages=["ts", "rust"]',
-          '--data',
-          'standards_package=0.2.1',
-          REPO_ROOT,
-          oldSpecDir,
-        ],
-        scratch,
-        copierEnv(),
-      )
-      expect(oldSpecRun.exitCode).not.toBe(0)
-      expect(oldSpecRun.output).toContain('Rust templates require @shaulavo/standards >= 0.2.2')
-      expect(existsSync(oldSpecDir)).toBe(false)
+      // Equivalent < 0.2.2 and unpinned registry specs are always rejected for Rust templates.
+      for (const badSpec of ['0.2.1', 'v0.2.1', 'latest', '0.2.2-rc.1']) {
+        const oldSpecDir = join(scratch, `rust-old-spec-${badSpec.replace(/[^a-z0-9]/gi, '_')}`)
+        const oldSpecRun = runCmd(
+          [
+            'copier',
+            'copy',
+            '--defaults',
+            '--vcs-ref',
+            'HEAD',
+            '--data',
+            'name=old-spec-rust',
+            '--data',
+            'languages=["ts", "rust"]',
+            '--data',
+            `standards_package=${badSpec}`,
+            REPO_ROOT,
+            oldSpecDir,
+          ],
+          scratch,
+          copierEnv(),
+        )
+        expect(oldSpecRun.exitCode).not.toBe(0)
+        expect(oldSpecRun.output).toContain('Rust templates require @shaulavo/standards >= 0.2.2')
+        expect(existsSync(oldSpecDir)).toBe(false)
+
+        const badCliTarget = join(scratch, `rust-cli-bad-${badSpec.replace(/[^a-z0-9]/gi, '_')}`)
+        const badCliRun = runCmd(
+          [
+            'node',
+            join(REPO_ROOT, 'dist/cli.js'),
+            'new',
+            badCliTarget,
+            '--preset',
+            'rust-library',
+            '--template',
+            REPO_ROOT,
+            '--vcs-ref',
+            'HEAD',
+            '--package',
+            badSpec,
+          ],
+          scratch,
+          copierEnv(),
+        )
+        expect(badCliRun.exitCode).toBe(2)
+        expect(badCliRun.stderr).toContain(
+          'preset "rust-library" requires @shaulavo/standards >= 0.2.2',
+        )
+        expect(existsSync(badCliTarget)).toBe(false)
+      }
 
       const registry = await startMockNpmRegistry(tarball, manifest)
       try {
