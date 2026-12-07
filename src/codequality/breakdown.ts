@@ -2,9 +2,10 @@
  * Consumer-agnostic area, language, and module breakdowns for cccc reports.
  * Ported from ShaulLavo/waffle (`scripts/codequality-breakdown.ts`, commit `bae48ee`).
  */
-import type { FunctionReport, Report } from './report.ts'
+import type { SourceArea } from '../report-metrics.ts'
+import type { ComplexityHotspot } from '../report.ts'
+import { flattenFunctions, type FunctionEntry, type FunctionReport, type Report } from './report.ts'
 
-type SourceArea = 'production' | 'tests' | 'tooling'
 type SourceLanguage = 'TypeScript' | 'JavaScript' | 'Rust' | 'Go' | 'Other'
 
 export interface PathClassification {
@@ -17,8 +18,8 @@ export interface BreakdownGroup {
   readonly label: string
   readonly fileCount: number
   readonly functionCount: number
-  readonly cognitive: { readonly max: number; readonly p95: number }
-  readonly cyclomatic: { readonly max: number; readonly p95: number }
+  readonly cognitive: { readonly max: number; readonly median: number; readonly p95: number }
+  readonly cyclomatic: { readonly max: number; readonly median: number; readonly p95: number }
 }
 
 export interface Breakdowns {
@@ -103,10 +104,11 @@ function addFunctions(groups: readonly GroupSamples[], functions: readonly Funct
   }
 }
 
-function distribution(values: number[]): { max: number; p95: number } {
+function distribution(values: number[]): { max: number; median: number; p95: number } {
   values.sort((left, right) => left - right)
   return {
     max: values.at(-1) ?? 0,
+    median: values[Math.ceil(0.5 * values.length) - 1] ?? 0,
     p95: values[Math.ceil(0.95 * values.length) - 1] ?? 0,
   }
 }
@@ -143,4 +145,67 @@ export function summarizeBreakdowns(report: Pick<Report, 'files'>): Breakdowns {
     languages: summarizeGroups(languages),
     modules: summarizeGroups(modules),
   }
+}
+
+const MAX_PRODUCTION_HOTSPOTS = 25
+const MAX_NON_PRODUCTION_HOTSPOTS = 10
+
+function normalizeHotspotPath(path: string): string {
+  const normalized = path.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '')
+  return normalized === '' ? path : normalized
+}
+
+function formatHotspotName(entry: FunctionEntry): string {
+  const parts = entry.ancestors
+    .map((ancestor) => ancestor.name.trim())
+    .concat(entry.name.trim())
+    .filter((part) => part !== '')
+  return parts.length > 0 ? parts.join(' / ') : '<anonymous>'
+}
+
+function compareStrings(left: string, right: string): number {
+  if (left < right) return -1
+  if (left > right) return 1
+  return 0
+}
+
+function compareHotspots(left: ComplexityHotspot, right: ComplexityHotspot): number {
+  return (
+    right.cognitive - left.cognitive ||
+    right.cyclomatic - left.cyclomatic ||
+    compareStrings(left.path, right.path) ||
+    left.line - right.line ||
+    compareStrings(left.name, right.name) ||
+    compareStrings(left.kind, right.kind)
+  )
+}
+
+function toHotspot(entry: FunctionEntry): ComplexityHotspot {
+  const path = normalizeHotspotPath(entry.path)
+  const classification = classifyPath(path)
+  return {
+    path,
+    name: formatHotspotName(entry),
+    kind: entry.kind.trim() || 'function',
+    line: entry.line,
+    area: classification.area,
+    module: classification.module,
+    language: classification.language,
+    cognitive: entry.cognitive,
+    cyclomatic: entry.cyclomatic,
+  }
+}
+
+/** Top 25 production hotspots followed by top 10 non-production hotspots, each sorted by severity. */
+export function summarizeHotspots(report: Pick<Report, 'files'>): ComplexityHotspot[] {
+  const all = flattenFunctions(report).map(toHotspot)
+  const production = all
+    .filter((entry) => entry.area === 'production')
+    .sort(compareHotspots)
+    .slice(0, MAX_PRODUCTION_HOTSPOTS)
+  const nonProduction = all
+    .filter((entry) => entry.area !== 'production')
+    .sort(compareHotspots)
+    .slice(0, MAX_NON_PRODUCTION_HOTSPOTS)
+  return production.concat(nonProduction)
 }

@@ -49,9 +49,13 @@ export function judgeBaseline(
   if (result.verdict === 'invalid') throw new GateError(invalidMessage(display, result.diagnostics))
   if (current !== null && current !== text) replaceFile(baselinePath, current, display)
   const allowed = scan.records.length - result.diagnostics.filter(isRecordProblem).length
+  const baselineAllowed = current === null ? 0 : allowed
   const note = current !== null && allowed > 0 ? `${allowed} allowed by ${display}` : ''
   const report = result.diagnostics.map((item) => render(item, produced.details)).concat(note)
-  return verdict(produced.command, scanOf(produced, result.diagnostics, report.join('\n')))
+  return verdict(
+    produced.command,
+    scanOf(produced, result.diagnostics, report.join('\n'), baselineAllowed),
+  )
 }
 
 /** The baseline text, or null only when no file exists at the path. Any other read failure fails closed. */
@@ -95,13 +99,19 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function scanOf(produced: Produced, problems: readonly Diagnostic[], report: string) {
+function scanOf(
+  produced: Produced,
+  problems: readonly Diagnostic[],
+  report: string,
+  baselineAllowed?: number,
+) {
   return {
     tool: produced.tool,
     inputs: produced.scan.inputs,
     unit: produced.unit,
     findings: problems.length,
     report: report.trim(),
+    ...(baselineAllowed !== undefined ? { baselineAllowed } : {}),
   }
 }
 

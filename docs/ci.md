@@ -37,7 +37,7 @@ standards report record --gate tests --status pass --summary "501 passed" --dura
 
 ### Structured metrics ingest
 
-When `--ingest-url <url>` or `STANDARDS_INGEST_URL` is configured, `standards report` posts a structured JSON payload (`schemaVersion: 1`) containing only gate metadata, provenance, and numeric metrics—never free-text `summary`, `excerpt`, or `details`. Ingest runs independently of `--comment` and fails open (10-second total timeout, at most one retry on 5xx or network errors, redacted stderr warnings) without affecting step summaries, PR comments, or exit code:
+When `--ingest-url <url>` or `STANDARDS_INGEST_URL` is configured, `standards report` posts a structured JSON payload (`schemaVersion: 1`) containing gate metadata, provenance, and structured `metrics`, never free-text `summary`, `excerpt`, or `details`. Recorded `metrics` fields include input and finding counts (`inputs`, `unit`, `findings`), baseline-allowed debt counts (`baselineAllowed`), inline suppression directive counts (`suppressions`), artifact byte sizes (`artifacts`), complexity snapshots with max, median, and P95 scores (`complexity`), and bounded worst-function hotspots (`hotspots`, top 25 production plus top 10 test or tooling functions). Ingest runs independently of `--comment` and fails open (10-second total timeout, at most one retry on 5xx or network errors, redacted stderr warnings) without affecting step summaries, PR comments, or exit code:
 
 - `--ingest-url <url>` / `STANDARDS_INGEST_URL`: HTTPS endpoint URL (`http://localhost` and `http://127.0.0.1` are allowed for local tests).
 - `--ingest-audience <aud>` / `STANDARDS_INGEST_AUDIENCE`: OIDC JWT audience (defaults to the ingest URL's origin).

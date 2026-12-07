@@ -11,6 +11,7 @@ import { delimiter, join, resolve } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import {
   summarizeBreakdowns,
+  summarizeHotspots,
   type BreakdownGroup,
   type Breakdowns,
 } from '../codequality/breakdown.ts'
@@ -374,6 +375,7 @@ async function executeCodequality(
       inputs: current.summary.file_count,
       unit: 'files',
       complexity: buildComplexitySnapshots(current, currentBreakdowns),
+      hotspots: summarizeHotspots(current),
     },
   })
   const output = options.json ? json : renderCodequalitySummary(current, comparison)
@@ -388,8 +390,10 @@ function buildComplexitySnapshots(current: Report, breakdowns: Breakdowns): Comp
     files: current.summary.file_count,
     functions: current.summary.function_count,
     cognitiveMax: current.summary.cognitive.max,
+    cognitiveMedian: current.summary.cognitive.median,
     cognitiveP95: current.summary.cognitive.p95,
     cyclomaticMax: current.summary.cyclomatic.max,
+    cyclomaticMedian: current.summary.cyclomatic.median,
     cyclomaticP95: current.summary.cyclomatic.p95,
   }
   return [overall].concat(
@@ -409,8 +413,10 @@ function mapBreakdownSnapshots(
     files: group.fileCount,
     functions: group.functionCount,
     cognitiveMax: group.cognitive.max,
+    cognitiveMedian: group.cognitive.median,
     cognitiveP95: group.cognitive.p95,
     cyclomaticMax: group.cyclomatic.max,
+    cyclomaticMedian: group.cyclomatic.median,
     cyclomaticP95: group.cyclomatic.p95,
   }))
 }

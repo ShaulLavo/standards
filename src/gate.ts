@@ -20,6 +20,8 @@ export interface Scan {
   readonly unit: string
   readonly findings: number
   readonly report: string
+  readonly baselineAllowed?: number
+  readonly suppressions?: number
 }
 
 /** A file or finding count an analyzer reported: a non-negative integer. */
@@ -52,11 +54,23 @@ export function verdict(command: string, scan: Scan): number {
       `${scan.tool} reported ${scan.inputs} ${scan.unit} and ${scan.findings} findings, which are not counts.`,
     )
   }
+  if (scan.baselineAllowed !== undefined && !isCount(scan.baselineAllowed)) {
+    throw new GateError(
+      `${scan.tool} reported baselineAllowed=${scan.baselineAllowed}, which is not a count.`,
+    )
+  }
+  if (scan.suppressions !== undefined && !isCount(scan.suppressions)) {
+    throw new GateError(
+      `${scan.tool} reported suppressions=${scan.suppressions}, which is not a count.`,
+    )
+  }
   const unit = scan.unit.trim()
   const metrics = {
     inputs: scan.inputs,
     ...(unit !== '' ? { unit } : {}),
     findings: scan.findings,
+    ...(scan.baselineAllowed !== undefined ? { baselineAllowed: scan.baselineAllowed } : {}),
+    ...(scan.suppressions !== undefined ? { suppressions: scan.suppressions } : {}),
   }
   if (scan.report.trim() !== '')
     process.stdout.write(scan.report.endsWith('\n') ? scan.report : `${scan.report}\n`)

@@ -44,6 +44,7 @@ export async function suppressions(cwd: string, args: readonly string[]): Promis
     unit: 'files',
     findings: problems.length,
     report: problems.join('\n'),
+    suppressions: directives.length,
   })
 }
 
