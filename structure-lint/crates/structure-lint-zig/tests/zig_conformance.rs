@@ -1209,3 +1209,112 @@ pub fn make() EmptyStruct { return .{}; }
     .unwrap_err();
     assert!(err.contains("Zig syntax error"));
 }
+
+#[test]
+fn round4_inline_and_paren_qualified_returns_and_unattached_doc_comment() {
+    // 1a. Inline `@import("backing.zig").A` return type must NOT receive constructor exemption.
+    let inline_dir = tempdir().unwrap();
+    write_file(
+        inline_dir.path(),
+        "backing.zig",
+        "pub const A = struct { x: u32 };\npub const B = struct { y: u32 };\n",
+    );
+    write_file(
+        inline_dir.path(),
+        "a.zig",
+        r#"
+const b = @import("b.zig");
+pub const A = struct {
+    pub fn run() @import("backing.zig").B { return b.B.init(); }
+    pub fn init() @import("backing.zig").A { return .{ .x = 1 }; }
+};
+"#,
+    );
+    write_file(
+        inline_dir.path(),
+        "b.zig",
+        r#"
+const a = @import("a.zig");
+pub const B = struct {
+    pub fn run() @import("backing.zig").A { return a.A.init(); }
+    pub fn init() @import("backing.zig").B { return .{ .y = 2 }; }
+};
+"#,
+    );
+    let inline_model = scan_zig(inline_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let inline_outcome = evaluate(&inline_model, &Config::default(), &["tangle".to_string()]);
+    assert_eq!(inline_outcome.report.findings.len(), 1);
+    assert_eq!(
+        inline_outcome.report.findings[0].key,
+        "[zig] a.zig#A ~ b.zig#B"
+    );
+
+    // 1b. Parenthesized `(backing).A` return type must NOT receive constructor exemption.
+    let paren_dir = tempdir().unwrap();
+    write_file(
+        paren_dir.path(),
+        "backing.zig",
+        "pub const A = struct { x: u32 };\npub const B = struct { y: u32 };\n",
+    );
+    write_file(
+        paren_dir.path(),
+        "a.zig",
+        r#"
+const backing = @import("backing.zig");
+const b = @import("b.zig");
+pub const A = struct {
+    pub fn run() (backing).B { return b.B.init(); }
+    pub fn init() (backing).A { return .{ .x = 1 }; }
+};
+"#,
+    );
+    write_file(
+        paren_dir.path(),
+        "b.zig",
+        r#"
+const backing = @import("backing.zig");
+const a = @import("a.zig");
+pub const B = struct {
+    pub fn run() (backing).A { return a.A.init(); }
+    pub fn init() (backing).B { return .{ .y = 2 }; }
+};
+"#,
+    );
+    let paren_model = scan_zig(paren_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let paren_outcome = evaluate(&paren_model, &Config::default(), &["tangle".to_string()]);
+    assert_eq!(paren_outcome.report.findings.len(), 1);
+    assert_eq!(
+        paren_outcome.report.findings[0].key,
+        "[zig] a.zig#A ~ b.zig#B"
+    );
+
+    // 2a. Unattached `///` doc comment inside an otherwise empty struct must fail closed.
+    let unattached_dir = tempdir().unwrap();
+    write_file(
+        unattached_dir.path(),
+        "bad_doc.zig",
+        "pub const A = struct {\n    /// unattached docs\n};\n",
+    );
+    let doc_err = scan_zig(
+        unattached_dir.path(),
+        &Config::default(),
+        CollectMode::GraphOnly,
+    )
+    .unwrap_err();
+    assert!(doc_err.contains("Zig syntax error"));
+
+    // 2b. Valid container doc `//!` inside an empty struct stays accepted.
+    let container_doc_dir = tempdir().unwrap();
+    write_file(
+        container_doc_dir.path(),
+        "ok_doc.zig",
+        "pub const A = struct {\n    //! container docs\n};\n",
+    );
+    let ok_doc_model = scan_zig(
+        container_doc_dir.path(),
+        &Config::default(),
+        CollectMode::Full,
+    )
+    .unwrap();
+    assert_eq!(ok_doc_model.files.len(), 1);
+}

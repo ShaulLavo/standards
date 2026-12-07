@@ -16,6 +16,7 @@ pub struct ZigImport {
 pub struct ZigTypeRef {
     pub pkg_alias: Option<String>,
     pub name: String,
+    pub is_qualified: bool,
     pub is_callable: bool,
     pub is_primitive: bool,
     pub raw: String,
@@ -344,6 +345,29 @@ fn skip_balanced_parens(bytes: &[u8], start: usize) -> Option<usize> {
     (depth == 0).then_some(i)
 }
 
+fn is_doc_comment_start(bytes: &[u8], i: usize) -> bool {
+    bytes.get(i) == Some(&b'/')
+        && bytes.get(i + 1) == Some(&b'/')
+        && bytes.get(i + 2) == Some(&b'/')
+        && bytes.get(i + 3) != Some(&b'/')
+}
+
+fn skip_empty_container_trivia(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i = skip_ascii_ws(bytes, i);
+        } else if bytes[i] == b'/'
+            && bytes.get(i + 1) == Some(&b'/')
+            && !is_doc_comment_start(bytes, i)
+        {
+            i = skip_to_newline(bytes, i + 2);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
 fn find_empty_container_close_brace(bytes: &[u8], after_kw: usize) -> Option<usize> {
     let after_ws = skip_ws_and_comments(bytes, after_kw);
     let after_parens = skip_balanced_parens(bytes, after_ws)?;
@@ -351,7 +375,7 @@ fn find_empty_container_close_brace(bytes: &[u8], after_kw: usize) -> Option<usi
     if bytes.get(open) != Some(&b'{') {
         return None;
     }
-    let close = skip_ws_and_comments(bytes, open + 1);
+    let close = skip_empty_container_trivia(bytes, open + 1);
     (bytes.get(close) == Some(&b'}')).then_some(close)
 }
 
@@ -905,13 +929,12 @@ fn extract_top_fn_decl(
     };
     let is_file_method = func.params.first().is_some_and(|p| {
         p.type_ref.as_ref().is_some_and(|t| {
-            t.pkg_alias.is_none()
+            !t.is_qualified
                 && is_self_type_name(&t.name, &facts.file_struct_name, &facts.self_aliases)
         })
     });
     let returns_self = func.return_type.as_ref().is_some_and(|t| {
-        t.pkg_alias.is_none()
-            && is_self_type_name(&t.name, &facts.file_struct_name, &facts.self_aliases)
+        !t.is_qualified && is_self_type_name(&t.name, &facts.file_struct_name, &facts.self_aliases)
     });
     if is_init_fn_name(&func.name) && returns_self {
         file_constructors.insert(func.name.clone());
@@ -1054,7 +1077,7 @@ fn record_struct_method(
     };
     *acc.has_methods = true;
     let returns_self = func.return_type.as_ref().is_some_and(|t| {
-        t.pkg_alias.is_none() && is_self_type_name(&t.name, struct_name, acc.self_aliases)
+        !t.is_qualified && is_self_type_name(&t.name, struct_name, acc.self_aliases)
     });
     if is_init_fn_name(&func.name) && returns_self {
         acc.constructor_methods.insert(func.name.clone());
@@ -1393,6 +1416,7 @@ fn parse_type_ref(node: Node<'_>, source: &str) -> Option<ZigTypeRef> {
         return Some(ZigTypeRef {
             pkg_alias: None,
             name: raw.clone(),
+            is_qualified: false,
             is_callable: true,
             is_primitive: false,
             raw,
@@ -1403,6 +1427,7 @@ fn parse_type_ref(node: Node<'_>, source: &str) -> Option<ZigTypeRef> {
         return Some(ZigTypeRef {
             pkg_alias: None,
             name,
+            is_qualified: false,
             is_callable: false,
             is_primitive: true,
             raw,
@@ -1412,6 +1437,7 @@ fn parse_type_ref(node: Node<'_>, source: &str) -> Option<ZigTypeRef> {
         return Some(ZigTypeRef {
             pkg_alias: None,
             name: "@This()".to_string(),
+            is_qualified: false,
             is_callable: false,
             is_primitive: false,
             raw,
@@ -1423,6 +1449,7 @@ fn parse_type_ref(node: Node<'_>, source: &str) -> Option<ZigTypeRef> {
         return Some(ZigTypeRef {
             pkg_alias: None,
             name,
+            is_qualified: false,
             is_callable: false,
             is_primitive,
             raw,
@@ -1443,6 +1470,7 @@ fn parse_qualified_type_ref(node: Node<'_>, source: &str, raw: String) -> Option
     Some(ZigTypeRef {
         pkg_alias,
         name,
+        is_qualified: true,
         is_callable: false,
         is_primitive,
         raw,
