@@ -127,6 +127,8 @@ jobs:
       - name: Code quality
         id: codequality
         if: inputs.codequality
+        continue-on-error: true
+        timeout-minutes: 5
         shell: bash
         env:
           PR_BASE_REF: ${{ github.base_ref }}
@@ -152,6 +154,8 @@ jobs:
 
       - name: Fallback code quality summary
         if: always() && inputs.codequality && steps.codequality.outcome != 'skipped'
+        continue-on-error: true
+        timeout-minutes: 2
         shell: bash
         env:
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
@@ -192,6 +196,8 @@ jobs:
 
       - name: Upload code quality report
         if: always() && inputs.codequality && steps.codequality.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: codequality-report
@@ -201,6 +207,7 @@ jobs:
 
       - name: Report
         if: always()
+        continue-on-error: true
         timeout-minutes: 5
         shell: bash
         env:
@@ -219,11 +226,11 @@ jobs:
           fi
           standards_bin="node_modules/.bin/standards"
           if [ -x "$standards_bin" ]; then
-            if ! "$standards_bin" "${args[@]}"; then
+            if ! timeout 240 "$standards_bin" "${args[@]}"; then
               echo "::warning::standards report exited non-zero; skipping CI summary report."
             fi
           elif [ -f dist/cli.js ] && [ -f package.json ] && [ "$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).name" 2>/dev/null || true)" = "@shaulavo/standards" ]; then
-            if ! node dist/cli.js "${args[@]}"; then
+            if ! timeout 240 node dist/cli.js "${args[@]}"; then
               echo "::warning::standards report exited non-zero; skipping CI summary report."
             fi
           else

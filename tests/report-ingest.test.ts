@@ -1079,12 +1079,29 @@ describe('standards report OIDC metrics ingest', () => {
       jobs: {
         check: {
           permissions?: unknown
-          steps: readonly { name?: string; env?: Record<string, string> }[]
+          steps: readonly {
+            name?: string
+            'continue-on-error'?: boolean
+            'timeout-minutes'?: number
+            run?: string
+            env?: Record<string, string>
+          }[]
         }
       }
     }
     expect(workflow.jobs.check.permissions).toBeUndefined()
+    for (const stepName of [
+      'Code quality',
+      'Fallback code quality summary',
+      'Upload code quality report',
+      'Report',
+    ]) {
+      const step = workflow.jobs.check.steps.find((item) => item.name === stepName)
+      expect(step?.['continue-on-error'], `${stepName} continue-on-error`).toBe(true)
+      expect(typeof step?.['timeout-minutes'], `${stepName} timeout-minutes`).toBe('number')
+    }
     const reportStep = workflow.jobs.check.steps.find((step) => step.name === 'Report')
+    expect(reportStep?.run).toContain('timeout 240')
     expect(reportStep?.env?.STANDARDS_INGEST_URL).toBe(
       '${{ inputs.ingest-url || vars.STANDARDS_INGEST_URL }}',
     )
