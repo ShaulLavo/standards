@@ -2615,15 +2615,17 @@ fn parse_item_vis(vis: &Visibility) -> ItemVis {
     match vis {
         Visibility::Public(_) => ItemVis::Crate,
         Visibility::Inherited => ItemVis::Private,
-        Visibility::Restricted(r) => {
-            let segs = path_to_segs(&r.path);
-            match segs.as_slice() {
-                [s] if s == "crate" => ItemVis::Crate,
-                [s] if s == "self" => ItemVis::Private,
-                [s] if s == "super" => ItemVis::Super,
-                _ => ItemVis::In(segs),
-            }
-        }
+        Visibility::Restricted(r) => parse_restricted_vis(&r.path),
+    }
+}
+
+fn parse_restricted_vis(path: &syn::Path) -> ItemVis {
+    let segs = path_to_segs(path);
+    match segs.as_slice() {
+        [s] if s == "crate" => ItemVis::Crate,
+        [s] if s == "self" => ItemVis::Private,
+        [s] if s == "super" => ItemVis::Super,
+        _ => ItemVis::In(segs),
     }
 }
 

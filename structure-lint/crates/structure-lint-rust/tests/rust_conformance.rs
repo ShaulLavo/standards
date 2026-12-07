@@ -2926,3 +2926,110 @@ pub struct Holder {
         "local value fn m() must not hide glob external module alias m::Copy: {wide_fe:?}"
     );
 }
+
+#[test]
+fn round7_pub_self_in_scope_std_unix_shadow_and_drop_typo_fail_closed() {
+    // 1. `pub(self) use` IS visible to a child module via `use super::*;` and shadows outer `a::item`.
+    let pub_self_child = tempdir().unwrap();
+    write_files(
+        pub_self_child.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r7-self\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod v;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub fn g() {}\n"),
+            (
+                "src/v.rs",
+                "pub struct PublicType;\nimpl PublicType { pub fn only_on_inner() {} }\n",
+            ),
+            (
+                "src/b.rs",
+                "pub(self) use crate::v::PublicType as item;\npub mod sibling;\n",
+            ),
+            (
+                "src/b/sibling.rs",
+                "pub fn call() { use crate::a::item; { use super::*; item::only_on_inner(); } }\n",
+            ),
+        ],
+    );
+    let (_m_ps, out_ps) = run_rust(pub_self_child.path(), &Config::default()).unwrap();
+    assert!(
+        out_ps.report.complete,
+        "pub(self) use must be visible via `use super::*` inside child module"
+    );
+
+    // 2. `pub use std::os::unix as item;` shadows outer `a::item` without emitting a false edge to `a/item/fs.rs`.
+    let unix_shadow = tempdir().unwrap();
+    write_files(
+        unix_shadow.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r7-unix\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod fs;\n"),
+            (
+                "src/a/item/fs.rs",
+                "pub fn symlink(_: &str, _: &str) -> u8 { 0 }\n",
+            ),
+            ("src/b.rs", "pub use std::os::unix as item;\n"),
+            (
+                "src/caller.rs",
+                "pub fn call() -> std::io::Result<()> { use crate::a::item; { use crate::b::*; item::fs::symlink(\"from\", \"to\") } }\n",
+            ),
+        ],
+    );
+    let (m_us, out_us) = run_rust(unix_shadow.path(), &Config::default()).unwrap();
+    assert!(out_us.report.complete);
+    let caller_id = m_us
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/caller.rs")
+        .unwrap()
+        .id;
+    let fs_id = m_us
+        .files
+        .iter()
+        .find(|f| f.rel_path == "src/a/item/fs.rs")
+        .unwrap()
+        .id;
+    assert!(
+        !m_us
+            .edges
+            .iter()
+            .any(|e| e.from_file == caller_id && e.to_file == fs_id),
+        "std::os::unix alias must shadow outer a::item without creating a false edge to a/item/fs.rs"
+    );
+
+    // 3. `pub use core::mem::drop as item;` does NOT silence a broken first-party path `item::leaf::typo()`.
+    let drop_typo = tempdir().unwrap();
+    write_files(
+        drop_typo.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"r7-typo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+            ("src/a.rs", "pub mod item;\n"),
+            ("src/a/item.rs", "pub mod leaf;\n"),
+            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+            ("src/b.rs", "pub use core::mem::drop as item;\n"),
+            (
+                "src/caller.rs",
+                "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::typo(); } }\n",
+            ),
+        ],
+    );
+    let (_m_dt, out_dt) = run_rust(drop_typo.path(), &Config::default()).unwrap();
+    assert_eq!(out_dt.exit_code, EXIT_ERROR);
+    assert!(
+        !out_dt.report.complete,
+        "broken first-party path item::leaf::typo() must fail closed even with external value alias drop"
+    );
+}

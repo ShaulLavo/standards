@@ -476,13 +476,7 @@ fn resolve_qualified_path(
             RootModLookup::NotInternalMod => return QualifiedPathResult::ExternalOrIgnored,
         };
 
-    let result = walk_qualified_internal(env, mod_idx, start_mod, &segs[1..]);
-    if matches!(result, QualifiedPathResult::Broken(_))
-        && overlay_has_deferred_external(env.target, env.scopes, mod_idx, overlay, first)
-    {
-        return QualifiedPathResult::ExternalOrIgnored;
-    }
-    result
+    walk_qualified_internal(env, mod_idx, start_mod, &segs[1..])
 }
 
 enum QualifiedStep {
@@ -664,10 +658,7 @@ fn lookup_block_scope_chain(
 
 fn overlay_has_definite_type_shadow(scopes: &[ModuleScope], ov: &LocalOverlay, name: &str) -> bool {
     if ov.external_bindings.contains(name)
-        && ov
-            .external_sym_targets
-            .get(name)
-            .is_none_or(|segs| segs.len() <= 1)
+        && external_binding_is_type_ns(&ov.external_sym_targets, name)
     {
         return true;
     }
@@ -675,61 +666,6 @@ fn overlay_has_definite_type_shadow(scopes: &[ModuleScope], ov: &LocalOverlay, n
         return false;
     };
     scopes[*def_mod].local_type_defs.contains_key(def_name)
-}
-
-fn overlay_has_deferred_external(
-    target: &LoadedTarget,
-    scopes: &[ModuleScope],
-    origin_mod: usize,
-    overlay: Option<BlockScopeRef<'_>>,
-    first: &str,
-) -> bool {
-    let Some(scope_ref) = overlay else {
-        return false;
-    };
-    let mut cur = Some(scope_ref.idx);
-    while let Some(idx) = cur {
-        let ov = &scope_ref.overlays[idx];
-        if ov.external_bindings.contains(first)
-            || overlay_glob_has_visible_external(
-                target,
-                scopes,
-                origin_mod,
-                &ov.glob_sources,
-                first,
-            )
-        {
-            return true;
-        }
-        if ov.mod_aliases.contains_key(first) {
-            return false;
-        }
-        cur = ov.parent;
-    }
-    false
-}
-
-fn overlay_glob_has_visible_external(
-    target: &LoadedTarget,
-    scopes: &[ModuleScope],
-    origin_mod: usize,
-    sources: &[usize],
-    name: &str,
-) -> bool {
-    let mut visited: FxHashSet<(usize, Option<usize>)> = FxHashSet::default();
-    let mut queue: Vec<(usize, Option<usize>)> = sources.iter().map(|&m| (m, None)).collect();
-    while let Some((m, via_mod)) = queue.pop() {
-        if !visited.insert((m, via_mod)) {
-            continue;
-        }
-        if let Some(&scope_mod) = scopes[m].pub_external_reexport_vis.get(name)
-            && item_visible_from(target, origin_mod, via_mod, scope_mod)
-        {
-            return true;
-        }
-        push_visible_pub_globs(target, scopes, origin_mod, m, &mut queue);
-    }
-    false
 }
 
 fn lookup_overlay_glob_type_symbol(
@@ -748,7 +684,7 @@ fn lookup_overlay_glob_type_symbol(
         if module_exports_type_to(target, scopes, origin_mod, m, via_mod, name) {
             return true;
         }
-        push_visible_pub_globs(target, scopes, origin_mod, m, &mut queue);
+        push_visible_globs(target, scopes, origin_mod, m, via_mod, &mut queue);
     }
     false
 }
@@ -773,31 +709,240 @@ fn module_exports_type_to(
     {
         return true;
     }
-    let Some(&ext_scope) = scopes[m].pub_external_reexport_vis.get(name) else {
-        return false;
-    };
-    if !item_visible_from(target, origin_mod, via_mod, ext_scope) {
-        return false;
+    let sees_private = item_visible_from(target, origin_mod, via_mod, m);
+    if sees_private
+        && let Some((def_mod, def_name)) = scopes[m].sym_imports.get(name)
+        && scopes[*def_mod].local_type_defs.contains_key(def_name)
+    {
+        return true;
     }
-    scopes[m]
-        .external_sym_targets
-        .get(name)
-        .is_some_and(|segs| segs.len() == 1)
+    let has_visible_ext = (sees_private && scopes[m].priv_external_bindings.contains(name))
+        || scopes[m]
+            .pub_external_reexport_vis
+            .get(name)
+            .is_some_and(|&scope_mod| item_visible_from(target, origin_mod, via_mod, scope_mod));
+    has_visible_ext && external_binding_is_type_ns(&scopes[m].external_sym_targets, name)
 }
 
-fn push_visible_pub_globs(
+fn push_visible_globs(
     target: &LoadedTarget,
     scopes: &[ModuleScope],
     origin_mod: usize,
     m: usize,
+    via_mod: Option<usize>,
     queue: &mut Vec<(usize, Option<usize>)>,
 ) {
+    if item_visible_from(target, origin_mod, via_mod, m) {
+        for &src in &scopes[m].glob_sources {
+            queue.push((src, Some(m)));
+        }
+        return;
+    }
     for &src in &scopes[m].pub_glob_sources {
         let glob_scope = scopes[m].pub_glob_vis.get(&src).copied().unwrap_or(m);
-        if is_self_or_descendant(target, origin_mod, glob_scope) {
+        if item_visible_from(target, origin_mod, via_mod, glob_scope) {
             queue.push((src, Some(m)));
         }
     }
+}
+
+fn external_binding_is_type_ns(targets: &FxHashMap<String, Vec<String>>, name: &str) -> bool {
+    let Some(segs) = targets.get(name) else {
+        return true;
+    };
+    external_target_is_type_ns(segs)
+}
+
+fn external_target_is_type_ns(target_segs: &[String]) -> bool {
+    let Some(last) = target_segs.last() else {
+        return true;
+    };
+    if target_segs.len() <= 1 {
+        return true;
+    }
+    if is_camel_case_type_name(last) {
+        return true;
+    }
+    if is_upper_const_name(last) {
+        return false;
+    }
+    if matches!(target_segs[0].as_str(), "std" | "core" | "alloc") {
+        return is_known_std_type_or_mod_path(&target_segs[1..]);
+    }
+    true
+}
+
+fn is_camel_case_type_name(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_uppercase() && chars.any(|c| c.is_ascii_lowercase())
+}
+
+fn is_upper_const_name(ident: &str) -> bool {
+    let mut has_upper = false;
+    for ch in ident.chars() {
+        if ch.is_ascii_uppercase() {
+            has_upper = true;
+            continue;
+        }
+        if !ch.is_ascii_digit() && ch != '_' {
+            return false;
+        }
+    }
+    has_upper
+}
+
+fn is_known_std_type_or_mod_path(rest: &[String]) -> bool {
+    let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        [top] => is_std_top_module(top),
+        ["primitive", _] => true,
+        ["ffi", leaf] => *leaf == "c_str" || leaf.starts_with("c_"),
+        ["os", sub] => is_std_os_module(sub),
+        ["os", "raw", leaf] => leaf.starts_with("c_"),
+        ["os", "unix", sub] => matches!(
+            *sub,
+            "ffi" | "fs" | "io" | "net" | "prelude" | "process" | "raw" | "thread"
+        ),
+        ["os", "linux", sub] => matches!(*sub, "fs" | "net" | "process" | "raw"),
+        ["os", "windows", sub] => {
+            matches!(*sub, "ffi" | "fs" | "io" | "prelude" | "process" | "raw")
+        }
+        ["os", "wasi", sub] => matches!(*sub, "ffi" | "fs" | "io" | "net" | "prelude"),
+        ["os", "fd", "raw"] => true,
+        ["collections", sub] => matches!(
+            *sub,
+            "binary_heap"
+                | "btree_map"
+                | "btree_set"
+                | "hash_map"
+                | "hash_set"
+                | "linked_list"
+                | "vec_deque"
+        ),
+        ["sync", sub] => matches!(*sub, "atomic" | "mpsc" | "nonpoison" | "poison"),
+        ["io", "prelude"] => true,
+        ["prelude", sub] => matches!(
+            *sub,
+            "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024" | "v1"
+        ),
+        ["f16" | "f32" | "f64" | "f128", "consts"] => true,
+        ["arch", _] => true,
+        _ => false,
+    }
+}
+
+fn is_std_top_module(name: &str) -> bool {
+    matches!(
+        name,
+        "alloc"
+            | "any"
+            | "arch"
+            | "array"
+            | "ascii"
+            | "async_iter"
+            | "backtrace"
+            | "borrow"
+            | "boxed"
+            | "cell"
+            | "char"
+            | "clone"
+            | "cmp"
+            | "collections"
+            | "convert"
+            | "default"
+            | "env"
+            | "error"
+            | "f16"
+            | "f32"
+            | "f64"
+            | "f128"
+            | "ffi"
+            | "fmt"
+            | "fs"
+            | "future"
+            | "hash"
+            | "hint"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "intrinsics"
+            | "io"
+            | "isize"
+            | "iter"
+            | "marker"
+            | "mem"
+            | "net"
+            | "num"
+            | "ops"
+            | "option"
+            | "os"
+            | "panic"
+            | "path"
+            | "pin"
+            | "prelude"
+            | "primitive"
+            | "process"
+            | "ptr"
+            | "range"
+            | "rc"
+            | "result"
+            | "slice"
+            | "str"
+            | "string"
+            | "sync"
+            | "task"
+            | "thread"
+            | "time"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "vec"
+    )
+}
+
+fn is_std_os_module(name: &str) -> bool {
+    matches!(
+        name,
+        "android"
+            | "darwin"
+            | "dragonfly"
+            | "emscripten"
+            | "espidf"
+            | "fd"
+            | "fortanix_sgx"
+            | "freebsd"
+            | "fuchsia"
+            | "haiku"
+            | "hermit"
+            | "horizon"
+            | "hurd"
+            | "illumos"
+            | "ios"
+            | "l4re"
+            | "linux"
+            | "macos"
+            | "netbsd"
+            | "nto"
+            | "openbsd"
+            | "raw"
+            | "redox"
+            | "solaris"
+            | "solid"
+            | "unix"
+            | "vita"
+            | "vxworks"
+            | "wasi"
+            | "windows"
+            | "xous"
+    )
 }
 
 fn item_visible_from(
@@ -914,7 +1059,12 @@ fn lookup_overlay_glob_mod(
         {
             return Some(aliased);
         }
-        push_visible_pub_globs(target, scopes, origin_mod, m, &mut queue);
+        if item_visible_from(target, origin_mod, via_mod, m)
+            && let Some(&aliased) = scopes[m].mod_aliases.get(name)
+        {
+            return Some(aliased);
+        }
+        push_visible_globs(target, scopes, origin_mod, m, via_mod, &mut queue);
     }
     None
 }
