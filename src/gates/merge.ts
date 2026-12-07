@@ -18,8 +18,9 @@ const PR_NUMBER = /^[1-9]\d*$/
 
 /**
  * `standards merge <pr> [--repo <owner/repo>] [--dry-run]`:
- * Verifies PR state, writer approval, head ancestry/Markdown-only delta, merge-queue absence,
- * and required status checks before squash-merging with `gh pr merge --squash --match-head-commit <head>`.
+ * Verifies PR state, writer approval, head ancestry (Markdown-only and/or clean base-branch
+ * updates), merge-queue absence, and required status checks before squash-merging with
+ * `gh pr merge --squash --match-head-commit <head>`.
  */
 export async function merge(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseArgs(args)
@@ -41,8 +42,12 @@ export async function merge(cwd: string, args: readonly string[]): Promise<numbe
 
   const ghArgs = mergeCommandArgs(options.pr, decision.head, options.repo)
   const displayCommand = ['gh'].concat(ghArgs).join(' ')
+  const approvalDetail =
+    decision.postApprovalSummary === undefined
+      ? `approved @ ${decision.approvedSha}`
+      : `approved @ ${decision.approvedSha}, ${decision.postApprovalSummary}`
   process.stdout.write(
-    `standards merge: PR #${options.pr} (${decision.head}) passed merge guard (approved @ ${decision.approvedSha}, ${decision.requiredChecks.length} required check${decision.requiredChecks.length === 1 ? '' : 's'} passed).\n`,
+    `standards merge: PR #${options.pr} (${decision.head}) passed merge guard (${approvalDetail}, ${decision.requiredChecks.length} required check${decision.requiredChecks.length === 1 ? '' : 's'} passed).\n`,
   )
   if (options.dryRun) {
     process.stdout.write(`dry-run: ${displayCommand}\n`)

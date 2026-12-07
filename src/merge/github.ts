@@ -1,6 +1,7 @@
 import { isRecord } from '../files.ts'
 import { GateError } from '../gate.ts'
 import { runProcess, type ToolRun } from '../package.ts'
+import { requiredComparisons, type ComparePair } from './ancestry.ts'
 import { parsePullRequest, type ParsedMergeContext } from './guard.ts'
 import {
   candidateAuthorLogins,
@@ -155,6 +156,15 @@ export async function fetchMergeContext(
     approvedSha !== undefined && approvedSha !== pr.head
       ? await fetchCompare(cwd, repo, approvedSha, pr.head)
       : undefined
+  const topKey = approvedSha === undefined ? undefined : `${approvedSha}...${pr.head}`
+  const requiredPairs =
+    approvedSha !== undefined && approvedSha !== pr.head
+      ? requiredComparisons(compare, approvedSha, pr.head, pr.base)
+      : []
+  const comparisons =
+    requiredPairs.length > 0 && topKey !== undefined
+      ? await fetchRequiredComparisons(cwd, repo, requiredPairs, topKey, compare)
+      : undefined
 
   return {
     pr,
@@ -163,6 +173,7 @@ export async function fetchMergeContext(
     branchRules,
     statusCheckRollup,
     compare,
+    comparisons,
   }
 }
 
@@ -259,13 +270,54 @@ async function fetchBranchProtectionChecks(
   throw new GateError(`gh api ${endpoint} failed (exit ${run.exitCode}): ${describeFailure(run)}`)
 }
 
+const COMPARE_FETCH_CONCURRENCY = 6
+
+async function fetchRequiredComparisons(
+  cwd: string,
+  repo: string,
+  pairs: readonly ComparePair[],
+  topKey: string,
+  topCompare: unknown,
+): Promise<Record<string, unknown>> {
+  const results: Record<string, unknown> = {}
+  const toFetch: ComparePair[] = []
+  for (const pair of pairs) {
+    if (pair.key === topKey) {
+      results[pair.key] = topCompare
+      continue
+    }
+    toFetch.push(pair)
+  }
+  const state = { nextIndex: 0 }
+  const workerCount = Math.min(COMPARE_FETCH_CONCURRENCY, toFetch.length)
+  await Promise.all(
+    Array.from({ length: workerCount }, () => runCompareWorker(cwd, repo, toFetch, state, results)),
+  )
+  return results
+}
+
+async function runCompareWorker(
+  cwd: string,
+  repo: string,
+  pairs: readonly ComparePair[],
+  state: { nextIndex: number },
+  results: Record<string, unknown>,
+): Promise<void> {
+  while (state.nextIndex < pairs.length) {
+    const pair = pairs[state.nextIndex]
+    state.nextIndex += 1
+    if (pair === undefined) return
+    results[pair.key] = await fetchCompare(cwd, repo, pair.base, pair.head)
+  }
+}
+
 async function fetchCompare(
   cwd: string,
   repo: string,
-  baseSha: string,
+  baseRef: string,
   headSha: string,
 ): Promise<unknown> {
-  const endpoint = `repos/${repo}/compare/${baseSha}...${headSha}`
+  const endpoint = `repos/${repo}/compare/${encodeURIComponent(baseRef)}...${encodeURIComponent(headSha)}`
   const run = await runGh(cwd, ['api', endpoint])
   if (run.exitCode === 0) return parseJson(run.stdout, `gh api ${endpoint}`)
   const notFound = parseHttp404(run)
