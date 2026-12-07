@@ -37,6 +37,7 @@
     "publint": "0.3.25"
   },
   "devDependencies": {
+    "@pandatix/js-cvss": "0.4.4",
     "@types/bun": "1.4.5",
     "@types/semver": "7.8.0",
     "@types/validate-npm-package-name": "^4.0.2",
