@@ -1083,3 +1083,129 @@ pub fn value() u32 { return 2; }
         union_outcome.report.findings
     );
 }
+
+#[test]
+fn round3_tag_comments_qualified_init_return_and_empty_containers() {
+    // 1. Comments inside enum/union tag clauses must not hide duplicate-type.
+    let comment_dir = tempdir().unwrap();
+    write_file(
+        comment_dir.path(),
+        "c1.zig",
+        r#"
+pub const Kind = enum(
+    // Stable wire tag.
+    u8
+) { a, b, c, d };
+pub const Val = union(
+    // Wire tag.
+    enum(
+        // Width.
+        u8
+    )
+) { a: u32, b: u64, c: bool, d: f32 };
+"#,
+    );
+    write_file(
+        comment_dir.path(),
+        "c2.zig",
+        r#"
+pub const Kind = enum(u8) { a, b, c, d };
+pub const Val = union(enum(u8)) { a: u32, b: u64, c: bool, d: f32 };
+"#,
+    );
+    let comment_model =
+        scan_zig(comment_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let comment_outcome = evaluate(
+        &comment_model,
+        &Config::default(),
+        &["duplicate-type".to_string()],
+    );
+    assert_eq!(
+        comment_outcome.report.findings.len(),
+        2,
+        "comments inside tag clauses must not hide duplicate-type: {:?}",
+        comment_outcome.report.findings
+    );
+
+    // 2. Qualified return type with same last name (`backing.A`) must NOT get constructor exemption.
+    let qual_dir = tempdir().unwrap();
+    write_file(
+        qual_dir.path(),
+        "backing.zig",
+        "pub const A = struct { x: u32 };\npub const B = struct { y: u32 };\n",
+    );
+    write_file(
+        qual_dir.path(),
+        "a.zig",
+        r#"
+const backing = @import("backing.zig");
+const b = @import("b.zig");
+pub const A = struct {
+    pub fn run() backing.B { return b.B.init(); }
+    pub fn init() backing.A { return .{ .x = 1 }; }
+};
+"#,
+    );
+    write_file(
+        qual_dir.path(),
+        "b.zig",
+        r#"
+const backing = @import("backing.zig");
+const a = @import("a.zig");
+pub const B = struct {
+    pub fn run() backing.A { return a.A.init(); }
+    pub fn init() backing.B { return .{ .y = 2 }; }
+};
+"#,
+    );
+    let qual_model = scan_zig(qual_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let qual_outcome = evaluate(&qual_model, &Config::default(), &["tangle".to_string()]);
+    assert_eq!(
+        qual_outcome.report.findings.len(),
+        1,
+        "init returning backing.A/backing.B must not be exempted as constructor: {:?}",
+        qual_outcome.report.findings
+    );
+    assert_eq!(
+        qual_outcome.report.findings[0].key,
+        "[zig] a.zig#A ~ b.zig#B"
+    );
+
+    // 3. Valid empty containers (`struct {}`, `enum {}`, `union {}`, `opaque {}`, with comments/tags)
+    //    parse cleanly while actual syntax errors still fail closed.
+    let empty_dir = tempdir().unwrap();
+    write_file(
+        empty_dir.path(),
+        "empty.zig",
+        r#"
+pub const EmptyStruct = struct {};
+pub const EmptyExtern = extern struct {};
+pub const EmptyComment = struct {
+    // intentionally empty
+};
+pub const EmptyEnum = enum(u8) {};
+pub const EmptyUnion = union(enum(u8)) {};
+pub const EmptyOpaque = opaque {};
+pub fn make() EmptyStruct { return .{}; }
+"#,
+    );
+    let empty_model = scan_zig(empty_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    assert_eq!(empty_model.files.len(), 1);
+    assert!(empty_model.unresolved_imports.is_empty());
+    assert_eq!(empty_model.files[0].code_lines, 8);
+
+    // Real syntax error alongside an empty struct must still fail closed.
+    let broken_dir = tempdir().unwrap();
+    write_file(
+        broken_dir.path(),
+        "broken.zig",
+        "pub const Empty = struct {};\npub fn bad( {\n",
+    );
+    let err = scan_zig(
+        broken_dir.path(),
+        &Config::default(),
+        CollectMode::GraphOnly,
+    )
+    .unwrap_err();
+    assert!(err.contains("Zig syntax error"));
+}

@@ -143,14 +143,9 @@ pub fn extract_zig_file(
     parser
         .set_language(&tree_sitter_zig::LANGUAGE.into())
         .map_err(|err| format!("failed to load tree-sitter-zig: {err}"))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| format!("{rel_path}: failed to parse Zig source"))?;
+    let (parsed_source, tree) = parse_zig_tree(&mut parser, source, rel_path)?;
+    let source = parsed_source.as_ref();
     let root = tree.root_node();
-    if root.has_error() {
-        let line = find_first_error_line(root).unwrap_or(1);
-        return Err(format!("{rel_path}:{line}: Zig syntax error"));
-    }
 
     let file_struct_name = file_stem_name(rel_path);
     let mut facts = ZigFileFacts {
@@ -172,6 +167,204 @@ pub fn extract_zig_file(
     extract_body_facts(root, source, &mut facts);
 
     Ok(facts)
+}
+
+fn parse_zig_tree<'a>(
+    parser: &mut Parser,
+    source: &'a str,
+    rel_path: &str,
+) -> Result<(std::borrow::Cow<'a, str>, tree_sitter::Tree), String> {
+    let tree = parser
+        .parse(source, None)
+        .ok_or_else(|| format!("{rel_path}: failed to parse Zig source"))?;
+    if !tree.root_node().has_error() {
+        return Ok((std::borrow::Cow::Borrowed(source), tree));
+    }
+    if let Some(normalized) = normalize_empty_containers(source)
+        && let Some(reparsed) = parser.parse(&normalized, None)
+        && !reparsed.root_node().has_error()
+    {
+        return Ok((std::borrow::Cow::Owned(normalized), reparsed));
+    }
+    let line = find_first_error_line(tree.root_node()).unwrap_or(1);
+    Err(format!("{rel_path}:{line}: Zig syntax error"))
+}
+
+/// Workaround for `tree-sitter-zig` 1.1.2 rejecting valid empty Zig containers
+/// (`struct {}`, `enum {}`, `union {}`, `opaque {}`). Runs only when the initial parse
+/// reports an error, inserts ` comptime {} ` before `}` on the same line (preserving all
+/// line numbers and `code_lines`), and re-parses strictly fail-closed.
+fn normalize_empty_containers(source: &str) -> Option<String> {
+    let bytes = source.as_bytes();
+    let mut inserts: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    let mut prev_non_ws: u8 = 0;
+
+    while i < bytes.len() {
+        let next = skip_zig_trivia_or_literal(bytes, i);
+        if next > i {
+            update_prev_non_ws(bytes, i, next, &mut prev_non_ws);
+            i = next;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let end = scan_ident_end(bytes, i);
+            maybe_record_empty_container(source, bytes, i, end, prev_non_ws, &mut inserts);
+            prev_non_ws = bytes[end - 1];
+            i = end;
+            continue;
+        }
+        prev_non_ws = bytes[i];
+        i += 1;
+    }
+
+    if inserts.is_empty() {
+        return None;
+    }
+    Some(apply_inline_inserts(source, &inserts, " comptime {} "))
+}
+
+fn maybe_record_empty_container(
+    source: &str,
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    prev_non_ws: u8,
+    inserts: &mut Vec<usize>,
+) {
+    if prev_non_ws == b'.' || prev_non_ws == b'@' || !is_container_keyword(&source[start..end]) {
+        return;
+    }
+    if let Some(close_brace) = find_empty_container_close_brace(bytes, end) {
+        inserts.push(close_brace);
+    }
+}
+
+fn is_container_keyword(word: &str) -> bool {
+    matches!(word, "struct" | "enum" | "union" | "opaque")
+}
+
+fn update_prev_non_ws(bytes: &[u8], start: usize, end: usize, prev_non_ws: &mut u8) {
+    if !is_ws_or_comment_start(bytes, start) {
+        *prev_non_ws = bytes[end - 1];
+    }
+}
+
+fn is_ws_or_comment_start(bytes: &[u8], i: usize) -> bool {
+    bytes[i].is_ascii_whitespace() || (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/'))
+}
+
+fn skip_zig_trivia_or_literal(bytes: &[u8], i: usize) -> usize {
+    let b = bytes[i];
+    if b.is_ascii_whitespace() {
+        return skip_ascii_ws(bytes, i);
+    }
+    if (b == b'/' && bytes.get(i + 1) == Some(&b'/'))
+        || (b == b'\\' && bytes.get(i + 1) == Some(&b'\\'))
+    {
+        return skip_to_newline(bytes, i + 2);
+    }
+    if b == b'"' || b == b'\'' {
+        return skip_quoted_literal(bytes, i, b);
+    }
+    if b == b'@' && bytes.get(i + 1) == Some(&b'"') {
+        return skip_quoted_literal(bytes, i + 1, b'"');
+    }
+    i
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_to_newline(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_quoted_literal(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn scan_ident_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i = skip_ascii_ws(bytes, i);
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = skip_to_newline(bytes, i + 2);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_balanced_parens(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'(') {
+        return Some(start);
+    }
+    let mut depth = 1usize;
+    let mut i = start + 1;
+    while i < bytes.len() && depth > 0 {
+        let next = skip_zig_trivia_or_literal(bytes, i);
+        if next > i {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'(' {
+            depth += 1;
+        } else if bytes[i] == b')' {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    (depth == 0).then_some(i)
+}
+
+fn find_empty_container_close_brace(bytes: &[u8], after_kw: usize) -> Option<usize> {
+    let after_ws = skip_ws_and_comments(bytes, after_kw);
+    let after_parens = skip_balanced_parens(bytes, after_ws)?;
+    let open = skip_ws_and_comments(bytes, after_parens);
+    if bytes.get(open) != Some(&b'{') {
+        return None;
+    }
+    let close = skip_ws_and_comments(bytes, open + 1);
+    (bytes.get(close) == Some(&b'}')).then_some(close)
+}
+
+fn apply_inline_inserts(source: &str, positions: &[usize], snippet: &str) -> String {
+    let mut out = String::with_capacity(source.len() + positions.len() * snippet.len());
+    let mut prev = 0usize;
+    for &pos in positions {
+        out.push_str(&source[prev..pos]);
+        out.push_str(snippet);
+        prev = pos;
+    }
+    out.push_str(&source[prev..]);
+    out
 }
 
 fn file_stem_name(rel_path: &str) -> String {
@@ -712,13 +905,14 @@ fn extract_top_fn_decl(
     };
     let is_file_method = func.params.first().is_some_and(|p| {
         p.type_ref.as_ref().is_some_and(|t| {
-            is_self_type_name(&t.name, &facts.file_struct_name, &facts.self_aliases)
+            t.pkg_alias.is_none()
+                && is_self_type_name(&t.name, &facts.file_struct_name, &facts.self_aliases)
         })
     });
-    let returns_self = func
-        .return_type
-        .as_ref()
-        .is_some_and(|t| is_self_type_name(&t.name, &facts.file_struct_name, &facts.self_aliases));
+    let returns_self = func.return_type.as_ref().is_some_and(|t| {
+        t.pkg_alias.is_none()
+            && is_self_type_name(&t.name, &facts.file_struct_name, &facts.self_aliases)
+    });
     if is_init_fn_name(&func.name) && returns_self {
         file_constructors.insert(func.name.clone());
         if func.params.len() > file_init_params.len() {
@@ -859,10 +1053,9 @@ fn record_struct_method(
         return;
     };
     *acc.has_methods = true;
-    let returns_self = func
-        .return_type
-        .as_ref()
-        .is_some_and(|t| is_self_type_name(&t.name, struct_name, acc.self_aliases));
+    let returns_self = func.return_type.as_ref().is_some_and(|t| {
+        t.pkg_alias.is_none() && is_self_type_name(&t.name, struct_name, acc.self_aliases)
+    });
     if is_init_fn_name(&func.name) && returns_self {
         acc.constructor_methods.insert(func.name.clone());
         if func.params.len() > acc.init_params.len() {
@@ -945,25 +1138,49 @@ fn enum_or_union_member_detail(
 
 fn extract_container_tag_type(decl_node: Node<'_>, source: &str) -> Option<String> {
     let mut depth = 0usize;
-    let mut start_byte: Option<usize> = None;
+    let mut tokens: Vec<&str> = Vec::new();
     let mut cursor = decl_node.walk();
     for child in decl_node.children(&mut cursor) {
         let k = child.kind();
         if k == "{" {
             break;
         }
-        if k == "(" {
-            start_byte.get_or_insert(child.end_byte());
+        if k == "(" && depth == 0 {
+            depth = 1;
+        } else if k == "(" {
             depth += 1;
+            tokens.push("(");
         } else if k == ")" && depth == 1 {
-            return Some(normalize_type_text(
-                &source[start_byte?..child.start_byte()],
-            ));
+            return (!tokens.is_empty()).then(|| tokens.join(" "));
         } else if k == ")" && depth > 1 {
             depth -= 1;
+            tokens.push(")");
+        } else if depth > 0 {
+            collect_non_comment_tokens(child, source, &mut tokens);
         }
     }
     None
+}
+
+fn collect_non_comment_tokens<'a>(node: Node<'_>, source: &'a str, out: &mut Vec<&'a str>) {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "comment" {
+            continue;
+        }
+        if cur.child_count() == 0 {
+            push_trimmed_token(node_text(cur, source), out);
+            continue;
+        }
+        push_children_reversed(cur, &mut stack);
+    }
+}
+
+fn push_trimmed_token<'a>(raw: &'a str, out: &mut Vec<&'a str>) {
+    let text = raw.trim();
+    if !text.is_empty() {
+        out.push(text);
+    }
 }
 
 fn extract_container_field(node: Node<'_>, source: &str) -> Option<ZigField> {
