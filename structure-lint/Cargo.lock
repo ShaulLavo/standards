@@ -1176,6 +1176,7 @@ dependencies = [
  "clap",
  "serde_json",
  "structure-lint-core",
+ "structure-lint-rust",
  "structure-lint-ts",
  "tempfile",
 ]
@@ -1193,6 +1194,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "structure-lint-rust"
+version = "0.1.0"
+dependencies = [
+ "globset",
+ "proc-macro2",
+ "rayon",
+ "rustc-hash",
+ "structure-lint-core",
+ "syn 2.0.119",
+ "tempfile",
  "toml",
 ]
 

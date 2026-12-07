@@ -26,6 +26,11 @@ pub enum CollectMode {
 
 pub trait LanguageFrontend: Send + Sync {
     fn language(&self) -> Language;
+    /// Returns true when this frontend owns the explicit `projects` entry under `root`.
+    fn owns_project(&self, root: &Path, entry: &str) -> bool {
+        let _ = (root, entry);
+        false
+    }
     fn collect(
         &self,
         root: &Path,

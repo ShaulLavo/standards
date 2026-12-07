@@ -1,5 +1,6 @@
 use clap::{Parser, ValueEnum};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use structure_lint_core::config::Config;
 use structure_lint_core::engine::{
@@ -50,6 +51,14 @@ struct Cli {
     /// Comma-separated languages to scan (ts, rust, go, zig).
     #[arg(long, value_delimiter = ',')]
     lang: Vec<String>,
+
+    /// Rust cfg target triple (default: x86_64-unknown-linux-gnu).
+    #[arg(long, value_name = "TRIPLE")]
+    rust_target: Option<String>,
+
+    /// Extra Rust cfg atom (`key` or `key=value`, repeatable).
+    #[arg(long, value_name = "KEY[=VAL]")]
+    rust_cfg: Vec<String>,
 
     /// Comma-separated rule IDs to run.
     #[arg(long, value_delimiter = ',')]
@@ -114,7 +123,14 @@ fn run(cli: Cli) -> Result<i32, String> {
         return Err(format!("{}: not a directory", root.display()));
     }
 
-    let config = Config::load(&root).map_err(|err| err.to_string())?;
+    let mut config = Config::load(&root).map_err(|err| err.to_string())?;
+    if let Some(target) = cli.rust_target {
+        if target.trim().is_empty() {
+            return Err("--rust-target must not be empty".to_string());
+        }
+        config.rust_target = Some(target);
+    }
+    config.rust_cfgs.extend(cli.rust_cfg);
     let effective_langs = requested_langs
         .or_else(|| config.languages.clone())
         .unwrap_or_else(|| Language::ALL.to_vec());
@@ -145,10 +161,27 @@ fn run(cli: Cli) -> Result<i32, String> {
     } else {
         CollectMode::Full
     };
+    let explicit_lang_selected = !cli.lang.is_empty() || config.languages.is_some();
+    let routed_projects = match &config.projects {
+        Some(entries) => Some(route_explicit_projects(
+            &root,
+            entries,
+            &frontends,
+            &selected,
+            explicit_lang_selected,
+        )?),
+        None => None,
+    };
+
     let mut model = Model::new(root.clone());
     for frontend in selected {
+        let Some(fe_config) =
+            frontend_config(&config, routed_projects.as_ref(), frontend.language())
+        else {
+            continue;
+        };
         frontend
-            .collect(&root, &config, &mut model, mode)
+            .collect(&root, &fe_config, &mut model, mode)
             .map_err(|err| err.to_string())?;
     }
 
@@ -196,6 +229,83 @@ fn parse_cli_languages(raw: &[String]) -> Result<Option<Vec<Language>>, String> 
     Ok(Some(out))
 }
 
+fn frontend_config(
+    config: &Config,
+    routed: Option<&BTreeMap<Language, Vec<String>>>,
+    lang: Language,
+) -> Option<Config> {
+    let Some(routes) = routed else {
+        return Some(config.clone());
+    };
+    let entries = routes.get(&lang)?;
+    let mut cloned = config.clone();
+    cloned.projects = Some(entries.clone());
+    Some(cloned)
+}
+
+fn route_explicit_projects(
+    root: &Path,
+    entries: &[String],
+    all_frontends: &[Box<dyn LanguageFrontend>],
+    selected: &[&dyn LanguageFrontend],
+    explicit_lang_selected: bool,
+) -> Result<BTreeMap<Language, Vec<String>>, String> {
+    if entries.is_empty() {
+        return Err("explicit projects list in structure-lint.toml must not be empty".to_string());
+    }
+    let selected_langs: Vec<Language> = selected.iter().map(|f| f.language()).collect();
+    let mut routed: BTreeMap<Language, Vec<String>> = BTreeMap::new();
+
+    for entry in entries {
+        let matched = resolve_entry_owners(
+            root,
+            entry,
+            all_frontends,
+            &selected_langs,
+            explicit_lang_selected,
+        )?;
+        for lang in matched {
+            routed.entry(lang).or_default().push(entry.clone());
+        }
+    }
+    Ok(routed)
+}
+
+fn resolve_entry_owners(
+    root: &Path,
+    entry: &str,
+    all_frontends: &[Box<dyn LanguageFrontend>],
+    selected_langs: &[Language],
+    explicit_lang_selected: bool,
+) -> Result<Vec<Language>, String> {
+    let owners: Vec<Language> = all_frontends
+        .iter()
+        .filter(|fe| fe.owns_project(root, entry))
+        .map(|fe| fe.language())
+        .collect();
+    if owners.is_empty() {
+        if explicit_lang_selected && selected_langs.len() == 1 {
+            return Ok(selected_langs.to_vec());
+        }
+        return Err(format!(
+            "explicit project \"{entry}\" is not owned by any selected language frontend"
+        ));
+    }
+    let matched: Vec<Language> = owners
+        .into_iter()
+        .filter(|lang| selected_langs.contains(lang))
+        .collect();
+    if matched.is_empty() {
+        return Err(format!(
+            "explicit project \"{entry}\" is not owned by any selected language frontend"
+        ));
+    }
+    Ok(matched)
+}
+
 fn registered_frontends() -> Vec<Box<dyn LanguageFrontend>> {
-    vec![Box::new(structure_lint_ts::TsFrontend)]
+    vec![
+        Box::new(structure_lint_ts::TsFrontend),
+        Box::new(structure_lint_rust::RustFrontend),
+    ]
 }

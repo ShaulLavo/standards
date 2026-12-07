@@ -37,6 +37,9 @@ pub struct Config {
     pub projects: Option<Vec<String>>,
     pub ignore: Vec<String>,
     pub languages: Option<Vec<Language>>,
+    pub rust_target: Option<String>,
+    pub rust_features: Vec<String>,
+    pub rust_cfgs: Vec<String>,
     pub rules: FxHashMap<String, RuleSetting>,
 }
 
@@ -73,6 +76,8 @@ impl Config {
                 "projects" => cfg.projects = Some(parse_string_list(&key, &val)?),
                 "ignore" => cfg.ignore = parse_string_list(&key, &val)?,
                 "languages" => cfg.languages = Some(parse_languages(&val)?),
+                "rust_target" => cfg.rust_target = Some(parse_non_empty_string(&key, &val)?),
+                "rust_features" => cfg.rust_features = parse_string_list(&key, &val)?,
                 "rules" => cfg.rules = parse_rules(&val)?,
                 other => {
                     return Err(ConfigError::Invalid(format!(
@@ -98,6 +103,16 @@ impl Config {
             .and_then(|spec| spec.default_option(option_name))
             .unwrap_or_else(|| panic!("missing default option {option_name} for rule {rule_id}"))
     }
+}
+
+fn parse_non_empty_string(key: &str, val: &Value) -> Result<String, ConfigError> {
+    let text = val
+        .as_str()
+        .ok_or_else(|| ConfigError::Invalid(format!("\"{key}\" must be a string")))?;
+    if text.trim().is_empty() {
+        return Err(ConfigError::Invalid(format!("\"{key}\" must not be empty")));
+    }
+    Ok(text.to_string())
 }
 
 fn parse_string_list(key: &str, val: &Value) -> Result<Vec<String>, ConfigError> {
@@ -189,6 +204,8 @@ mod tests {
             projects = ["src/tsconfig.json"]
             ignore = ["dist/**"]
             languages = ["ts", "rust"]
+            rust_target = "wasm32-wasip1"
+            rust_features = ["simd", "extra"]
 
             [rules]
             wide-directory = false
@@ -204,6 +221,8 @@ mod tests {
             Some(&["src/tsconfig.json".into()][..])
         );
         assert_eq!(cfg.languages, Some(vec![Language::Ts, Language::Rust]));
+        assert_eq!(cfg.rust_target.as_deref(), Some("wasm32-wasip1"));
+        assert_eq!(cfg.rust_features, vec!["simd", "extra"]);
         assert_eq!(cfg.rule_limit("long-file", "max"), 900);
         assert_eq!(cfg.rule_limit("wide-directory", "max"), 40);
         assert!(!cfg.is_rule_enabled("wide-directory"));
