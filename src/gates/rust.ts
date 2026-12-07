@@ -46,9 +46,9 @@ interface WorkspacePackageMetadata {
 /**
  * `standards rust`: checks Rust formatting (`cargo fmt --all --check`), locked Clippy with
  * warnings and unreasoned `#[allow]` denied (`-D warnings -D clippy::allow_attributes_without_reason`),
- * locked `cargo metadata` to resolve workspace members and ensure cross-platform lockfile crates are
- * cached, and unused dependencies across the selected workspace members via pinned `cargo-machete`
- * with `CARGO_NET_OFFLINE=true`.
+ * locked `cargo metadata --all-features` to resolve workspace members and ensure optional and
+ * cross-platform lockfile crates are cached, and unused dependencies across the selected workspace
+ * members via pinned `cargo-machete` with `CARGO_NET_OFFLINE=true`.
  */
 export async function rust(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseArgs(cwd, args)
@@ -200,19 +200,29 @@ async function resolveMemberManifests(
   projectDir: string,
   options: RustOptions,
 ): Promise<readonly string[]> {
+  // cargo-machete 0.9.2 runs `cargo metadata --all-features`, so prepare metadata with the same
+  // feature scope before invoking machete offline.
   const run = await runProcess(
     'cargo metadata',
     'cargo',
-    ['metadata', '--locked', '--format-version', '1', '--manifest-path', options.manifestPath],
+    [
+      'metadata',
+      '--locked',
+      '--all-features',
+      '--format-version',
+      '1',
+      '--manifest-path',
+      options.manifestPath,
+    ],
     projectDir,
   )
   if (run.exitCode !== 0) {
     throw new GateError(
-      `cargo metadata --locked failed with exit code ${run.exitCode}:\n${combinedOutput(run)}`,
+      `cargo metadata --locked --all-features failed with exit code ${run.exitCode}:\n${combinedOutput(run)}`,
     )
   }
   const members = parseWorkspaceMembers(run.stdout)
-  const selected = selectRequestedMembers(members, options.packages)
+  const selected = await selectRequestedMembers(projectDir, options, members)
   const manifests = Array.from(new Set(selected.map((member) => member.manifestPath))).toSorted()
   if (manifests.length === 0) {
     throw new GateError(`cargo metadata found no workspace members for ${options.manifestPath}.`)
@@ -263,23 +273,51 @@ function readWorkspacePackage(value: unknown): WorkspacePackageMetadata | undefi
   }
 }
 
-function selectRequestedMembers(
+async function selectRequestedMembers(
+  projectDir: string,
+  options: RustOptions,
   members: readonly WorkspacePackageMetadata[],
-  packages: readonly string[],
-): readonly WorkspacePackageMetadata[] {
-  if (packages.length === 0) return members
-  const selected: WorkspacePackageMetadata[] = []
-  for (const spec of packages) {
-    const matched = members.filter(
-      (member) =>
-        member.name === spec ||
-        `${member.name}@${member.version}` === spec ||
-        `${member.name}:${member.version}` === spec,
+): Promise<readonly WorkspacePackageMetadata[]> {
+  if (options.packages.length === 0) return members
+  const firstTarget = options.targets[0]
+  const targetArgs = firstTarget ? ['--target', firstTarget] : []
+  const args = [
+    'tree',
+    '--locked',
+    '--offline',
+    '--manifest-path',
+    options.manifestPath,
+    '--depth',
+    '0',
+    '--prefix',
+    'none',
+    '--format',
+    '{p}',
+  ].concat(
+    targetArgs,
+    options.packages.flatMap((pkg) => ['-p', pkg]),
+  )
+  const run = await runProcess('cargo tree', 'cargo', args, projectDir)
+  if (run.exitCode !== 0) {
+    throw new GateError(`cargo tree could not resolve requested packages:\n${combinedOutput(run)}`)
+  }
+  const selectedLines = new Set(
+    run.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0),
+  )
+  const selected = members.filter((member) => {
+    const dir = dirname(member.manifestPath)
+    return (
+      selectedLines.has(`${member.name} v${member.version} (${dir})`) ||
+      selectedLines.has(`${member.name} v${member.version} (proc-macro) (${dir})`)
     )
-    if (matched.length === 0) {
-      throw new GateError(`package "${spec}" does not match any workspace member.`)
-    }
-    selected.push(...matched)
+  })
+  if (selected.length === 0) {
+    throw new GateError(
+      `requested packages (${options.packages.join(', ')}) did not match any workspace member.`,
+    )
   }
   return selected
 }

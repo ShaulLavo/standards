@@ -187,7 +187,7 @@ adopt_configs_only:
 standards_package:
   type: str
   help: Package version or tarball spec for @shaulavo/standards in starter package.json
-  default: "{% set ref = _copier_conf.vcs_ref | default('', true) %}{% if ref | regex_search('\\Av\\d+\\.\\d+\\.\\d+\\Z') %}{{ ref[1:] }}{% elif 'rust' in languages %}0.2.2{% else %}0.2.1{% endif %}"
+  default: '0.2.1'
   secret: true
   ask: false
 

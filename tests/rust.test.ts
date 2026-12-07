@@ -1,5 +1,14 @@
 import { afterAll, describe, expect, test } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import {
@@ -308,6 +317,41 @@ describe('standards rust integration', () => {
   )
 
   test(
+    'supports Cargo package selection semantics (-p globs, partial versions, and canonical pkgids)',
+    () => {
+      const ws = createCrate('workspace-pkg-specs', {
+        'Cargo.toml': `[workspace]\nresolver = "3"\nmembers = ["alpha", "beta", "helper"]\n`,
+        'helper/Cargo.toml': `[package]\nname = "helper"\nversion = "0.1.0"\nedition = "2024"\n`,
+        'helper/src/lib.rs': `pub fn h() -> u32 {\n    1\n}\n`,
+        'alpha/Cargo.toml': `[package]\nname = "pkg-alpha"\nversion = "0.1.2"\nedition = "2024"\n`,
+        'alpha/src/lib.rs': `pub fn a() -> u32 {\n    2\n}\n`,
+        'beta/Cargo.toml': `[package]\nname = "pkg-beta"\nversion = "0.1.0"\nedition = "2024"\n\n[dependencies]\nhelper = { path = "../helper" }\n`,
+        'beta/src/lib.rs': `pub fn b() -> u32 {\n    3\n}\n`,
+      })
+      const env = cleanGitEnv()
+
+      // Glob `-p pkg-*` selects both pkg-alpha and pkg-beta, catching pkg-beta's unused dep.
+      const globRun = runCmd(['node', CLI, 'rust', '-p', 'pkg-*'], ws, env)
+      expect(globRun.exitCode).toBe(1)
+      expect(globRun.output).toContain('helper')
+
+      // Partial version spec `-p pkg-alpha@0.1` selects only pkg-alpha and passes.
+      const partialRun = runCmd(['node', CLI, 'rust', '-p', 'pkg-alpha@0.1'], ws, env)
+      expect({ exitCode: partialRun.exitCode, output: partialRun.output }).toMatchObject({
+        exitCode: 0,
+      })
+
+      // Canonical package ID from `cargo pkgid` selects only pkg-alpha and passes.
+      const pkgid = runCmd(['cargo', 'pkgid', '-p', 'pkg-alpha'], ws, env)
+      expect(pkgid.exitCode).toBe(0)
+      const canonicalId = pkgid.stdout.trim()
+      const idRun = runCmd(['node', CLI, 'rust', '-p', canonicalId], ws, env)
+      expect({ exitCode: idRun.exitCode, output: idRun.output }).toMatchObject({ exitCode: 0 })
+    },
+    CAP_MS,
+  )
+
+  test(
     'honors nested .cargo/config.toml and lets explicit --target host override it with host-tuple',
     () => {
       const parent = join(scratch, 'nested-config-parent')
@@ -339,8 +383,26 @@ describe('standards rust integration', () => {
   )
 
   test(
-    'fails with exit 2 when cargo metadata cannot resolve a cold platform-specific dependency or machete logs a manifest error',
+    'prepares --all-features metadata for cold optional deps and fails closed (exit 2) when metadata or machete cannot complete',
     async () => {
+      // Pack a real tiny optional crate tarball so a cold CARGO_HOME can fetch it via local sparse registry.
+      const optSrcDir = join(scratch, 'opt-crate-stage', 'opt_dep-0.1.0')
+      mkdirSync(join(optSrcDir, 'src'), { recursive: true })
+      writeFileSync(
+        join(optSrcDir, 'Cargo.toml'),
+        '[package]\nname = "opt_dep"\nversion = "0.1.0"\nedition = "2024"\n',
+      )
+      writeFileSync(join(optSrcDir, 'src/lib.rs'), 'pub fn extra_val() -> u32 {\n    9\n}\n')
+      const optCratePath = join(scratch, 'opt_dep-0.1.0.crate')
+      const tarPack = runCmd(
+        ['tar', '-czf', optCratePath, '-C', join(scratch, 'opt-crate-stage'), 'opt_dep-0.1.0'],
+        scratch,
+        cleanGitEnv(),
+      )
+      expect(tarPack.exitCode).toBe(0)
+      const optCrateBytes = readFileSync(optCratePath)
+      const optCrateSha = createHash('sha256').update(optCrateBytes).digest('hex')
+
       const server = Bun.serve({
         hostname: '127.0.0.1',
         port: 0,
@@ -349,6 +411,22 @@ describe('standards rust integration', () => {
           if (pathname === '/index/config.json') {
             return Response.json({
               dl: `http://127.0.0.1:${srv.port}/dl/{crate}/{version}/download`,
+            })
+          }
+          if (pathname === '/index/op/t_/opt_dep') {
+            const entry = JSON.stringify({
+              name: 'opt_dep',
+              vers: '0.1.0',
+              deps: [],
+              cksum: optCrateSha,
+              features: {},
+              yanked: false,
+            })
+            return new Response(`${entry}\n`, { headers: { 'content-type': 'application/json' } })
+          }
+          if (pathname === '/dl/opt_dep/0.1.0/download') {
+            return new Response(optCrateBytes, {
+              headers: { 'content-type': 'application/octet-stream' },
             })
           }
           if (pathname === '/index/on/ly/only_target_dep') {
@@ -367,6 +445,67 @@ describe('standards rust integration', () => {
       })
       try {
         const indexUrl = `sparse+http://127.0.0.1:${server.port}/index/`
+
+        // 1. Cold-cache success: optional dependency behind a non-default feature is warmed by
+        //    `cargo metadata --locked --all-features` so offline cargo-machete succeeds.
+        const optDir = createCrate(
+          'crate-cold-optional-dep',
+          {
+            '.cargo/config.toml': `[registries.local-test]\nindex = ${JSON.stringify(indexUrl)}\n`,
+            'Cargo.toml': [
+              '[package]',
+              'name = "cold_opt_dep"',
+              'version = "0.1.0"',
+              'edition = "2024"',
+              '',
+              '[features]',
+              'extra = ["dep:opt_dep"]',
+              '',
+              '[dependencies]',
+              'opt_dep = { version = "0.1.0", registry = "local-test", optional = true }',
+              '',
+            ].join('\n'),
+            'Cargo.lock': [
+              'version = 4',
+              '',
+              '[[package]]',
+              'name = "cold_opt_dep"',
+              'version = "0.1.0"',
+              'dependencies = [',
+              ' "opt_dep",',
+              ']',
+              '',
+              '[[package]]',
+              'name = "opt_dep"',
+              'version = "0.1.0"',
+              `source = ${JSON.stringify(indexUrl)}`,
+              `checksum = ${JSON.stringify(optCrateSha)}`,
+              '',
+            ].join('\n'),
+            'src/lib.rs': [
+              '#[cfg(feature = "extra")]',
+              'pub fn extra() -> u32 {',
+              '    opt_dep::extra_val()',
+              '}',
+              '',
+              'pub fn base() -> u32 {',
+              '    1',
+              '}',
+              '',
+            ].join('\n'),
+          },
+          { generateLock: false },
+        )
+        const optCargoHome = join(scratch, 'cold-opt-cargo-home')
+        mkdirSync(optCargoHome, { recursive: true })
+        const optRun = await runAsyncCmd(['node', CLI, 'rust'], optDir, {
+          ...cleanGitEnv(),
+          CARGO_HOME: optCargoHome,
+        })
+        expect({ exitCode: optRun.exitCode, output: optRun.output }).toMatchObject({ exitCode: 0 })
+
+        // 2. Cold-cache failure: unavailable cfg(target_os = "none") crate causes locked metadata
+        //    to fail closed with exit 2 instead of letting machete exit 0.
         const dir = createCrate(
           'crate-cold-platform-dep',
           {
@@ -404,8 +543,6 @@ describe('standards rust integration', () => {
         )
         const coldCargoHome = join(scratch, 'cold-cargo-home')
         mkdirSync(coldCargoHome, { recursive: true })
-        // Locked host Clippy skips downloading the cfg(target_os = "none") crate, while cargo
-        // metadata needs it to inspect all targets and fails closed (exit 2) when unavailable.
         const coldRun = await runAsyncCmd(['node', CLI, 'rust'], dir, {
           ...cleanGitEnv(),
           CARGO_HOME: coldCargoHome,
@@ -413,7 +550,7 @@ describe('standards rust integration', () => {
         expect({ exitCode: coldRun.exitCode, output: coldRun.output }).toMatchObject({
           exitCode: 2,
         })
-        expect(coldRun.stderr).toContain('cargo metadata --locked failed')
+        expect(coldRun.stderr).toContain('cargo metadata --locked --all-features failed')
       } finally {
         await server.stop(true)
       }
