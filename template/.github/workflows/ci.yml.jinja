@@ -5,7 +5,7 @@
 {%- set workflow_sha = standards_workflow_sha or ref_hash or default_workflow_sha -%}
 {%- set commit_ref = _copier_answers._commit | default('', true) -%}
 {%- if standards_workflow_sha or ref_hash -%}
-{%- set workflow_tag = commit_ref if (commit_ref | regex_search('\Av\d+\.\d+\.\d+\Z')) else 'v0.2.8' -%}
+{%- set workflow_tag = commit_ref if (commit_ref | regex_search('\Av\d+\.\d+\.\d+\Z')) else 'v0.2.9' -%}
 {%- else -%}
 {%- set workflow_tag = default_workflow_tag -%}
 {%- endif -%}
