@@ -29,6 +29,7 @@ interface ReportOptions {
 interface PullRequestEvent {
   readonly pr?: number
   readonly sha?: string
+  readonly baseRepo?: string
   readonly isFork: boolean
 }
 
@@ -36,7 +37,7 @@ interface UpsertCommentInput {
   readonly apiUrl: string
   readonly repo: string
   readonly pr: number
-  readonly expectedHeadSha?: string
+  readonly expectedHeadSha: string
   readonly marker: string
   readonly body: string
   readonly token: string
@@ -70,8 +71,14 @@ export async function report(cwd: string, args: readonly string[]): Promise<numb
   const serverUrl = trimTrailingSlashes(nonEmpty(env.GITHUB_SERVER_URL) ?? DEFAULT_SERVER_URL)
   const runUrl = options.runUrl ?? defaultRunUrl(env)
   const pr = options.pr ?? event.pr
-  const eventSha = pr !== undefined && pr === event.pr ? event.sha : undefined
-  const expectedHeadSha = options.sha ?? eventSha
+  const eventRepo = event.baseRepo ?? envRepo(env)
+  const eventMatchesTarget =
+    pr !== undefined &&
+    pr === event.pr &&
+    repo !== undefined &&
+    eventRepo !== undefined &&
+    repo.toLowerCase() === eventRepo.toLowerCase()
+  const expectedHeadSha = options.sha ?? (eventMatchesTarget ? event.sha : undefined)
   const sha = expectedHeadSha ?? nonEmpty(env.GITHUB_SHA)
 
   const loaded = readReportDir(dir)
@@ -112,9 +119,9 @@ export async function report(cwd: string, args: readonly string[]): Promise<numb
     )
     return EXIT.pass
   }
-  if (event.pr !== undefined && pr === event.pr && expectedHeadSha === undefined) {
+  if (expectedHeadSha === undefined) {
     process.stderr.write(
-      `standards report: warning: skipping PR #${pr} comment (missing pull_request.head.sha in event payload); continuing.\n`,
+      `standards report: warning: skipping PR #${pr} comment (missing expected head SHA; pass --sha or run on a matching pull_request event); continuing.\n`,
     )
     return EXIT.pass
   }
@@ -460,7 +467,8 @@ function readPullRequestEvent(env: NodeJS.ProcessEnv): PullRequestEvent {
   const head = isRecord(pullRequest.head) ? pullRequest.head : undefined
   const base = isRecord(pullRequest.base) ? pullRequest.base : undefined
   const sha = head !== undefined && typeof head.sha === 'string' ? nonEmpty(head.sha) : undefined
-  return { pr, sha, isFork: isForkPullRequest(head, base) }
+  const baseRepo = repoFullName(base?.repo)
+  return { pr, sha, baseRepo, isFork: isForkPullRequest(head, base) }
 }
 
 function isForkPullRequest(
@@ -493,13 +501,13 @@ function readJsonObjectQuietly(path: string): Record<string, unknown> | undefine
 async function upsertStickyComment(input: UpsertCommentInput): Promise<void> {
   const headers = githubHeaders(input.token)
   try {
-    const headCheck = await checkPullRequestHead(input, headers)
-    if (!headCheck.shouldComment) return
     const existing = await findStickyCommentId(input, headers)
     if (!existing.ok) {
       warnCommentApi(`failed to list comments on PR #${input.pr}`, existing.detail, input.token)
       return
     }
+    const headCheck = await checkPullRequestHead(input, headers)
+    if (!headCheck.shouldComment) return
     await writeStickyComment(input, headers, existing.id)
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
@@ -511,7 +519,6 @@ async function checkPullRequestHead(
   input: UpsertCommentInput,
   headers: Readonly<Record<string, string>>,
 ): Promise<{ readonly shouldComment: boolean }> {
-  if (input.expectedHeadSha === undefined) return { shouldComment: true }
   const liveHead = await fetchPullRequestHeadSha(input, headers)
   if (!liveHead.ok) {
     warnCommentApi(`failed to verify current head of PR #${input.pr}`, liveHead.detail, input.token)

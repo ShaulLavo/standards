@@ -104,7 +104,8 @@ interface MockComment {
 
 interface MockGitHubOptions {
   readonly pages?: readonly (readonly MockComment[])[]
-  readonly prHeadSha?: string
+  readonly prHeadSha?: string | (() => string)
+  readonly onListComments?: () => void
   readonly prStatus?: number
   readonly prError?: string
   readonly prBody?: unknown
@@ -213,10 +214,15 @@ function respondGetPullRequest(res: ServerResponse, ctx: MockContext): void {
     res.end(JSON.stringify(ctx.options.prBody))
     return
   }
-  res.end(JSON.stringify({ head: { sha: ctx.options.prHeadSha ?? HEAD_SHA } }))
+  const headSha =
+    typeof ctx.options.prHeadSha === 'function'
+      ? ctx.options.prHeadSha()
+      : (ctx.options.prHeadSha ?? HEAD_SHA)
+  res.end(JSON.stringify({ head: { sha: headSha } }))
 }
 
 function respondListComments(url: URL, res: ServerResponse, ctx: MockContext): void {
+  ctx.options.onListComments?.()
   if (ctx.options.listStatus !== undefined && ctx.options.listStatus >= 400) {
     res.writeHead(ctx.options.listStatus, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ message: ctx.options.listError ?? 'Forbidden' }))
@@ -599,12 +605,12 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
       expect(mock.requests).toHaveLength(3)
       expect(mock.requests[0]).toMatchObject({
         method: 'GET',
-        url: '/repos/example/widget/pulls/42',
+        url: '/repos/example/widget/issues/42/comments?per_page=100',
         authorization: 'Bearer ghs_test_secret_token',
       })
       expect(mock.requests[1]).toMatchObject({
         method: 'GET',
-        url: '/repos/example/widget/issues/42/comments?per_page=100',
+        url: '/repos/example/widget/pulls/42',
         authorization: 'Bearer ghs_test_secret_token',
       })
       expect(mock.requests[2]).toMatchObject({
@@ -716,11 +722,11 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
       expect(run.exitCode).toBe(0)
       expect(run.stdout).toContain('updated PR #42 comment')
       expect(mock.requests).toHaveLength(4)
-      expect(mock.requests[0]?.url).toBe('/repos/example/widget/pulls/42')
-      expect(mock.requests[1]?.url).toBe('/repos/example/widget/issues/42/comments?per_page=100')
-      expect(mock.requests[2]?.url).toBe(
+      expect(mock.requests[0]?.url).toBe('/repos/example/widget/issues/42/comments?per_page=100')
+      expect(mock.requests[1]?.url).toBe(
         '/repos/example/widget/issues/42/comments?per_page=100&page=2',
       )
+      expect(mock.requests[2]?.url).toBe('/repos/example/widget/pulls/42')
       expect(mock.requests[3]).toMatchObject({
         method: 'PATCH',
         url: '/repos/example/widget/issues/comments/205',
@@ -817,7 +823,18 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
     })
     try {
       const run = await runCliAsync(
-        ['report', '--status', 'success', '--comment', '--repo', 'example/widget', '--pr', '42'],
+        [
+          'report',
+          '--status',
+          'success',
+          '--comment',
+          '--repo',
+          'example/widget',
+          '--pr',
+          '42',
+          '--sha',
+          HEAD_SHA,
+        ],
         REPO_ROOT,
         {
           GITHUB_API_URL: mock.apiUrl,
@@ -834,13 +851,18 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
     }
   })
 
-  test('skips updating the sticky PR comment when an older commit reruns behind a newer PR head', async () => {
+  test('skips updating the sticky PR comment when an older commit reruns or head changes during listing', async () => {
     const olderSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     const newerSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     const bot = { login: 'github-actions[bot]', type: 'Bot' }
     const app = { slug: 'github-actions' }
+    let liveHead = olderSha
     const mock = await startMockGitHub({
-      prHeadSha: newerSha,
+      prHeadSha: () => liveHead,
+      onListComments: () => {
+        // Simulate a newer push completing and publishing while the older run lists comments.
+        liveHead = newerSha
+      },
       pages: [
         [
           {
@@ -875,8 +897,12 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
         'skipping PR #42 comment (stale head aaaaaaa; current PR head is bbbbbbb)',
       )
       expect(readFileSync(staleSummary, 'utf8')).toContain('### ❌ CI Failed')
-      expect(mock.requests).toHaveLength(1)
+      expect(mock.requests).toHaveLength(2)
       expect(mock.requests[0]).toMatchObject({
+        method: 'GET',
+        url: '/repos/example/widget/issues/42/comments?per_page=100',
+      })
+      expect(mock.requests[1]).toMatchObject({
         method: 'GET',
         url: '/repos/example/widget/pulls/42',
       })
@@ -911,7 +937,7 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
     }
   })
 
-  test('warns and skips commenting without leaking token when live PR head cannot be verified', async () => {
+  test('warns and skips commenting without leaking token when live PR head cannot be verified or expected head is missing', async () => {
     const secretToken = 'ghs_secret_pr_lookup_token'
     const errorMock = await startMockGitHub({
       prStatus: 403,
@@ -920,6 +946,7 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
     const malformedMock = await startMockGitHub({
       prBody: { head: {} },
     })
+    const untouchedMock = await startMockGitHub()
     try {
       const errorSummary = join(scratch, 'pr-head-error-summary.md')
       const errorRun = await runCliAsync(
@@ -947,7 +974,8 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
       expect(errorRun.stderr).toContain('HTTP 403')
       expect(errorRun.stderr).not.toContain(secretToken)
       expect(readFileSync(errorSummary, 'utf8')).toContain('### ✅ CI Passed')
-      expect(errorMock.requests).toHaveLength(1)
+      expect(errorMock.requests).toHaveLength(2)
+      expect(errorMock.requests[1]?.url).toBe('/repos/example/widget/pulls/42')
 
       const malformedRun = await runCliAsync(
         [
@@ -970,8 +998,9 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
       )
       expect(malformedRun.exitCode).toBe(0)
       expect(malformedRun.stderr).toContain('missing head.sha')
-      expect(malformedMock.requests).toHaveLength(1)
+      expect(malformedMock.requests).toHaveLength(2)
 
+      // Missing head SHA across unreadable event, push event, cross-repo --repo override, and malformed event payload.
       const missingHeadEvent = writeEventFile('event-missing-head-sha', {
         pull_request: {
           number: 42,
@@ -979,26 +1008,88 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
           base: { repo: { full_name: 'example/widget' } },
         },
       })
-      const missingHeadSummary = join(scratch, 'missing-event-sha-summary.md')
-      const missingHeadRun = await runCliAsync(
-        ['report', '--status', 'success', '--comment'],
-        REPO_ROOT,
-        {
-          GITHUB_STEP_SUMMARY: missingHeadSummary,
-          GITHUB_API_URL: malformedMock.apiUrl,
-          GITHUB_REPOSITORY: 'example/widget',
-          GITHUB_EVENT_NAME: 'pull_request',
-          GITHUB_EVENT_PATH: missingHeadEvent,
-          GITHUB_TOKEN: secretToken,
+      const validEvent = writeEventFile('event-valid-widget-42', {
+        pull_request: {
+          number: 42,
+          head: { sha: HEAD_SHA, repo: { full_name: 'example/widget' } },
+          base: { repo: { full_name: 'example/widget' } },
         },
-      )
-      expect(missingHeadRun.exitCode).toBe(0)
-      expect(missingHeadRun.stderr).toContain('missing pull_request.head.sha in event payload')
-      expect(readFileSync(missingHeadSummary, 'utf8')).toContain('### ✅ CI Passed')
-      expect(malformedMock.requests).toHaveLength(1)
+      })
+      const missingCases: readonly {
+        readonly args: readonly string[]
+        readonly env: Record<string, string>
+        readonly summary: string
+      }[] = [
+        {
+          args: ['report', '--status', 'success', '--comment'],
+          env: {
+            GITHUB_REPOSITORY: 'example/widget',
+            GITHUB_EVENT_NAME: 'pull_request',
+            GITHUB_EVENT_PATH: missingHeadEvent,
+          },
+          summary: join(scratch, 'missing-event-sha-summary.md'),
+        },
+        {
+          args: [
+            'report',
+            '--status',
+            'success',
+            '--comment',
+            '--repo',
+            'example/widget',
+            '--pr',
+            '42',
+          ],
+          env: {
+            GITHUB_EVENT_NAME: 'pull_request',
+            GITHUB_EVENT_PATH: join(scratch, 'does-not-exist-event.json'),
+          },
+          summary: join(scratch, 'unreadable-event-summary.md'),
+        },
+        {
+          args: ['report', '--status', 'success', '--comment', '--pr', '42'],
+          env: {
+            GITHUB_REPOSITORY: 'example/widget',
+            GITHUB_EVENT_NAME: 'push',
+            GITHUB_SHA: HEAD_SHA,
+          },
+          summary: join(scratch, 'push-explicit-pr-summary.md'),
+        },
+        {
+          args: [
+            'report',
+            '--status',
+            'success',
+            '--comment',
+            '--repo',
+            'other/widget',
+            '--pr',
+            '42',
+          ],
+          env: {
+            GITHUB_REPOSITORY: 'example/widget',
+            GITHUB_EVENT_NAME: 'pull_request',
+            GITHUB_EVENT_PATH: validEvent,
+          },
+          summary: join(scratch, 'cross-repo-override-summary.md'),
+        },
+      ]
+      for (const testCase of missingCases) {
+        const result = await runCliAsync(testCase.args, REPO_ROOT, {
+          GITHUB_STEP_SUMMARY: testCase.summary,
+          GITHUB_API_URL: untouchedMock.apiUrl,
+          GITHUB_TOKEN: secretToken,
+          ...testCase.env,
+        })
+        expect(result.exitCode).toBe(0)
+        expect(result.stderr).toContain('missing expected head SHA')
+        expect(readFileSync(testCase.summary, 'utf8')).toContain('### ✅ CI Passed')
+      }
+      expect(untouchedMock.requests).toHaveLength(0)
     } finally {
       await errorMock.close()
       await malformedMock.close()
+      await untouchedMock.close()
     }
   })
 })

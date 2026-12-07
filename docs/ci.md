@@ -44,12 +44,12 @@ Jobs that use `uses: ShaulLavo/standards/actions/setup@<sha>` instead of `check.
   if: always()
   timeout-minutes: 5
   env:
-    JOB_STATUS: ${{ steps.check.outcome == 'skipped' && job.status || steps.check.outcome }}
+    REPORT_STATUS: ${{ cancelled() && 'cancelled' || (steps.check.outcome == 'skipped' && job.status || steps.check.outcome) }}
     GITHUB_TOKEN: ${{ github.token }}
     STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
   run: |
-    args=(report --status "$JOB_STATUS")
-    if [ "$JOB_STATUS" != "cancelled" ]; then
+    args=(report --status "$REPORT_STATUS")
+    if [ "$REPORT_STATUS" != "cancelled" ]; then
       args+=(--comment)
     fi
     node_modules/.bin/standards "${args[@]}"
