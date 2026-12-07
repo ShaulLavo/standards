@@ -1539,3 +1539,309 @@ func TypeSwitch(v any) {
     let deep_model = scan_go(deep_dir.path(), &Config::default(), CollectMode::Full).unwrap();
     assert_eq!(deep_model.files.len(), 1);
 }
+
+#[test]
+fn round4_reachable_mvs_and_remote_replace_precedence() {
+    // Part A: Requirements from a reachable lower-version local module (mid v1.0.0 -> dep v1.1.0)
+    // must still raise MVS selection even when a sibling member requires mid v1.1.0 (-> dep v1.0.0).
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "go.work",
+        "go 1.26.0\n\nuse (\n\t./a\n\t./b\n\t./dep-v10\n\t./dep-v11\n)\n",
+    );
+    write_file(
+        dir.path(),
+        "a/go.mod",
+        concat!(
+            "module example.com/a\n\ngo 1.26.0\n\n",
+            "require (\n\texample.com/mid v1.0.0\n\texample.com/dep v1.0.0\n)\n\n",
+            "replace (\n",
+            "\texample.com/mid v1.0.0 => ../mid-v10\n",
+            "\texample.com/dep v1.0.0 => ../dep-v10\n",
+            "\texample.com/dep v1.1.0 => ../dep-v11\n",
+            ")\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "a/a.go",
+        "package a\n\nimport \"example.com/dep\"\n\nfunc Run() { dep.V() }\n",
+    );
+    write_file(
+        dir.path(),
+        "b/go.mod",
+        concat!(
+            "module example.com/b\n\ngo 1.26.0\n\n",
+            "require example.com/mid v1.1.0\n\n",
+            "replace example.com/mid v1.1.0 => ../mid-v11\n",
+        ),
+    );
+    write_file(dir.path(), "b/b.go", "package b\n\nfunc B() {}\n");
+    write_file(
+        dir.path(),
+        "mid-v10/go.mod",
+        "module example.com/mid\n\ngo 1.26.0\n\nrequire example.com/dep v1.1.0\n",
+    );
+    write_file(
+        dir.path(),
+        "mid-v11/go.mod",
+        "module example.com/mid\n\ngo 1.26.0\n\nrequire example.com/dep v1.0.0\n",
+    );
+    write_file(
+        dir.path(),
+        "dep-v10/go.mod",
+        "module example.com/dep10\n\ngo 1.26.0\n",
+    );
+    write_file(dir.path(), "dep-v10/d.go", "package dep\n\nfunc V() {}\n");
+    write_file(
+        dir.path(),
+        "dep-v11/go.mod",
+        "module example.com/dep11\n\ngo 1.26.0\n",
+    );
+    write_file(dir.path(), "dep-v11/d.go", "package dep\n\nfunc V() {}\n");
+
+    let model = scan_go(dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(model.unresolved_imports.is_empty());
+    let targets: Vec<&str> = model
+        .edges
+        .iter()
+        .map(|e| model.file(e.to_file).rel_path.as_str())
+        .collect();
+    assert_eq!(
+        targets,
+        vec!["dep-v11/d.go"],
+        "reachable mid v1.0.0 requirement on dep v1.1.0 must select dep-v11"
+    );
+
+    // Part B: An exact remote replace must beat a wildcard local replace during MVS expansion,
+    // so requirements from the overridden local directory are NOT loaded.
+    let dir2 = tempdir().unwrap();
+    write_file(
+        dir2.path(),
+        "go.work",
+        "go 1.26.0\n\nuse (\n\t./app\n\t./dep-v10\n\t./dep-v11\n)\n",
+    );
+    write_file(
+        dir2.path(),
+        "app/go.mod",
+        concat!(
+            "module example.com/app\n\ngo 1.26.0\n\n",
+            "require (\n\texample.com/mid v1.0.0\n\texample.com/dep v1.0.0\n)\n\n",
+            "replace (\n",
+            "\texample.com/mid => ../mid-local\n",
+            "\texample.com/mid v1.0.0 => example.com/remote-mid v1.0.0\n",
+            "\texample.com/dep v1.0.0 => ../dep-v10\n",
+            "\texample.com/dep v1.1.0 => ../dep-v11\n",
+            ")\n",
+        ),
+    );
+    write_file(
+        dir2.path(),
+        "app/app.go",
+        "package app\n\nimport \"example.com/dep\"\n\nfunc Run() { dep.V() }\n",
+    );
+    write_file(
+        dir2.path(),
+        "mid-local/go.mod",
+        "module example.com/mid\n\ngo 1.26.0\n\nrequire example.com/dep v1.1.0\n",
+    );
+    write_file(
+        dir2.path(),
+        "dep-v10/go.mod",
+        "module example.com/dep10\n\ngo 1.26.0\n",
+    );
+    write_file(dir2.path(), "dep-v10/d.go", "package dep\n\nfunc V() {}\n");
+    write_file(
+        dir2.path(),
+        "dep-v11/go.mod",
+        "module example.com/dep11\n\ngo 1.26.0\n",
+    );
+    write_file(dir2.path(), "dep-v11/d.go", "package dep\n\nfunc V() {}\n");
+
+    let model2 = scan_go(dir2.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(model2.unresolved_imports.is_empty());
+    let targets2: Vec<&str> = model2
+        .edges
+        .iter()
+        .map(|e| model2.file(e.to_file).rel_path.as_str())
+        .collect();
+    assert_eq!(
+        targets2,
+        vec!["dep-v10/d.go"],
+        "exact remote replace must override wildcard local replace and prevent loading dep v1.1.0"
+    );
+}
+
+#[test]
+fn round4_wildcard_go_work_override_resolves_member_conflict() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "go.work",
+        "go 1.26.0\n\nuse (\n\t./a\n\t./b\n\t./z\n)\n\nreplace example.com/dep => ./z\n",
+    );
+    write_file(
+        dir.path(),
+        "a/go.mod",
+        "module example.com/a\n\ngo 1.26.0\n\nrequire example.com/dep v1.0.0\n\nreplace example.com/dep v1.0.0 => ../x\n",
+    );
+    write_file(
+        dir.path(),
+        "a/a.go",
+        "package a\n\nimport \"example.com/dep\"\n\nfunc Run() { dep.Z() }\n",
+    );
+    write_file(
+        dir.path(),
+        "b/go.mod",
+        "module example.com/b\n\ngo 1.26.0\n\nrequire example.com/dep v1.0.0\n\nreplace example.com/dep v1.0.0 => ../y\n",
+    );
+    write_file(dir.path(), "b/b.go", "package b\n\nfunc B() {}\n");
+    write_file(
+        dir.path(),
+        "z/go.mod",
+        "module example.com/z\n\ngo 1.26.0\n",
+    );
+    write_file(dir.path(), "z/z.go", "package dep\n\nfunc Z() {}\n");
+
+    let model = scan_go(dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(model.unresolved_imports.is_empty());
+    let targets: Vec<&str> = model
+        .edges
+        .iter()
+        .map(|e| model.file(e.to_file).rel_path.as_str())
+        .collect();
+    assert_eq!(targets, vec!["z/z.go"]);
+}
+
+#[test]
+fn round4_ignored_dir_nested_mod_doc_only_and_local_replace() {
+    // Part A: Ignored subdir containing a nested go.mod must fail closed.
+    let nested_dir = tempdir().unwrap();
+    write_file(
+        nested_dir.path(),
+        "go.mod",
+        "module example.com/root\n\ngo 1.26.0\n\nignore ./ignored\n",
+    );
+    write_file(
+        nested_dir.path(),
+        "main.go",
+        "package main\n\nimport \"example.com/root/ignored/sub\"\n\nfunc main() { sub.Ok() }\n",
+    );
+    write_file(
+        nested_dir.path(),
+        "ignored/sub/go.mod",
+        "module example.com/root/ignored/sub\n\ngo 1.26.0\n",
+    );
+    write_file(
+        nested_dir.path(),
+        "ignored/sub/sub.go",
+        "package sub\n\nfunc Ok() {}\n",
+    );
+    let nested_model = scan_go(
+        nested_dir.path(),
+        &Config::default(),
+        CollectMode::GraphOnly,
+    )
+    .unwrap();
+    assert_eq!(
+        nested_model.unresolved_imports.len(),
+        1,
+        "import crossing nested go.mod inside ignored dir must fail closed"
+    );
+
+    // Part B: Ignored subdir containing only `package documentation` must fail closed.
+    let doc_dir = tempdir().unwrap();
+    write_file(
+        doc_dir.path(),
+        "go.mod",
+        "module example.com/docmod\n\ngo 1.26.0\n\nignore ./ignored\n",
+    );
+    write_file(
+        doc_dir.path(),
+        "main.go",
+        "package main\n\nimport \"example.com/docmod/ignored\"\n\nfunc main() {}\n",
+    );
+    write_file(doc_dir.path(), "ignored/doc.go", "package documentation\n");
+    let doc_model = scan_go(doc_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert_eq!(
+        doc_model.unresolved_imports.len(),
+        1,
+        "ignored dir with only package documentation must fail closed"
+    );
+
+    // Part C: Importing a valid ignored package through a local replace to a scanned module succeeds.
+    let rep_dir = tempdir().unwrap();
+    write_file(
+        rep_dir.path(),
+        "go.work",
+        "go 1.26.0\n\nuse (\n\t./a\n\t./dep\n)\n",
+    );
+    write_file(
+        rep_dir.path(),
+        "a/go.mod",
+        "module example.com/a\n\ngo 1.26.0\n\nreplace example.com/dep => ../dep\n",
+    );
+    write_file(
+        rep_dir.path(),
+        "a/a.go",
+        "package a\n\nimport \"example.com/dep/generated\"\n\nfunc Run() { generated.Ok() }\n",
+    );
+    write_file(
+        rep_dir.path(),
+        "dep/go.mod",
+        "module example.com/dep-real\n\ngo 1.26.0\n\nignore ./generated\n",
+    );
+    write_file(
+        rep_dir.path(),
+        "dep/dep.go",
+        "package dep\n\nfunc Dep() {}\n",
+    );
+    write_file(
+        rep_dir.path(),
+        "dep/generated/gen.go",
+        "package generated\n\nfunc Ok() {}\n",
+    );
+    let rep_model = scan_go(rep_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(
+        rep_model.unresolved_imports.is_empty(),
+        "valid ignored package reached via local replace must resolve cleanly: {:?}",
+        rep_model.unresolved_imports
+    );
+}
+
+#[test]
+fn round4_exact_literal_go_mod_ignore_patterns() {
+    // `././sub` normalizes to `/./sub/` and does NOT match `/sub/`.
+    let dir1 = tempdir().unwrap();
+    write_file(
+        dir1.path(),
+        "go.mod",
+        "module example.com/lit\n\ngo 1.26.0\n\nignore ././sub\n",
+    );
+    write_file(dir1.path(), "main.go", "package main\n\nfunc main() {}\n");
+    write_file(dir1.path(), "sub/sub.go", "package sub\n\nfunc Ok() {}\n");
+    let model1 = scan_go(dir1.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    let files1: Vec<&str> = model1.files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(files1, vec!["main.go", "sub/sub.go"]);
+
+    // `/` normalizes to `/` which matches root `/./`, excluding the whole module.
+    let dir2 = tempdir().unwrap();
+    write_file(
+        dir2.path(),
+        "go.mod",
+        "module example.com/rootign\n\ngo 1.26.0\n\nignore /\n",
+    );
+    write_file(dir2.path(), "main.go", "package main\n\nfunc main() {}\n");
+    write_file(dir2.path(), "sub/sub.go", "package sub\n\nfunc Ok() {}\n");
+    let model2 = scan_go(dir2.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    assert!(
+        model2.files.is_empty(),
+        "ignore / must exclude the entire module, got: {:?}",
+        model2
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect::<Vec<_>>()
+    );
+}

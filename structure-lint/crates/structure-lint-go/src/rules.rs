@@ -113,19 +113,39 @@ fn run_callable_chain_pass<'a>(
 ) -> bool {
     let mut changed = false;
     for (fidx, file) in ws.files.iter().enumerate() {
-        let pkg_idx = file_pkg_idx[fidx];
-        for (name, target_ref) in &file.facts.type_chains {
-            let target_is_callable = is_type_ref_callable(
-                target_ref,
-                fidx,
-                file_pkg_idx,
-                file_alias_to_pkg,
-                ws,
-                callable_types,
-            );
-            if target_is_callable {
-                changed |= callable_types.insert((pkg_idx, name.as_str()));
-            }
+        changed |= propagate_file_chains(
+            fidx,
+            file,
+            file_pkg_idx,
+            file_alias_to_pkg,
+            ws,
+            callable_types,
+        );
+    }
+    changed
+}
+
+fn propagate_file_chains<'a>(
+    fidx: usize,
+    file: &'a crate::loader::LoadedGoFile,
+    file_pkg_idx: &[usize],
+    file_alias_to_pkg: &[FxHashMap<&'a str, usize>],
+    ws: &'a LoadedGoWorkspace,
+    callable_types: &mut FxHashSet<(usize, &'a str)>,
+) -> bool {
+    let pkg_idx = file_pkg_idx[fidx];
+    let mut changed = false;
+    for (name, target_ref) in &file.facts.type_chains {
+        let ok = is_type_ref_callable(
+            target_ref,
+            fidx,
+            file_pkg_idx,
+            file_alias_to_pkg,
+            ws,
+            callable_types,
+        );
+        if ok {
+            changed |= callable_types.insert((pkg_idx, name.as_str()));
         }
     }
     changed

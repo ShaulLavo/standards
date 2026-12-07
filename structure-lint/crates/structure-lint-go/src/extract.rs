@@ -1142,48 +1142,46 @@ fn process_walk_node<'a>(
         push_children_in_order(node, stack);
         return;
     }
+    if schedule_decl_with_rhs(node, stack) {
+        return;
+    }
+    record_stmt_facts(node, src, owner_type, locals, facts);
+    push_children_in_order(node, stack);
+}
 
+fn schedule_decl_with_rhs<'a>(node: Node<'a>, stack: &mut Vec<WalkOp<'a>>) -> bool {
+    let (apply_op, rhs_field) = match node.kind() {
+        "short_var_declaration" => (WalkOp::ApplyShortVar(node), "right"),
+        "range_clause" => (WalkOp::ApplyRange(node), "right"),
+        "var_spec" => (WalkOp::ApplyVarSpec(node), "value"),
+        _ => return false,
+    };
+    stack.push(apply_op);
+    if let Some(rhs) = node.child_by_field_name(rhs_field) {
+        stack.push(WalkOp::Enter(rhs));
+    }
+    true
+}
+
+fn record_stmt_facts(
+    node: Node<'_>,
+    src: &[u8],
+    owner_type: Option<&str>,
+    locals: &ScopedLocals,
+    facts: &mut GoFileFacts,
+) {
     match node.kind() {
-        "short_var_declaration" => {
-            stack.push(WalkOp::ApplyShortVar(node));
-            if let Some(rhs) = node.child_by_field_name("right") {
-                stack.push(WalkOp::Enter(rhs));
-            }
-            return;
-        }
-        "range_clause" => {
-            stack.push(WalkOp::ApplyRange(node));
-            if let Some(rhs) = node.child_by_field_name("right") {
-                stack.push(WalkOp::Enter(rhs));
-            }
-            return;
-        }
-        "var_spec" => {
-            stack.push(WalkOp::ApplyVarSpec(node));
-            if let Some(rhs) = node.child_by_field_name("value") {
-                stack.push(WalkOp::Enter(rhs));
-            }
-            return;
-        }
-        "assignment_statement" => {
-            record_assignment_writes(node, src, owner_type, locals, facts);
-        }
+        "assignment_statement" => record_assignment_writes(node, src, owner_type, locals, facts),
         "inc_statement" | "dec_statement" => {
             let mut c = node.walk();
             if let Some(target) = node.named_children(&mut c).next() {
                 record_write_lhs(target, src, owner_type, locals, facts);
             }
         }
-        "call_expression" => {
-            record_call_facts(node, src, owner_type, locals, facts);
-        }
-        "composite_literal" => {
-            record_composite_type_edge(node, src, owner_type, facts);
-        }
+        "call_expression" => record_call_facts(node, src, owner_type, locals, facts),
+        "composite_literal" => record_composite_type_edge(node, src, owner_type, facts),
         _ => {}
     }
-
-    push_children_in_order(node, stack);
 }
 
 fn schedule_type_switch<'a>(
