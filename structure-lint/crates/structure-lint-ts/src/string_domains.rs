@@ -1,6 +1,7 @@
 use crate::extract::LineIndex;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
+use oxc_span::GetSpan;
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
@@ -19,9 +20,22 @@ pub struct TsStringDomainFacts {
     pub cluster_evidenced: FxHashSet<String>,
 }
 
-pub fn extract_string_domains(program: &Program<'_>, lines: &LineIndex) -> TsStringDomainFacts {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecialSpanKind {
+    Comment,
+    Literal,
+}
+
+pub fn extract_string_domains(
+    program: &Program<'_>,
+    source: &str,
+    lines: &LineIndex,
+) -> TsStringDomainFacts {
     let mut visitor = DomainVisitor {
+        program,
+        source,
         lines,
+        special_spans: None,
         facts: TsStringDomainFacts::default(),
         visited_logicals: FxHashSet::default(),
         visited_ifs: FxHashSet::default(),
@@ -31,13 +45,16 @@ pub fn extract_string_domains(program: &Program<'_>, lines: &LineIndex) -> TsStr
 }
 
 struct DomainVisitor<'a> {
+    program: &'a Program<'a>,
+    source: &'a str,
     lines: &'a LineIndex,
+    special_spans: Option<Vec<(usize, usize, SpecialSpanKind)>>,
     facts: TsStringDomainFacts,
-    visited_logicals: FxHashSet<u32>,
-    visited_ifs: FxHashSet<u32>,
+    visited_logicals: FxHashSet<(u32, u32)>,
+    visited_ifs: FxHashSet<(u32, u32)>,
 }
 
-impl<'a> Visit<'a> for DomainVisitor<'_> {
+impl<'a> Visit<'a> for DomainVisitor<'a> {
     fn visit_import_declaration(&mut self, _it: &ImportDeclaration<'a>) {}
     fn visit_export_named_declaration(&mut self, _it: &ExportNamedDeclaration<'a>) {}
     fn visit_export_from_declaration(&mut self, _it: &ExportFromDeclaration<'a>) {}
@@ -74,12 +91,15 @@ impl<'a> Visit<'a> for DomainVisitor<'_> {
     }
 
     fn visit_if_statement(&mut self, stmt: &IfStatement<'a>) {
-        if self.visited_ifs.insert(stmt.span.start) {
+        let key = span_key(stmt.span);
+        if self.visited_ifs.insert(key) {
             let mut candidates: Vec<(&Expression<'a>, String)> = Vec::new();
             let mut cur = Some(stmt);
             while let Some(if_stmt) = cur {
-                self.visited_ifs.insert(if_stmt.span.start);
-                self.collect_if_condition_cmps(&if_stmt.test, &mut candidates);
+                self.visited_ifs.insert(span_key(if_stmt.span));
+                if let Some(pair) = extract_direct_eq_cmp(&if_stmt.test) {
+                    candidates.push(pair);
+                }
                 cur = match &if_stmt.alternate {
                     Some(Statement::IfStatement(next)) => Some(next.as_ref()),
                     _ => None,
@@ -104,7 +124,7 @@ impl<'a> Visit<'a> for DomainVisitor<'_> {
 
     fn visit_logical_expression(&mut self, expr: &LogicalExpression<'a>) {
         if matches!(expr.operator, LogicalOperator::Or | LogicalOperator::And)
-            && self.visited_logicals.insert(expr.span.start)
+            && self.visited_logicals.insert(span_key(expr.span))
         {
             let mut candidates: Vec<(&Expression<'a>, String)> = Vec::new();
             self.collect_logical_chain(expr, expr.operator, &mut candidates);
@@ -114,28 +134,8 @@ impl<'a> Visit<'a> for DomainVisitor<'_> {
     }
 }
 
-impl DomainVisitor<'_> {
-    fn collect_if_condition_cmps<'b, 'a>(
-        &mut self,
-        cond: &'b Expression<'a>,
-        out: &mut Vec<(&'b Expression<'a>, String)>,
-    ) {
-        let inner = unwrap_parens(cond);
-        match inner {
-            Expression::BinaryExpression(bin) if is_eq_op(bin.operator) => {
-                if let Some((target, val, _)) = extract_str_cmp(bin) {
-                    out.push((target, val));
-                }
-            }
-            Expression::LogicalExpression(log) if log.operator == LogicalOperator::Or => {
-                self.visited_logicals.insert(log.span.start);
-                self.collect_logical_chain(log, LogicalOperator::Or, out);
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_logical_chain<'b, 'a>(
+impl<'a> DomainVisitor<'a> {
+    fn collect_logical_chain<'b>(
         &mut self,
         root: &'b LogicalExpression<'a>,
         chain_op: LogicalOperator,
@@ -146,7 +146,7 @@ impl DomainVisitor<'_> {
             let inner = unwrap_parens(expr);
             match inner {
                 Expression::LogicalExpression(log) if log.operator == chain_op => {
-                    self.visited_logicals.insert(log.span.start);
+                    self.visited_logicals.insert(span_key(log.span));
                     stack.push(&log.right);
                     stack.push(&log.left);
                 }
@@ -160,13 +160,16 @@ impl DomainVisitor<'_> {
         }
     }
 
-    fn record_target_clusters(&mut self, candidates: &[(&Expression<'_>, String)]) {
+    fn record_target_clusters(&mut self, candidates: &[(&Expression<'a>, String)]) {
         if candidates.len() < 2 {
             return;
         }
+        let spans = self
+            .special_spans
+            .get_or_insert_with(|| collect_special_spans(self.program));
         let mut by_target: FxHashMap<String, BTreeSet<&str>> = FxHashMap::default();
         for (target, val) in candidates {
-            let Some(key) = normalize_target(target) else {
+            let Some(key) = normalize_target(target, self.source, spans) else {
                 continue;
             };
             by_target.entry(key).or_default().insert(val.as_str());
@@ -179,6 +182,10 @@ impl DomainVisitor<'_> {
             }
         }
     }
+}
+
+fn span_key(span: oxc_span::Span) -> (u32, u32) {
+    (span.start, span.end)
 }
 
 fn is_eq_op(op: BinaryOperator) -> bool {
@@ -245,6 +252,17 @@ fn decode_eligible_string(expr: &Expression<'_>) -> Option<(String, u32)> {
     Some((decoded.to_string(), start))
 }
 
+fn extract_direct_eq_cmp<'b, 'a>(cond: &'b Expression<'a>) -> Option<(&'b Expression<'a>, String)> {
+    let Expression::BinaryExpression(bin) = unwrap_parens(cond) else {
+        return None;
+    };
+    if !is_eq_op(bin.operator) {
+        return None;
+    }
+    let (target, val, _) = extract_str_cmp(bin)?;
+    Some((target, val))
+}
+
 fn extract_str_cmp<'b, 'a>(
     bin: &'b BinaryExpression<'a>,
 ) -> Option<(&'b Expression<'a>, String, u32)> {
@@ -265,295 +283,168 @@ fn extract_str_cmp<'b, 'a>(
     Some((target_expr, val, start))
 }
 
-const MAX_TARGET_DEPTH: usize = 64;
+fn collect_special_spans(program: &Program<'_>) -> Vec<(usize, usize, SpecialSpanKind)> {
+    struct SpanCollector {
+        spans: Vec<(usize, usize, SpecialSpanKind)>,
+    }
+    impl<'a> Visit<'a> for SpanCollector {
+        fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
+            self.push(it.span);
+        }
+        fn visit_template_element(&mut self, it: &TemplateElement<'a>) {
+            self.push(it.span);
+        }
+        fn visit_reg_exp_literal(&mut self, it: &RegExpLiteral<'a>) {
+            self.push(it.span);
+        }
+        fn visit_numeric_literal(&mut self, it: &NumericLiteral<'a>) {
+            self.push(it.span);
+        }
+        fn visit_big_int_literal(&mut self, it: &BigIntLiteral<'a>) {
+            self.push(it.span);
+        }
+    }
+    impl SpanCollector {
+        fn push(&mut self, span: oxc_span::Span) {
+            if span.start < span.end {
+                self.spans.push((
+                    span.start as usize,
+                    span.end as usize,
+                    SpecialSpanKind::Literal,
+                ));
+            }
+        }
+    }
 
-/// Canonical structural key for a comparison target expression.
-/// Ignores comments and formatting whitespace while preserving operator precedence,
-/// optional chaining, call arity, and verbatim string/template literals.
-fn normalize_target(expr: &Expression<'_>) -> Option<String> {
-    let mut out = String::new();
-    if !encode_expr(unwrap_parens(expr), &mut out, 0) || out.is_empty() {
+    let mut collector = SpanCollector {
+        spans: program
+            .comments
+            .iter()
+            .filter(|c| c.span.start < c.span.end)
+            .map(|c| {
+                (
+                    c.span.start as usize,
+                    c.span.end as usize,
+                    SpecialSpanKind::Comment,
+                )
+            })
+            .collect(),
+    };
+    collector.visit_program(program);
+    collector
+        .spans
+        .sort_unstable_by_key(|&(start, end, _)| (start, end));
+    collector.spans
+}
+
+/// Normalizes any target expression by stripping outer parentheses, skipping parsed comments,
+/// preserving atomic literals verbatim (e.g. `m["a b"]`, `m["a  b"]`, and `m["a\x20b"]` remain
+/// distinct), and emitting canonical code tokens in order (preserving nested grouping parentheses,
+/// optional chaining, type annotations, and arbitrarily deep expressions).
+fn normalize_target(
+    expr: &Expression<'_>,
+    source: &str,
+    special_spans: &[(usize, usize, SpecialSpanKind)],
+) -> Option<String> {
+    let inner = unwrap_parens(expr);
+    let span = inner.span();
+    let start = span.start as usize;
+    let end = span.end as usize;
+    if start >= end || end > source.len() {
         return None;
     }
-    Some(out)
+    let mut out = String::new();
+    let mut cursor = start;
+    let idx = special_spans.partition_point(|&(_, s_end, _)| s_end <= start);
+    for &(s_start, s_end, kind) in &special_spans[idx..] {
+        if s_start >= end {
+            break;
+        }
+        if s_start > cursor {
+            emit_code_tokens(&source[cursor..s_start], &mut out);
+        }
+        let lit_start = s_start.max(cursor);
+        let lit_end = s_end.min(end);
+        if kind == SpecialSpanKind::Literal && lit_start < lit_end {
+            let raw = &source[lit_start..lit_end];
+            push_delim(&mut out);
+            let _ = write!(out, "L{}:{raw}", raw.len());
+        }
+        if lit_end > cursor {
+            cursor = lit_end;
+        }
+    }
+    if cursor < end {
+        emit_code_tokens(&source[cursor..end], &mut out);
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
-fn encode_expr(expr: &Expression<'_>, out: &mut String, depth: usize) -> bool {
-    if depth > MAX_TARGET_DEPTH {
-        return false;
-    }
-    match unwrap_parens(expr) {
-        Expression::Identifier(id) => {
-            let _ = write!(out, "id:{}", id.name);
-            true
+const MULTI_CHAR_OPS: &[&str] = &[
+    ">>>=", "===", "!==", ">>>", "<<=", ">>=", "**=", "&&=", "||=", "??=", "...", "??", "&&", "||",
+    "++", "--", "**", "<<", ">>", "<=", ">=", "==", "!=", "=>", "+=", "-=", "*=", "/=", "%=", "&=",
+    "|=", "^=",
+];
+
+fn emit_code_tokens(segment: &str, out: &mut String) {
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &segment[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
         }
-        Expression::ThisExpression(_) => {
-            out.push_str("this");
-            true
-        }
-        Expression::Super(_) => {
-            out.push_str("super");
-            true
-        }
-        Expression::StringLiteral(lit) => {
-            let Some(s) = lit.value.as_str() else {
-                return false;
-            };
-            let _ = write!(out, "str:{}:{s}", s.len());
-            true
-        }
-        Expression::NumericLiteral(num) => {
-            let _ = write!(out, "num:{}", num.value.to_bits());
-            true
-        }
-        Expression::BooleanLiteral(b) => {
-            let _ = write!(out, "bool:{}", b.value);
-            true
-        }
-        Expression::NullLiteral(_) => {
-            out.push_str("null");
-            true
-        }
-        Expression::BigIntLiteral(bi) => {
-            let _ = write!(out, "bigint:{}", bi.value);
-            true
-        }
-        Expression::TemplateLiteral(tpl) => encode_template(tpl, out, depth + 1),
-        Expression::StaticMemberExpression(m) => {
-            out.push_str(if m.optional { "(?. " } else { "(. " });
-            if !encode_expr(&m.object, out, depth + 1) {
-                return false;
+        if is_ident_char(ch) {
+            let start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let Some(next) = segment[i..].chars().next() else {
+                    break;
+                };
+                if !is_ident_char(next) {
+                    break;
+                }
+                i += next.len_utf8();
             }
-            let _ = write!(out, " {})", m.property.name);
-            true
+            push_code_token(&segment[start..i], out);
+            continue;
         }
-        Expression::ComputedMemberExpression(m) => {
-            out.push_str(if m.optional { "(?.[] " } else { "([] " });
-            if !encode_expr(&m.object, out, depth + 1) {
-                return false;
-            }
-            out.push(' ');
-            if !encode_expr(&m.expression, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
+        if let Some(op) = match_multi_char_op(rest) {
+            push_code_token(op, out);
+            i += op.len();
+            continue;
         }
-        Expression::PrivateFieldExpression(m) => {
-            out.push_str(if m.optional { "(?.# " } else { "(.# " });
-            if !encode_expr(&m.object, out, depth + 1) {
-                return false;
-            }
-            let _ = write!(out, " {})", m.field.name);
-            true
-        }
-        Expression::ChainExpression(chain) => {
-            out.push_str("(? ");
-            if !encode_chain_element(&chain.expression, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        Expression::CallExpression(call) => encode_call(call, out, depth + 1),
-        Expression::NewExpression(ne) => encode_new(ne, out, depth + 1),
-        Expression::BinaryExpression(bin) => {
-            let _ = write!(out, "(bin {} ", bin.operator.as_str());
-            if !encode_expr(&bin.left, out, depth + 1) {
-                return false;
-            }
-            out.push(' ');
-            if !encode_expr(&bin.right, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        Expression::LogicalExpression(log) => {
-            let _ = write!(out, "(log {} ", log.operator.as_str());
-            if !encode_expr(&log.left, out, depth + 1) {
-                return false;
-            }
-            out.push(' ');
-            if !encode_expr(&log.right, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        Expression::UnaryExpression(un) => {
-            let _ = write!(out, "(un {} ", un.operator.as_str());
-            if !encode_expr(&un.argument, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        Expression::ConditionalExpression(cond) => {
-            out.push_str("(cond ");
-            if !encode_expr(&cond.test, out, depth + 1) {
-                return false;
-            }
-            out.push(' ');
-            if !encode_expr(&cond.consequent, out, depth + 1) {
-                return false;
-            }
-            out.push(' ');
-            if !encode_expr(&cond.alternate, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        Expression::AwaitExpression(aw) => {
-            out.push_str("(await ");
-            if !encode_expr(&aw.argument, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        Expression::TSNonNullExpression(nn) => {
-            out.push_str("(! ");
-            if !encode_expr(&nn.expression, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        Expression::TSAsExpression(e) => {
-            out.push_str("(as ");
-            if !encode_expr(&e.expression, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        Expression::TSSatisfiesExpression(e) => {
-            out.push_str("(satisfies ");
-            if !encode_expr(&e.expression, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        Expression::TSTypeAssertion(e) => {
-            out.push_str("(assert ");
-            if !encode_expr(&e.expression, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        _ => false,
+        push_code_token(&segment[i..i + ch.len_utf8()], out);
+        i += ch.len_utf8();
     }
 }
 
-fn encode_chain_element(el: &ChainElement<'_>, out: &mut String, depth: usize) -> bool {
-    match el {
-        ChainElement::CallExpression(call) => encode_call(call, out, depth),
-        ChainElement::TSNonNullExpression(nn) => {
-            out.push_str("(! ");
-            if !encode_expr(&nn.expression, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        ChainElement::StaticMemberExpression(m) => {
-            out.push_str(if m.optional { "(?. " } else { "(. " });
-            if !encode_expr(&m.object, out, depth + 1) {
-                return false;
-            }
-            let _ = write!(out, " {})", m.property.name);
-            true
-        }
-        ChainElement::ComputedMemberExpression(m) => {
-            out.push_str(if m.optional { "(?.[] " } else { "([] " });
-            if !encode_expr(&m.object, out, depth + 1) {
-                return false;
-            }
-            out.push(' ');
-            if !encode_expr(&m.expression, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        ChainElement::PrivateFieldExpression(m) => {
-            out.push_str(if m.optional { "(?.# " } else { "(.# " });
-            if !encode_expr(&m.object, out, depth + 1) {
-                return false;
-            }
-            let _ = write!(out, " {})", m.field.name);
-            true
-        }
+fn match_multi_char_op(rest: &str) -> Option<&'static str> {
+    if rest.starts_with("?.") && !rest.as_bytes().get(2).is_some_and(u8::is_ascii_digit) {
+        return Some("?.");
     }
+    MULTI_CHAR_OPS
+        .iter()
+        .copied()
+        .find(|op| rest.starts_with(op))
 }
 
-fn encode_call(call: &CallExpression<'_>, out: &mut String, depth: usize) -> bool {
-    out.push_str(if call.optional { "(?.call " } else { "(call " });
-    if !encode_expr(&call.callee, out, depth + 1) {
-        return false;
-    }
-    for arg in &call.arguments {
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn push_code_token(tok: &str, out: &mut String) {
+    push_delim(out);
+    out.push_str("T:");
+    out.push_str(tok);
+}
+
+fn push_delim(out: &mut String) {
+    if !out.is_empty() {
         out.push(' ');
-        if !encode_argument(arg, out, depth + 1) {
-            return false;
-        }
     }
-    out.push(')');
-    true
-}
-
-fn encode_new(ne: &NewExpression<'_>, out: &mut String, depth: usize) -> bool {
-    out.push_str("(new ");
-    if !encode_expr(&ne.callee, out, depth + 1) {
-        return false;
-    }
-    for arg in &ne.arguments {
-        out.push(' ');
-        if !encode_argument(arg, out, depth + 1) {
-            return false;
-        }
-    }
-    out.push(')');
-    true
-}
-
-fn encode_argument(arg: &Argument<'_>, out: &mut String, depth: usize) -> bool {
-    match arg {
-        Argument::SpreadElement(sp) => {
-            out.push_str("(... ");
-            if !encode_expr(&sp.argument, out, depth + 1) {
-                return false;
-            }
-            out.push(')');
-            true
-        }
-        _ => arg
-            .as_expression()
-            .is_some_and(|expr| encode_expr(expr, out, depth)),
-    }
-}
-
-fn encode_template(tpl: &TemplateLiteral<'_>, out: &mut String, depth: usize) -> bool {
-    out.push_str("(tpl");
-    for (idx, quasi) in tpl.quasis.iter().enumerate() {
-        let text = quasi
-            .value
-            .cooked
-            .as_ref()
-            .and_then(|c| c.as_str())
-            .unwrap_or(quasi.value.raw.as_str());
-        let _ = write!(out, " q:{}:{text}", text.len());
-        if let Some(expr) = tpl.expressions.get(idx) {
-            out.push(' ');
-            if !encode_expr(expr, out, depth + 1) {
-                return false;
-            }
-        }
-    }
-    out.push(')');
-    true
 }

@@ -2561,6 +2561,92 @@ export function rewriteExtra(
 #[test]
 fn scattered_string_domain_catches_cross_file_clusters_and_skips_noise() {
     let dir = tempdir().unwrap();
+    let deep_path = format!(
+        "deep.{}",
+        (0..70)
+            .map(|n| format!("s{n}"))
+            .collect::<Vec<_>>()
+            .join(".")
+    );
+    let src_a = format!(
+        r#"
+export type Kind = "open" | "closed";
+export type UnionOnly = "alpha" | "beta";
+export type Foo = string;
+export type Bar = string;
+export const Safe = {{ Open: "open", Closed: "closed" }} as const;
+export enum SafeEnum {{ Open = "open", Closed = "closed" }}
+
+export function route(
+  kind: Kind,
+  sole: UnionOnly,
+  step: string,
+  other: string,
+  fallback: boolean,
+  val: unknown,
+  m: Record<string, string>,
+  nums: Record<number, string>,
+  states: Record<string, string>,
+  zone: string,
+  slot: string,
+  i: number,
+  j: number,
+  k: number,
+  a: {{ kind: string }} | undefined,
+  deep: any,
+): number {{
+  switch (kind) {{
+    case "open":
+    case "closed":
+      return 1;
+    case "only_here":
+      return 2;
+    case "--json":
+    case "/tmp/x":
+    case "human prose with spaces":
+      return 3;
+  }}
+  if (sole === "alpha") return 4;
+  if (step === "nest_a" || step === "nest_b") {{
+    return 5;
+  }} else if (step === "nest_c") {{
+    return 6;
+  }}
+  if (step === "if_a") {{
+    return 60;
+  }} else if (step === "if_b") {{
+    return 61;
+  }}
+  if (step === "if_or_leak" || fallback) {{
+    return 62;
+  }} else if (step !== "if_or_other") {{
+    return 63;
+  }}
+  if (step !== "mixed_a" && step !== "mixed_b" || fallback) return 64;
+  if ((step !== "mixed_p1" && step !== "mixed_p2") || fallback) return 65;
+  if (states[[zone, slot].join(":")] === "arr_one" || states[[zone, slot].join(":")] === "arr_two") return 66;
+  if ({deep_path} === "deep_one" || {deep_path} === "deep_two") return 67;
+  if ((val as Foo) === "cast_same_a" || (/* ok */ val as Foo) === "cast_same_b") return 68;
+  if ((val as Foo) === "cast_diff_a" || (val as Bar) === "cast_diff_b") return 69;
+  if ((/* route */ step) === "retry" || step === (/* tag */ "abort")) return 7;
+  if (step === "esc\x61ped" || step === `alt_esc`) return 8;
+  if (typeof val === "string" || typeof val === "number") return 9;
+  switch (typeof val) {{
+    case "boolean":
+    case "object":
+      if (step === "nested_in_typeof" || step === "nested_peer") return 10;
+      return 11;
+  }}
+  if (m["a b"] === "sp_one" || m["a  b"] === "sp_two") return 12;
+  if (m["a b"] === "esc_sp_one" || m["a\x20b"] === "esc_sp_two") return 120;
+  if (nums[(i + j) * k] === "grp_one" || nums[i + j * k] === "grp_two") return 13;
+  if (a?.kind === "opt_one" || a.kind === "opt_two") return 14;
+  if (step === "left" || other === "right") return 15;
+  if (step === `interp-${{other}}`) return 16;
+  return 0;
+}}
+"#
+    );
     write_files(
         dir.path(),
         &[
@@ -2572,75 +2658,36 @@ fn scattered_string_domain_catches_cross_file_clusters_and_skips_noise() {
                 "tsconfig.json",
                 r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src/**/*","packages/**/*"]}"#,
             ),
-            (
-                "src/a.ts",
-                r#"
-export type Kind = "open" | "closed";
-export type UnionOnly = "alpha" | "beta";
-export const Safe = { Open: "open", Closed: "closed" } as const;
-export enum SafeEnum { Open = "open", Closed = "closed" }
-
-export function route(
-  kind: Kind,
-  sole: UnionOnly,
-  step: string,
-  other: string,
-  val: unknown,
-  m: Record<string, string>,
-  nums: Record<number, string>,
-  i: number,
-  j: number,
-  k: number,
-  a: { kind: string } | undefined,
-): number {
-  switch (kind) {
-    case "open":
-    case "closed":
-      return 1;
-    case "only_here":
-      return 2;
-    case "--json":
-    case "/tmp/x":
-    case "human prose with spaces":
-      return 3;
-  }
-  if (sole === "alpha") return 4;
-  if (step === "nest_a" || step === "nest_b") {
-    return 5;
-  } else if (step === "nest_c") {
-    return 6;
-  }
-  if ((/* route */ step) === "retry" || step === (/* tag */ "abort")) return 7;
-  if (step === "esc\x61ped" || step === `alt_esc`) return 8;
-  if (typeof val === "string" || typeof val === "number") return 9;
-  switch (typeof val) {
-    case "boolean":
-    case "object":
-      if (step === "nested_in_typeof" || step === "nested_peer") return 10;
-      return 11;
-  }
-  if (m["a b"] === "sp_one" || m["a  b"] === "sp_two") return 12;
-  if (nums[(i + j) * k] === "grp_one" || nums[i + j * k] === "grp_two") return 13;
-  if (a?.kind === "opt_one" || a.kind === "opt_two") return 14;
-  if (step === "left" || other === "right") return 15;
-  if (step === `interp-${other}`) return 16;
-  return 0;
-}
-"#,
-            ),
+            ("src/a.ts", &src_a),
             (
                 "src/b.ts",
                 r#"
-export function check(kind: string, sole: string, step: string, other: string, third: string, val: unknown): boolean {
+export function check(
+  kind: string,
+  sole: string,
+  step: string,
+  other: string,
+  third: string,
+  fourth: string,
+  fifth: string,
+  val: unknown,
+): boolean {
   if (kind === "open") return true;
   if (sole === "alpha") return true;
   if (step === "nest_a") return true;
   if (step === "nest_c") return true;
+  if (step === "if_a") return true;
+  if (step === "if_or_leak") return true;
+  if (step === "mixed_a") return true;
+  if (step === "mixed_p1") return true;
+  if (step === "arr_one") return true;
+  if (step === "deep_one") return true;
+  if (step === "cast_same_a") return true;
   if (step !== "retry" && step !== "abort") return false;
   if (step === `escaped`) return true;
   if (typeof val === "string" || typeof val === "boolean") return true;
   if (step === "nested_in_typeof") return true;
-  if (step === "sp_one" || other === "grp_one" || third === "opt_one") return true;
+  if (step === "sp_one" || other === "grp_one" || third === "opt_one" || fourth === "esc_sp_one" || fifth === "cast_diff_a") return true;
   if (step === "left" || other === "right") return false;
   return kind === "open";
 }
@@ -2711,9 +2758,14 @@ export function checkB(mode: string): boolean {
         got,
         vec![
             (".::abort".to_string(), 2),
+            (".::arr_one".to_string(), 2),
+            (".::cast_same_a".to_string(), 2),
+            (".::deep_one".to_string(), 2),
             (".::escaped".to_string(), 2),
+            (".::if_a".to_string(), 2),
+            (".::mixed_a".to_string(), 2),
+            (".::mixed_p1".to_string(), 2),
             (".::nest_a".to_string(), 2),
-            (".::nest_c".to_string(), 2),
             (".::nested_in_typeof".to_string(), 2),
             (".::open".to_string(), 3),
             (".::retry".to_string(), 2),

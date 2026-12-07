@@ -139,7 +139,7 @@ pub fn extract_file(
         state_mutations: Vec::new(),
         fn_return_types: FxHashMap::default(),
         component_wrappers: FxHashMap::default(),
-        string_domains: extract_string_domains(&parsed.program, &lines),
+        string_domains: extract_string_domains(&parsed.program, &source_text, &lines),
     };
 
     let literal_spans = collect_literal_spans(&parsed.program);
