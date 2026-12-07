@@ -1,0 +1,21 @@
+[package]
+name = "structure-lint-zig"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rayon.workspace = true
+rustc-hash.workspace = true
+structure-lint-core = { path = "../structure-lint-core" }
+tree-sitter.workspace = true
+tree-sitter-zig.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

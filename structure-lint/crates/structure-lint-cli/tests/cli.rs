@@ -41,14 +41,58 @@ fn invalid_args_and_config_fail_closed_with_exit_2() {
 }
 
 #[test]
-fn requesting_unshipped_language_fails_closed_with_exit_2() {
+fn requesting_unknown_language_fails_closed_with_exit_2() {
     let dir = tempdir().unwrap();
     let out = bin()
-        .args([dir.path().to_str().unwrap(), "--lang", "zig"])
+        .args([dir.path().to_str().unwrap(), "--lang", "python"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not enabled in this build"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown language"));
+}
+
+#[test]
+fn zig_scan_and_graph_json_enforce_exit_code_contract() {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("a")).unwrap();
+    std::fs::create_dir_all(dir.path().join("b")).unwrap();
+    std::fs::write(
+        dir.path().join("a/a.zig"),
+        "const b = @import(\"../b/b.zig\");\npub fn a() u32 { return b.b(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("b/b.zig"),
+        "const a = @import(\"../a/a.zig\");\npub fn b() u32 { return a.a(); }\n",
+    )
+    .unwrap();
+
+    let scan = bin()
+        .args([dir.path().to_str().unwrap(), "--lang", "zig", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(scan.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&scan.stdout).unwrap();
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["files"], 2);
+    assert_eq!(report["languages"]["zig"], 2);
+    assert_eq!(report["findings"][0]["rule"], "module-cycle");
+
+    let graph = bin()
+        .args([
+            dir.path().to_str().unwrap(),
+            "--lang",
+            "zig",
+            "--graph",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(graph.status.code(), Some(0));
+    let g: serde_json::Value = serde_json::from_slice(&graph.stdout).unwrap();
+    assert_eq!(g["complete"], true);
+    assert_eq!(g["files"].as_array().unwrap().len(), 2);
+    assert_eq!(g["edges"].as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -289,7 +333,29 @@ fn explicit_projects_route_by_language_and_reject_unowned_entries() {
     assert_eq!(go_json["complete"], true);
     assert_eq!(go_json["languages"]["go"], 1);
 
-    // 6. Unowned explicit project entry fails closed with exit 2.
+    // 6. Zig-only explicit `projects = ["scripts"]` passes without `--lang`.
+    let zig_dir = tempdir().unwrap();
+    std::fs::create_dir_all(zig_dir.path().join("scripts")).unwrap();
+    std::fs::write(
+        zig_dir.path().join("structure-lint.toml"),
+        "projects = [\"scripts\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        zig_dir.path().join("scripts/main.zig"),
+        "const std = @import(\"std\");\npub fn ok() u32 { _ = std; return 1; }\n",
+    )
+    .unwrap();
+    let zig_out = bin()
+        .args([zig_dir.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(zig_out.status.code(), Some(0));
+    let zig_json: serde_json::Value = serde_json::from_slice(&zig_out.stdout).unwrap();
+    assert_eq!(zig_json["complete"], true);
+    assert_eq!(zig_json["languages"]["zig"], 1);
+
+    // 7. Unowned explicit project entry fails closed with exit 2.
     std::fs::write(
         ts_dir.path().join("structure-lint.toml"),
         "projects = [\"tsconfig.json\", \"unknown.py\"]\n",
