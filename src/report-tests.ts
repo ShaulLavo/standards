@@ -30,8 +30,8 @@ const PLAYWRIGHT_ROW_PATTERN =
 const PLAYWRIGHT_SUMMARY_LINE_PATTERN =
   /^\s+(\d+)\s+(passed|failed|flaky|skipped|did not run|interrupted)(?:\s+\(([\d.]+)(ms|s|m|h)\))?$/
 
-const CARGO_RUNNING_PATTERN = /^\s*Running\s+(?:unittests\s+)?([^\s(]+)/
-const CARGO_DOCTEST_PATTERN = /^\s*Doc-tests\s+(\S+)/
+const CARGO_RUNNING_PATTERN = /^\s*Running\s+(?:unittests\s+)?([^\s(]+)\s+\([^)]+\)\s*$/
+const CARGO_DOCTEST_PATTERN = /^\s*Doc-tests\s+([A-Za-z0-9_.-]+)\s*$/
 const CARGO_RESULT_PATTERN =
   /^test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;\s+\d+\s+measured;\s+\d+\s+filtered out;\s+finished in\s+([\d.]+)s$/
 
@@ -71,7 +71,6 @@ interface ScopeState {
   playwrightSeen: boolean
   playwrightPlannedTotal?: number
   playwrightPending: PlaywrightPendingCounts
-  cargoTarget?: string
   goVerboseSeen: boolean
   goVerbosePassed: number
   goVerboseFailed: number
@@ -92,6 +91,7 @@ interface FileDurationEntry {
  */
 export function createTestTelemetryCollector(): TestTelemetryCollector {
   const scopes = new Map<string, ScopeState>()
+  const cargoTargets = new Map<string, string>()
   const fileDurations = new Map<string, FileDurationEntry>()
   let slowestOmittedDueToCap = false
 
@@ -177,7 +177,15 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
 
   function commitPlaywrightPending(scope: ScopeState): void {
     const pending = scope.playwrightPending
-    if (!pending.hasAny) return
+    const planned = scope.playwrightPlannedTotal
+    if (!pending.hasAny) {
+      if (planned !== undefined && planned > 0) {
+        hasUnreconciledRunner = true
+      }
+      scope.playwrightPlannedTotal = undefined
+      scope.playwrightSeen = false
+      return
+    }
     sawAnySummary = true
     const pPassed = pending.passed ?? 0
     const pFailed = pending.failed ?? 0
@@ -192,8 +200,7 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     retried = addCount(retried, pFlaky)
     // Playwright counts flaky tests separately from passed.
     reconciledTotal += observed
-    const plannedMismatch =
-      scope.playwrightPlannedTotal !== undefined && observed !== scope.playwrightPlannedTotal
+    const plannedMismatch = planned !== undefined && observed !== planned
     if (pDidNotRun > 0 || pInterrupted > 0 || plannedMismatch) {
       hasUnreconciledRunner = true
     }
@@ -331,15 +338,19 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     return true
   }
 
+  function startPlaywrightRun(line: CleanedLogLine, plannedTotal: number): void {
+    const scope = ensureScope(line)
+    if (scope === undefined) return
+    if (hasPendingPlaywrightState(scope)) commitPlaywrightPending(scope)
+    scope.playwrightSeen = true
+    scope.playwrightPlannedTotal = plannedTotal
+  }
+
   function handlePlaywrightLine(line: CleanedLogLine): boolean {
     const { stream, matchLine, taskPrefix } = line
     const header = PLAYWRIGHT_HEADER_PATTERN.exec(matchLine)
     if (header?.[1] !== undefined) {
-      const scope = ensureScope(line)
-      if (scope !== undefined) {
-        scope.playwrightSeen = true
-        scope.playwrightPlannedTotal = Number(header[1])
-      }
+      startPlaywrightRun(line, Number(header[1]))
       return true
     }
     const row = PLAYWRIGHT_ROW_PATTERN.exec(matchLine)
@@ -362,18 +373,25 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     return true
   }
 
+  function setCargoTarget(taskPrefix: string, target: string): void {
+    if (!cargoTargets.has(taskPrefix) && cargoTargets.size >= MAX_TRACKED_SCOPES) {
+      hasUnreconciledRunner = true
+      slowestOmittedDueToCap = true
+      return
+    }
+    cargoTargets.set(taskPrefix, target)
+  }
+
   function handleCargoLine(line: CleanedLogLine): boolean {
     const { stream, matchLine, taskPrefix } = line
     const running = CARGO_RUNNING_PATTERN.exec(matchLine)
     if (running?.[1] !== undefined) {
-      const scope = ensureScope(line)
-      if (scope !== undefined) scope.cargoTarget = running[1]
+      setCargoTarget(taskPrefix, running[1])
       return true
     }
     const docTest = CARGO_DOCTEST_PATTERN.exec(matchLine)
     if (docTest?.[1] !== undefined) {
-      const scope = ensureScope(line)
-      if (scope !== undefined) scope.cargoTarget = `doc-tests:${docTest[1]}`
+      setCargoTarget(taskPrefix, `doc-tests:${docTest[1]}`)
       return true
     }
     const result = CARGO_RESULT_PATTERN.exec(matchLine)
@@ -387,14 +405,11 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     failed = addCount(failed, cFail)
     skipped = addCount(skipped, cIgnored)
     reconciledTotal += cPass + cFail + cIgnored
-    const scope = peekScope(line)
-    if (ms !== undefined && scope?.cargoTarget !== undefined) {
-      recordFileDuration(stream, taskPrefix, scope.cargoTarget, ms, true)
+    const target = cargoTargets.get(taskPrefix)
+    if (ms !== undefined && target !== undefined) {
+      recordFileDuration(stream, taskPrefix, target, ms, true)
     }
-    if (scope !== undefined) {
-      scope.cargoTarget = undefined
-      pruneIfIdle(scopeKey(line), scope)
-    }
+    cargoTargets.delete(taskPrefix)
     return true
   }
 
@@ -429,7 +444,13 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     const prefix = `${stream}\0`
     for (const [key, scope] of Array.from(scopes.entries())) {
       if (!key.startsWith(prefix)) continue
-      if (scope.playwrightSeen) commitPlaywrightPending(scope)
+      if (
+        scope.playwrightSeen ||
+        scope.playwrightPlannedTotal !== undefined ||
+        scope.playwrightPending.hasAny
+      ) {
+        commitPlaywrightPending(scope)
+      }
       commitGoVerbose(scope, false)
       scopes.delete(key)
     }
@@ -452,10 +473,17 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
 
     finalize(scanIncomplete) {
       for (const scope of scopes.values()) {
-        if (scope.playwrightSeen) commitPlaywrightPending(scope)
+        if (
+          scope.playwrightSeen ||
+          scope.playwrightPlannedTotal !== undefined ||
+          scope.playwrightPending.hasAny
+        ) {
+          commitPlaywrightPending(scope)
+        }
         commitGoVerbose(scope, false)
       }
       scopes.clear()
+      cargoTargets.clear()
       const slowest = slowestOmittedDueToCap ? undefined : selectTopSlowest(fileDurations)
       const hasCounts = sawAnySummary
       const hasSlowest = slowest !== undefined && slowest.length > 0
@@ -486,6 +514,14 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
   }
 }
 
+function hasPendingPlaywrightState(scope: ScopeState): boolean {
+  return (
+    scope.playwrightSeen ||
+    scope.playwrightPlannedTotal !== undefined ||
+    scope.playwrightPending.hasAny
+  )
+}
+
 function isScopeIdle(scope: ScopeState): boolean {
   const hasBunCounts =
     scope.bunPending.pass !== undefined ||
@@ -498,7 +534,6 @@ function isScopeIdle(scope: ScopeState): boolean {
     !scope.playwrightSeen &&
     scope.playwrightPlannedTotal === undefined &&
     !scope.playwrightPending.hasAny &&
-    scope.cargoTarget === undefined &&
     !scope.goVerboseSeen
   )
 }

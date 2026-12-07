@@ -315,12 +315,35 @@ describe('test runner telemetry extraction', () => {
     })
   })
 
-  test('omits derived inputs for partial Playwright runs and truncated go test -v logs', () => {
+  test('omits derived inputs for partial Playwright runs and truncated go test -v logs, and reconciles sequential runs on a reused prefix', () => {
     const partialPw = scanTests(
       ['Running 10 tests using 2 workers', '  1 failed'].join('\n'),
     ).telemetry
     expect(partialPw.derivedInputsCount).toBeUndefined()
     expect(partialPw.tests).toEqual({ passed: 0, failed: 1, skipped: 0, retried: 0 })
+
+    // Unfinished Playwright run with no footer poisons complete gate inputs even if another runner finishes.
+    const unfinishedMixed = scanTests(
+      [
+        'web:e2e: Running 10 tests using 2 workers',
+        'web:e2e:   ✓  1 e2e/a.spec.ts:2:1 › ok (25ms)',
+        'unit:test:      Tests  1 passed (1)',
+      ].join('\n'),
+    ).telemetry
+    expect(unfinishedMixed.derivedInputsCount).toBeUndefined()
+    expect(unfinishedMixed.tests?.passed).toBe(1)
+
+    // Sequential Playwright runs on the same prefix close the first run before starting the second.
+    const sequentialPw = scanTests(
+      [
+        'web:e2e: Running 1 test using 1 worker',
+        'web:e2e:   1 failed',
+        'web:e2e: Running 1 test using 1 worker',
+        'web:e2e:   1 passed (100ms)',
+      ].join('\n'),
+    ).telemetry
+    expect(sequentialPw.derivedInputsCount).toBe(2)
+    expect(sequentialPw.tests).toEqual({ passed: 1, failed: 1, skipped: 0, retried: 0 })
 
     const truncatedGo = scanTests('--- PASS: TestFirst (0.01s)\n').telemetry
     expect(truncatedGo.derivedInputsCount).toBeUndefined()
@@ -352,20 +375,49 @@ describe('test runner telemetry extraction', () => {
     expect(longCapped.slowestOmittedDueToCap).toBe(true)
     expect(longCapped.tests).toBeUndefined()
 
-    // 50,000 unrecognized Turbo task prefixes allocate zero scopes and do not trip caps.
+    // 5,000 unrecognized Turbo task lines including "Running build step" allocate zero scopes and do not trip caps.
     const noiseCollector = createTestTelemetryCollector()
     const noiseScanner = createLogScanner({ subscribers: [noiseCollector] })
-    for (let i = 0; i < 5_000; i += 1) {
+    for (let i = 0; i < 2_500; i += 1) {
       noiseScanner.pushChunk('combined', `pkg-${i}:build: compiling\n`)
+      noiseScanner.pushChunk('combined', `pkg-${i}:build: Running build step\n`)
     }
-    noiseScanner.pushChunk('combined', 'ok  \tgithub.com/example/real\t0.420s\n')
+    noiseScanner.pushChunk('combined', 'Running 1 test using 1 worker\n')
+    noiseScanner.pushChunk('combined', '  ✓  1 e2e/status.spec.ts:2:1 › active (31ms)\n')
+    noiseScanner.pushChunk('combined', '  1 passed (100ms)\n')
     noiseScanner.endStream('combined')
     const noiseScan = noiseScanner.finalize()
     const noiseResult = noiseCollector.finalize(noiseScan.scanIncompleteReason !== undefined)
     expect(noiseResult.slowestOmittedDueToCap).toBe(false)
-    expect(noiseResult.tests?.slowest).toEqual([
-      { path: 'github.com/example/real', durationMs: 420 },
-    ])
+    expect(noiseResult.derivedInputsCount).toBe(1)
+    expect(noiseResult.tests?.slowest).toEqual([{ path: 'e2e/status.spec.ts', durationMs: 31 }])
+
+    // Native Cargo stderr target header pairs with stdout test result for slowest timing.
+    const cargoCollector = createTestTelemetryCollector()
+    const cargoScanner = createLogScanner({ subscribers: [cargoCollector] })
+    cargoScanner.pushChunk(
+      'stderr',
+      '     Running unittests src/lib.rs (target/debug/deps/demo-123)\n',
+    )
+    cargoScanner.pushChunk(
+      'stdout',
+      'test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s\n',
+    )
+    cargoScanner.endStream('stderr')
+    cargoScanner.endStream('stdout')
+    const cargoScan = cargoScanner.finalize()
+    const cargoResult = cargoCollector.finalize(cargoScan.scanIncompleteReason !== undefined)
+    expect(cargoResult.derivedInputsCount).toBe(4)
+    expect(cargoResult.tests?.slowest).toEqual([{ path: 'src/lib.rs', durationMs: 850 }])
+
+    // Preserving Turbo indentation for telemetry keeps indented prefixed warnings recognized.
+    const turboWarn = scanTests(
+      [
+        'pkg:build:   warning: dependency is deprecated',
+        'pkg:build:   [WARN] source map unavailable',
+      ].join('\n'),
+    ).scan
+    expect(turboWarn.totalWarnings).toBe(2)
   })
 
   test('report record --log-file survives closed stderr pipe when emitting the 2000-file cap note', async () => {

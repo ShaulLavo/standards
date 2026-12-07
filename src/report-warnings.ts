@@ -269,14 +269,14 @@ class WarningStreamParser {
 
   feed(line: CleanedLogLine): void {
     const { matchLine, displayLine } = line
-    const trimmedMatch = matchLine.trim()
-    if (trimmedMatch === '') {
+    const startLine = line.taskPrefix !== '' ? matchLine.trimStart() : matchLine
+    if (startLine.trim() === '') {
       this.handleBlankLine()
       return
     }
-    if (this.isExcludedLine(matchLine)) {
+    if (this.isExcludedLine(startLine)) {
       this.pendingPluginHeader = undefined
-      if (!NODE_TRACE_HINT_PATTERN.test(matchLine)) {
+      if (!NODE_TRACE_HINT_PATTERN.test(startLine)) {
         this.commitActive()
       }
       return
@@ -285,7 +285,7 @@ class WarningStreamParser {
     if (this.pendingPluginHeader !== undefined) {
       const header = this.pendingPluginHeader
       this.pendingPluginHeader = undefined
-      if (VITE_BANG_PATTERN.test(matchLine)) {
+      if (VITE_BANG_PATTERN.test(startLine)) {
         this.commitActive()
         this.active = {
           kind: 'vite-plugin',
@@ -298,7 +298,7 @@ class WarningStreamParser {
       }
     }
 
-    if (BARE_PLUGIN_HEADER_PATTERN.test(matchLine)) {
+    if (BARE_PLUGIN_HEADER_PATTERN.test(startLine)) {
       this.commitActive()
       this.pendingPluginHeader = {
         text: truncateDisplayLine(displayLine),
@@ -307,7 +307,7 @@ class WarningStreamParser {
       return
     }
 
-    const started = this.matchStart(matchLine, displayLine)
+    const started = this.matchStart(startLine, displayLine)
     if (started !== undefined) {
       this.commitActive()
       if (started.kind === 'single') {
