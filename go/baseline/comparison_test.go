@@ -482,6 +482,7 @@ func TestReadAtBaseOriginHeadDefaultBranch(t *testing.T) {
 
 	masterBlob := "{\n  \"entries\": [\n    {\n      \"key\": \"master\",\n      \"allowance\": 1,\n      \"reason\": \"master\"\n    }\n  ]\n}\n"
 	mainBlob := "{\n  \"entries\": [\n    {\n      \"key\": \"main\",\n      \"allowance\": 1,\n      \"reason\": \"main\"\n    }\n  ]\n}\n"
+	nbspBlob := "{\n  \"entries\": [\n    {\n      \"key\": \"nbsp\",\n      \"allowance\": 1,\n      \"reason\": \"nbsp\"\n    }\n  ]\n}\n"
 	baselineFile := filepath.Join(dir, ".baselines", "gates.json")
 	if err := os.WriteFile(baselineFile, []byte(masterBlob), 0o600); err != nil {
 		t.Fatal(err)
@@ -489,8 +490,10 @@ func TestReadAtBaseOriginHeadDefaultBranch(t *testing.T) {
 	runGit(t, dir, "add", ".")
 	runGit(t, dir, "commit", "-q", "-m", "master base")
 	runGit(t, dir, "update-ref", "refs/remotes/origin/master", "HEAD")
+	runGit(t, dir, "update-ref", "refs/remotes/origin/release/v1", "HEAD")
 	runGit(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master")
 
+	// On stale-main, origin/master yields masterBlob while origin/main yields mainBlob.
 	runGit(t, dir, "checkout", "-q", "-b", "stale-main")
 	if err := os.WriteFile(baselineFile, []byte(mainBlob), 0o600); err != nil {
 		t.Fatal(err)
@@ -499,18 +502,33 @@ func TestReadAtBaseOriginHeadDefaultBranch(t *testing.T) {
 	runGit(t, dir, "commit", "-q", "-m", "stale main")
 	runGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
 
-	runGit(t, dir, "checkout", "-q", "master")
 	got, err := baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
 	if err != nil || string(got) != masterBlob {
-		t.Fatalf("origin/HEAD master: got (%q, %v), want %q", string(got), err, masterBlob)
+		t.Fatalf("origin/HEAD master precedence: got (%q, %v), want %q", string(got), err, masterBlob)
 	}
 
-	// Unfetched origin/HEAD falls back to origin/main.
+	// Dangling origin/HEAD falls back to origin/main even if a tag shares the full ref spelling.
+	runGit(t, dir, "update-ref", "refs/tags/refs/remotes/origin/unfetched", "refs/remotes/origin/master")
 	runGit(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/unfetched")
-	runGit(t, dir, "checkout", "-q", "stale-main")
 	got, err = baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
 	if err != nil || string(got) != mainBlob {
-		t.Fatalf("dangling origin/HEAD fallback: got (%q, %v), want %q", string(got), err, mainBlob)
+		t.Fatalf("dangling origin/HEAD with colliding tag: got (%q, %v), want %q", string(got), err, mainBlob)
+	}
+
+	// Valid tracking ref names with trailing non-ASCII whitespace (U+00A0, U+0085) are not trimmed.
+	if err := os.WriteFile(baselineFile, []byte(nbspBlob), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "nbsp ref")
+	for _, suffix := range []string{"\u00a0", "\u0085"} {
+		refName := "refs/remotes/origin/release/v1" + suffix
+		runGit(t, dir, "update-ref", refName, "HEAD")
+		runGit(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", refName)
+		got, err = baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
+		if err != nil || string(got) != nbspBlob {
+			t.Fatalf("unicode suffix %q: got (%q, %v), want %q", suffix, string(got), err, nbspBlob)
+		}
 	}
 
 	// Unrelated history error cites origin/master.

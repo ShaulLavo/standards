@@ -40,7 +40,7 @@ Baseline mode reads the baseline file as it was at the comparison base. Zero mod
 
 - Pull request (`GITHUB_EVENT_NAME=pull_request`): the first parent of the synthetic merge commit. `HEAD` must be `GITHUB_SHA`, and its second parent the event's `pull_request.head.sha`, so a checkout of the branch itself is never read as the merge.
 - Push: the event's `before` commit, which must be a full commit ID and a fetched ancestor of `HEAD` (which must be `GITHUB_SHA`). Only the all-zero ID, a push that created the branch, uses `HEAD^`. A force push has no comparison base and fails.
-- Anywhere else, including local runs: the merge base of `HEAD` and `origin/main`. On an up-to-date `main` that is `HEAD` itself.
+- Anywhere else, including local runs: the merge base of `HEAD` and `origin`'s default branch (`origin/HEAD` when fetched under `refs/remotes/origin/`, otherwise `origin/main`). On an up-to-date default branch that is `HEAD` itself.
 
 When the base can't be resolved or proven, the gate fails with exit 2 and prints the fetch command that would fix it. It never picks another commit. The reusable workflow checks out with `fetch-depth: 2` and, on a push, fetches `before` and deepens the pushed history until it connects. A job that runs the gates as steps after the setup action must do the same itself.
 

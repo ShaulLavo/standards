@@ -291,35 +291,48 @@ func newBranchBase(cwd string) (string, error) {
 }
 
 type localDefaultRef struct {
-	full   string
+	commit string
 	label  string
 	branch string
 }
 
 func resolveLocalDefaultRef(cwd string) (localDefaultRef, bool, error) {
-	originHead, hasOriginHead, err := gitOutput(cwd, []string{"symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"}, true)
+	rawOriginHead, hasOriginHead, err := gitOutput(cwd, []string{"symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"}, false)
 	if err != nil {
 		return localDefaultRef{}, false, err
 	}
 	const prefix = "refs/remotes/origin/"
-	if hasOriginHead && strings.HasPrefix(originHead, prefix) {
-		_, ok, verifyErr := gitOutput(cwd, []string{"rev-parse", "--verify", "--quiet", originHead}, true)
+	if hasOriginHead {
+		originHead := stripLineEnding(rawOriginHead)
+		commit, ok, verifyErr := exactTrackingRefCommit(cwd, originHead)
 		if verifyErr != nil {
 			return localDefaultRef{}, false, verifyErr
 		}
 		if ok {
 			branch := strings.TrimPrefix(originHead, prefix)
-			return localDefaultRef{full: originHead, label: "origin/" + branch, branch: branch}, true, nil
+			return localDefaultRef{commit: commit, label: "origin/" + branch, branch: branch}, true, nil
 		}
 	}
-	_, hasMain, err := gitOutput(cwd, []string{"rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"}, true)
+	mainCommit, hasMain, err := exactTrackingRefCommit(cwd, "refs/remotes/origin/main")
 	if err != nil {
 		return localDefaultRef{}, false, err
 	}
 	if !hasMain {
 		return localDefaultRef{}, false, nil
 	}
-	return localDefaultRef{full: "refs/remotes/origin/main", label: "origin/main", branch: "main"}, true, nil
+	return localDefaultRef{commit: mainCommit, label: "origin/main", branch: "main"}, true, nil
+}
+
+func exactTrackingRefCommit(cwd, ref string) (string, bool, error) {
+	if !strings.HasPrefix(ref, "refs/remotes/origin/") {
+		return "", false, nil
+	}
+	return gitOutput(cwd, []string{"show-ref", "--verify", "--hash", "--", ref}, true)
+}
+
+func stripLineEnding(value string) string {
+	value = strings.TrimSuffix(value, "\n")
+	return strings.TrimSuffix(value, "\r")
 }
 
 func localBase(cwd string) (string, error) {
@@ -330,7 +343,7 @@ func localBase(cwd string) (string, error) {
 	if !ok {
 		return "", errors.New("there is no origin/main to find the comparison base with. Run: git fetch origin main")
 	}
-	base, ok, err := gitOutput(cwd, []string{"merge-base", "HEAD", ref.full}, true)
+	base, ok, err := gitOutput(cwd, []string{"merge-base", "HEAD", ref.commit}, true)
 	if err != nil {
 		return "", err
 	}

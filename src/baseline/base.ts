@@ -214,7 +214,7 @@ function localBase(cwd: string): string {
       'there is no origin/main to find the comparison base with. Run: git fetch origin main',
     )
   }
-  const base = git(cwd, ['merge-base', 'HEAD', ref.full])
+  const base = git(cwd, ['merge-base', 'HEAD', ref.commit])
   if (base !== undefined) return base
   throw new GateError(
     `HEAD and ${ref.label} share no fetched history, so the comparison base is unknown. Run: git fetch --unshallow origin ${ref.branch}`,
@@ -223,20 +223,32 @@ function localBase(cwd: string): string {
 
 function resolveLocalDefaultRef(
   cwd: string,
-): { readonly full: string; readonly label: string; readonly branch: string } | undefined {
-  const originHead = git(cwd, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])
-  if (
-    originHead !== undefined &&
-    originHead.startsWith('refs/remotes/origin/') &&
-    git(cwd, ['rev-parse', '--verify', '--quiet', originHead]) !== undefined
-  ) {
-    const branch = originHead.slice('refs/remotes/origin/'.length)
-    return { full: originHead, label: `origin/${branch}`, branch }
+): { readonly commit: string; readonly label: string; readonly branch: string } | undefined {
+  const rawOriginHead = git(cwd, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], false)
+  if (rawOriginHead !== undefined) {
+    const originHead = stripLineEnding(rawOriginHead)
+    const commit = exactTrackingRefCommit(cwd, originHead)
+    if (commit !== undefined) {
+      const branch = originHead.slice('refs/remotes/origin/'.length)
+      return { commit, label: `origin/${branch}`, branch }
+    }
   }
-  if (git(cwd, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main']) !== undefined) {
-    return { full: 'refs/remotes/origin/main', label: 'origin/main', branch: 'main' }
+  const mainCommit = exactTrackingRefCommit(cwd, 'refs/remotes/origin/main')
+  if (mainCommit !== undefined) {
+    return { commit: mainCommit, label: 'origin/main', branch: 'main' }
   }
   return undefined
+}
+
+function exactTrackingRefCommit(cwd: string, ref: string): string | undefined {
+  if (!ref.startsWith('refs/remotes/origin/')) return undefined
+  return git(cwd, ['show-ref', '--verify', '--hash', '--', ref])
+}
+
+function stripLineEnding(value: string): string {
+  if (value.endsWith('\r\n')) return value.slice(0, -2)
+  if (value.endsWith('\n')) return value.slice(0, -1)
+  return value
 }
 
 /** Runs git and returns its output, trimmed unless asked not to, or undefined when it fails. */

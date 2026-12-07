@@ -207,28 +207,42 @@ test('readAtBase resolves local default branch via origin/HEAD before falling ba
 
     const masterBlob = `${JSON.stringify({ entries: [{ key: 'master', allowance: 1, reason: 'master' }] }, null, 2)}\n`
     const mainBlob = `${JSON.stringify({ entries: [{ key: 'main', allowance: 1, reason: 'main' }] }, null, 2)}\n`
+    const nbspBlob = `${JSON.stringify({ entries: [{ key: 'nbsp', allowance: 1, reason: 'nbsp' }] }, null, 2)}\n`
     const baselineFile = join(dir, '.baselines', 'gates.json')
     writeFileSync(baselineFile, masterBlob)
     git(dir, ['add', '.'])
     git(dir, ['commit', '-q', '-m', 'master base'])
     git(dir, ['update-ref', 'refs/remotes/origin/master', 'HEAD'])
+    git(dir, ['update-ref', 'refs/remotes/origin/release/v1', 'HEAD'])
     git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/master'])
 
-    // Even when a separate origin/main ref exists, origin/HEAD selects origin/master.
+    // On stale-main, origin/master gives masterBlob while origin/main gives mainBlob.
     git(dir, ['checkout', '-q', '-b', 'stale-main'])
     writeFileSync(baselineFile, mainBlob)
     git(dir, ['add', '.'])
     git(dir, ['commit', '-q', '-m', 'stale main'])
     git(dir, ['update-ref', 'refs/remotes/origin/main', 'HEAD'])
-
-    git(dir, ['checkout', '-q', 'master'])
     expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(masterBlob)
 
-    // When origin/HEAD points at an unfetched branch, fall back to origin/main.
+    // Dangling origin/HEAD must fall back to origin/main even if a tag shares the full ref spelling.
+    git(dir, [
+      'update-ref',
+      'refs/tags/refs/remotes/origin/unfetched',
+      'refs/remotes/origin/master',
+    ])
     git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/unfetched'])
-    expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(masterBlob)
-    git(dir, ['checkout', '-q', 'stale-main'])
     expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(mainBlob)
+
+    // Valid tracking ref names with trailing non-ASCII whitespace (U+00A0, U+0085) are not trimmed.
+    writeFileSync(baselineFile, nbspBlob)
+    git(dir, ['add', '.'])
+    git(dir, ['commit', '-q', '-m', 'nbsp ref'])
+    for (const suffix of ['\u00a0', '\u0085']) {
+      const refName = `refs/remotes/origin/release/v1${suffix}`
+      git(dir, ['update-ref', refName, 'HEAD'])
+      git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', refName])
+      expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(nbspBlob)
+    }
 
     // When origin/HEAD points at an unrelated commit, error cites origin/master.
     git(dir, ['checkout', '-q', '--orphan', 'orphan-branch'])
