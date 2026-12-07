@@ -36,19 +36,19 @@
   },
 {%- if react and surface != 'library' %}
   "dependencies": {
-    "react": "19.2.0"
+    "react": "19.3.1"
   },
 {%- endif %}
   "devDependencies": {
     "@shaulavo/standards": {{ standards_package | tojson }},
-    "@types/bun": "1.4.4",
+    "@types/bun": "1.4.5",
 {%- if ts_runtime == 'nodenext' %}
-    "@types/node": "24.10.1",
+    "@types/node": "24.19.4",
 {%- endif %}
 {%- if react %}
-    "@types/react": "19.2.2",
+    "@types/react": "19.3.3",
 {%- if surface == 'library' %}
-    "react": "19.2.0",
+    "react": "19.3.1",
 {%- endif %}
 {%- endif %}
     "typescript": "7.0.2"

@@ -11,6 +11,6 @@
     "  at src/a.ts:1-9\n  at src/b.ts:1-9"
   ],
   "stderr": [
-    "standards dupes: jscpd 5.4.2 checked 2 files and found 1 problem."
+    "standards dupes: jscpd 5.4.3 checked 2 files and found 1 problem."
   ]
 }

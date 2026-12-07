@@ -46,12 +46,12 @@ runs:
         echo "rust=$rust" >> "$GITHUB_OUTPUT"
 
     # Each archive is checked against a pinned digest before anything in it runs.
-    - name: Install Bun 1.4.4
+    - name: Install Bun 1.4.5
       if: steps.select.outputs.bun == 'true'
       shell: bash
       env:
-        BUN_VERSION: 1.4.4
-        BUN_SHA256: bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
+        BUN_VERSION: 1.4.5
+        BUN_SHA256: 94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
       run: |
         set -euo pipefail
         dir="$RUNNER_TEMP/bun-$BUN_VERSION"

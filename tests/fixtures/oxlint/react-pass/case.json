@@ -7,7 +7,7 @@
   ],
   "exitCode": 0,
   "stdout": [
-    "oxlint 1.88.0 checked 1 file, no findings"
+    "oxlint 1.96.0 checked 1 file, no findings"
   ],
   "links": {
     "node_modules/@shaulavo/standards": "$STANDARDS_REPO"

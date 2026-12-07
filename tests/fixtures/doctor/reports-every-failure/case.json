@@ -7,7 +7,7 @@
   ],
   "exitCode": 1,
   "stdout": [
-    "ok    oxlint: 1.88.0, as pinned",
+    "ok    oxlint: 1.96.0, as pinned",
     "FAIL  oxlint: missing .oxlintrc.json",
     "FAIL  knip: missing knip.json",
     "FAIL  tsc: typescript is not installed",

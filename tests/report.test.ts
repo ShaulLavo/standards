@@ -1304,7 +1304,7 @@ describe('rich gate details and standards report record', () => {
           exitCode: 0,
           durationMs: 250,
           timestamp: 200,
-          summary: 'cccc 1.9.1: 4 files',
+          summary: 'cccc 1.10.2: 4 files',
           details: 'x'.repeat(2000),
         },
       ],
@@ -1497,7 +1497,7 @@ describe('rich gate details and standards report record', () => {
     )
     expect(rendered.exitCode).toBe(0)
     const body = readFileSync(summaryFile, 'utf8')
-    expect(body).toContain('| ✅ | **codequality** | cccc 1.9.1:')
+    expect(body).toContain('| ✅ | **codequality** | cccc 1.10.2:')
     expect(body).toContain('<summary>Details: codequality</summary>')
     expect(body).toContain('# Code quality')
     expect(body).toContain('Highest cognitive complexity')
@@ -1652,7 +1652,7 @@ describe('rich gate details and standards report record', () => {
           exitCode: 0,
           durationMs: 200,
           timestamp: 100,
-          summary: 'cccc 1.9.1: 20 files',
+          summary: 'cccc 1.10.2: 20 files',
           details: fitted,
         },
       ],

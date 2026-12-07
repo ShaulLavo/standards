@@ -129,7 +129,7 @@ async function verifyMacheteVersion(bin: string, cwd: string): Promise<void> {
   }
 }
 
-/** Extracts the version token from `cargo-machete --version` output (`0.9.2` or `cargo-machete 0.9.2`). */
+/** Extracts the version token from `cargo-machete --version` output (`0.10.1` or `cargo-machete 0.10.1`). */
 export function parseMacheteVersion(stdout: string): string {
   const trimmed = stdout.trim()
   if (trimmed.startsWith('cargo-machete ')) return trimmed.slice('cargo-machete '.length).trim()
@@ -200,7 +200,7 @@ async function resolveMemberManifests(
   projectDir: string,
   options: RustOptions,
 ): Promise<readonly string[]> {
-  // cargo-machete 0.9.2 runs `cargo metadata --all-features`, so prepare metadata with the same
+  // cargo-machete 0.10.1 runs `cargo metadata --all-features`, so prepare metadata with the same
   // feature scope before invoking machete offline.
   const run = await runProcess(
     'cargo metadata',

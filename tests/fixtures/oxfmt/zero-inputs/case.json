@@ -8,7 +8,7 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "scanned zero files (oxfmt 0.70.0)"
+    "scanned zero files (oxfmt 0.81.0)"
   ],
   "git": true
 }

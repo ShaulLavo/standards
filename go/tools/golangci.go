@@ -24,7 +24,7 @@ import (
 
 const (
 	// GolangciLintVersion is the exact pinned golangci-lint version owned by this module.
-	GolangciLintVersion = "2.14.0"
+	GolangciLintVersion = "2.15.0"
 
 	maxArchiveBytes = 128 << 20
 	maxBinaryBytes  = 128 << 20
@@ -52,31 +52,31 @@ type archiveSpec struct {
 	sha256   string
 }
 
-// From golangci/golangci-lint v2.14.0 golangci-lint-2.14.0-checksums.txt.
+// From golangci/golangci-lint v2.15.0 golangci-lint-2.15.0-checksums.txt.
 var golangciArchives = []archiveSpec{
 	{
 		platform: "linux-x64",
 		goos:     "linux",
 		goarch:   "amd64",
-		sha256:   "ab90aeb7b066f92a33415b638a50fe5344bbb75a0d32ad30cc248d88f81032ab",
+		sha256:   "9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea",
 	},
 	{
 		platform: "linux-arm64",
 		goos:     "linux",
 		goarch:   "arm64",
-		sha256:   "ee7ec5f3453d15ddf106fae5a4d6c71737712348a979d1fe9cd52ec7ea299bae",
+		sha256:   "b4d8f17068b35ee6060cc2f69a16fb48740d706fbba81661c318649c114a6998",
 	},
 	{
 		platform: "darwin-x64",
 		goos:     "darwin",
 		goarch:   "amd64",
-		sha256:   "a5667c1c3536be1740133213e1e822bfb8f0d98ea12903174d6d5f635e4ed68d",
+		sha256:   "767b899a28285e88ded2823d5dcc4bc5ef681173eb2d80f029a7b17ee4ece3b8",
 	},
 	{
 		platform: "darwin-arm64",
 		goos:     "darwin",
 		goarch:   "arm64",
-		sha256:   "5ef5f36a7147e91dc58ef9ef4d11bb7bad5ead0c76eb6c01327a73c641d1dcc3",
+		sha256:   "d1e409481a8ca846c4bc97e781eb5cb1bd5c23353a0b3977a1cbda1b1b6447d5",
 	},
 }
 

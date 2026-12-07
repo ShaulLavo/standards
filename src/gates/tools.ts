@@ -30,24 +30,24 @@ const ACTIONLINT_ARCHIVES: Readonly<Record<string, readonly [string, string]>> =
   ],
 }
 
-const CCCC_VERSION = '1.9.1'
-// From moznion/cccc v1.9.1 release assets.
+const CCCC_VERSION = '1.10.2'
+// From moznion/cccc v1.10.2 release assets.
 const CCCC_ARCHIVES: Readonly<Record<string, readonly [string, string]>> = {
   'linux-x64': [
     'x86_64-unknown-linux-musl',
-    '2de53ed83e828319e84a0e2501e28656c4dfe91b6e2e9a012e8d0a5f370151e2',
+    'acb6affdb32aadb5ed99e9fabb93bde07e1ada88b9040fd8e199b8aa85d5ab3a',
   ],
   'linux-arm64': [
     'aarch64-unknown-linux-musl',
-    'fd3773d8b143077f8065e8138a433eb4aad03c7266e84ec9845d0ef56f2a2179',
+    '6c69475ddbc5bcde34d22ea6d44c724668581b72980a0281c60408e4019c34c4',
   ],
   'darwin-x64': [
     'x86_64-apple-darwin',
-    '6e6205104c7af861f6f9082371dfd2f2e465a4ea7b1ec9fb00e7c1ad81ab115d',
+    '26bc81e20ca7dbcbded1ec8846b3df62f93a4d678d18291296af80421537619b',
   ],
   'darwin-arm64': [
     'aarch64-apple-darwin',
-    'fa3dd60b03c6906ee037980ab3f33ea9e03c064ce33d0d6558b789ca12c8c84f',
+    'b4b4a3cedc74b6bb23bda7f07e6da2623ee7b233fdce316be7d3f9bb0909439f',
   ],
 }
 
@@ -60,24 +60,24 @@ const STRUCTURE_LINT_ARCHIVES: Readonly<Record<string, string>> = {
   'darwin-arm64': '410a41be1f851dfc848053f449b2a61d45ac1aac96303089718f20bdc4163999',
 }
 
-export const CARGO_MACHETE_VERSION = '0.9.2'
-// From bnjbvr/cargo-machete v0.9.2 release assets.
+export const CARGO_MACHETE_VERSION = '0.10.1'
+// From bnjbvr/cargo-machete v0.10.1 release assets.
 const CARGO_MACHETE_ARCHIVES: Readonly<Record<string, readonly [string, string]>> = {
   'linux-x64': [
     'x86_64-unknown-linux-musl',
-    '48200087f54c55aabcd4db4af1e25742b49846c02a1b1bfa134711945b35b2e9',
+    '785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5',
   ],
   'linux-arm64': [
-    'aarch64-unknown-linux-gnu',
-    '6f96c3e6026a5bdd241b6ae600c6fb86c9197c6e189a894f91371baa01fd10f5',
+    'aarch64-unknown-linux-musl',
+    '32271da65eee1b52af60aad7ed34c0466d05b58988fbaeadda510bcef5765282',
   ],
   'darwin-x64': [
     'x86_64-apple-darwin',
-    '3e8cb936c9b820f84d047a2b5be8b229b2be67bf2467014885376a6faffdcac3',
+    '19c7384d636a27032ff0b4695b67e79b75a366e5c0573b220bd12bc71b59b435',
   ],
   'darwin-arm64': [
     'aarch64-apple-darwin',
-    '63e28fee386d82d33f2d12406c857f98e2d4697f3f7df7f71f34dff07fca0fde',
+    '0659860970e26179d730d1a2e99fc6513e41fea122ad5451d7ae43234fc1ebab',
   ],
 }
 
