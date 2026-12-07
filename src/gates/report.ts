@@ -23,7 +23,9 @@ import {
 import { ingestReport } from '../report-ingest.ts'
 import { envProducerAttempt, envProducerJob, validateGateMetrics } from '../report-metrics.ts'
 import {
+  collectEnvSecrets,
   createLogScanner,
+  redactSecrets,
   scanLogFile,
   type LogScanResult,
   type LogScanner,
@@ -499,32 +501,53 @@ function attachPipeStream(
     return () => {}
   }
   let waitingDrain = false
+  let destClosed = false
+  let srcEnded = false
   const onDrain = () => {
     waitingDrain = false
-    src.resume()
+    if (!srcEnded) src.resume()
   }
   const clearDrain = () => {
     if (!waitingDrain) return
     waitingDrain = false
     dest.off('drain', onDrain)
   }
+  const onDestClosed = () => {
+    destClosed = true
+    clearDrain()
+    if (!srcEnded) src.resume()
+  }
   const onData = (chunk: Buffer | string) => {
     scanner.pushChunk(streamName, chunk)
-    if (!dest.write(chunk) && !waitingDrain) {
+    if (destClosed) return
+    let ok = false
+    try {
+      ok = dest.write(chunk)
+    } catch {
+      onDestClosed()
+      return
+    }
+    if (ok) return
+    src.pause()
+    if (!waitingDrain) {
       waitingDrain = true
-      src.pause()
       dest.once('drain', onDrain)
     }
   }
   const onEnd = () => {
+    srcEnded = true
     clearDrain()
     scanner.endStream(streamName)
   }
+  dest.on('error', onDestClosed)
+  dest.once('close', onDestClosed)
   src.on('data', onData)
   src.once('end', onEnd)
   src.once('close', clearDrain)
   return () => {
     clearDrain()
+    dest.off('error', onDestClosed)
+    dest.off('close', onDestClosed)
     src.off('data', onData)
     src.off('end', onEnd)
     src.off('close', clearDrain)
@@ -560,15 +583,17 @@ function resolveRunOutcome(
     producerAttempt: options.producerAttempt ?? envProducerAttempt(),
   }
   if (spawnResult.kind === 'spawn-error') {
-    const detail = spawnResult.errorDetail ?? 'unknown error'
+    const secrets = collectEnvSecrets()
+    const command = redactSecrets(options.command, secrets)
+    const detail = redactSecrets(spawnResult.errorDetail ?? 'unknown error', secrets)
     return {
       returnCode: EXIT.failed,
-      stderrNote: `standards report run: cannot spawn ${options.command}: ${detail}.\n`,
+      stderrNote: `standards report run: cannot spawn ${command}: ${detail}.\n`,
       record: {
         ...base,
         status: GATE_STATUS.failed,
         exitCode: EXIT.failed,
-        summary: `failed to spawn ${options.command}: ${detail}`,
+        summary: `failed to spawn ${command}: ${detail}`,
         excerpt: detail,
       },
     }

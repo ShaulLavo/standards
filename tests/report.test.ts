@@ -1,5 +1,14 @@
 import { afterAll, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -2307,4 +2316,130 @@ describe('standards report run and report record --log-file', () => {
     )
     expect(noDir.exitCode).toBe(0)
   })
+
+  test('report run preserves child exit code and gate record when stdout consumer closes early (EPIPE)', async () => {
+    const dir = join(scratch, 'report-run-epipe')
+    const proc = spawn(
+      'bash',
+      [
+        '-c',
+        `set +e; node "$1" report run --gate probe --dir "$2" -- node -e 'console.log("hi"); process.exitCode = 7' | head -c 0; printf '%s' "\${PIPESTATUS[0]}"`,
+        '--',
+        CLI,
+        dir,
+      ],
+      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+    proc.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk))
+    proc.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk))
+    await new Promise<void>((resolveDone, rejectDone) => {
+      proc.once('error', rejectDone)
+      proc.once('close', () => resolveDone())
+    })
+    expect(Buffer.concat(stdoutChunks).toString('utf8')).toBe('7')
+    expect(Buffer.concat(stderrChunks).toString('utf8')).not.toContain('EPIPE')
+    const rec = readReportDir(dir).gates[0]
+    expect(rec?.gate).toBe('probe')
+    expect(rec?.exitCode).toBe(7)
+    expect(rec?.status).toBe('failed')
+  })
+
+  test('report run redacts secrets from spawn error stderr, summary, and failure excerpt', async () => {
+    const dir = join(scratch, 'report-run-spawn-redact')
+    const token = 'synthetic-ci-token-987654'
+    const res = await runCliAsync(
+      ['report', 'run', '--gate', 'probe', '--dir', dir, '--', `/missing/${token}`],
+      REPO_ROOT,
+      { GITHUB_TOKEN: token },
+    )
+    expect(res.exitCode).toBe(2)
+    expect(res.stderr).toContain('[REDACTED]')
+    expect(res.stderr).not.toContain(token)
+    const rec = readReportDir(dir).gates[0]
+    expect(rec?.status).toBe('failed')
+    expect(rec?.summary).toContain('[REDACTED]')
+    expect(rec?.summary).not.toContain(token)
+    expect(rec?.excerpt).toContain('[REDACTED]')
+    expect(rec?.excerpt).not.toContain(token)
+  })
+
+  test('report run maintains stdout backpressure across direct child exit with an unread reader', async () => {
+    const dir = join(scratch, 'report-run-backpressure')
+    const markerFile = join(scratch, 'bp-marker.txt')
+    const parentExitedFile = join(scratch, 'bp-parent-exited.txt')
+    const pidFile = join(scratch, 'bp-descendant.pid')
+    const descendantCode = `
+      const fs = require('node:fs');
+      setTimeout(() => {
+        const chunk = Buffer.from(('a'.repeat(4095) + '\\n').repeat(16));
+        for (let i = 0; i < 128; i += 1) {
+          try {
+            fs.writeSync(1, chunk);
+          } catch {
+            process.exit(0);
+          }
+        }
+        fs.writeFileSync(${JSON.stringify(markerFile)}, 'done');
+      }, 200);
+    `
+    const parentCode = `
+      const fs = require('node:fs');
+      const { spawn } = require('node:child_process');
+      const line = 'x'.repeat(4095) + '\\n';
+      for (let i = 0; i < 32; i += 1) fs.writeSync(1, line);
+      const child = spawn('node', ['-e', ${JSON.stringify(descendantCode)}], {
+        stdio: ['ignore', 'inherit', 'inherit'],
+        detached: true,
+      });
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+      child.unref();
+      fs.writeFileSync(${JSON.stringify(parentExitedFile)}, '1');
+    `
+    const wrapper = spawn(
+      'node',
+      [CLI, 'report', 'run', '--gate', 'bp', '--dir', dir, '--', 'node', '-e', parentCode],
+      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    wrapper.stderr.resume()
+    try {
+      // Wait for the direct child to exit and past the descendant's 200ms start delay while stdout stays unread.
+      await waitForFile(parentExitedFile, 3_000)
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 500))
+      expect(existsSync(markerFile)).toBe(false)
+
+      // Once the reader consumes stdout, backpressure releases and the wrapper exits cleanly.
+      wrapper.stdout.resume()
+      const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+        wrapper.once('error', rejectExit)
+        wrapper.once('exit', (code) => resolveExit(code))
+      })
+      expect(exitCode).toBe(0)
+      expect(existsSync(markerFile)).toBe(true)
+    } finally {
+      wrapper.stdout.destroy()
+      wrapper.kill('SIGKILL')
+      killPidFile(pidFile)
+    }
+  })
 })
+
+async function waitForFile(path: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`)
+    await new Promise((resolveTick) => setTimeout(resolveTick, 20))
+  }
+}
+
+function killPidFile(pidFile: string): void {
+  if (!existsSync(pidFile)) return
+  const pid = Number(readFileSync(pidFile, 'utf8').trim())
+  if (!Number.isInteger(pid) || pid <= 0) return
+  try {
+    process.kill(pid, 'SIGKILL')
+  } catch {
+    // Already exited.
+  }
+}
