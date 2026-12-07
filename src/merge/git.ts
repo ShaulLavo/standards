@@ -330,7 +330,7 @@ async function runMergeTree(
   const hint =
     run.stderr.includes('unknown option') &&
     (run.stderr.includes('write-tree') || run.stderr.includes('attr-source'))
-      ? ' (git >= 2.40 is required for --attr-source and merge-tree --write-tree)'
+      ? ' (git >= 2.41 is required for --attr-source and merge-tree --write-tree)'
       : ''
   throw new GateError(
     `git merge-tree --write-tree failed for ${firstParent} and ${secondParent} (exit ${run.exitCode})${hint}: ${describeGitFailure(run)}`,

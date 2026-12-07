@@ -11,7 +11,7 @@ import {
 } from './verdicts.ts'
 
 const REPO_SEGMENT = /^[A-Za-z0-9_.-]+$/
-const HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?$/
+const HOST_PATTERN = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/
 const FULL_SHA = /^[0-9a-f]{40}$/
 const PROTECTION_ABSENT_MESSAGES = new Set([
   'Branch not protected',
@@ -100,6 +100,10 @@ const ROLLUP_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $endCurs
 
 export type RepoTarget = GitRemoteTarget
 
+export type ExplicitRepoSpec =
+  | { readonly kind: 'pinned'; readonly target: RepoTarget }
+  | { readonly kind: 'hostless'; readonly repo: string }
+
 export type TargetRecheckResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string }
@@ -113,35 +117,37 @@ export function validateRepo(repo: string): string {
   return validateOwnerRepo(parts[0] ?? '', parts[1] ?? '', repo)
 }
 
-/** Validates an explicit `[<host>/]<owner>/<repo>` specification and binds a single host identity. */
-export function parseRepoTarget(spec: string): RepoTarget {
+/** Validates an explicit `[<host>/]<owner>/<repo>` specification. */
+export function parseRepoSpec(spec: string): ExplicitRepoSpec {
   const parts = spec.split('/')
   if (parts.length === 2) {
     const [owner = '', name = ''] = parts
-    const repo = validateOwnerRepo(owner, name, spec)
-    return { host: defaultGitHubHost(), repo }
+    return { kind: 'hostless', repo: validateOwnerRepo(owner, name, spec) }
   }
   if (parts.length === 3) {
     const [host = '', owner = '', name = ''] = parts
     const validHost = validateHost(host, `repository "${spec}"`)
-    if (!validHost.includes('.') && !validHost.includes(':')) {
-      throw new GateError(
-        `invalid repository "${spec}": host "${host}" must be a fully qualified hostname.`,
-      )
-    }
     const repo = validateOwnerRepo(owner, name, spec)
-    return { host: validHost, repo }
+    return { kind: 'pinned', target: { host: validHost, repo } }
   }
   throw new GateError(`invalid repository "${spec}": expected [<host>/]<owner>/<repo>.`)
 }
 
-/** Resolves a single `(host, owner/repo)` identity from `--repo` or the current checkout via `gh repo view`. */
+/**
+ * Resolves a single canonical `(host, owner/repo)` identity from `--repo` or the current checkout.
+ * Hostless `<owner>/<repo>` and omitted `--repo` both resolve through `gh repo view --json nameWithOwner,url`
+ * so `gh`'s configured Enterprise host and `GH_HOST` precedence apply identically to API, Git fetch, and merge.
+ */
 export async function resolveRepo(
   cwd: string,
-  explicitRepo: RepoTarget | undefined,
+  explicitRepo: ExplicitRepoSpec | undefined,
 ): Promise<RepoTarget> {
-  if (explicitRepo !== undefined) return explicitRepo
-  const run = await runGh(cwd, ['repo', 'view', '--json', 'nameWithOwner,url'])
+  if (explicitRepo?.kind === 'pinned') return explicitRepo.target
+  const viewArgs =
+    explicitRepo?.kind === 'hostless'
+      ? ['repo', 'view', explicitRepo.repo, '--json', 'nameWithOwner,url']
+      : ['repo', 'view', '--json', 'nameWithOwner,url']
+  const run = await runGh(cwd, viewArgs)
   if (run.exitCode !== 0) {
     throw new GateError(
       `cannot resolve repository via gh repo view (pass --repo [<host>/]<owner>/<repo>): ${describeFailure(run)}`,
@@ -172,10 +178,13 @@ function parseResolvedRepoView(nameWithOwner: string, rawUrl: string): RepoTarge
   } catch {
     throw new GateError(`gh repo view returned invalid repository URL "${rawUrl}".`)
   }
-  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-    throw new GateError(`gh repo view returned unsupported repository URL "${rawUrl}".`)
+  if (parsedUrl.protocol !== 'https:') {
+    throw new GateError(`gh repo view returned non-HTTPS repository URL "${rawUrl}".`)
   }
-  const host = validateHost(parsedUrl.host, 'gh repo view url')
+  if (parsedUrl.port !== '') {
+    throw new GateError(`gh repo view returned port-qualified repository URL "${rawUrl}".`)
+  }
+  const host = validateHost(parsedUrl.hostname, 'gh repo view url')
   const normalizedPath = parsedUrl.pathname.replace(/^\/+|\/+$/g, '').toLowerCase()
   if (normalizedPath !== repo.toLowerCase()) {
     throw new GateError(`gh repo view URL "${rawUrl}" does not match nameWithOwner "${repo}".`)
@@ -183,15 +192,20 @@ function parseResolvedRepoView(nameWithOwner: string, rawUrl: string): RepoTarge
   return { host, repo }
 }
 
-function defaultGitHubHost(): string {
-  const rawHost = process.env.GH_HOST?.trim()
-  if (rawHost === undefined || rawHost === '') return 'github.com'
-  return validateHost(rawHost, 'GH_HOST')
-}
-
-function validateHost(host: string, label: string): string {
-  if (!HOST_PATTERN.test(host)) {
-    throw new GateError(`invalid hostname "${host}" from ${label}.`)
+function validateHost(rawHost: string, label: string): string {
+  const host = rawHost.toLowerCase()
+  if (host.includes(':')) {
+    throw new GateError(
+      `invalid hostname "${rawHost}" from ${label}: port numbers are not supported.`,
+    )
+  }
+  if (host.startsWith('www.')) {
+    throw new GateError(
+      `invalid hostname "${rawHost}" from ${label}: omit leading "www." so API, Git fetch, and gh pr merge target the same canonical host.`,
+    )
+  }
+  if (!HOST_PATTERN.test(host) || !host.includes('.')) {
+    throw new GateError(`invalid hostname "${rawHost}" from ${label}: expected a canonical FQDN.`)
   }
   return host
 }

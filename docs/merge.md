@@ -2,7 +2,7 @@
 
 `standards merge <pr> [--repo [<host>/]<owner>/<repo>] [--dry-run]` checks a pull request against the merge rules before running `gh pr merge <pr> --repo <host>/<owner>/<repo> --squash --match-head-commit <head>`.
 
-When `--repo` is omitted, the command resolves one `(host, owner/repo)` identity from the current checkout with `gh repo view --json nameWithOwner,url`. When `--repo <owner>/<repo>` omits a host, it uses `GH_HOST` if set and `github.com` otherwise. Every `gh api --hostname` request, Git fetch, pre-merge recheck, and `gh pr merge --repo` command is pinned to that single host and repository. `--dry-run` evaluates every rule and prints the exact `gh pr merge` command without running it.
+When `--repo` is omitted or specifies a hostless `<owner>/<repo>`, the command resolves one canonical `(host, owner/repo)` identity through `gh repo view --json nameWithOwner,url` (preserving `gh`'s configured Enterprise host and `GH_HOST` precedence). Hostnames must be canonical lowercase FQDNs without leading `www.` or port numbers so `gh api --hostname`, `git fetch`, and `gh pr merge --repo` always target the exact same destination. `--dry-run` evaluates every rule and prints the exact `gh pr merge` command without running it.
 
 ## Rules
 
@@ -33,6 +33,6 @@ A pull request merges only when all five conditions hold:
 
 - **Exit 0**: every rule holds; in normal mode `gh pr merge` printed and succeeded (in `--dry-run`, the command was printed only).
 - **Exit 1**: one or more merge-guard rules failed. Each refusal names the failed condition, the head SHA, and the relevant approved SHA, offending files, or check contexts.
-- **Exit 2**: invalid arguments, `gh` or `git` failure (including `git` older than 2.40 without `--attr-source` and `merge-tree --write-tree`), unreadable collaborator permissions or branch protection/rulesets, unrecognized permission level, zero required status checks configured on the base branch, GraphQL errors, commit OID mismatch, post-approval first-parent chains exceeding 250 commits, or malformed or truncated GitHub API responses (including truncated `statusCheckRollup` pagination).
+- **Exit 2**: invalid arguments, `gh` or `git` failure (including `git` older than 2.41 without `--attr-source` and `merge-tree --write-tree`), unreadable collaborator permissions or branch protection/rulesets, unrecognized permission level, zero required status checks configured on the base branch, GraphQL errors, commit OID mismatch, post-approval first-parent chains exceeding 250 commits, or malformed or truncated GitHub API responses (including truncated `statusCheckRollup` pagination).
 
 Classic branch protection returning HTTP 404 with `Branch not protected` or `Required status checks not enabled` is accepted when active branch rulesets still define required status checks. Any other HTTP error fails closed with exit 2.

@@ -838,6 +838,9 @@ function baseRoutes(
     'repo view --json nameWithOwner,url': {
       stdout: { nameWithOwner: repo, url: `https://${host}/${repo}` },
     },
+    [`repo view ${repo} --json nameWithOwner,url`]: {
+      stdout: { nameWithOwner: repo, url: `https://${host}/${repo}` },
+    },
     [`${api} repos/${repo}/pulls/${pr}`]: {
       stdout: {
         number: pr,
@@ -1229,6 +1232,59 @@ test('CLI binds one Enterprise host and repo across API, Git fetch, and final gh
   expect(explicitRun.stdout).toContain(
     `dry-run: gh pr merge 42 --repo ${host}/example/widget --squash --match-head-commit ${head}`,
   )
+
+  // Hostless --repo example/widget resolves via gh repo view (preserving single Enterprise host config)
+  const hostlessRun = runMergeCli(
+    'ghe-hostless',
+    ['42', '--repo', 'example/widget', '--dry-run'],
+    routes,
+    { bareOriginDir: repo.bareDir, host },
+  )
+  expect(hostlessRun.exitCode).toBe(0)
+  expect(hostlessRun.calls).toContainEqual([
+    'repo',
+    'view',
+    'example/widget',
+    '--json',
+    'nameWithOwner,url',
+  ])
+  expect(hostlessRun.stdout).toContain(
+    `dry-run: gh pr merge 42 --repo ${host}/example/widget --squash --match-head-commit ${head}`,
+  )
+
+  // Reject www.-prefixed and port-qualified hosts so API, Git fetch, and gh pr merge never diverge
+  const wwwRun = runMergeCli(
+    'www-host',
+    ['42', '--repo', `www.${host}/example/widget`, '--dry-run'],
+    routes,
+  )
+  expect(wwwRun.exitCode).toBe(2)
+  expect(wwwRun.stderr).toContain('omit leading "www."')
+
+  const portRun = runMergeCli(
+    'port-host',
+    ['42', '--repo', `${host}:8443/example/widget`, '--dry-run'],
+    routes,
+  )
+  expect(portRun.exitCode).toBe(2)
+  expect(portRun.stderr).toContain('port numbers are not supported')
+
+  const wwwViewRoutes = baseRoutes(
+    'example/widget',
+    42,
+    head,
+    {
+      'repo view --json nameWithOwner,url': {
+        stdout: { nameWithOwner: 'example/widget', url: `https://www.${host}/example/widget` },
+      },
+    },
+    'main',
+    approved,
+    host,
+  )
+  const wwwViewRun = runMergeCli('www-repo-view', ['42', '--dry-run'], wwwViewRoutes)
+  expect(wwwViewRun.exitCode).toBe(2)
+  expect(wwwViewRun.stderr).toContain('omit leading "www."')
 })
 
 test('CLI rechecks base target before merging: allows base fast-forward, refuses retarget/rewrite, rejects malformed identical', () => {

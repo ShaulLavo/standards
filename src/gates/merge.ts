@@ -3,16 +3,16 @@ import {
   executeMerge,
   fetchMergeContext,
   mergeCommandArgs,
-  parseRepoTarget,
+  parseRepoSpec,
   recheckMergeTarget,
   resolveRepo,
-  type RepoTarget,
+  type ExplicitRepoSpec,
 } from '../merge/github.ts'
 import { evaluateParsedMerge } from '../merge/guard.ts'
 
 interface MergeOptions {
   readonly pr: number
-  readonly repo: RepoTarget | undefined
+  readonly repo: ExplicitRepoSpec | undefined
   readonly dryRun: boolean
 }
 
@@ -74,7 +74,7 @@ export async function merge(cwd: string, args: readonly string[]): Promise<numbe
 
 function parseArgs(args: readonly string[]): MergeOptions {
   let pr: number | undefined
-  let repo: RepoTarget | undefined
+  let repo: ExplicitRepoSpec | undefined
   let dryRun = false
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? ''
@@ -109,15 +109,15 @@ function parseArgs(args: readonly string[]): MergeOptions {
 function parseRepoFlag(
   arg: string,
   next: string | undefined,
-  existing: RepoTarget | undefined,
-): { readonly repo: RepoTarget; readonly advance: number } {
+  existing: ExplicitRepoSpec | undefined,
+): { readonly repo: ExplicitRepoSpec; readonly advance: number } {
   if (existing !== undefined) throw new GateError('duplicate --repo flag.')
   const inline = arg.startsWith('--repo=')
   const value = inline ? arg.slice('--repo='.length) : next
   if (value === undefined || value === '') {
     throw new GateError('--repo needs [<host>/]<owner>/<repo>.')
   }
-  return { repo: parseRepoTarget(value), advance: inline ? 0 : 1 }
+  return { repo: parseRepoSpec(value), advance: inline ? 0 : 1 }
 }
 
 function parsePrNumber(raw: string): number {
