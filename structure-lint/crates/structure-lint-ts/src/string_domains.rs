@@ -1,11 +1,11 @@
 use crate::extract::LineIndex;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
-use oxc_span::GetSpan;
+use oxc_span::ContentEq;
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
+use std::mem::{Discriminant, discriminant};
 use structure_lint_core::rules::is_domain_ident_token;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,22 +20,9 @@ pub struct TsStringDomainFacts {
     pub cluster_evidenced: FxHashSet<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SpecialSpanKind {
-    Comment,
-    Literal,
-}
-
-pub fn extract_string_domains(
-    program: &Program<'_>,
-    source: &str,
-    lines: &LineIndex,
-) -> TsStringDomainFacts {
+pub fn extract_string_domains(program: &Program<'_>, lines: &LineIndex) -> TsStringDomainFacts {
     let mut visitor = DomainVisitor {
-        program,
-        source,
         lines,
-        special_spans: None,
         facts: TsStringDomainFacts::default(),
         visited_logicals: FxHashSet::default(),
         visited_ifs: FxHashSet::default(),
@@ -45,16 +32,13 @@ pub fn extract_string_domains(
 }
 
 struct DomainVisitor<'a> {
-    program: &'a Program<'a>,
-    source: &'a str,
     lines: &'a LineIndex,
-    special_spans: Option<Vec<(usize, usize, SpecialSpanKind)>>,
     facts: TsStringDomainFacts,
     visited_logicals: FxHashSet<(u32, u32)>,
     visited_ifs: FxHashSet<(u32, u32)>,
 }
 
-impl<'a> Visit<'a> for DomainVisitor<'a> {
+impl<'a> Visit<'a> for DomainVisitor<'_> {
     fn visit_import_declaration(&mut self, _it: &ImportDeclaration<'a>) {}
     fn visit_export_named_declaration(&mut self, _it: &ExportNamedDeclaration<'a>) {}
     fn visit_export_from_declaration(&mut self, _it: &ExportFromDeclaration<'a>) {}
@@ -91,8 +75,7 @@ impl<'a> Visit<'a> for DomainVisitor<'a> {
     }
 
     fn visit_if_statement(&mut self, stmt: &IfStatement<'a>) {
-        let key = span_key(stmt.span);
-        if self.visited_ifs.insert(key) {
+        if self.visited_ifs.insert(span_key(stmt.span)) {
             let mut candidates: Vec<(&Expression<'a>, String)> = Vec::new();
             let mut cur = Some(stmt);
             while let Some(if_stmt) = cur {
@@ -134,8 +117,8 @@ impl<'a> Visit<'a> for DomainVisitor<'a> {
     }
 }
 
-impl<'a> DomainVisitor<'a> {
-    fn collect_logical_chain<'b>(
+impl DomainVisitor<'_> {
+    fn collect_logical_chain<'b, 'a>(
         &mut self,
         root: &'b LogicalExpression<'a>,
         chain_op: LogicalOperator,
@@ -160,27 +143,54 @@ impl<'a> DomainVisitor<'a> {
         }
     }
 
-    fn record_target_clusters(&mut self, candidates: &[(&Expression<'a>, String)]) {
+    /// Groups candidates by Oxc's structural AST equality (`ContentEq`) after unwrapping outer
+    /// parentheses, ignoring formatting/comments while preserving parser semantics (generic types,
+    /// operator precedence, ASI, optional chaining, JSX text, and decoded literal values).
+    fn record_target_clusters<'b, 'a>(&mut self, candidates: &[(&'b Expression<'a>, String)]) {
         if candidates.len() < 2 {
             return;
         }
-        let spans = self
-            .special_spans
-            .get_or_insert_with(|| collect_special_spans(self.program));
-        let mut by_target: FxHashMap<String, BTreeSet<&str>> = FxHashMap::default();
+        let mut buckets: FxHashMap<TargetBucket<'a>, Vec<(&'b Expression<'a>, BTreeSet<&str>)>> =
+            FxHashMap::default();
         for (target, val) in candidates {
-            let Some(key) = normalize_target(target, self.source, spans) else {
+            let expr = unwrap_parens(target);
+            let group = buckets.entry(target_bucket(expr)).or_default();
+            if let Some((_, vals)) = group.iter_mut().find(|(rep, _)| rep.content_eq(expr)) {
+                vals.insert(val.as_str());
                 continue;
-            };
-            by_target.entry(key).or_default().insert(val.as_str());
+            }
+            let mut vals = BTreeSet::new();
+            vals.insert(val.as_str());
+            group.push((expr, vals));
         }
-        for vals in by_target.into_values() {
-            if vals.len() >= 2 {
-                self.facts
-                    .cluster_evidenced
-                    .extend(vals.into_iter().map(str::to_string));
+        for group in buckets.into_values() {
+            for (_, vals) in group {
+                if vals.len() >= 2 {
+                    self.facts
+                        .cluster_evidenced
+                        .extend(vals.into_iter().map(str::to_string));
+                }
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TargetBucket<'a> {
+    kind: Discriminant<Expression<'a>>,
+    hint: Option<&'a str>,
+}
+
+fn target_bucket<'a>(expr: &Expression<'a>) -> TargetBucket<'a> {
+    let hint = match expr {
+        Expression::Identifier(id) => Some(id.name.as_str()),
+        Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+        Expression::PrivateFieldExpression(m) => Some(m.field.name.as_str()),
+        _ => None,
+    };
+    TargetBucket {
+        kind: discriminant(expr),
+        hint,
     }
 }
 
@@ -281,170 +291,4 @@ fn extract_str_cmp<'b, 'a>(
     }
     let (val, start) = decode_eligible_string(lit_expr)?;
     Some((target_expr, val, start))
-}
-
-fn collect_special_spans(program: &Program<'_>) -> Vec<(usize, usize, SpecialSpanKind)> {
-    struct SpanCollector {
-        spans: Vec<(usize, usize, SpecialSpanKind)>,
-    }
-    impl<'a> Visit<'a> for SpanCollector {
-        fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
-            self.push(it.span);
-        }
-        fn visit_template_element(&mut self, it: &TemplateElement<'a>) {
-            self.push(it.span);
-        }
-        fn visit_reg_exp_literal(&mut self, it: &RegExpLiteral<'a>) {
-            self.push(it.span);
-        }
-        fn visit_numeric_literal(&mut self, it: &NumericLiteral<'a>) {
-            self.push(it.span);
-        }
-        fn visit_big_int_literal(&mut self, it: &BigIntLiteral<'a>) {
-            self.push(it.span);
-        }
-    }
-    impl SpanCollector {
-        fn push(&mut self, span: oxc_span::Span) {
-            if span.start < span.end {
-                self.spans.push((
-                    span.start as usize,
-                    span.end as usize,
-                    SpecialSpanKind::Literal,
-                ));
-            }
-        }
-    }
-
-    let mut collector = SpanCollector {
-        spans: program
-            .comments
-            .iter()
-            .filter(|c| c.span.start < c.span.end)
-            .map(|c| {
-                (
-                    c.span.start as usize,
-                    c.span.end as usize,
-                    SpecialSpanKind::Comment,
-                )
-            })
-            .collect(),
-    };
-    collector.visit_program(program);
-    collector
-        .spans
-        .sort_unstable_by_key(|&(start, end, _)| (start, end));
-    collector.spans
-}
-
-/// Normalizes any target expression by stripping outer parentheses, skipping parsed comments,
-/// preserving atomic literals verbatim (e.g. `m["a b"]`, `m["a  b"]`, and `m["a\x20b"]` remain
-/// distinct), and emitting canonical code tokens in order (preserving nested grouping parentheses,
-/// optional chaining, type annotations, and arbitrarily deep expressions).
-fn normalize_target(
-    expr: &Expression<'_>,
-    source: &str,
-    special_spans: &[(usize, usize, SpecialSpanKind)],
-) -> Option<String> {
-    let inner = unwrap_parens(expr);
-    let span = inner.span();
-    let start = span.start as usize;
-    let end = span.end as usize;
-    if start >= end || end > source.len() {
-        return None;
-    }
-    let mut out = String::new();
-    let mut cursor = start;
-    let idx = special_spans.partition_point(|&(_, s_end, _)| s_end <= start);
-    for &(s_start, s_end, kind) in &special_spans[idx..] {
-        if s_start >= end {
-            break;
-        }
-        if s_start > cursor {
-            emit_code_tokens(&source[cursor..s_start], &mut out);
-        }
-        let lit_start = s_start.max(cursor);
-        let lit_end = s_end.min(end);
-        if kind == SpecialSpanKind::Literal && lit_start < lit_end {
-            let raw = &source[lit_start..lit_end];
-            push_delim(&mut out);
-            let _ = write!(out, "L{}:{raw}", raw.len());
-        }
-        if lit_end > cursor {
-            cursor = lit_end;
-        }
-    }
-    if cursor < end {
-        emit_code_tokens(&source[cursor..end], &mut out);
-    }
-    if out.is_empty() { None } else { Some(out) }
-}
-
-const MULTI_CHAR_OPS: &[&str] = &[
-    ">>>=", "===", "!==", ">>>", "<<=", ">>=", "**=", "&&=", "||=", "??=", "...", "??", "&&", "||",
-    "++", "--", "**", "<<", ">>", "<=", ">=", "==", "!=", "=>", "+=", "-=", "*=", "/=", "%=", "&=",
-    "|=", "^=",
-];
-
-fn emit_code_tokens(segment: &str, out: &mut String) {
-    let bytes = segment.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let rest = &segment[i..];
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        if ch.is_whitespace() {
-            i += ch.len_utf8();
-            continue;
-        }
-        if is_ident_char(ch) {
-            let start = i;
-            i += ch.len_utf8();
-            while i < bytes.len() {
-                let Some(next) = segment[i..].chars().next() else {
-                    break;
-                };
-                if !is_ident_char(next) {
-                    break;
-                }
-                i += next.len_utf8();
-            }
-            push_code_token(&segment[start..i], out);
-            continue;
-        }
-        if let Some(op) = match_multi_char_op(rest) {
-            push_code_token(op, out);
-            i += op.len();
-            continue;
-        }
-        push_code_token(&segment[i..i + ch.len_utf8()], out);
-        i += ch.len_utf8();
-    }
-}
-
-fn match_multi_char_op(rest: &str) -> Option<&'static str> {
-    if rest.starts_with("?.") && !rest.as_bytes().get(2).is_some_and(u8::is_ascii_digit) {
-        return Some("?.");
-    }
-    MULTI_CHAR_OPS
-        .iter()
-        .copied()
-        .find(|op| rest.starts_with(op))
-}
-
-fn is_ident_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_' || ch == '$'
-}
-
-fn push_code_token(tok: &str, out: &mut String) {
-    push_delim(out);
-    out.push_str("T:");
-    out.push_str(tok);
-}
-
-fn push_delim(out: &mut String) {
-    if !out.is_empty() {
-        out.push(' ');
-    }
 }

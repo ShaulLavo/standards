@@ -2574,6 +2574,7 @@ export type Kind = "open" | "closed";
 export type UnionOnly = "alpha" | "beta";
 export type Foo = string;
 export type Bar = string;
+export type Box<T> = T;
 export const Safe = {{ Open: "open", Closed: "closed" }} as const;
 export enum SafeEnum {{ Open = "open", Closed = "closed" }}
 
@@ -2628,6 +2629,11 @@ export function route(
   if ({deep_path} === "deep_one" || {deep_path} === "deep_two") return 67;
   if ((val as Foo) === "cast_same_a" || (/* ok */ val as Foo) === "cast_same_b") return 68;
   if ((val as Foo) === "cast_diff_a" || (val as Bar) === "cast_diff_b") return 69;
+  if ((val as Box<Box<string>>) === "generic_a" || (val as Box<Box<string> >) === "generic_b") return 70;
+  if ((() => {{ return val; }})() === "asi_one" || (() => {{
+    return
+    val;
+  }})() === "asi_two") return 71;
   if ((/* route */ step) === "retry" || step === (/* tag */ "abort")) return 7;
   if (step === "esc\x61ped" || step === `alt_esc`) return 8;
   if (typeof val === "string" || typeof val === "number") return 9;
@@ -2656,9 +2662,17 @@ export function route(
             ),
             (
                 "tsconfig.json",
-                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src/**/*","packages/**/*"]}"#,
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","jsx":"react-jsx"},"include":["src/**/*","packages/**/*"]}"#,
             ),
             ("src/a.ts", &src_a),
+            (
+                "src/jsx.tsx",
+                r#"
+export function checkJsx(): boolean {
+  return (<i>a b</i>).props.children === "jsx_one" || (<i>a  b</i>).props.children === "jsx_two";
+}
+"#,
+            ),
             (
                 "src/b.ts",
                 r#"
@@ -2670,6 +2684,8 @@ export function check(
   third: string,
   fourth: string,
   fifth: string,
+  sixth: string,
+  seventh: string,
   val: unknown,
 ): boolean {
   if (kind === "open") return true;
@@ -2683,11 +2699,23 @@ export function check(
   if (step === "arr_one") return true;
   if (step === "deep_one") return true;
   if (step === "cast_same_a") return true;
+  if (step === "generic_a") return true;
+  if (step === "esc_sp_one") return true;
   if (step !== "retry" && step !== "abort") return false;
   if (step === `escaped`) return true;
   if (typeof val === "string" || typeof val === "boolean") return true;
   if (step === "nested_in_typeof") return true;
-  if (step === "sp_one" || other === "grp_one" || third === "opt_one" || fourth === "esc_sp_one" || fifth === "cast_diff_a") return true;
+  if (
+    step === "sp_one" ||
+    other === "grp_one" ||
+    third === "opt_one" ||
+    fourth === "cast_diff_a" ||
+    fifth === "asi_one" ||
+    sixth === "jsx_one" ||
+    seventh === "non_existent"
+  ) {
+    return true;
+  }
   if (step === "left" || other === "right") return false;
   return kind === "open";
 }
@@ -2761,7 +2789,9 @@ export function checkB(mode: string): boolean {
             (".::arr_one".to_string(), 2),
             (".::cast_same_a".to_string(), 2),
             (".::deep_one".to_string(), 2),
+            (".::esc_sp_one".to_string(), 2),
             (".::escaped".to_string(), 2),
+            (".::generic_a".to_string(), 2),
             (".::if_a".to_string(), 2),
             (".::mixed_a".to_string(), 2),
             (".::mixed_p1".to_string(), 2),
