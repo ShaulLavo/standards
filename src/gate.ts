@@ -52,12 +52,19 @@ export function verdict(command: string, scan: Scan): number {
       `${scan.tool} reported ${scan.inputs} ${scan.unit} and ${scan.findings} findings, which are not counts.`,
     )
   }
+  const unit = scan.unit.trim()
+  const metrics = {
+    inputs: scan.inputs,
+    ...(unit !== '' ? { unit } : {}),
+    findings: scan.findings,
+  }
   if (scan.report.trim() !== '')
     process.stdout.write(scan.report.endsWith('\n') ? scan.report : `${scan.report}\n`)
   if (scan.inputs === 0) {
     recordGateNote({
       summary: `0 ${scan.unit} scanned`,
       excerpt: scan.report,
+      metrics,
     })
     process.stderr.write(
       `standards ${command}: scanned zero ${scan.unit} (${scan.tool}). Check the paths, scope and ignore patterns.\n`,
@@ -70,13 +77,14 @@ export function verdict(command: string, scan: Scan): number {
     recordGateNote({
       summary: `${count(scan.findings, 'problems')} (${count(scan.inputs, scan.unit)})`,
       excerpt: scan.report,
+      metrics,
     })
     process.stderr.write(
       `standards ${command}: ${scanned} and found ${count(scan.findings, 'problems')}.\n`,
     )
     return EXIT.findings
   }
-  recordGateNote({ summary: count(scan.inputs, scan.unit) })
+  recordGateNote({ summary: count(scan.inputs, scan.unit), metrics })
   process.stdout.write(`standards ${command}: ${scanned}, no findings.\n`)
   return EXIT.pass
 }

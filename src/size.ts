@@ -8,7 +8,9 @@ import { Writable, type Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGzip } from 'node:zlib'
 import { GateError } from './gate.ts'
-import { escapeTableCell } from './report.ts'
+import { escapeTableCell, type ArtifactScope, type ArtifactSize } from './report.ts'
+
+const GZIP_SUFFIX = ' (gzip)'
 
 export interface MeasureOptions {
   readonly gzip: boolean
@@ -129,6 +131,28 @@ export function summarizeSizes(
   if (added > 0) parts.push(`${added} new`)
   if (removed > 0) parts.push(`${removed} removed`)
   return parts.join(', ')
+}
+
+/** Extracts structured artifact size metrics, pairing raw entries with their `${label} (gzip)` companion. */
+export function extractArtifactSizes(
+  sizes: ReadonlyMap<string, number>,
+  scope: ArtifactScope,
+): ArtifactSize[] {
+  const artifacts: ArtifactSize[] = []
+  for (const [name, bytes] of sizes) {
+    if (isPairedGzipKey(name, sizes)) continue
+    const gzipBytes = name.endsWith(GZIP_SUFFIX) ? undefined : sizes.get(`${name}${GZIP_SUFFIX}`)
+    artifacts.push(
+      gzipBytes !== undefined ? { name, scope, bytes, gzipBytes } : { name, scope, bytes },
+    )
+  }
+  return artifacts
+}
+
+function isPairedGzipKey(name: string, sizes: ReadonlyMap<string, number>): boolean {
+  if (!name.endsWith(GZIP_SUFFIX)) return false
+  const rawName = name.slice(0, -GZIP_SUFFIX.length)
+  return rawName !== '' && !rawName.endsWith(GZIP_SUFFIX) && sizes.has(rawName)
 }
 
 function parseArtifactSpec(

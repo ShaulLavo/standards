@@ -10,9 +10,13 @@ import {
   readReportDir,
   renderReport,
   writeGateRecord,
+  type GateMetrics,
+  type GateRecord,
   type GateStatus,
   type ReportStatus,
 } from '../report.ts'
+import { ingestReport } from '../report-ingest.ts'
+import { envProducerAttempt, envProducerJob, validateGateMetrics } from '../report-metrics.ts'
 
 interface ReportOptions {
   readonly status: ReportStatus
@@ -24,6 +28,10 @@ interface ReportOptions {
   readonly sha?: string
   readonly runUrl?: string
   readonly marker: string
+  readonly ingestUrl?: string
+  readonly ingestAudience?: string
+  readonly reportSource?: string
+  readonly ingestToken?: string
 }
 
 interface PullRequestEvent {
@@ -52,13 +60,14 @@ const MAX_COMMENT_PAGES = 50
 const DEFAULT_API_URL = 'https://api.github.com'
 const DEFAULT_SERVER_URL = 'https://github.com'
 const USAGE =
-  'usage: standards report --status <success|failure|cancelled> [--dir <path>] [--summary-file <path>] [--comment] [--repo <owner/repo>] [--pr <number>] [--sha <sha>] [--run-url <url>] [--marker <id>]'
+  'usage: standards report --status <success|failure|cancelled> [--dir <path>] [--summary-file <path>] [--comment] [--repo <owner/repo>] [--pr <number>] [--sha <sha>] [--run-url <url>] [--marker <id>] [--ingest-url <url>] [--ingest-audience <aud>] [--report-source <id>] [--ingest-token <token>]'
 const RECORD_USAGE =
-  'usage: standards report record --gate <name> --status <pass|findings|failed> --summary <text> [--duration-ms <n>] [--exit-code <n>] [--details <md> | --details-file <path>] [--excerpt <text> | --excerpt-file <path>] [--dir <path>]'
+  'usage: standards report record --gate <name> --status <pass|findings|failed> --summary <text> [--duration-ms <n>] [--exit-code <n>] [--details <md> | --details-file <path>] [--excerpt <text> | --excerpt-file <path>] [--metrics-json <json> | --metrics-file <path>] [--producer-job <job>] [--producer-attempt <n>] [--dir <path>]'
 
 /**
  * `standards report`: summarizes recorded gate results into a Markdown step summary and/or
- * sticky pull request comment, or records a custom gate row via `standards report record`.
+ * sticky pull request comment, optionally ingests structured metrics, or records a custom
+ * gate row via `standards report record`.
  */
 export async function report(cwd: string, args: readonly string[]): Promise<number> {
   if (args[0] === 'record') return recordCustomGate(cwd, args.slice(1))
@@ -103,40 +112,93 @@ export async function report(cwd: string, args: readonly string[]): Promise<numb
     appendFileSync(summaryFile, summaryMarkdown)
   }
 
-  if (!options.comment) return EXIT.pass
-  if (pr === undefined) {
+  if (options.comment) {
+    await maybeUpsertComment({
+      env,
+      event,
+      repo,
+      pr,
+      expectedHeadSha,
+      marker: options.marker,
+      renderInput,
+    })
+  }
+
+  const ingestUrl = options.ingestUrl ?? nonEmpty(env.STANDARDS_INGEST_URL)
+  if (ingestUrl !== undefined) {
+    const audience = options.ingestAudience ?? nonEmpty(env.STANDARDS_INGEST_AUDIENCE)
+    const reportSource =
+      options.reportSource ??
+      nonEmpty(env.STANDARDS_REPORT_SOURCE) ??
+      envProducerJob(env) ??
+      'default'
+    await ingestReport({
+      ingestUrl,
+      audience,
+      token: options.ingestToken,
+      reportSource,
+      marker: options.marker,
+      status: options.status,
+      gates: loaded.gates,
+      env,
+    })
+  }
+
+  return EXIT.pass
+}
+
+interface MaybeCommentInput {
+  readonly env: NodeJS.ProcessEnv
+  readonly event: PullRequestEvent
+  readonly repo: string | undefined
+  readonly pr: number | undefined
+  readonly expectedHeadSha: string | undefined
+  readonly marker: string
+  readonly renderInput: {
+    readonly status: ReportStatus
+    readonly marker: string
+    readonly gates: readonly GateRecord[]
+    readonly invalid: readonly { readonly file: string; readonly reason: string }[]
+    readonly sha?: string
+    readonly repo?: string
+    readonly serverUrl?: string
+    readonly runUrl?: string
+  }
+}
+
+async function maybeUpsertComment(input: MaybeCommentInput): Promise<void> {
+  if (input.pr === undefined) {
     process.stdout.write('standards report: skipping PR comment (not a pull request).\n')
-    return EXIT.pass
+    return
   }
-  if (repo === undefined) {
+  if (input.repo === undefined) {
     process.stdout.write('standards report: skipping PR comment (missing repository).\n')
-    return EXIT.pass
+    return
   }
-  const token = nonEmpty(env.GITHUB_TOKEN)
-  if (event.isFork || token === undefined) {
+  const token = nonEmpty(input.env.GITHUB_TOKEN)
+  if (input.event.isFork || token === undefined) {
     process.stdout.write(
       'standards report: skipping PR comment: fork PR or missing GITHUB_TOKEN.\n',
     )
-    return EXIT.pass
+    return
   }
-  if (expectedHeadSha === undefined) {
+  if (input.expectedHeadSha === undefined) {
     process.stderr.write(
-      `standards report: warning: skipping PR #${pr} comment (missing expected head SHA; pass --sha or run on a matching pull_request event); continuing.\n`,
+      `standards report: warning: skipping PR #${input.pr} comment (missing expected head SHA; pass --sha or run on a matching pull_request event); continuing.\n`,
     )
-    return EXIT.pass
+    return
   }
-  const apiUrl = trimTrailingSlashes(nonEmpty(env.GITHUB_API_URL) ?? DEFAULT_API_URL)
-  const commentMarkdown = renderReport({ ...renderInput, maxChars: MAX_COMMENT_CHARS })
+  const apiUrl = trimTrailingSlashes(nonEmpty(input.env.GITHUB_API_URL) ?? DEFAULT_API_URL)
+  const commentMarkdown = renderReport({ ...input.renderInput, maxChars: MAX_COMMENT_CHARS })
   await upsertStickyComment({
     apiUrl,
-    repo,
-    pr,
-    expectedHeadSha,
-    marker: options.marker,
+    repo: input.repo,
+    pr: input.pr,
+    expectedHeadSha: input.expectedHeadSha,
+    marker: input.marker,
     body: commentMarkdown,
     token,
   })
-  return EXIT.pass
 }
 
 interface RecordOptions {
@@ -149,6 +211,10 @@ interface RecordOptions {
   readonly detailsFile?: string
   readonly excerpt?: string
   readonly excerptFile?: string
+  readonly metrics?: GateMetrics
+  readonly metricsFile?: string
+  readonly producerJob?: string
+  readonly producerAttempt?: number
   readonly dir?: string
 }
 
@@ -162,6 +228,10 @@ const RECORD_PARSE_OPTIONS = {
   'details-file': { type: 'string' },
   excerpt: { type: 'string' },
   'excerpt-file': { type: 'string' },
+  'metrics-json': { type: 'string' },
+  'metrics-file': { type: 'string' },
+  'producer-job': { type: 'string' },
+  'producer-attempt': { type: 'string' },
   dir: { type: 'string' },
 } as const
 
@@ -177,6 +247,13 @@ function recordCustomGate(cwd: string, args: readonly string[]): number {
     options.excerptFile !== undefined
       ? readTextArgFile(cwd, options.excerptFile, '--excerpt-file')
       : options.excerpt
+  const metrics =
+    options.metricsFile !== undefined
+      ? parseMetricsJson(
+          readTextArgFile(cwd, options.metricsFile, '--metrics-file'),
+          '--metrics-file',
+        )
+      : options.metrics
   try {
     writeGateRecord(dir, {
       gate: options.gate,
@@ -187,6 +264,9 @@ function recordCustomGate(cwd: string, args: readonly string[]): number {
       summary: options.summary,
       excerpt,
       details,
+      metrics,
+      producerJob: options.producerJob ?? envProducerJob(),
+      producerAttempt: options.producerAttempt ?? envProducerAttempt(),
     })
   } catch (error) {
     throw new GateError(
@@ -205,6 +285,13 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
   const detailsFile = optionalNonBlank(values['details-file'], '--details-file')
   const excerpt = values.excerpt
   const excerptFile = optionalNonBlank(values['excerpt-file'], '--excerpt-file')
+  const metricsJson = optionalNonBlank(values['metrics-json'], '--metrics-json')
+  const metricsFile = optionalNonBlank(values['metrics-file'], '--metrics-file')
+  const producerJob = optionalNonBlank(values['producer-job'], '--producer-job')
+  const producerAttempt =
+    values['producer-attempt'] !== undefined
+      ? parsePositiveInt(values['producer-attempt'], '--producer-attempt')
+      : undefined
   const dir = optionalNonBlank(values.dir, '--dir')
   if (details !== undefined && detailsFile !== undefined) {
     throw new GateError('pass either --details or --details-file, not both.')
@@ -212,6 +299,11 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
   if (excerpt !== undefined && excerptFile !== undefined) {
     throw new GateError('pass either --excerpt or --excerpt-file, not both.')
   }
+  if (metricsJson !== undefined && metricsFile !== undefined) {
+    throw new GateError('pass either --metrics-json or --metrics-file, not both.')
+  }
+  const metrics =
+    metricsJson !== undefined ? parseMetricsJson(metricsJson, '--metrics-json') : undefined
   return {
     gate,
     status,
@@ -228,6 +320,10 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
     detailsFile,
     excerpt,
     excerptFile,
+    metrics,
+    metricsFile,
+    producerJob,
+    producerAttempt,
     dir,
   }
 }
@@ -288,6 +384,28 @@ function parseNonNegativeInt(raw: string, flag: string): number {
   throw new GateError(`invalid ${flag} "${raw}": expected a non-negative integer.`)
 }
 
+function parsePositiveInt(raw: string, flag: string): number {
+  const parsed = PR_NUMBER.test(raw) ? Number(raw) : Number.NaN
+  if (Number.isSafeInteger(parsed)) return parsed
+  throw new GateError(`invalid ${flag} "${raw}": expected a positive integer.`)
+}
+
+function parseMetricsJson(raw: string, flag: string): GateMetrics {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    throw new GateError(
+      `invalid ${flag}: ${error instanceof Error ? error.message : String(error)}.`,
+    )
+  }
+  const validated = validateGateMetrics(parsed, { rejectUnknownKeys: true })
+  if (!validated.ok) {
+    throw new GateError(`invalid ${flag}: ${validated.reason}.`)
+  }
+  return validated.value
+}
+
 function defaultExitForStatus(status: GateStatus): number {
   if (status === 'pass') return 0
   if (status === 'findings') return 1
@@ -315,6 +433,10 @@ interface MutableOptions {
   sha?: string
   runUrl?: string
   marker?: string
+  ingestUrl?: string
+  ingestAudience?: string
+  reportSource?: string
+  ingestToken?: string
 }
 
 const VALUE_FLAGS = new Set([
@@ -326,6 +448,10 @@ const VALUE_FLAGS = new Set([
   '--sha',
   '--run-url',
   '--marker',
+  '--ingest-url',
+  '--ingest-audience',
+  '--report-source',
+  '--ingest-token',
 ])
 
 function parseArgs(args: readonly string[]): ReportOptions {
@@ -353,6 +479,10 @@ function parseArgs(args: readonly string[]): ReportOptions {
     sha: parsed.sha,
     runUrl: parsed.runUrl,
     marker: parsed.marker ?? 'check',
+    ingestUrl: parsed.ingestUrl,
+    ingestAudience: parsed.ingestAudience,
+    reportSource: parsed.reportSource,
+    ingestToken: parsed.ingestToken,
   }
 }
 
@@ -412,6 +542,22 @@ function assignFlag(flag: string, value: string, target: MutableOptions): void {
   }
   if (flag === '--run-url') {
     target.runUrl = value
+    return
+  }
+  if (flag === '--ingest-url') {
+    target.ingestUrl = requireNonBlank(value, '--ingest-url')
+    return
+  }
+  if (flag === '--ingest-audience') {
+    target.ingestAudience = requireNonBlank(value, '--ingest-audience')
+    return
+  }
+  if (flag === '--report-source') {
+    target.reportSource = requireNonBlank(value, '--report-source')
+    return
+  }
+  if (flag === '--ingest-token') {
+    target.ingestToken = requireNonBlank(value, '--ingest-token')
   }
 }
 

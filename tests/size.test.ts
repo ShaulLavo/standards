@@ -134,8 +134,57 @@ describe('size table and measurements', () => {
     expect(records.gates).toHaveLength(2)
     expect(records.gates[0]?.gate).toBe('size')
     expect(records.gates[0]?.summary).toContain('5 artifacts measured')
+    expect(records.gates[0]?.metrics?.artifacts).toEqual([
+      {
+        name: 'cli',
+        scope: 'measure',
+        bytes: measured.get('cli') ?? 0,
+        gzipBytes: measured.get('cli (gzip)'),
+      },
+      {
+        name: 'extra.js',
+        scope: 'measure',
+        bytes: measured.get('extra.js') ?? 0,
+        gzipBytes: measured.get('extra.js (gzip)'),
+      },
+      {
+        name: 'tarball',
+        scope: 'measure',
+        bytes: measured.get('tarball') ?? 0,
+      },
+    ])
     expect(records.gates[1]?.summary).toContain('new')
     expect(records.gates[1]?.summary).toContain('removed')
+    expect(records.gates[1]?.metrics?.artifacts).toEqual([
+      {
+        name: 'cli',
+        scope: 'head',
+        bytes: measured.get('cli') ?? 0,
+        gzipBytes: measured.get('cli (gzip)'),
+      },
+      {
+        name: 'extra.js',
+        scope: 'head',
+        bytes: measured.get('extra.js') ?? 0,
+        gzipBytes: measured.get('extra.js (gzip)'),
+      },
+      {
+        name: 'tarball',
+        scope: 'head',
+        bytes: measured.get('tarball') ?? 0,
+      },
+      {
+        name: 'cli',
+        scope: 'base',
+        bytes: 500,
+        gzipBytes: 60,
+      },
+      {
+        name: 'removed.js',
+        scope: 'base',
+        bytes: 42,
+      },
+    ])
   })
 
   test('measures raw and already-compressed large sparse files via lstat without buffering into memory', () => {

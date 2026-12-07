@@ -22,6 +22,7 @@ import { structure } from './gates/structure.ts'
 import { suppressions } from './gates/suppressions.ts'
 import { tools } from './gates/tools.ts'
 import { consumeGateNote, gateStatusFromExit, resetGateNote, writeGateRecord } from './report.ts'
+import { envProducerAttempt, envProducerJob } from './report-metrics.ts'
 
 type Command = (cwd: string, args: readonly string[]) => number | Promise<number>
 
@@ -113,6 +114,9 @@ function recordCompletion(name: string, exitCode: number, startedAt: number): vo
     summary: note?.summary,
     excerpt: note?.excerpt,
     details: note?.details,
+    metrics: note?.metrics,
+    producerJob: note?.producerJob ?? envProducerJob(),
+    producerAttempt: note?.producerAttempt ?? envProducerAttempt(),
   })
 }
 
@@ -128,6 +132,8 @@ function recordGateError(name: string, message: string, startedAt: number): void
     timestamp: Date.now(),
     summary: firstLine,
     excerpt: message,
+    producerJob: envProducerJob(),
+    producerAttempt: envProducerAttempt(),
   })
 }
 
