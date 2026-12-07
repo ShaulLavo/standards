@@ -104,6 +104,11 @@ interface MockComment {
 
 interface MockGitHubOptions {
   readonly pages?: readonly (readonly MockComment[])[]
+  readonly prHeadSha?: string | (() => string)
+  readonly onListComments?: () => void
+  readonly prStatus?: number
+  readonly prError?: string
+  readonly prBody?: unknown
   readonly listStatus?: number
   readonly listError?: string
   readonly writeStatus?: number
@@ -174,6 +179,10 @@ async function handleMockRequest(
     body: parsedBody,
   })
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${ctx.getPort()}`)
+  if (req.method === 'GET' && /\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/.test(url.pathname)) {
+    respondGetPullRequest(res, ctx)
+    return
+  }
   if (req.method === 'GET' && /\/repos\/[^/]+\/[^/]+\/issues\/\d+\/comments$/.test(url.pathname)) {
     respondListComments(url, res, ctx)
     return
@@ -194,7 +203,26 @@ async function handleMockRequest(
   res.end(JSON.stringify({ message: 'Not Found' }))
 }
 
+function respondGetPullRequest(res: ServerResponse, ctx: MockContext): void {
+  if (ctx.options.prStatus !== undefined && ctx.options.prStatus >= 400) {
+    res.writeHead(ctx.options.prStatus, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ message: ctx.options.prError ?? 'Forbidden' }))
+    return
+  }
+  res.writeHead(200, { 'content-type': 'application/json' })
+  if ('prBody' in ctx.options) {
+    res.end(JSON.stringify(ctx.options.prBody))
+    return
+  }
+  const headSha =
+    typeof ctx.options.prHeadSha === 'function'
+      ? ctx.options.prHeadSha()
+      : (ctx.options.prHeadSha ?? HEAD_SHA)
+  res.end(JSON.stringify({ head: { sha: headSha } }))
+}
+
 function respondListComments(url: URL, res: ServerResponse, ctx: MockContext): void {
+  ctx.options.onListComments?.()
   if (ctx.options.listStatus !== undefined && ctx.options.listStatus >= 400) {
     res.writeHead(ctx.options.listStatus, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ message: ctx.options.listError ?? 'Forbidden' }))
@@ -574,17 +602,22 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
       expect(run.exitCode).toBe(0)
       expect(run.stderr).toBe('')
       expect(run.stdout).toContain('created PR #42 comment')
-      expect(mock.requests).toHaveLength(2)
+      expect(mock.requests).toHaveLength(3)
       expect(mock.requests[0]).toMatchObject({
         method: 'GET',
         url: '/repos/example/widget/issues/42/comments?per_page=100',
         authorization: 'Bearer ghs_test_secret_token',
       })
       expect(mock.requests[1]).toMatchObject({
+        method: 'GET',
+        url: '/repos/example/widget/pulls/42',
+        authorization: 'Bearer ghs_test_secret_token',
+      })
+      expect(mock.requests[2]).toMatchObject({
         method: 'POST',
         url: '/repos/example/widget/issues/42/comments',
       })
-      const postedPayload = mock.requests[1]?.body
+      const postedPayload = mock.requests[2]?.body
       const postedBody =
         typeof postedPayload === 'object' &&
         postedPayload !== null &&
@@ -688,12 +721,13 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
 
       expect(run.exitCode).toBe(0)
       expect(run.stdout).toContain('updated PR #42 comment')
-      expect(mock.requests).toHaveLength(3)
+      expect(mock.requests).toHaveLength(4)
       expect(mock.requests[0]?.url).toBe('/repos/example/widget/issues/42/comments?per_page=100')
       expect(mock.requests[1]?.url).toBe(
         '/repos/example/widget/issues/42/comments?per_page=100&page=2',
       )
-      expect(mock.requests[2]).toMatchObject({
+      expect(mock.requests[2]?.url).toBe('/repos/example/widget/pulls/42')
+      expect(mock.requests[3]).toMatchObject({
         method: 'PATCH',
         url: '/repos/example/widget/issues/comments/205',
       })
@@ -789,7 +823,18 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
     })
     try {
       const run = await runCliAsync(
-        ['report', '--status', 'success', '--comment', '--repo', 'example/widget', '--pr', '42'],
+        [
+          'report',
+          '--status',
+          'success',
+          '--comment',
+          '--repo',
+          'example/widget',
+          '--pr',
+          '42',
+          '--sha',
+          HEAD_SHA,
+        ],
         REPO_ROOT,
         {
           GITHUB_API_URL: mock.apiUrl,
@@ -803,6 +848,248 @@ describe('standards report GitHub PR comment upsert via mock HTTP server', () =>
       expect(run.stdout).not.toContain(secretToken)
     } finally {
       await mock.close()
+    }
+  })
+
+  test('skips updating the sticky PR comment when an older commit reruns or head changes during listing', async () => {
+    const olderSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const newerSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    const bot = { login: 'github-actions[bot]', type: 'Bot' }
+    const app = { slug: 'github-actions' }
+    let liveHead = olderSha
+    const mock = await startMockGitHub({
+      prHeadSha: () => liveHead,
+      onListComments: () => {
+        // Simulate a newer push completing and publishing while the older run lists comments.
+        liveHead = newerSha
+      },
+      pages: [
+        [
+          {
+            id: 301,
+            body: `${markerComment('check')}\nnewer report`,
+            user: bot,
+            performed_via_github_app: app,
+          },
+        ],
+      ],
+    })
+    try {
+      const staleSummary = join(scratch, 'stale-head-summary.md')
+      const staleEvent = writeEventFile('event-stale-head', {
+        pull_request: {
+          number: 42,
+          head: { sha: olderSha, repo: { full_name: 'example/widget' } },
+          base: { repo: { full_name: 'example/widget' } },
+        },
+      })
+      const run = await runCliAsync(['report', '--status', 'failure', '--comment'], REPO_ROOT, {
+        GITHUB_STEP_SUMMARY: staleSummary,
+        GITHUB_API_URL: mock.apiUrl,
+        GITHUB_REPOSITORY: 'example/widget',
+        GITHUB_EVENT_NAME: 'pull_request',
+        GITHUB_EVENT_PATH: staleEvent,
+        GITHUB_TOKEN: 'ghs_stale_token',
+      })
+      expect(run.exitCode).toBe(0)
+      expect(run.stderr).toBe('')
+      expect(run.stdout).toContain(
+        'skipping PR #42 comment (stale head aaaaaaa; current PR head is bbbbbbb)',
+      )
+      expect(readFileSync(staleSummary, 'utf8')).toContain('### ❌ CI Failed')
+      expect(mock.requests).toHaveLength(2)
+      expect(mock.requests[0]).toMatchObject({
+        method: 'GET',
+        url: '/repos/example/widget/issues/42/comments?per_page=100',
+      })
+      expect(mock.requests[1]).toMatchObject({
+        method: 'GET',
+        url: '/repos/example/widget/pulls/42',
+      })
+
+      // Matching head SHA (case-insensitive) proceeds to update the existing comment.
+      const currentEvent = writeEventFile('event-current-head', {
+        pull_request: {
+          number: 42,
+          head: { sha: newerSha.toUpperCase(), repo: { full_name: 'example/widget' } },
+          base: { repo: { full_name: 'example/widget' } },
+        },
+      })
+      const currentRun = await runCliAsync(
+        ['report', '--status', 'success', '--comment'],
+        REPO_ROOT,
+        {
+          GITHUB_API_URL: mock.apiUrl,
+          GITHUB_REPOSITORY: 'example/widget',
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_EVENT_PATH: currentEvent,
+          GITHUB_TOKEN: 'ghs_current_token',
+        },
+      )
+      expect(currentRun.exitCode).toBe(0)
+      expect(currentRun.stdout).toContain('updated PR #42 comment')
+      expect(mock.requests.at(-1)).toMatchObject({
+        method: 'PATCH',
+        url: '/repos/example/widget/issues/comments/301',
+      })
+    } finally {
+      await mock.close()
+    }
+  })
+
+  test('warns and skips commenting without leaking token when live PR head cannot be verified or expected head is missing', async () => {
+    const secretToken = 'ghs_secret_pr_lookup_token'
+    const errorMock = await startMockGitHub({
+      prStatus: 403,
+      prError: `Resource not accessible (${secretToken})`,
+    })
+    const malformedMock = await startMockGitHub({
+      prBody: { head: {} },
+    })
+    const untouchedMock = await startMockGitHub()
+    try {
+      const errorSummary = join(scratch, 'pr-head-error-summary.md')
+      const errorRun = await runCliAsync(
+        [
+          'report',
+          '--status',
+          'success',
+          '--comment',
+          '--repo',
+          'example/widget',
+          '--pr',
+          '42',
+          '--sha',
+          HEAD_SHA,
+        ],
+        REPO_ROOT,
+        {
+          GITHUB_STEP_SUMMARY: errorSummary,
+          GITHUB_API_URL: errorMock.apiUrl,
+          GITHUB_TOKEN: secretToken,
+        },
+      )
+      expect(errorRun.exitCode).toBe(0)
+      expect(errorRun.stderr).toContain('failed to verify current head of PR #42')
+      expect(errorRun.stderr).toContain('HTTP 403')
+      expect(errorRun.stderr).not.toContain(secretToken)
+      expect(readFileSync(errorSummary, 'utf8')).toContain('### ✅ CI Passed')
+      expect(errorMock.requests).toHaveLength(2)
+      expect(errorMock.requests[1]?.url).toBe('/repos/example/widget/pulls/42')
+
+      const malformedRun = await runCliAsync(
+        [
+          'report',
+          '--status',
+          'success',
+          '--comment',
+          '--repo',
+          'example/widget',
+          '--pr',
+          '42',
+          '--sha',
+          HEAD_SHA,
+        ],
+        REPO_ROOT,
+        {
+          GITHUB_API_URL: malformedMock.apiUrl,
+          GITHUB_TOKEN: secretToken,
+        },
+      )
+      expect(malformedRun.exitCode).toBe(0)
+      expect(malformedRun.stderr).toContain('missing head.sha')
+      expect(malformedMock.requests).toHaveLength(2)
+
+      // Missing head SHA across unreadable event, push event, cross-repo --repo override, and malformed event payload.
+      const missingHeadEvent = writeEventFile('event-missing-head-sha', {
+        pull_request: {
+          number: 42,
+          head: { repo: { full_name: 'example/widget' } },
+          base: { repo: { full_name: 'example/widget' } },
+        },
+      })
+      const validEvent = writeEventFile('event-valid-widget-42', {
+        pull_request: {
+          number: 42,
+          head: { sha: HEAD_SHA, repo: { full_name: 'example/widget' } },
+          base: { repo: { full_name: 'example/widget' } },
+        },
+      })
+      const missingCases: readonly {
+        readonly args: readonly string[]
+        readonly env: Record<string, string>
+        readonly summary: string
+      }[] = [
+        {
+          args: ['report', '--status', 'success', '--comment'],
+          env: {
+            GITHUB_REPOSITORY: 'example/widget',
+            GITHUB_EVENT_NAME: 'pull_request',
+            GITHUB_EVENT_PATH: missingHeadEvent,
+          },
+          summary: join(scratch, 'missing-event-sha-summary.md'),
+        },
+        {
+          args: [
+            'report',
+            '--status',
+            'success',
+            '--comment',
+            '--repo',
+            'example/widget',
+            '--pr',
+            '42',
+          ],
+          env: {
+            GITHUB_EVENT_NAME: 'pull_request',
+            GITHUB_EVENT_PATH: join(scratch, 'does-not-exist-event.json'),
+          },
+          summary: join(scratch, 'unreadable-event-summary.md'),
+        },
+        {
+          args: ['report', '--status', 'success', '--comment', '--pr', '42'],
+          env: {
+            GITHUB_REPOSITORY: 'example/widget',
+            GITHUB_EVENT_NAME: 'push',
+            GITHUB_SHA: HEAD_SHA,
+          },
+          summary: join(scratch, 'push-explicit-pr-summary.md'),
+        },
+        {
+          args: [
+            'report',
+            '--status',
+            'success',
+            '--comment',
+            '--repo',
+            'other/widget',
+            '--pr',
+            '42',
+          ],
+          env: {
+            GITHUB_REPOSITORY: 'example/widget',
+            GITHUB_EVENT_NAME: 'pull_request',
+            GITHUB_EVENT_PATH: validEvent,
+          },
+          summary: join(scratch, 'cross-repo-override-summary.md'),
+        },
+      ]
+      for (const testCase of missingCases) {
+        const result = await runCliAsync(testCase.args, REPO_ROOT, {
+          GITHUB_STEP_SUMMARY: testCase.summary,
+          GITHUB_API_URL: untouchedMock.apiUrl,
+          GITHUB_TOKEN: secretToken,
+          ...testCase.env,
+        })
+        expect(result.exitCode).toBe(0)
+        expect(result.stderr).toContain('missing expected head SHA')
+        expect(readFileSync(testCase.summary, 'utf8')).toContain('### ✅ CI Passed')
+      }
+      expect(untouchedMock.requests).toHaveLength(0)
+    } finally {
+      await errorMock.close()
+      await malformedMock.close()
+      await untouchedMock.close()
     }
   })
 })
@@ -822,6 +1109,7 @@ describe('standards report CLI argument validation (fail-closed exit 2)', () => 
       'invalid --marker',
     ],
     ['blank --dir', ['report', '--status', 'success', '--dir', '   '], '--dir must not be blank'],
+    ['blank --sha', ['report', '--status', 'success', '--sha', '   '], '--sha must not be blank'],
     ['invalid --pr zero', ['report', '--status', 'success', '--pr', '0'], 'invalid --pr'],
     [
       'invalid --repo',

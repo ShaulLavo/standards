@@ -186,6 +186,7 @@ jobs:
 
       - name: Report
         if: always()
+        timeout-minutes: 5
         shell: bash
         env:
           JOB_STATUS: ${{ job.status }}
@@ -195,7 +196,7 @@ jobs:
         run: |
           set -euo pipefail
           args=(report --status "$JOB_STATUS")
-          if [ "$COMMENT" = "true" ]; then
+          if [ "$COMMENT" = "true" ] && [ "$JOB_STATUS" != "cancelled" ]; then
             args+=(--comment)
           fi
           standards_bin="node_modules/.bin/standards"
