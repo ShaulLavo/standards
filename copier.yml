@@ -176,7 +176,7 @@ standards_workflow_sha:
 standards_package:
   type: str
   help: Package version or tarball spec for @shaulavo/standards in starter package.json
-  default: '0.2.6'
+  default: '0.2.7'
   secret: true
   ask: false
 
@@ -203,7 +203,7 @@ adopt_configs_only:
 standards_go_version:
   type: str
   help: Semver version for github.com/ShaulLavo/standards/go in starter go.mod
-  default: '0.2.6'
+  default: '0.2.7'
   validator: >-
     {%- if not (standards_go_version | regex_search('\A\d+\.\d+\.\d+\Z')) -%}
     must be a plain x.y.z semver version
