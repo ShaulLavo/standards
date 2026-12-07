@@ -112,30 +112,121 @@ export function runTool(
   return runProcess(tool, process.execPath, [bin].concat(args), cwd)
 }
 
-/** Runs a program and collects its output. */
+export interface RunProcessOptions {
+  readonly timeoutMs?: number
+  readonly maxOutputBytes?: number
+}
+
+/** Runs a program and collects its output, optionally enforcing timeout and per-stream byte caps. */
 export async function runProcess(
   tool: string,
   command: string,
   args: readonly string[],
   cwd: string,
   env?: NodeJS.ProcessEnv,
+  options?: RunProcessOptions,
 ): Promise<ToolRun> {
   const child = spawn(command, args, {
     cwd,
     env: env ?? process.env,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  // Both pipes drain while the tool runs, so a large report can't block it. `once` rejects on a spawn error.
-  const closed = once(child, 'close') as Promise<[number | null, NodeJS.Signals | null]>
-  const [[code, signal], stdout, stderr] = await Promise.all([
-    closed,
-    text(child.stdout),
-    text(child.stderr),
-  ]).catch((error: unknown) => {
-    throw new GateError(`cannot run ${tool}: ${error instanceof Error ? error.message : error}.`)
+  if (options === undefined) {
+    // Both pipes drain while the tool runs, so a large report can't block it. `once` rejects on a spawn error.
+    const closed = once(child, 'close') as Promise<[number | null, NodeJS.Signals | null]>
+    const [[code, signal], stdout, stderr] = await Promise.all([
+      closed,
+      text(child.stdout),
+      text(child.stderr),
+    ]).catch((error: unknown) => {
+      throw new GateError(`cannot run ${tool}: ${error instanceof Error ? error.message : error}.`)
+    })
+    if (code === null) throw new GateError(`${tool} was killed by ${signal ?? 'a signal'}.`)
+    return { exitCode: code, stdout, stderr }
+  }
+  return runBoundedProcess(tool, child, options)
+}
+
+function runBoundedProcess(
+  tool: string,
+  child: ReturnType<typeof spawn>,
+  options: RunProcessOptions,
+): Promise<ToolRun> {
+  return new Promise((resolveRun, rejectRun) => {
+    let settled = false
+    let timedOut = false
+    let overflowed = false
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+    let stdoutBytes = 0
+    let stderrBytes = 0
+
+    const finishError = (message: string) => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      rejectRun(new GateError(message))
+    }
+
+    const terminateChild = () => {
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // Already exited.
+      }
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+    }
+
+    const timer =
+      options.timeoutMs !== undefined
+        ? setTimeout(() => {
+            timedOut = true
+            terminateChild()
+            finishError(`${tool} timed out after ${options.timeoutMs}ms.`)
+          }, options.timeoutMs)
+        : undefined
+    timer?.unref()
+
+    const maxBytes = options.maxOutputBytes
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.byteLength
+      if (maxBytes !== undefined && stdoutBytes > maxBytes) {
+        overflowed = true
+        terminateChild()
+        finishError(`${tool} output exceeded ${maxBytes} bytes.`)
+        return
+      }
+      stdoutChunks.push(chunk)
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBytes += chunk.byteLength
+      if (maxBytes !== undefined && stderrBytes > maxBytes) {
+        overflowed = true
+        terminateChild()
+        finishError(`${tool} output exceeded ${maxBytes} bytes.`)
+        return
+      }
+      stderrChunks.push(chunk)
+    })
+    child.once('error', (error: Error) => {
+      finishError(`cannot run ${tool}: ${error.message}.`)
+    })
+    child.once('close', (code, signal) => {
+      if (settled || timedOut || overflowed) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      if (code === null) {
+        rejectRun(new GateError(`${tool} was killed by ${signal ?? 'a signal'}.`))
+        return
+      }
+      resolveRun({
+        exitCode: code,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+      })
+    })
   })
-  if (code === null) throw new GateError(`${tool} was killed by ${signal ?? 'a signal'}.`)
-  return { exitCode: code, stdout, stderr }
 }
 
 function ancestors(from: string): string[] {

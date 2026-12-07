@@ -7,6 +7,7 @@ import { tsc } from './adapters/tsc.ts'
 import { checkMinVersion } from './compatibility.ts'
 import { EXIT, GateError } from './gate.ts'
 import { actionlint } from './gates/actionlint.ts'
+import { audit } from './gates/audit.ts'
 import { codequality } from './gates/codequality.ts'
 import { doctor } from './gates/doctor.ts'
 import { dupes } from './gates/dupes.ts'
@@ -37,6 +38,7 @@ const COMMANDS: Record<string, Command> = {
   structure,
   publint,
   actionlint,
+  audit,
   rust,
   codequality,
   size,
@@ -66,6 +68,7 @@ Gates:
   structure     structure-lint findings within the baseline  [dir] [--shrink]
   publint       package metadata of a packed tarball <file.tgz>
   actionlint    lint .github/workflows
+  audit         advisory dependency vulnerability audit (bun/cargo/go)  [--fail-on <level>] [--eco <eco>]...
   rust          cargo fmt, locked clippy (-D warnings, allow reason), and pinned cargo-machete
   codequality   complexity scorecard via pinned cccc [--base <ref>] [--report-dir <dir>]
   size          measure or compare artifact sizes    <measure|report> [options]
