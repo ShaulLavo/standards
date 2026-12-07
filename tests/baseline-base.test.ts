@@ -255,7 +255,7 @@ test('readAtBase resolves local default branch via origin/HEAD before falling ba
     )
     expect(readAtBase(dir, '.baselines/gates.json', {})).toBe(masterBlob)
 
-    // When origin/HEAD points at an unrelated commit, error cites origin/master.
+    // When origin/HEAD points at an unrelated commit, error cites origin/master (or origin/HEAD for non-UTF-8 refs).
     git(dir, ['checkout', '-q', '--orphan', 'orphan-branch'])
     writeFileSync(baselineFile, mainBlob)
     git(dir, ['add', '.'])
@@ -263,6 +263,17 @@ test('readAtBase resolves local default branch via origin/HEAD before falling ba
     git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/master'])
     expect(() => readAtBase(dir, '.baselines/gates.json', {})).toThrow(
       /HEAD and origin\/master share no fetched history.*git fetch --unshallow origin master/,
+    )
+    execFileSync(
+      'python3',
+      [
+        '-c',
+        'import subprocess; ref = b"refs/remotes/origin/raw-\\xff"; subprocess.run([b"git", b"symbolic-ref", b"refs/remotes/origin/HEAD", ref], check=True)',
+      ],
+      { cwd: dir, stdio: 'pipe' },
+    )
+    expect(() => readAtBase(dir, '.baselines/gates.json', {})).toThrow(
+      /HEAD and origin\/HEAD share no fetched history, so the comparison base is unknown\. Run: git fetch --unshallow origin$/,
     )
   } finally {
     rmSync(outer, { recursive: true, force: true })

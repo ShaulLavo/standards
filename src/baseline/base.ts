@@ -207,6 +207,14 @@ function eventPayload(env: Env): Record<string, unknown> {
   return readRecord(path)
 }
 
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true })
+
+interface LocalDefaultRef {
+  readonly commit: string
+  readonly label: string
+  readonly fetchAdvice: string
+}
+
 function localBase(cwd: string): string {
   const ref = resolveLocalDefaultRef(cwd)
   if (ref === undefined) {
@@ -217,41 +225,73 @@ function localBase(cwd: string): string {
   const base = git(cwd, ['merge-base', 'HEAD', ref.commit])
   if (base !== undefined) return base
   throw new GateError(
-    `HEAD and ${ref.label} share no fetched history, so the comparison base is unknown. Run: git fetch --unshallow origin ${ref.branch}`,
+    `HEAD and ${ref.label} share no fetched history, so the comparison base is unknown. Run: ${ref.fetchAdvice}`,
   )
 }
 
-function resolveLocalDefaultRef(
-  cwd: string,
-): { readonly commit: string; readonly label: string; readonly branch: string } | undefined {
+function resolveLocalDefaultRef(cwd: string): LocalDefaultRef | undefined {
   const originHead = resolveOriginHead(cwd)
   if (originHead !== undefined) return originHead
   const mainCommit = git(cwd, ['show-ref', '--verify', '--hash', '--', 'refs/remotes/origin/main'])
   if (mainCommit !== undefined) {
-    return { commit: mainCommit, label: 'origin/main', branch: 'main' }
+    return {
+      commit: mainCommit,
+      label: 'origin/main',
+      fetchAdvice: 'git fetch --unshallow origin main',
+    }
   }
   return undefined
 }
 
-function resolveOriginHead(
-  cwd: string,
-): { readonly commit: string; readonly label: string; readonly branch: string } | undefined {
-  const rawOriginHead = git(cwd, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], false)
-  if (rawOriginHead === undefined) return undefined
-  const originHead = stripLineEnding(rawOriginHead)
-  if (!originHead.startsWith('refs/remotes/origin/')) return undefined
+function resolveOriginHead(cwd: string): LocalDefaultRef | undefined {
+  const rawBytes = gitBytes(cwd, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])
+  if (rawBytes === undefined) return undefined
+  const targetBytes = stripLineEndingBytes(rawBytes)
+  const prefix = Buffer.from('refs/remotes/origin/')
+  if (
+    targetBytes.length <= prefix.length ||
+    !targetBytes.subarray(0, prefix.length).equals(prefix)
+  ) {
+    return undefined
+  }
   // Resolve refs/remotes/origin/HEAD directly inside Git so non-UTF-8 tracking ref names
   // stay byte-exact and never pass through decoded CLI arguments.
   const commit = git(cwd, ['show-ref', '--verify', '--hash', '--', 'refs/remotes/origin/HEAD'])
   if (commit === undefined) return undefined
-  const branch = originHead.slice('refs/remotes/origin/'.length)
-  return { commit, label: `origin/${branch}`, branch }
+  const branch = decodeStrictUtf8(targetBytes.subarray(prefix.length))
+  if (branch === undefined) {
+    return { commit, label: 'origin/HEAD', fetchAdvice: 'git fetch --unshallow origin' }
+  }
+  return {
+    commit,
+    label: `origin/${branch}`,
+    fetchAdvice: `git fetch --unshallow origin ${branch}`,
+  }
 }
 
-function stripLineEnding(value: string): string {
-  if (value.endsWith('\r\n')) return value.slice(0, -2)
-  if (value.endsWith('\n')) return value.slice(0, -1)
-  return value
+function decodeStrictUtf8(bytes: Uint8Array): string | undefined {
+  try {
+    return UTF8_STRICT.decode(bytes)
+  } catch {
+    return undefined
+  }
+}
+
+function stripLineEndingBytes(bytes: Buffer): Buffer {
+  if (bytes.length >= 2 && bytes[bytes.length - 2] === 0x0d && bytes[bytes.length - 1] === 0x0a) {
+    return bytes.subarray(0, -2)
+  }
+  if (bytes.length >= 1 && bytes[bytes.length - 1] === 0x0a) {
+    return bytes.subarray(0, -1)
+  }
+  return bytes
+}
+
+function gitBytes(cwd: string, args: readonly string[]): Buffer | undefined {
+  const result = spawnSync('git', args, { cwd })
+  if (result.error) throw new GateError(`cannot run git: ${result.error.message}.`)
+  if (result.status !== 0) return undefined
+  return result.stdout
 }
 
 /** Runs git and returns its output, trimmed unless asked not to, or undefined when it fails. */

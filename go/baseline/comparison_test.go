@@ -540,7 +540,7 @@ func TestReadAtBaseOriginHeadDefaultBranch(t *testing.T) {
 		t.Fatalf("non-utf8 ref: got (%q, %v), want %q", string(got), err, masterBlob)
 	}
 
-	// Unrelated history error cites origin/master.
+	// Unrelated history error cites origin/master, and uses origin/HEAD without a lossy branch name for non-UTF-8 refs.
 	runGit(t, dir, "checkout", "-q", "--orphan", "orphan-branch")
 	runGit(t, dir, "add", ".")
 	runGit(t, dir, "commit", "-q", "-m", "orphan")
@@ -548,6 +548,12 @@ func TestReadAtBaseOriginHeadDefaultBranch(t *testing.T) {
 	_, err = baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
 	if err == nil || !strings.Contains(err.Error(), "HEAD and origin/master share no fetched history") {
 		t.Fatalf("orphan error: got %v, want origin/master message", err)
+	}
+	runGit(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", rawRef)
+	_, err = baseline.ReadAtBase(dir, ".baselines/gates.json", map[string]string{})
+	wantNonUTF8Err := "HEAD and origin/HEAD share no fetched history, so the comparison base is unknown. Run: git fetch --unshallow origin"
+	if err == nil || err.Error() != wantNonUTF8Err {
+		t.Fatalf("non-utf8 orphan error: got %v, want %q", err, wantNonUTF8Err)
 	}
 }
 

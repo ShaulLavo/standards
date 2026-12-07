@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var commitIDPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -291,40 +292,56 @@ func newBranchBase(cwd string) (string, error) {
 }
 
 type localDefaultRef struct {
-	commit string
-	label  string
-	branch string
+	commit      string
+	label       string
+	fetchAdvice string
 }
 
 func resolveLocalDefaultRef(cwd string) (localDefaultRef, bool, error) {
+	originHead, ok, err := resolveOriginHead(cwd)
+	if err != nil || ok {
+		return originHead, ok, err
+	}
+	mainCommit, hasMain, err := gitOutput(cwd, []string{"show-ref", "--verify", "--hash", "--", "refs/remotes/origin/main"}, true)
+	if err != nil || !hasMain {
+		return localDefaultRef{}, false, err
+	}
+	return localDefaultRef{
+		commit:      mainCommit,
+		label:       "origin/main",
+		fetchAdvice: "git fetch --unshallow origin main",
+	}, true, nil
+}
+
+func resolveOriginHead(cwd string) (localDefaultRef, bool, error) {
 	rawOriginHead, hasOriginHead, err := gitOutput(cwd, []string{"symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"}, false)
-	if err != nil {
+	if err != nil || !hasOriginHead {
 		return localDefaultRef{}, false, err
 	}
 	const prefix = "refs/remotes/origin/"
-	if hasOriginHead {
-		originHead := stripLineEnding(rawOriginHead)
-		if strings.HasPrefix(originHead, prefix) {
-			// Resolve refs/remotes/origin/HEAD directly inside Git so non-UTF-8 tracking ref names
-			// stay byte-exact and match the TypeScript implementation.
-			commit, ok, verifyErr := gitOutput(cwd, []string{"show-ref", "--verify", "--hash", "--", "refs/remotes/origin/HEAD"}, true)
-			if verifyErr != nil {
-				return localDefaultRef{}, false, verifyErr
-			}
-			if ok {
-				branch := strings.TrimPrefix(originHead, prefix)
-				return localDefaultRef{commit: commit, label: "origin/" + branch, branch: branch}, true, nil
-			}
-		}
-	}
-	mainCommit, hasMain, err := gitOutput(cwd, []string{"show-ref", "--verify", "--hash", "--", "refs/remotes/origin/main"}, true)
-	if err != nil {
-		return localDefaultRef{}, false, err
-	}
-	if !hasMain {
+	originHead := stripLineEnding(rawOriginHead)
+	if !strings.HasPrefix(originHead, prefix) || len(originHead) <= len(prefix) {
 		return localDefaultRef{}, false, nil
 	}
-	return localDefaultRef{commit: mainCommit, label: "origin/main", branch: "main"}, true, nil
+	// Resolve refs/remotes/origin/HEAD directly inside Git so non-UTF-8 tracking ref names
+	// stay byte-exact and match the TypeScript implementation.
+	commit, ok, err := gitOutput(cwd, []string{"show-ref", "--verify", "--hash", "--", "refs/remotes/origin/HEAD"}, true)
+	if err != nil || !ok {
+		return localDefaultRef{}, false, err
+	}
+	branch := strings.TrimPrefix(originHead, prefix)
+	if !utf8.ValidString(branch) {
+		return localDefaultRef{
+			commit:      commit,
+			label:       "origin/HEAD",
+			fetchAdvice: "git fetch --unshallow origin",
+		}, true, nil
+	}
+	return localDefaultRef{
+		commit:      commit,
+		label:       "origin/" + branch,
+		fetchAdvice: "git fetch --unshallow origin " + branch,
+	}, true, nil
 }
 
 func stripLineEnding(value string) string {
@@ -345,7 +362,7 @@ func localBase(cwd string) (string, error) {
 		return "", err
 	}
 	if !ok {
-		return "", fmt.Errorf("HEAD and %s share no fetched history, so the comparison base is unknown. Run: git fetch --unshallow origin %s", ref.label, ref.branch)
+		return "", fmt.Errorf("HEAD and %s share no fetched history, so the comparison base is unknown. Run: %s", ref.label, ref.fetchAdvice)
 	}
 	return base, nil
 }
