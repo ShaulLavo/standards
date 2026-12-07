@@ -222,4 +222,41 @@ describe('report warning and runtime-error extraction', () => {
     expect(result.warningsText).toBe('go: warning: streamed warning')
     expect(result.scanIncompleteReason).toBeUndefined()
   })
+
+  test('does not let completed plugin warnings swallow next (!), ignores bodyless Astro error headers, preserves start order across streams, and discards fragments on forced close', () => {
+    // Completed plugin warning followed by (!) counts as 2 distinct warnings.
+    const adjacent = extractWarningsFromText(
+      '[plugin vite:demo] warning: first diagnostic\n(!) second diagnostic\n',
+    )
+    expect(adjacent.totalWarnings).toBe(2)
+
+    // Bodyless Astro plugin header followed by an Error is NOT counted as a warning.
+    const astroError = extractWarningsFromText(
+      '16:01:38 [WARN] [vite] [plugin vite:esbuild]\nError: Transform failed with 1 error\n',
+    )
+    expect(astroError.totalWarnings).toBe(0)
+
+    // First-seen start order is preserved across streams under the 50-entry retention cap.
+    const multiStream = createLogScanner()
+    multiStream.pushChunk('stdout', 'warning: first observed\n')
+    for (let i = 0; i < MAX_UNIQUE_WARNINGS; i += 1) {
+      multiStream.pushChunk('stderr', `go: warning: stderr-${i}\n`)
+    }
+    const multiResult = multiStream.finalize()
+    expect(multiResult.totalWarnings).toBe(MAX_UNIQUE_WARNINGS + 1)
+    expect(multiResult.warningsText).toContain('warning: first observed')
+    expect(multiResult.warningsText).not.toContain(`go: warning: stderr-${MAX_UNIQUE_WARNINGS - 1}`)
+    expect(multiResult.warningsText).toContain('... (additional warnings omitted)')
+
+    // Forced incomplete close discards unterminated fragments so split credentials cannot leak.
+    const forced = createLogScanner()
+    forced.pushChunk('stderr', 'go: warning: completed line\n')
+    forced.pushChunk('stderr', 'go: warning: cut off fragment ghp_halfsecre')
+    forced.markIncomplete('pipe drain timed out')
+    const forcedResult = forced.finalize()
+    expect(forcedResult.totalWarnings).toBe(1)
+    expect(forcedResult.warningsText).toContain('[scan incomplete: pipe drain timed out]')
+    expect(forcedResult.warningsText).not.toContain('cut off fragment')
+    expect(forcedResult.excerpt).not.toContain('cut off fragment')
+  })
 })

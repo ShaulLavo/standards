@@ -1898,12 +1898,18 @@ describe('rich gate details and standards report record', () => {
     expect(prioritized).toContain('<summary>Warnings: build (1)</summary>')
     expect(prioritized).not.toContain('<summary>Details: build</summary>')
 
-    // capWarnings caps at MAX_WARNINGS_LINES and MAX_WARNINGS_CHARS.
-    const manyLines = Array.from({ length: MAX_WARNINGS_LINES + 10 }, (_, i) => `warn ${i}`).join(
-      '\n',
-    )
-    expect(capWarnings(manyLines)?.endsWith('... (truncated)')).toBe(true)
-    const hugeChars = 'w'.repeat(MAX_WARNINGS_CHARS + 200)
-    expect((capWarnings(hugeChars) ?? '').length).toBeLessThanOrEqual(MAX_WARNINGS_CHARS)
+    // capWarnings caps strictly at MAX_WARNINGS_LINES (including truncation suffix) and MAX_WARNINGS_CHARS,
+    // and preserves a leading [scan incomplete: ...] notice across truncation.
+    const manyLines = ['[scan incomplete: dropped 1 oversized line exceeding 16 KiB]']
+      .concat(Array.from({ length: MAX_WARNINGS_LINES }, (_, i) => `warn ${i}`))
+      .join('\n')
+    const cappedLines = capWarnings(manyLines) ?? ''
+    expect(cappedLines.split('\n')).toHaveLength(MAX_WARNINGS_LINES)
+    expect(cappedLines.startsWith('[scan incomplete:')).toBe(true)
+    expect(cappedLines.endsWith('... (truncated)')).toBe(true)
+    const hugeChars = `[scan incomplete: pipe drain timed out]\n${'w'.repeat(MAX_WARNINGS_CHARS + 200)}`
+    const cappedChars = capWarnings(hugeChars) ?? ''
+    expect(cappedChars.length).toBeLessThanOrEqual(MAX_WARNINGS_CHARS)
+    expect(cappedChars.startsWith('[scan incomplete: pipe drain timed out]')).toBe(true)
   })
 })

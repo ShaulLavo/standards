@@ -170,9 +170,21 @@ export function capExcerpt(raw: string | undefined): string | undefined {
   return capText(raw, MAX_EXCERPT_LINES, MAX_EXCERPT_CHARS)?.text
 }
 
-/** Caps warning text to at most 80 lines and 6000 characters, trimming surrounding blank lines. */
+/** Caps warning text to at most 80 lines and 6000 characters (counting any truncation suffix). */
 export function capWarnings(raw: string | undefined): string | undefined {
-  return capText(raw, MAX_WARNINGS_LINES, MAX_WARNINGS_CHARS)?.text
+  if (raw === undefined) return undefined
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  const lines = trimmed.split(/\r\n|\n|\r/)
+  let body = lines.join('\n')
+  if (lines.length > MAX_WARNINGS_LINES) {
+    body = `${lines.slice(0, MAX_WARNINGS_LINES - 1).join('\n')}${TRUNCATION_SUFFIX}`
+  }
+  if (body.length > MAX_WARNINGS_CHARS) {
+    const head = body.slice(0, MAX_WARNINGS_CHARS - TRUNCATION_SUFFIX.length).trimEnd()
+    body = `${head}${TRUNCATION_SUFFIX}`
+  }
+  return body
 }
 
 function capDetails(raw: string | undefined): string | undefined {

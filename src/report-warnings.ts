@@ -29,8 +29,7 @@ const CARGO_SUMMARY_PATTERNS: readonly RegExp[] = [
 const NODE_TRACE_HINT_PATTERN =
   /^\(Use\s+`(?:node|bun)\s+--trace-[^`]+`\s+to show where the warning was created\)$/
 
-const BARE_PLUGIN_HEADER_PATTERN = /^\[plugin\s+[^\]]+\]\s*$/
-const ASTRO_WARN_PLUGIN_PATTERN = /^\[WARN\]\s+(?:\[vite\]\s+)?\[plugin\s+[^\]]+\]\s*$/
+const BARE_PLUGIN_HEADER_PATTERN = /^(?:\[WARN\]\s+(?:\[vite\]\s+)?)?\[plugin\s+[^\]]+\]\s*$/
 const EXPLICIT_PLUGIN_WARN_PATTERN =
   /^(?:\[WARN\]\s+(?:\[vite\]\s+)?\[plugin\s+[^\]]+\]\s+\S|\[plugin\s+[^\]]+\]\s+(?:\(!\)|(?:warn|warning):)\s*\S)/i
 const ROLLUP_CODE_PATTERN = /^\[([A-Z][A-Z0-9_]+)\]\s+\S/
@@ -159,60 +158,100 @@ type WarningBlockKind =
 interface ActiveBlock {
   readonly kind: WarningBlockKind
   readonly maxLines: number
+  readonly startSeq: number
   readonly lines: string[]
   sawBlankAfterHeader: boolean
 }
 
 interface StoredWarning {
   readonly text: string
+  startSeq: number
   count: number
 }
 
 class WarningAccumulator {
   private readonly entries: StoredWarning[] = []
   private readonly indexByKey = new Map<string, number>()
+  private nextSeq = 0
   total = 0
   omittedAdditional = false
 
-  add(lines: readonly string[]): void {
+  reserveSeq(): number {
+    const seq = this.nextSeq
+    this.nextSeq += 1
+    return seq
+  }
+
+  add(startSeq: number, lines: readonly string[]): void {
     const trimmed = trimTrailingBlankLines(lines)
     if (trimmed.length === 0) return
     const text = trimmed.join('\n')
     this.total += 1
     const existingIndex = this.indexByKey.get(text)
     if (existingIndex !== undefined) {
-      const entry = this.entries[existingIndex]
-      if (entry !== undefined) entry.count += 1
+      this.recordDuplicate(existingIndex, startSeq)
       return
     }
-    if (this.entries.length >= MAX_UNIQUE_WARNINGS) {
-      this.omittedAdditional = true
+    if (this.entries.length < MAX_UNIQUE_WARNINGS) {
+      this.indexByKey.set(text, this.entries.length)
+      this.entries.push({ text, startSeq, count: 1 })
       return
     }
-    this.indexByKey.set(text, this.entries.length)
-    this.entries.push({ text, count: 1 })
+    this.omittedAdditional = true
+    const latestIndex = this.findLatestEntryIndex()
+    const latest = latestIndex === -1 ? undefined : this.entries[latestIndex]
+    if (latest === undefined || startSeq >= latest.startSeq) return
+    this.indexByKey.delete(latest.text)
+    this.entries[latestIndex] = { text, startSeq, count: 1 }
+    this.indexByKey.set(text, latestIndex)
   }
 
   format(incompleteReason: string | undefined): string | undefined {
     if (this.total === 0) return undefined
-    const blocks = this.entries.map((entry) =>
-      entry.count > 1 ? `(×${entry.count}) ${entry.text}` : entry.text,
-    )
-    if (this.omittedAdditional) {
-      blocks.push('... (additional warnings omitted)')
-    }
+    const ordered = this.entries.toSorted((left, right) => left.startSeq - right.startSeq)
+    const blocks: string[] = []
     if (incompleteReason !== undefined) {
       blocks.push(`[scan incomplete: ${incompleteReason}]`)
     }
-    const hasMultiLine = this.entries.some((entry) => entry.text.includes('\n'))
+    for (const entry of ordered) {
+      blocks.push(entry.count > 1 ? `(×${entry.count}) ${entry.text}` : entry.text)
+    }
+    if (this.omittedAdditional) {
+      blocks.push('... (additional warnings omitted)')
+    }
+    const hasMultiLine = ordered.some((entry) => entry.text.includes('\n'))
     return blocks.join(hasMultiLine ? '\n\n' : '\n')
   }
+
+  private recordDuplicate(index: number, startSeq: number): void {
+    const entry = this.entries[index]
+    if (entry === undefined) return
+    entry.count += 1
+    if (startSeq < entry.startSeq) entry.startSeq = startSeq
+  }
+
+  private findLatestEntryIndex(): number {
+    let latestIndex = -1
+    let latestSeq = -1
+    for (let index = 0; index < this.entries.length; index += 1) {
+      const entry = this.entries[index]
+      if (entry !== undefined && entry.startSeq > latestSeq) {
+        latestSeq = entry.startSeq
+        latestIndex = index
+      }
+    }
+    return latestIndex
+  }
+}
+
+interface PendingPluginHeader {
+  readonly text: string
+  readonly startSeq: number
 }
 
 class WarningStreamParser {
   private active: ActiveBlock | undefined
-  private pendingPluginHeader: string | undefined
-  private expectNodeTraceHint = false
+  private pendingPluginHeader: PendingPluginHeader | undefined
 
   constructor(private readonly accumulator: WarningAccumulator) {}
 
@@ -225,13 +264,11 @@ class WarningStreamParser {
     }
     if (this.isExcludedLine(matchLine)) {
       this.pendingPluginHeader = undefined
-      if (!NODE_TRACE_HINT_PATTERN.test(matchLine) || !this.expectNodeTraceHint) {
+      if (!NODE_TRACE_HINT_PATTERN.test(matchLine)) {
         this.commitActive()
       }
-      this.expectNodeTraceHint = false
       return
     }
-    this.expectNodeTraceHint = false
 
     if (this.pendingPluginHeader !== undefined) {
       const header = this.pendingPluginHeader
@@ -241,7 +278,8 @@ class WarningStreamParser {
         this.active = {
           kind: 'vite-plugin',
           maxLines: MAX_WARNING_BLOCK_LINES,
-          lines: [header, truncateDisplayLine(displayLine)],
+          startSeq: header.startSeq,
+          lines: [header.text, truncateDisplayLine(displayLine)],
           sawBlankAfterHeader: false,
         }
         return
@@ -250,17 +288,10 @@ class WarningStreamParser {
 
     if (BARE_PLUGIN_HEADER_PATTERN.test(matchLine)) {
       this.commitActive()
-      this.pendingPluginHeader = truncateDisplayLine(displayLine)
-      return
-    }
-
-    if (
-      this.active !== undefined &&
-      this.active.kind === 'vite-plugin' &&
-      this.active.lines.length === 1 &&
-      VITE_BANG_PATTERN.test(matchLine)
-    ) {
-      this.active.lines.push(truncateDisplayLine(displayLine))
+      this.pendingPluginHeader = {
+        text: truncateDisplayLine(displayLine),
+        startSeq: this.accumulator.reserveSeq(),
+      }
       return
     }
 
@@ -268,7 +299,7 @@ class WarningStreamParser {
     if (started !== undefined) {
       this.commitActive()
       if (started.kind === 'single') {
-        this.accumulator.add(started.lines)
+        this.accumulator.add(started.startSeq, started.lines)
       } else {
         this.active = started
       }
@@ -281,7 +312,6 @@ class WarningStreamParser {
 
   flush(): void {
     this.pendingPluginHeader = undefined
-    this.expectNodeTraceHint = false
     this.commitActive()
   }
 
@@ -307,40 +337,39 @@ class WarningStreamParser {
 
   private matchStart(matchLine: string, displayLine: string): ActiveBlock | undefined {
     const text = truncateDisplayLine(displayLine)
-    if (ASTRO_WARN_PLUGIN_PATTERN.test(matchLine) || EXPLICIT_PLUGIN_WARN_PATTERN.test(matchLine)) {
-      return makeBlock('vite-plugin', MAX_WARNING_BLOCK_LINES, text)
+    if (EXPLICIT_PLUGIN_WARN_PATTERN.test(matchLine)) {
+      return makeBlock('vite-plugin', MAX_WARNING_BLOCK_LINES, this.accumulator.reserveSeq(), text)
     }
     const rollupCode = ROLLUP_CODE_PATTERN.exec(matchLine)?.[1]
     if (rollupCode !== undefined && ROLLUP_WARNING_ONLY_CODES.has(rollupCode)) {
-      return makeBlock('rollup-code', 6, text)
+      return makeBlock('rollup-code', 6, this.accumulator.reserveSeq(), text)
     }
     if (VITE_BANG_PATTERN.test(matchLine)) {
-      return makeBlock('vite-bang', MAX_WARNING_BLOCK_LINES, text)
+      return makeBlock('vite-bang', MAX_WARNING_BLOCK_LINES, this.accumulator.reserveSeq(), text)
     }
     if (VITE_URL_PATTERN.test(matchLine)) {
-      return makeBlock('single', 1, text)
+      return makeBlock('single', 1, this.accumulator.reserveSeq(), text)
     }
     if (ESBUILD_WARN_PATTERN.test(matchLine)) {
-      return makeBlock('esbuild', 6, text)
+      return makeBlock('esbuild', 6, this.accumulator.reserveSeq(), text)
     }
     if (WARN_PREFIX_PATTERN.test(matchLine)) {
-      return makeBlock('single', 1, text)
+      return makeBlock('single', 1, this.accumulator.reserveSeq(), text)
     }
     if (CARGO_WARN_PATTERN.test(matchLine)) {
-      return makeBlock('cargo', 6, text)
+      return makeBlock('cargo', 6, this.accumulator.reserveSeq(), text)
     }
     if (TSC_WARN_PATTERN.test(matchLine) || COMPILER_WARN_PATTERN.test(matchLine)) {
-      return makeBlock('single', 1, text)
+      return makeBlock('single', 1, this.accumulator.reserveSeq(), text)
     }
     if (NODE_RUNTIME_WARN_PATTERN.test(matchLine)) {
-      this.expectNodeTraceHint = true
-      return makeBlock('single', 1, normalizeRuntimePid(text))
+      return makeBlock('single', 1, this.accumulator.reserveSeq(), normalizeRuntimePid(text))
     }
     if (RUNTIME_ERROR_PATTERNS.some((pattern) => pattern.test(matchLine))) {
-      return makeBlock('runtime-error', 3, text)
+      return makeBlock('runtime-error', 3, this.accumulator.reserveSeq(), text)
     }
     if (GH_WARNING_PATTERN.test(matchLine)) {
-      return makeBlock('single', 1, text)
+      return makeBlock('single', 1, this.accumulator.reserveSeq(), text)
     }
     return undefined
   }
@@ -355,24 +384,22 @@ class WarningStreamParser {
 
   private commitActive(): void {
     if (this.active === undefined) return
-    this.accumulator.add(this.active.lines)
+    this.accumulator.add(this.active.startSeq, this.active.lines)
     this.active = undefined
   }
 }
 
-function makeBlock(kind: WarningBlockKind, maxLines: number, firstLine: string): ActiveBlock {
-  return { kind, maxLines, lines: [firstLine], sawBlankAfterHeader: false }
+function makeBlock(
+  kind: WarningBlockKind,
+  maxLines: number,
+  startSeq: number,
+  firstLine: string,
+): ActiveBlock {
+  return { kind, maxLines, startSeq, lines: [firstLine], sawBlankAfterHeader: false }
 }
 
 function matchesContinuation(active: ActiveBlock, matchLine: string): boolean {
   if (active.kind === 'vite-plugin' || active.kind === 'vite-bang') {
-    if (
-      active.kind === 'vite-plugin' &&
-      active.lines.length === 1 &&
-      VITE_BANG_PATTERN.test(matchLine)
-    ) {
-      return true
-    }
     return /^-\s+\S/.test(matchLine) || /^\s{2,}\S/.test(matchLine)
   }
   if (active.kind === 'rollup-code') {
@@ -463,14 +490,40 @@ export function createLogScanner(options: LogScannerOptions = {}): LogScanner {
     while (offset < text.length) {
       const nl = text.indexOf('\n', offset)
       if (nl === -1) {
-        appendSegment(state, text.slice(offset))
+        appendSpan(state, text, offset, text.length)
         return
       }
-      appendSegment(state, text.slice(offset, nl))
+      appendSpan(state, text, offset, nl)
       const rawLine = state.buffer
       state.buffer = ''
       handleCompletedLine(streamName, state, rawLine)
       offset = nl + 1
+    }
+  }
+
+  function closeStream(
+    streamName: LogStreamName,
+    state: StreamState,
+    discardFragment: boolean,
+  ): void {
+    if (state.ended) return
+    if (discardFragment) {
+      state.decoder.end()
+      state.buffer = ''
+      state.oversized = false
+    } else {
+      const trailing = state.decoder.end()
+      if (trailing.length > 0) appendText(streamName, state, trailing)
+      if (state.oversized || state.buffer.length > 0) {
+        const rawLine = state.buffer
+        state.buffer = ''
+        handleCompletedLine(streamName, state, rawLine)
+      }
+    }
+    state.parser.flush()
+    state.ended = true
+    for (const sub of subscribers) {
+      sub.onStreamEnd?.(streamName)
     }
   }
 
@@ -484,19 +537,7 @@ export function createLogScanner(options: LogScannerOptions = {}): LogScanner {
 
     endStream(streamName) {
       const state = getStream(streamName)
-      if (state.ended) return
-      const trailing = state.decoder.end()
-      if (trailing.length > 0) appendText(streamName, state, trailing)
-      if (state.oversized || state.buffer.length > 0) {
-        const rawLine = state.buffer
-        state.buffer = ''
-        handleCompletedLine(streamName, state, rawLine)
-      }
-      state.parser.flush()
-      state.ended = true
-      for (const sub of subscribers) {
-        sub.onStreamEnd?.(streamName)
-      }
+      closeStream(streamName, state, false)
     },
 
     markIncomplete(reason) {
@@ -506,9 +547,10 @@ export function createLogScanner(options: LogScannerOptions = {}): LogScanner {
     },
 
     finalize() {
+      const discardFragments = forcedIncompleteReason !== undefined
       for (const [name, state] of streams) {
         if (!state.ended) {
-          this.endStream(name)
+          closeStream(name, state, discardFragments)
         }
       }
       const incompleteReason = resolveIncompleteReason(
@@ -526,14 +568,14 @@ export function createLogScanner(options: LogScannerOptions = {}): LogScanner {
   }
 }
 
-function appendSegment(state: StreamState, segment: string): void {
-  if (state.oversized) return
-  if (state.buffer.length + segment.length > MAX_LINE_BUFFER_CHARS) {
+function appendSpan(state: StreamState, text: string, start: number, end: number): void {
+  if (state.oversized || start >= end) return
+  if (state.buffer.length + (end - start) > MAX_LINE_BUFFER_CHARS) {
     state.buffer = ''
     state.oversized = true
     return
   }
-  state.buffer += segment
+  state.buffer += text.slice(start, end)
 }
 
 function resolveIncompleteReason(
