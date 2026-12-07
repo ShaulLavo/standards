@@ -20,6 +20,7 @@ import { readValueFlag } from './flags.ts'
 export const DEFAULT_TEMPLATE = 'https://github.com/ShaulLavo/standards.git'
 const PINNED_COPIER = '9.19.1'
 const MIN_COPIER = '9.6.0'
+const MIN_RUST_STANDARDS_VERSION = '0.2.2'
 
 interface NewOptions {
   readonly dir: string
@@ -70,6 +71,7 @@ interface CommandRecord {
  */
 export async function newProject(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseArgs(args)
+  assertRustPresetSupported(options.preset, options.packageSpec)
   checkPrerequisites(cwd, options.preset)
   const targetDir = validateTargetDir(cwd, options.dir)
   const projectName = options.name ?? basename(targetDir)
@@ -299,6 +301,19 @@ function validatePreset(value: string): string {
   if (value in PRESETS) return value
   const valid = Object.keys(PRESETS).join(', ')
   throw new GateError(`unknown preset "${value}". Supported presets: ${valid}.`)
+}
+
+function assertRustPresetSupported(preset: string | undefined, packageSpec: string): void {
+  if (preset !== 'rust-library') return
+  const normalized = packageSpec.replace(/^[\^~]/, '')
+  const parsed = parseSemver(normalized)
+  const required = parseSemver(MIN_RUST_STANDARDS_VERSION)
+  if (!parsed || !required) return
+  if (compareSemver(parsed, required) < 0) {
+    throw new GateError(
+      `preset "rust-library" requires @shaulavo/standards >= ${MIN_RUST_STANDARDS_VERSION} (got "${packageSpec}"). Pass --package file:<tarball> before ${MIN_RUST_STANDARDS_VERSION} is released.`,
+    )
+  }
 }
 
 function checkPrerequisites(cwd: string, preset: string | undefined): void {

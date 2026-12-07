@@ -173,23 +173,28 @@ standards_workflow_sha:
   secret: true
   ask: false
 
-adopt_configs_only:
-  type: bool
-  help: Render only template-managed config files and skip starter files
-  default: false
-  validator: >-
-    {%- if _copier_operation != 'update' and not adopt_configs_only and visibility == 'public' and 'go' in languages and not standards_workflow_sha and not (_copier_conf.vcs_ref_hash | default('', true)) -%}
-    public Go templates require a Git template checkout or explicit standards_workflow_sha
-    {%- elif _copier_operation != 'update' and not adopt_configs_only and visibility == 'public' and 'rust' in languages and not standards_workflow_sha and not (_copier_conf.vcs_ref_hash | default('', true)) -%}
-    public Rust templates require a Git template checkout or explicit standards_workflow_sha
-    {%- endif -%}
-
 standards_package:
   type: str
   help: Package version or tarball spec for @shaulavo/standards in starter package.json
   default: '0.2.1'
   secret: true
   ask: false
+
+adopt_configs_only:
+  type: bool
+  help: Render only template-managed config files and skip starter files
+  default: false
+  validator: >-
+    {%- set pkg_no_build = standards_package.lstrip('^~').split('+')[0] -%}
+    {%- set pkg_is_semver = standards_package | regex_search('\A[\^~]?\d+\.\d+\.\d+(?:[-+].*)?\Z') -%}
+    {%- set pkg_parts = pkg_no_build.split('-')[0].split('.') | map('int') | list if pkg_is_semver else [] -%}
+    {%- if _copier_operation != 'update' and not adopt_configs_only and visibility == 'public' and 'go' in languages and not standards_workflow_sha and not (_copier_conf.vcs_ref_hash | default('', true)) -%}
+    public Go templates require a Git template checkout or explicit standards_workflow_sha
+    {%- elif _copier_operation != 'update' and not adopt_configs_only and visibility == 'public' and 'rust' in languages and not standards_workflow_sha and not (_copier_conf.vcs_ref_hash | default('', true)) -%}
+    public Rust templates require a Git template checkout or explicit standards_workflow_sha
+    {%- elif _copier_operation != 'update' and not adopt_configs_only and 'rust' in languages and pkg_is_semver and (pkg_parts < [0, 2, 2] or (pkg_parts == [0, 2, 2] and '-' in pkg_no_build)) -%}
+    Rust templates require @shaulavo/standards >= 0.2.2 (pass --data standards_package=file:<tarball> or --package file:<tarball> before 0.2.2 is released)
+    {%- endif -%}
 
 standards_go_version:
   type: str

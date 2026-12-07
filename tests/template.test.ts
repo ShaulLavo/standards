@@ -17,6 +17,7 @@ import {
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { compareSemver, parseSemver } from '../src/compatibility.ts'
 import {
   REPO_ROOT,
   cleanGitEnv,
@@ -908,14 +909,96 @@ describe('Copier template rendering (no Git history)', () => {
     })
   }
 
+  function assertUnreleasedRustDefaultsRejected(
+    rustCases: readonly { readonly slug: string; readonly languages: string }[],
+  ): void {
+    for (const item of rustCases) {
+      const dir = join(scratch, `combo-unreleased-${item.slug}`)
+      const rejected = runCmd(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--vcs-ref',
+          'HEAD',
+          '--data',
+          `name=sample-${item.slug}`,
+          '--data',
+          `languages=${item.languages}`,
+          REPO_ROOT,
+          dir,
+        ],
+        scratch,
+        copierEnv(),
+      )
+      expect(rejected.exitCode).not.toBe(0)
+      expect(rejected.output).toContain('Rust templates require @shaulavo/standards >= 0.2.2')
+      expect(existsSync(dir)).toBe(false)
+    }
+    const newTarget = join(scratch, 'unreleased-new-rust')
+    const rejectedNew = runCmd(
+      [
+        'node',
+        join(REPO_ROOT, 'dist/cli.js'),
+        'new',
+        newTarget,
+        '--preset',
+        'rust-library',
+        '--template',
+        REPO_ROOT,
+        '--vcs-ref',
+        'HEAD',
+      ],
+      scratch,
+      copierEnv(),
+    )
+    expect(rejectedNew.exitCode).toBe(2)
+    expect(rejectedNew.stderr).toContain(
+      'preset "rust-library" requires @shaulavo/standards >= 0.2.2',
+    )
+    expect(existsSync(newTarget)).toBe(false)
+  }
+
   test(
-    'registry-style TS, Rust, TS+Rust, and standards new copies with no package override install the current package version and pass bun run check',
+    'registry-style copies with no package override install the current package version and gate unpublished Rust defaults cleanly',
     async () => {
       const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as Record<
         string,
         unknown
       >
       const version = String(manifest.version)
+      const parsedVersion = parseSemver(version)
+      const rustMin = parseSemver('0.2.2')
+      const rustReleased =
+        parsedVersion !== undefined &&
+        rustMin !== undefined &&
+        compareSemver(parsedVersion, rustMin) >= 0
+
+      // An explicit < 0.2.2 version spec is always rejected for Rust templates.
+      const oldSpecDir = join(scratch, 'rust-old-spec-rejected')
+      const oldSpecRun = runCmd(
+        [
+          'copier',
+          'copy',
+          '--defaults',
+          '--vcs-ref',
+          'HEAD',
+          '--data',
+          'name=old-spec-rust',
+          '--data',
+          'languages=["ts", "rust"]',
+          '--data',
+          'standards_package=0.2.1',
+          REPO_ROOT,
+          oldSpecDir,
+        ],
+        scratch,
+        copierEnv(),
+      )
+      expect(oldSpecRun.exitCode).not.toBe(0)
+      expect(oldSpecRun.output).toContain('Rust templates require @shaulavo/standards >= 0.2.2')
+      expect(existsSync(oldSpecDir)).toBe(false)
+
       const registry = await startMockNpmRegistry(tarball, manifest)
       try {
         const bunfigPath = join(scratch, 'registry-bunfig.toml')
@@ -968,11 +1051,18 @@ describe('Copier template rendering (no Git history)', () => {
           exitCode: 0,
         })
 
-        // 2. Default Rust-only and TS+Rust Copier copies against the same current package tarball.
+        // 2. Default Rust-only, TS+Rust, and `standards new --preset rust-library`:
+        //    before 0.2.2 is cut, fail closed before creating a broken starter; once >= 0.2.2,
+        //    install the unmodified current package tarball and pass `bun run check`.
         const rustCases: readonly { readonly slug: string; readonly languages: string }[] = [
           { slug: 'rust-only', languages: '["rust"]' },
           { slug: 'ts-rust', languages: '["ts", "rust"]' },
         ]
+        if (!rustReleased) {
+          assertUnreleasedRustDefaultsRejected(rustCases)
+          return
+        }
+
         for (const item of rustCases) {
           const dir = join(scratch, `combo-registry-${item.slug}`)
           renderCombination(
@@ -1001,7 +1091,6 @@ describe('Copier template rendering (no Git history)', () => {
           expect(check.output).toContain('standards rust:')
         }
 
-        // 3. `standards new --preset rust-library` with no `--package` override resolves the same version.
         const cliHome = join(scratch, 'registry-new-home')
         mkdirSync(cliHome, { recursive: true })
         writeFileSync(join(cliHome, '.bunfig.toml'), bunfigContent)
@@ -1219,8 +1308,13 @@ describe('Copier template rendering (no Git history)', () => {
         scratch,
         env,
       )
+      const currentVersion = (
+        JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+          readonly version: string
+        }
+      ).version
       expect(readFileSync(join(plainGoPinned, '.github/workflows/ci.yml'), 'utf8')).toContain(
-        'ShaulLavo/standards/.github/workflows/check.yml@3f94705bf28ff02c59f1b07382fa16b788ad8302 # v0.2.1',
+        `ShaulLavo/standards/.github/workflows/check.yml@3f94705bf28ff02c59f1b07382fa16b788ad8302 # v${currentVersion}`,
       )
 
       // An explicit standards_workflow_sha override may target an older release that predates `comment`.
