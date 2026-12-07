@@ -120,7 +120,7 @@ interface LogScannerOptions {
 }
 
 /** Collects non-empty well-known CI token values from `env` (length >= 8) for redaction. */
-function collectEnvSecrets(env: NodeJS.ProcessEnv = process.env): readonly string[] {
+export function collectEnvSecrets(env: NodeJS.ProcessEnv = process.env): readonly string[] {
   const out: string[] = []
   for (const key of ENV_SECRET_KEYS) {
     const value = env[key]?.trim()

@@ -115,7 +115,10 @@ export function runTool(
 export interface RunProcessOptions {
   readonly timeoutMs?: number
   readonly maxOutputBytes?: number
+  readonly killGraceMs?: number
 }
+
+const DEFAULT_KILL_GRACE_MS = 250
 
 /** Runs a program and collects its output, optionally enforcing timeout and per-stream byte caps. */
 export async function runProcess(
@@ -154,68 +157,89 @@ function runBoundedProcess(
 ): Promise<ToolRun> {
   return new Promise((resolveRun, rejectRun) => {
     let settled = false
-    let timedOut = false
-    let overflowed = false
+    let abortReason: string | undefined
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    let forceTimer: ReturnType<typeof setTimeout> | undefined
     const stdoutChunks: Buffer[] = []
     const stderrChunks: Buffer[] = []
     let stdoutBytes = 0
     let stderrBytes = 0
+    const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS
 
-    const finishError = (message: string) => {
+    const clearTimers = () => {
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
+      if (killTimer !== undefined) clearTimeout(killTimer)
+      if (forceTimer !== undefined) clearTimeout(forceTimer)
+      killTimer = undefined
+      forceTimer = undefined
+    }
+
+    const rejectOnce = (message: string) => {
       if (settled) return
       settled = true
-      if (timer !== undefined) clearTimeout(timer)
+      clearTimers()
       rejectRun(new GateError(message))
     }
 
-    const terminateChild = () => {
-      try {
-        child.kill('SIGTERM')
-      } catch {
-        // Already exited.
-      }
+    const abortChild = (message: string) => {
+      if (settled || abortReason !== undefined) return
+      abortReason = message
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
       child.stdout?.destroy()
       child.stderr?.destroy()
+      if (child.exitCode !== null || child.signalCode !== null) {
+        rejectOnce(message)
+        return
+      }
+      signalChild(child, 'SIGTERM')
+      killTimer = setTimeout(() => {
+        signalChild(child, 'SIGKILL')
+        forceTimer = setTimeout(() => rejectOnce(message), killGraceMs)
+        forceTimer.unref()
+      }, killGraceMs)
     }
 
-    const timer =
+    const timeoutTimer =
       options.timeoutMs !== undefined
         ? setTimeout(() => {
-            timedOut = true
-            terminateChild()
-            finishError(`${tool} timed out after ${options.timeoutMs}ms.`)
+            abortChild(`${tool} timed out after ${options.timeoutMs}ms.`)
           }, options.timeoutMs)
         : undefined
-    timer?.unref()
+    timeoutTimer?.unref()
 
     const maxBytes = options.maxOutputBytes
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (abortReason !== undefined) return
       stdoutBytes += chunk.byteLength
       if (maxBytes !== undefined && stdoutBytes > maxBytes) {
-        overflowed = true
-        terminateChild()
-        finishError(`${tool} output exceeded ${maxBytes} bytes.`)
+        abortChild(`${tool} output exceeded ${maxBytes} bytes.`)
         return
       }
       stdoutChunks.push(chunk)
     })
     child.stderr?.on('data', (chunk: Buffer) => {
+      if (abortReason !== undefined) return
       stderrBytes += chunk.byteLength
       if (maxBytes !== undefined && stderrBytes > maxBytes) {
-        overflowed = true
-        terminateChild()
-        finishError(`${tool} output exceeded ${maxBytes} bytes.`)
+        abortChild(`${tool} output exceeded ${maxBytes} bytes.`)
         return
       }
       stderrChunks.push(chunk)
     })
     child.once('error', (error: Error) => {
-      finishError(`cannot run ${tool}: ${error.message}.`)
+      rejectOnce(`cannot run ${tool}: ${error.message}.`)
+    })
+    child.once('exit', () => {
+      if (abortReason !== undefined) rejectOnce(abortReason)
     })
     child.once('close', (code, signal) => {
-      if (settled || timedOut || overflowed) return
+      if (abortReason !== undefined) {
+        rejectOnce(abortReason)
+        return
+      }
+      if (settled) return
       settled = true
-      if (timer !== undefined) clearTimeout(timer)
+      clearTimers()
       if (code === null) {
         rejectRun(new GateError(`${tool} was killed by ${signal ?? 'a signal'}.`))
         return
@@ -227,6 +251,14 @@ function runBoundedProcess(
       })
     })
   })
+}
+
+function signalChild(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): void {
+  try {
+    child.kill(signal)
+  } catch {
+    // Already exited.
+  }
 }
 
 function ancestors(from: string): string[] {

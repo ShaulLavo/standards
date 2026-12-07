@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import {
@@ -56,23 +56,56 @@ describe('standards audit parsers (captured native output shapes)', () => {
     expect(parseBunAuditJson('not json').ok).toBe(false)
   })
 
-  test('parses cargo audit --json with CVSS mapping and unknown fallback', () => {
+  test('parses native cargo audit --json CVSS vectors (3.1, 3.0, 4.0, 2.0) and unknown fallback', () => {
     const sample = JSON.stringify({
+      database: { 'advisory-count': 1, 'last-commit': '0000000', 'last-updated': '2026-01-01' },
+      lockfile: { 'dependency-count': 2 },
+      settings: {
+        target_arch: [],
+        target_os: [],
+        severity: null,
+        ignore: [],
+        informational_security: [],
+      },
       vulnerabilities: {
         found: true,
-        count: 2,
+        count: 5,
         list: [
           {
             advisory: {
               id: 'RUSTSEC-2026-0001',
               package: 'openssl',
               title: 'Critical buffer overflow',
-              cvss: 9.8,
+              cvss: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H',
             },
           },
           {
             advisory: {
               id: 'RUSTSEC-2026-0002',
+              package: 'hyper',
+              title: 'High CVSS 3.0 issue',
+              cvss: 'CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N',
+            },
+          },
+          {
+            advisory: {
+              id: 'RUSTSEC-2026-0003',
+              package: 'ring',
+              title: 'Critical CVSS 4.0 issue',
+              cvss: 'CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N',
+            },
+          },
+          {
+            advisory: {
+              id: 'RUSTSEC-2026-0004',
+              package: 'legacy',
+              title: 'High CVSS 2.0 issue',
+              cvss: 'AV:N/AC:L/Au:N/C:P/I:P/A:P',
+            },
+          },
+          {
+            advisory: {
+              id: 'RUSTSEC-2026-0005',
               package: 'time',
               title: 'Unspecified severity issue',
               cvss: null,
@@ -95,6 +128,27 @@ describe('standards audit parsers (captured native output shapes)', () => {
         {
           ecosystem: 'cargo',
           id: 'RUSTSEC-2026-0002',
+          pkg: 'hyper',
+          severity: 'high',
+          title: 'High CVSS 3.0 issue',
+        },
+        {
+          ecosystem: 'cargo',
+          id: 'RUSTSEC-2026-0003',
+          pkg: 'ring',
+          severity: 'critical',
+          title: 'Critical CVSS 4.0 issue',
+        },
+        {
+          ecosystem: 'cargo',
+          id: 'RUSTSEC-2026-0004',
+          pkg: 'legacy',
+          severity: 'high',
+          title: 'High CVSS 2.0 issue',
+        },
+        {
+          ecosystem: 'cargo',
+          id: 'RUSTSEC-2026-0005',
           pkg: 'time',
           severity: 'unknown',
           title: 'Unspecified severity issue',
@@ -103,10 +157,19 @@ describe('standards audit parsers (captured native output shapes)', () => {
     })
   })
 
-  test('parses govulncheck -json requiring config frame and symbol-level trace[0].function reachability', () => {
-    // Missing config frame is rejected as malformed.
+  test('parses govulncheck -json requiring config protocol_version, valid finding frames, and symbol-level reachability', () => {
+    // Missing or invalid config header frame is rejected as malformed.
     expect(parseGovulncheckJson('').ok).toBe(false)
     expect(parseGovulncheckJson('{"progress":{"message":"Scanning"}}\n').ok).toBe(false)
+    expect(parseGovulncheckJson('{"config":{}}\n').ok).toBe(false)
+    // Malformed finding trace field (non-string function) is rejected instead of ignored.
+    const malformedTrace = [
+      JSON.stringify({ config: { protocol_version: 'v1.0.0' } }),
+      JSON.stringify({
+        finding: { osv: 'GO-FIXTURE', trace: [{ module: 'example.com/m', function: 42 }] },
+      }),
+    ].join('\n')
+    expect(parseGovulncheckJson(malformedTrace).ok).toBe(false)
 
     // Pretty-printed concatenated JSON objects: module-only and import-only findings are ignored;
     // symbol-level finding with trace[0].function is kept.
@@ -197,7 +260,35 @@ describe('standards audit CLI behavior', () => {
     expect(critOnly.stderr).toContain('1 critical (bun)')
   })
 
-  test('govulncheck exit 0 with symbol-level findings trips --fail-on high (deduped), while import-only findings pass, and --fail-on critical ignores unknown severity', async () => {
+  test('cargo audit native CVSS 3.1 vector trips --fail-on critical', async () => {
+    const project = join(scratch, 'cargo-proj')
+    const binDir = join(scratch, 'cargo-bins')
+    mkdirSync(project, { recursive: true })
+    writeFileSync(join(project, 'Cargo.lock'), 'version = 4\n')
+    writeFakeBin(
+      binDir,
+      'cargo',
+      `console.log(JSON.stringify({
+        vulnerabilities: {
+          found: true,
+          count: 1,
+          list: [{
+            advisory: {
+              id: 'RUSTSEC-2026-9999',
+              package: 'openssl',
+              title: 'Native CVSS 3.1 critical issue',
+              cvss: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H'
+            }
+          }]
+        }
+      })); process.exit(1);`,
+    )
+    const crit = await runAuditCli(['--eco', 'cargo', '--fail-on', 'critical'], project, binDir)
+    expect(crit.exitCode).toBe(1)
+    expect(crit.stderr).toContain('1 critical (cargo)')
+  })
+
+  test('govulncheck exit 0 deduplicates OSV across modules, ignores import-only findings, and fails closed on malformed frames or nonzero exits', async () => {
     const project = join(scratch, 'go-proj')
     const binDir = join(scratch, 'go-bins')
     mkdirSync(project, { recursive: true })
@@ -216,14 +307,14 @@ describe('standards audit CLI behavior', () => {
     expect(importOnly.exitCode).toBe(0)
     expect(importOnly.stdout).toContain('0 low+ advisories (go)')
 
-    // Duplicate symbol-level traces with unknown severity deduplicate to 1, fail --fail-on high, pass --fail-on critical.
+    // Duplicate symbol-level traces for one OSV across different modules deduplicate to 1.
     writeFakeBin(
       binDir,
       'govulncheck',
       `console.log(JSON.stringify({ config: { protocol_version: 'v1.0.0' } }));
        console.log(JSON.stringify({ osv: { id: 'GO-2026-0009', summary: 'Called vuln' } }));
-       console.log(JSON.stringify({ finding: { osv: 'GO-2026-0009', trace: [{ module: 'example.com/v', function: 'Fn1' }] } }));
-       console.log(JSON.stringify({ finding: { osv: 'GO-2026-0009', trace: [{ module: 'example.com/v', function: 'Fn2' }] } }));
+       console.log(JSON.stringify({ finding: { osv: 'GO-2026-0009', trace: [{ module: 'example.com/a', function: 'Fn1' }] } }));
+       console.log(JSON.stringify({ finding: { osv: 'GO-2026-0009', trace: [{ module: 'example.com/b', function: 'Fn2' }] } }));
        process.exit(0);`,
     )
     const highFail = await runAuditCli(['--fail-on', 'high'], project, binDir)
@@ -233,6 +324,69 @@ describe('standards audit CLI behavior', () => {
     const critPass = await runAuditCli(['--fail-on', 'critical'], project, binDir)
     expect(critPass.exitCode).toBe(0)
     expect(critPass.stdout).toContain('0 critical+ advisories (go)')
+
+    // Malformed config (missing protocol_version), malformed trace field, and nonzero exit 3 all fail closed.
+    writeFakeBin(binDir, 'govulncheck', `console.log('{"config":{}}'); process.exit(0);`)
+    expect(
+      (await runAuditCli(['--eco', 'go', '--fail-on', 'high'], project, binDir)).exitCode,
+    ).toBe(2)
+
+    writeFakeBin(
+      binDir,
+      'govulncheck',
+      `console.log(JSON.stringify({ config: { protocol_version: 'v1.0.0' } }));
+       console.log(JSON.stringify({ finding: { osv: 'GO-FIXTURE', trace: [{ module: 'example.com/m', function: 42 }] } }));
+       process.exit(0);`,
+    )
+    expect(
+      (await runAuditCli(['--eco', 'go', '--fail-on', 'high'], project, binDir)).exitCode,
+    ).toBe(2)
+
+    writeFakeBin(
+      binDir,
+      'govulncheck',
+      `console.log(JSON.stringify({ config: { protocol_version: 'v1.0.0' } }));
+       process.exit(3);`,
+    )
+    expect(
+      (await runAuditCli(['--eco', 'go', '--fail-on', 'high'], project, binDir)).exitCode,
+    ).toBe(2)
+  })
+
+  test('redacts credentials in scanner diagnostics across advisory details, blocking stderr, and failure excerpts', async () => {
+    const project = join(scratch, 'secret-proj')
+    const binDir = join(scratch, 'secret-bin')
+    const advisoryReport = join(scratch, 'secret-advisory-report')
+    const blockingReport = join(scratch, 'secret-blocking-report')
+    mkdirSync(project, { recursive: true })
+    writeFileSync(join(project, 'bun.lock'), '')
+    const token = 'fixture-only-value-12345'
+    writeFakeBin(
+      binDir,
+      'bun',
+      `console.error('scanner rejected settings: Bearer ${token} raw=${token}'); process.exit(2);`,
+    )
+
+    const advisory = await runAuditCli([], project, binDir, {
+      GITHUB_TOKEN: token,
+      STANDARDS_REPORT_DIR: advisoryReport,
+    })
+    expect(advisory.exitCode).toBe(0)
+    const advisoryRecord = readReportDir(advisoryReport).gates[0]
+    expect(advisoryRecord?.details).toContain('Bearer \\[REDACTED\\]')
+    expect(advisoryRecord?.details).toContain('raw=\\[REDACTED\\]')
+    expect(advisoryRecord?.details).not.toContain(token)
+
+    const blocking = await runAuditCli(['--fail-on', 'high'], project, binDir, {
+      GITHUB_TOKEN: token,
+      STANDARDS_REPORT_DIR: blockingReport,
+    })
+    expect(blocking.exitCode).toBe(2)
+    expect(blocking.stderr).toContain('[REDACTED]')
+    expect(blocking.stderr).not.toContain(token)
+    const blockingRecord = readReportDir(blockingReport).gates[0]
+    expect(blockingRecord?.excerpt).not.toContain(token)
+    expect(blockingRecord?.summary).not.toContain(token)
   })
 
   test('requires Cargo.lock even with --eco cargo, fails closed on zero lockfiles, and distinguishes unavailable from clean', async () => {
@@ -266,28 +420,69 @@ describe('standards audit CLI behavior', () => {
     expect(blockingErr.exitCode).toBe(2)
   })
 
-  test('bounds oversized scanner output and timeouts via runProcess', async () => {
+  test('bounds oversized scanner output and timeouts via runProcess and kills SIGTERM-ignoring children', async () => {
     const project = join(scratch, 'bound-proj')
     const binDir = join(scratch, 'bound-bin')
+    const overflowPidFile = join(scratch, 'overflow.pid')
+    const timeoutPidFile = join(scratch, 'timeout.pid')
     mkdirSync(project, { recursive: true })
     writeFileSync(join(project, 'bun.lock'), '')
 
-    // Oversized output fails closed under --fail-on.
-    writeFakeBin(binDir, 'bun', "process.stdout.write('x'.repeat(5000));")
     const origPath = process.env.PATH
     process.env.PATH = `${binDir}${delimiter}${origPath ?? ''}`
     try {
+      // Child ignores SIGTERM and floods stdout beyond maxOutputBytes -> must be dead when rejected.
+      writeFakeBin(
+        binDir,
+        'bun',
+        `const fs = require('node:fs');
+         process.on('SIGTERM', () => {});
+         fs.writeFileSync(${JSON.stringify(overflowPidFile)}, String(process.pid));
+         process.stdout.write('x'.repeat(5000));
+         setInterval(() => {}, 1000);`,
+      )
       await expect(
-        audit(project, ['--fail-on', 'high'], { timeoutMs: 5000, maxOutputBytes: 1024 }),
+        audit(project, ['--fail-on', 'high'], {
+          timeoutMs: 5000,
+          maxOutputBytes: 1024,
+          killGraceMs: 100,
+        }),
       ).rejects.toThrow('output exceeded 1024 bytes')
+      assertProcessDead(overflowPidFile)
 
-      writeFakeBin(binDir, 'bun', 'setTimeout(() => {}, 5000);')
+      // Child ignores SIGTERM and stalls beyond timeoutMs -> must be dead when rejected.
+      writeFakeBin(
+        binDir,
+        'bun',
+        `const fs = require('node:fs');
+         process.on('SIGTERM', () => {});
+         fs.writeFileSync(${JSON.stringify(timeoutPidFile)}, String(process.pid));
+         setInterval(() => {}, 1000);`,
+      )
       await expect(
-        audit(project, ['--fail-on', 'high'], { timeoutMs: 120, maxOutputBytes: 4096 }),
-      ).rejects.toThrow('timed out after 120ms')
+        audit(project, ['--fail-on', 'high'], {
+          timeoutMs: 600,
+          maxOutputBytes: 4096,
+          killGraceMs: 100,
+        }),
+      ).rejects.toThrow('timed out after 600ms')
+      assertProcessDead(timeoutPidFile)
     } finally {
       process.env.PATH = origPath
     }
     expect(CLI).toContain('dist/cli.js')
   })
 })
+
+function assertProcessDead(pidFile: string): void {
+  const pid = Number(readFileSync(pidFile, 'utf8').trim())
+  expect(Number.isInteger(pid) && pid > 0).toBe(true)
+  let alive = false
+  try {
+    process.kill(pid, 0)
+    alive = true
+  } catch {
+    alive = false
+  }
+  expect(alive).toBe(false)
+}

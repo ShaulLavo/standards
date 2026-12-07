@@ -1,10 +1,12 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
+import { CVSS20, CVSS30, CVSS31, CVSS40 } from '@pandatix/js-cvss'
 import { isRecord } from '../files.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { runProcess, type RunProcessOptions } from '../package.ts'
 import { escapeTableCell, recordGateNote } from '../report.ts'
+import { collectEnvSecrets, redactSecrets } from '../report-warnings.ts'
 
 type AuditEcosystem = 'bun' | 'cargo' | 'go'
 type AuditSeverity = 'critical' | 'high' | 'moderate' | 'low' | 'unknown'
@@ -188,7 +190,12 @@ async function runBunAudit(
   }
   const parsed = parseBunAuditJson(run.value.stdout)
   if (!parsed.ok) {
-    return { ecosystem: 'bun', status: 'unavailable', advisories: [], reason: parsed.reason }
+    return {
+      ecosystem: 'bun',
+      status: 'unavailable',
+      advisories: [],
+      reason: redactDiagnostic(parsed.reason),
+    }
   }
   return {
     ecosystem: 'bun',
@@ -228,7 +235,12 @@ async function runCargoAudit(
   }
   const parsed = parseCargoAuditJson(run.value.stdout)
   if (!parsed.ok) {
-    return { ecosystem: 'cargo', status: 'unavailable', advisories: [], reason: parsed.reason }
+    return {
+      ecosystem: 'cargo',
+      status: 'unavailable',
+      advisories: [],
+      reason: redactDiagnostic(parsed.reason),
+    }
   }
   return {
     ecosystem: 'cargo',
@@ -250,7 +262,8 @@ async function runGoAudit(
     processOptions,
   )
   if (!run.ok) return { ecosystem: 'go', status: run.status, advisories: [], reason: run.reason }
-  if (run.value.exitCode !== 0 && run.value.exitCode !== 3) {
+  // govulncheck -json exits 0 for completed scans even when vulnerabilities are found.
+  if (run.value.exitCode !== 0) {
     return {
       ecosystem: 'go',
       status: 'unavailable',
@@ -260,7 +273,12 @@ async function runGoAudit(
   }
   const parsed = parseGovulncheckJson(run.value.stdout)
   if (!parsed.ok) {
-    return { ecosystem: 'go', status: 'unavailable', advisories: [], reason: parsed.reason }
+    return {
+      ecosystem: 'go',
+      status: 'unavailable',
+      advisories: [],
+      reason: redactDiagnostic(parsed.reason),
+    }
   }
   return {
     ecosystem: 'go',
@@ -287,12 +305,12 @@ async function tryRunAuditProcess(
     const value = await runProcess(label, command, args, cwd, undefined, processOptions)
     return { ok: true, value }
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error)
-    const missing = /\bENOENT\b/.test(reason)
+    const rawReason = error instanceof Error ? error.message : String(error)
+    const missing = /\bENOENT\b/.test(rawReason)
     return {
       ok: false,
       status: missing ? 'skipped_missing_tool' : 'unavailable',
-      reason,
+      reason: redactDiagnostic(rawReason),
     }
   }
 }
@@ -302,8 +320,12 @@ function isCargoSubcommandMissing(exitCode: number, stderr: string): boolean {
 }
 
 function firstLineOrExit(stderr: string, exitCode: number): string {
-  const first = stderr.trim().split(/\r?\n/, 1)[0]?.trim()
+  const first = redactDiagnostic(stderr).trim().split(/\r?\n/, 1)[0]?.trim()
   return first !== undefined && first !== '' ? first : `exited with code ${exitCode}`
+}
+
+function redactDiagnostic(text: string): string {
+  return redactSecrets(text, collectEnvSecrets())
 }
 
 type ParseAdvisoriesResult =
@@ -393,28 +415,26 @@ export function parseCargoAuditJson(stdout: string): ParseAdvisoriesResult {
 }
 
 /**
- * Parses concatenated `govulncheck -json ./...` JSON objects. Requires a valid `config` frame,
- * filters to symbol-level reachable findings (`trace[0].function` non-empty), and maps OSV
- * metadata (falling back to `unknown` severity when Go's OSV record omits severity).
+ * Parses concatenated `govulncheck -json ./...` JSON objects. Requires an initial `config` frame
+ * with `protocol_version`, strictly validates known `osv` and `finding` frames, filters to
+ * symbol-level reachable findings (`trace[0].function` non-empty), and maps OSV metadata
+ * (falling back to `unknown` severity when Go's OSV record omits severity).
  */
 export function parseGovulncheckJson(stdout: string): ParseAdvisoriesResult {
   const frames = parseConcatenatedJsonObjects(stdout)
   if (!frames.ok) return frames
-  let sawConfig = false
+  if (frames.objects.length === 0 || !isValidGoConfigFrame(frames.objects[0])) {
+    return {
+      ok: false,
+      reason: 'malformed govulncheck JSON: missing or invalid config header frame',
+    }
+  }
   const osvById = new Map<string, Record<string, unknown>>()
   const reachableFindings: { readonly osvId: string; readonly pkg: string }[] = []
 
   for (const frame of frames.objects) {
-    if (isRecord(frame.config)) sawConfig = true
-    if (isRecord(frame.osv) && typeof frame.osv.id === 'string' && frame.osv.id.trim() !== '') {
-      osvById.set(frame.osv.id.trim(), frame.osv)
-    }
-    const reachable = extractReachableGoFinding(frame.finding)
-    if (reachable !== undefined) reachableFindings.push(reachable)
-  }
-
-  if (!sawConfig) {
-    return { ok: false, reason: 'malformed govulncheck JSON: missing config frame' }
+    const checked = processGovulncheckFrame(frame, osvById, reachableFindings)
+    if (!checked.ok) return checked
   }
 
   const advisories: AuditAdvisory[] = reachableFindings.map((finding) => {
@@ -435,16 +455,72 @@ export function parseGovulncheckJson(stdout: string): ParseAdvisoriesResult {
   return { ok: true, advisories }
 }
 
-function extractReachableGoFinding(
+function isValidGoConfigFrame(frame: Record<string, unknown> | undefined): boolean {
+  if (frame === undefined || !isRecord(frame.config)) return false
+  return (
+    typeof frame.config.protocol_version === 'string' && frame.config.protocol_version.trim() !== ''
+  )
+}
+
+function processGovulncheckFrame(
+  frame: Record<string, unknown>,
+  osvById: Map<string, Record<string, unknown>>,
+  reachableFindings: { readonly osvId: string; readonly pkg: string }[],
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  if (frame.config !== undefined && !isValidGoConfigFrame(frame)) {
+    return { ok: false, reason: 'malformed govulncheck JSON: invalid config frame' }
+  }
+  if (frame.osv !== undefined) {
+    if (!isRecord(frame.osv) || typeof frame.osv.id !== 'string' || frame.osv.id.trim() === '') {
+      return { ok: false, reason: 'malformed govulncheck JSON: invalid osv frame' }
+    }
+    osvById.set(frame.osv.id.trim(), frame.osv)
+  }
+  if (frame.finding !== undefined) {
+    const parsedFinding = parseGoFindingFrame(frame.finding)
+    if (!parsedFinding.ok) return parsedFinding
+    if (parsedFinding.reachable !== undefined) reachableFindings.push(parsedFinding.reachable)
+  }
+  return { ok: true }
+}
+
+function parseGoFindingFrame(
   raw: unknown,
-): { readonly osvId: string; readonly pkg: string } | undefined {
-  if (!isRecord(raw) || typeof raw.osv !== 'string' || raw.osv.trim() === '') return undefined
-  if (!Array.isArray(raw.trace) || raw.trace.length === 0) return undefined
-  const topFrame = raw.trace[0]
-  if (!isRecord(topFrame)) return undefined
-  // Symbol-level reachability requires trace[0].function; module-only and import-only findings lack it.
-  if (typeof topFrame.function !== 'string' || topFrame.function.trim() === '') return undefined
-  return { osvId: raw.osv.trim(), pkg: resolveGoTracePackage(topFrame) }
+):
+  | { readonly ok: true; readonly reachable?: { readonly osvId: string; readonly pkg: string } }
+  | { readonly ok: false; readonly reason: string } {
+  if (!isRecord(raw) || typeof raw.osv !== 'string' || raw.osv.trim() === '') {
+    return { ok: false, reason: 'malformed govulncheck JSON: invalid finding osv id' }
+  }
+  if (!Array.isArray(raw.trace)) {
+    return { ok: false, reason: 'malformed govulncheck JSON: finding trace must be an array' }
+  }
+  for (const entry of raw.trace) {
+    if (!isValidGoTraceEntry(entry)) {
+      return { ok: false, reason: 'malformed govulncheck JSON: invalid finding trace entry' }
+    }
+  }
+  if (raw.trace.length === 0) return { ok: true }
+  const topFrame = raw.trace[0] as Record<string, unknown>
+  // Symbol-level reachability requires non-empty trace[0].function; module-only and import-only findings omit it.
+  if (typeof topFrame.function !== 'string' || topFrame.function.trim() === '') {
+    return { ok: true }
+  }
+  return { ok: true, reachable: { osvId: raw.osv.trim(), pkg: resolveGoTracePackage(topFrame) } }
+}
+
+function isValidGoTraceEntry(entry: unknown): boolean {
+  if (!isRecord(entry)) return false
+  return (
+    isOptionalString(entry.function) &&
+    isOptionalString(entry.module) &&
+    isOptionalString(entry.package) &&
+    isOptionalString(entry.receiver)
+  )
+}
+
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === 'string'
 }
 
 function resolveGoTracePackage(frame: Record<string, unknown>): string {
@@ -539,19 +615,33 @@ function severityFromCvss(raw: unknown): AuditSeverity {
   }
   if (typeof raw !== 'string') return 'unknown'
   const trimmed = raw.trim()
+  if (trimmed === '') return 'unknown'
   const numeric = Number(trimmed)
-  if (trimmed !== '' && Number.isFinite(numeric)) {
+  if (Number.isFinite(numeric)) {
     return severityFromScore(numeric)
   }
-  return 'unknown'
+  const vectorScore = scoreFromCvssVector(trimmed)
+  return vectorScore !== undefined ? severityFromScore(vectorScore) : 'unknown'
+}
+
+function scoreFromCvssVector(vector: string): number | undefined {
+  try {
+    if (vector.startsWith('CVSS:3.1/')) return new CVSS31(vector).BaseScore()
+    if (vector.startsWith('CVSS:3.0/')) return new CVSS30(vector).BaseScore()
+    if (vector.startsWith('CVSS:4.0/')) return new CVSS40(vector).Score()
+    if (vector.startsWith('AV:')) return new CVSS20(vector).BaseScore()
+    return undefined
+  } catch {
+    return undefined
+  }
 }
 
 function severityFromScore(score: number): AuditSeverity {
+  if (score < 0 || score > 10) return 'unknown'
   if (score >= 9.0) return 'critical'
   if (score >= 7.0) return 'high'
   if (score >= 4.0) return 'moderate'
-  if (score >= 0) return 'low'
-  return 'unknown'
+  return 'low'
 }
 
 function severityFromGoOsv(osv: Record<string, unknown>): AuditSeverity {
@@ -585,7 +675,7 @@ function filterAndDedupeAdvisories(
   const out: AuditAdvisory[] = []
   for (const adv of advisories) {
     if (!matchesThreshold(adv.severity, threshold)) continue
-    const key = `${adv.ecosystem}\0${adv.id}\0${adv.pkg}`
+    const key = adv.ecosystem === 'go' ? `go\0${adv.id}` : `${adv.ecosystem}\0${adv.id}\0${adv.pkg}`
     if (seen.has(key)) continue
     seen.add(key)
     out.push(adv)
