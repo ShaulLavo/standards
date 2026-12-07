@@ -164,7 +164,7 @@ function addFunctions(
 }
 
 /** Flattens nested functions depth-first in parent-before-child order with normalized paths. */
-export function flattenFunctions(report: Report): FunctionEntry[] {
+export function flattenFunctions(report: Pick<Report, 'files'>): FunctionEntry[] {
   const entries: FunctionEntry[] = []
   for (const file of report.files) {
     addFunctions(entries, file.path.replace(/^(?:\.\/)+/, ''), file.functions, [])

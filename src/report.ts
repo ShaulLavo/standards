@@ -18,12 +18,20 @@ import {
   validateProducerJob,
   type ArtifactScope,
   type ArtifactSize,
+  type ComplexityHotspot,
   type ComplexityScopeKind,
   type ComplexitySnapshot,
   type GateMetrics,
 } from './report-metrics.ts'
 
-export type { ArtifactScope, ArtifactSize, ComplexityScopeKind, ComplexitySnapshot, GateMetrics }
+export type {
+  ArtifactScope,
+  ArtifactSize,
+  ComplexityHotspot,
+  ComplexityScopeKind,
+  ComplexitySnapshot,
+  GateMetrics,
+}
 
 export type GateStatus = 'pass' | 'findings' | 'failed'
 export type ReportStatus = 'success' | 'failure' | 'cancelled'

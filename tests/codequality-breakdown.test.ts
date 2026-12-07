@@ -1,5 +1,9 @@
 import { expect, test } from 'bun:test'
-import { classifyPath, summarizeBreakdowns } from '../src/codequality/breakdown.ts'
+import {
+  classifyPath,
+  summarizeBreakdowns,
+  summarizeHotspots,
+} from '../src/codequality/breakdown.ts'
 import type { FileReport, FunctionReport } from '../src/codequality/report.ts'
 
 function fn(
@@ -126,56 +130,79 @@ test('every file and recursive function is counted once in each independently sc
       label: 'production',
       fileCount: 5,
       functionCount: 7,
-      cognitive: { max: 11, p95: 11 },
-      cyclomatic: { max: 6, p95: 6 },
+      cognitive: { max: 11, median: 4, p95: 11 },
+      cyclomatic: { max: 6, median: 3, p95: 6 },
     },
     {
       label: 'tests',
       fileCount: 1,
       functionCount: 1,
-      cognitive: { max: 9, p95: 9 },
-      cyclomatic: { max: 8, p95: 8 },
+      cognitive: { max: 9, median: 9, p95: 9 },
+      cyclomatic: { max: 8, median: 8, p95: 8 },
     },
     {
       label: 'tooling',
       fileCount: 1,
       functionCount: 1,
-      cognitive: { max: 3, p95: 3 },
-      cyclomatic: { max: 2, p95: 2 },
+      cognitive: { max: 3, median: 3, p95: 3 },
+      cyclomatic: { max: 2, median: 2, p95: 2 },
     },
   ])
   expect(result.modules.find((group) => group.label === 'packages/core')).toEqual({
     label: 'packages/core',
     fileCount: 2,
     functionCount: 4,
-    cognitive: { max: 11, p95: 11 },
-    cyclomatic: { max: 5, p95: 5 },
+    cognitive: { max: 11, median: 2, p95: 11 },
+    cyclomatic: { max: 5, median: 3, p95: 5 },
   })
   expect(result.languages.find((group) => group.label === 'TypeScript')).toEqual({
     label: 'TypeScript',
     fileCount: 3,
     functionCount: 5,
-    cognitive: { max: 11, p95: 11 },
-    cyclomatic: { max: 5, p95: 5 },
+    cognitive: { max: 11, median: 3, p95: 11 },
+    cyclomatic: { max: 5, median: 3, p95: 5 },
   })
   expect(summarizeBreakdowns({ files: files.toReversed() })).toEqual(result)
   expect(JSON.stringify(files)).toBe(original)
 })
 
-test('P95 uses the nearest rank within each group, independently for both metrics', () => {
+test('P95 and median use the nearest rank within each group, independently for both metrics', () => {
   const functions = Array.from({ length: 20 }, (_, index) => fn(index + 1, 40 - index))
   const result = summarizeBreakdowns({
     files: [file('src/main.ts', functions), file('tools/probe.rs', [fn(1000, 2000)])],
   })
-  expect(result.areas[0]?.cognitive).toEqual({ max: 20, p95: 19 })
-  expect(result.areas[0]?.cyclomatic).toEqual({ max: 40, p95: 39 })
+  expect(result.areas[0]?.cognitive).toEqual({ max: 20, median: 10, p95: 19 })
+  expect(result.areas[0]?.cyclomatic).toEqual({ max: 40, median: 30, p95: 39 })
   expect(result.languages.find((group) => group.label === 'Rust')?.cognitive).toEqual({
     max: 1000,
+    median: 1000,
     p95: 1000,
   })
   expect(result.modules.find((group) => group.label === 'src')?.cognitive).toEqual({
     max: 20,
+    median: 10,
     p95: 19,
+  })
+
+  // Odd length (3): nearest-rank median is index ceil(1.5)-1 = 1; even length (2): index ceil(1)-1 = 0.
+  const parity = summarizeBreakdowns({
+    files: [
+      file('src/odd.ts', [fn(10, 30), fn(2, 10), fn(6, 20)]),
+      file('tools/even.ts', [fn(10, 40), fn(2, 10)]),
+      file('tests/single.test.ts', [fn(7, 9)]),
+    ],
+  })
+  expect(parity.areas.find((group) => group.label === 'production')).toMatchObject({
+    cognitive: { max: 10, median: 6, p95: 10 },
+    cyclomatic: { max: 30, median: 20, p95: 30 },
+  })
+  expect(parity.areas.find((group) => group.label === 'tooling')).toMatchObject({
+    cognitive: { max: 10, median: 2, p95: 10 },
+    cyclomatic: { max: 40, median: 10, p95: 40 },
+  })
+  expect(parity.areas.find((group) => group.label === 'tests')).toMatchObject({
+    cognitive: { max: 7, median: 7, p95: 7 },
+    cyclomatic: { max: 9, median: 9, p95: 9 },
   })
 })
 
@@ -186,9 +213,209 @@ test('type-only groups remain visible with zero functions and empty input has no
     expect(groups[0]).toMatchObject({
       fileCount: 1,
       functionCount: 0,
-      cognitive: { max: 0, p95: 0 },
-      cyclomatic: { max: 0, p95: 0 },
+      cognitive: { max: 0, median: 0, p95: 0 },
+      cyclomatic: { max: 0, median: 0, p95: 0 },
     })
   }
   expect(summarizeBreakdowns({ files: [] })).toEqual({ areas: [], languages: [], modules: [] })
+})
+
+test('summarizeHotspots caps production at 25 and non-production at 10, formats ancestors, normalizes paths, and tie-breaks deterministically', () => {
+  const prodFunctions: FunctionReport[] = Array.from({ length: 30 }, (_, index) => ({
+    name: `prod${index}`,
+    kind: 'function',
+    line: index + 1,
+    cognitive: index + 1,
+    cyclomatic: index + 2,
+  }))
+  const testFunctions: FunctionReport[] = Array.from({ length: 8 }, (_, index) => ({
+    name: `test${index}`,
+    kind: 'function',
+    line: index + 1,
+    cognitive: (index + 1) * 2,
+    cyclomatic: index + 1,
+  }))
+  const toolFunctions: FunctionReport[] = Array.from({ length: 6 }, (_, index) => ({
+    name: `tool${index}`,
+    kind: 'function',
+    line: index + 1,
+    cognitive: index * 3 + 1,
+    cyclomatic: index + 2,
+  }))
+
+  const capped = summarizeHotspots({
+    files: [
+      file('./src/prod.ts', prodFunctions),
+      file('tests/suite.test.ts', testFunctions),
+      file('scripts/build.ts', toolFunctions),
+    ],
+  })
+  expect(capped).toHaveLength(35)
+  const prodSlice = capped.slice(0, 25)
+  const nonProdSlice = capped.slice(25)
+  expect(prodSlice.every((entry) => entry.area === 'production')).toBe(true)
+  expect(nonProdSlice.every((entry) => entry.area !== 'production')).toBe(true)
+  expect(prodSlice[0]?.name).toBe('prod29')
+  expect(prodSlice[0]?.cognitive).toBe(30)
+  expect(prodSlice[24]?.name).toBe('prod5')
+  expect(prodSlice[24]?.cognitive).toBe(6)
+  // Top non-production scores across tests (16,14,12,10,8,6,4,2) and tooling (16,13,10,7,4,1):
+  // Highest are test7 (16, cyc 8) vs tool5 (16, cyc 7) -> test7 first by cyclomatic DESC.
+  expect(
+    nonProdSlice.map((entry) => `${entry.name}:${entry.cognitive}:${entry.cyclomatic}`),
+  ).toEqual([
+    'test7:16:8',
+    'tool5:16:7',
+    'test6:14:7',
+    'tool4:13:6',
+    'test5:12:6',
+    'tool3:10:5',
+    'test4:10:5',
+    'test3:8:4',
+    'tool2:7:4',
+    'test2:6:3',
+  ])
+
+  // Nested ancestors, anonymous fallback, path normalization on win32, and tie-breaking:
+  // cognitive DESC, cyclomatic DESC, path ASC, line ASC, name ASC, kind ASC.
+  const nestedAndTies = summarizeHotspots(
+    {
+      files: [
+        file('.\\packages\\core\\b.ts', [
+          { name: 'same', kind: 'method', line: 5, cognitive: 10, cyclomatic: 4 },
+          { name: 'same', kind: 'arrow', line: 5, cognitive: 10, cyclomatic: 4 },
+          { name: 'alpha', kind: 'function', line: 5, cognitive: 10, cyclomatic: 4 },
+          { name: 'earlier', kind: 'function', line: 2, cognitive: 10, cyclomatic: 4 },
+        ]),
+        file('././packages/core/a.ts', [
+          {
+            name: 'outer',
+            kind: 'function',
+            line: 10,
+            cognitive: 10,
+            cyclomatic: 4,
+            children: [
+              { name: 'inner', kind: 'arrow', line: 12, cognitive: 10, cyclomatic: 6 },
+              { name: '   ', kind: 'arrow', line: 14, cognitive: 10, cyclomatic: 5 },
+            ],
+          },
+          { name: '  ', kind: 'arrow', line: 20, cognitive: 11, cyclomatic: 2 },
+        ]),
+      ],
+    },
+    'win32',
+  )
+  expect(nestedAndTies).toEqual([
+    {
+      path: 'packages/core/a.ts',
+      name: '<anonymous>',
+      kind: 'arrow',
+      line: 20,
+      area: 'production',
+      module: 'packages/core',
+      language: 'TypeScript',
+      cognitive: 11,
+      cyclomatic: 2,
+    },
+    {
+      path: 'packages/core/a.ts',
+      name: 'outer / inner',
+      kind: 'arrow',
+      line: 12,
+      area: 'production',
+      module: 'packages/core',
+      language: 'TypeScript',
+      cognitive: 10,
+      cyclomatic: 6,
+    },
+    {
+      path: 'packages/core/a.ts',
+      name: 'outer',
+      kind: 'arrow',
+      line: 14,
+      area: 'production',
+      module: 'packages/core',
+      language: 'TypeScript',
+      cognitive: 10,
+      cyclomatic: 5,
+    },
+    {
+      path: 'packages/core/a.ts',
+      name: 'outer',
+      kind: 'function',
+      line: 10,
+      area: 'production',
+      module: 'packages/core',
+      language: 'TypeScript',
+      cognitive: 10,
+      cyclomatic: 4,
+    },
+    {
+      path: 'packages/core/b.ts',
+      name: 'earlier',
+      kind: 'function',
+      line: 2,
+      area: 'production',
+      module: 'packages/core',
+      language: 'TypeScript',
+      cognitive: 10,
+      cyclomatic: 4,
+    },
+    {
+      path: 'packages/core/b.ts',
+      name: 'alpha',
+      kind: 'function',
+      line: 5,
+      area: 'production',
+      module: 'packages/core',
+      language: 'TypeScript',
+      cognitive: 10,
+      cyclomatic: 4,
+    },
+    {
+      path: 'packages/core/b.ts',
+      name: 'same',
+      kind: 'arrow',
+      line: 5,
+      area: 'production',
+      module: 'packages/core',
+      language: 'TypeScript',
+      cognitive: 10,
+      cyclomatic: 4,
+    },
+    {
+      path: 'packages/core/b.ts',
+      name: 'same',
+      kind: 'method',
+      line: 5,
+      area: 'production',
+      module: 'packages/core',
+      language: 'TypeScript',
+      cognitive: 10,
+      cyclomatic: 4,
+    },
+  ])
+
+  // Unsupported POSIX paths (newlines, literal backslashes) are excluded before ranking so
+  // they neither misreport as another path nor consume slots out of the 25-entry production cap.
+  const validProd = Array.from({ length: 25 }, (_, index) =>
+    file(`src/valid-${index}.ts`, [
+      { name: `v${index}`, kind: 'function', line: 1, cognitive: index + 1, cyclomatic: 2 },
+    ]),
+  )
+  const filtered = summarizeHotspots(
+    {
+      files: validProd.concat(
+        file('src/has\nnewline.ts', [
+          { name: 'hugeNewline', kind: 'function', line: 1, cognitive: 999, cyclomatic: 999 },
+        ]),
+        file('a\\b.ts', [
+          { name: 'hugeBackslash', kind: 'function', line: 1, cognitive: 998, cyclomatic: 998 },
+        ]),
+      ),
+    },
+    'linux',
+  )
+  expect(filtered).toHaveLength(25)
+  expect(filtered.every((entry) => entry.path.startsWith('src/valid-'))).toBe(true)
 })

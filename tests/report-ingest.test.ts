@@ -4,7 +4,15 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parse as parseYaml } from 'yaml'
-import { readReportDir, type GateRecord } from '../src/report.ts'
+import { judgeBaseline, type Produced } from '../src/baseline/gate.ts'
+import { EXIT, GateError, verdict } from '../src/gate.ts'
+import {
+  consumeGateNote,
+  readReportDir,
+  resetGateNote,
+  type ComplexityHotspot,
+  type GateRecord,
+} from '../src/report.ts'
 import { buildIngestPayload, ingestReport, type IngestReportPayload } from '../src/report-ingest.ts'
 import {
   validateGateMetrics,
@@ -369,6 +377,608 @@ describe('structured gate metrics and provenance', () => {
       expect(run.exitCode).toBe(2)
       expect(run.stderr).toContain(expected)
     }
+  })
+
+  test('validates complexity medians, hotspots, baselineAllowed, and suppressions strictly', () => {
+    const validHotspot: ComplexityHotspot = {
+      path: 'src/engine.ts',
+      name: 'run / inner',
+      kind: 'arrow',
+      line: 42,
+      area: 'production',
+      module: 'src',
+      language: 'TypeScript',
+      cognitive: 18,
+      cyclomatic: 9,
+    }
+    const baseSnapshot = {
+      scopeKind: 'overall' as const,
+      scopeName: 'all',
+      files: 10,
+      functions: 40,
+      cognitiveMax: 18,
+      cognitiveP95: 12,
+      cyclomaticMax: 9,
+      cyclomaticP95: 6,
+    }
+
+    // Backwards compatibility: complexity snapshot without medians stays valid.
+    const withoutMedians = validateGateMetrics(
+      { complexity: [baseSnapshot] },
+      { rejectUnknownKeys: true },
+    )
+    expect(withoutMedians).toEqual({ ok: true, value: { complexity: [baseSnapshot] } })
+
+    // Full valid metrics with medians, normalized hotspot path, baselineAllowed, and suppressions.
+    const fullValid = validateGateMetrics(
+      {
+        inputs: 10,
+        unit: 'files',
+        findings: 1,
+        baselineAllowed: 4,
+        suppressions: 3,
+        complexity: [{ ...baseSnapshot, cognitiveMedian: 2, cyclomaticMedian: 3 }],
+        hotspots: [
+          {
+            ...validHotspot,
+            path: './src/engine.ts',
+            name: ' run / inner ',
+            kind: ' arrow ',
+            module: ' src ',
+            language: ' TypeScript ',
+          },
+          {
+            ...validHotspot,
+            path: './ spaced.ts',
+            module: '(root)',
+          },
+        ],
+      },
+      { rejectUnknownKeys: true },
+    )
+    expect(fullValid).toEqual({
+      ok: true,
+      value: {
+        inputs: 10,
+        unit: 'files',
+        findings: 1,
+        baselineAllowed: 4,
+        suppressions: 3,
+        complexity: [{ ...baseSnapshot, cognitiveMedian: 2, cyclomaticMedian: 3 }],
+        hotspots: [validHotspot, { ...validHotspot, path: ' spaced.ts', module: '(root)' }],
+      },
+    })
+    if (fullValid.ok) {
+      expect(validateGateMetrics(fullValid.value, { rejectUnknownKeys: true })).toEqual(fullValid)
+    }
+
+    // Hotspot area caps: exact boundary (25 production + 10 combined tests/tooling) passes;
+    // one above either cap fails.
+    const makeHotspot = (index: number, area: ComplexityHotspot['area']): ComplexityHotspot => ({
+      ...validHotspot,
+      path: `${area === 'production' ? 'src' : area}/fn-${index}.ts`,
+      name: `fn${index}`,
+      area,
+      module: area === 'production' ? 'src' : area,
+    })
+    const maxProd = Array.from({ length: 25 }, (_, index) => makeHotspot(index, 'production'))
+    const maxNonProd = Array.from({ length: 6 }, (_, index) => makeHotspot(index, 'tests')).concat(
+      Array.from({ length: 4 }, (_, index) => makeHotspot(index, 'tooling')),
+    )
+    expect(
+      validateGateMetrics({ hotspots: maxProd.concat(maxNonProd) }, { rejectUnknownKeys: true }).ok,
+    ).toBe(true)
+    expect(
+      validateGateMetrics(
+        { hotspots: maxProd.concat(makeHotspot(25, 'production')) },
+        { rejectUnknownKeys: true },
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateGateMetrics(
+        { hotspots: maxNonProd.concat(makeHotspot(10, 'tooling')) },
+        { rejectUnknownKeys: true },
+      ).ok,
+    ).toBe(false)
+
+    // Zero counts are accepted.
+    expect(validateGateMetrics({ baselineAllowed: 0, suppressions: 0 }).ok).toBe(true)
+
+    const invalidCases: readonly unknown[] = [
+      { baselineAllowed: -1 },
+      { baselineAllowed: 1.5 },
+      { baselineAllowed: Number.NaN },
+      { baselineAllowed: '2' },
+      { suppressions: -1 },
+      { suppressions: 0.5 },
+      { suppressions: Number.POSITIVE_INFINITY },
+      { suppressions: '0' },
+      { complexity: [{ ...baseSnapshot, cognitiveMedian: -1 }] },
+      { complexity: [{ ...baseSnapshot, cognitiveMedian: 1.2 }] },
+      { complexity: [{ ...baseSnapshot, cyclomaticMedian: -1 }] },
+      { complexity: [{ ...baseSnapshot, cyclomaticMedian: Number.NaN }] },
+      { complexity: [{ ...baseSnapshot, extra: 1 }] },
+      { hotspots: 'not-an-array' },
+      { hotspots: [null] },
+      { hotspots: [{ ...validHotspot, extra: true }] },
+      { hotspots: [{ ...validHotspot, path: '' }] },
+      { hotspots: [{ ...validHotspot, path: '   ' }] },
+      { hotspots: [{ ...validHotspot, path: '.' }] },
+      { hotspots: [{ ...validHotspot, path: './' }] },
+      { hotspots: [{ ...validHotspot, path: './.' }] },
+      { hotspots: [{ ...validHotspot, path: '..' }] },
+      { hotspots: [{ ...validHotspot, path: '../escape.ts' }] },
+      { hotspots: [{ ...validHotspot, path: '..\\escape.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/../' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/../engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/./engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src//engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/' }] },
+      { hotspots: [{ ...validHotspot, path: '/abs/engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: '.\\src\\engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'a\\b.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'C:\\src\\engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'C:/src/engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'C:engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: './C:/src/engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: './C:engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: '././C:/src/engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: '\\\\host\\share\\engine.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/a\nb.ts' }] },
+      { hotspots: [{ ...validHotspot, path: 'src/a\0b.ts' }] },
+      { hotspots: [{ ...validHotspot, name: '   ' }] },
+      { hotspots: [{ ...validHotspot, kind: '' }] },
+      { hotspots: [{ ...validHotspot, module: '' }] },
+      { hotspots: [{ ...validHotspot, language: ' ' }] },
+      { hotspots: [{ ...validHotspot, line: 0 }] },
+      { hotspots: [{ ...validHotspot, line: -3 }] },
+      { hotspots: [{ ...validHotspot, line: 2.5 }] },
+      { hotspots: [{ ...validHotspot, area: 'vendor' }] },
+      { hotspots: [{ ...validHotspot, cognitive: -1 }] },
+      { hotspots: [{ ...validHotspot, cognitive: 1.5 }] },
+      { hotspots: [{ ...validHotspot, cyclomatic: -1 }] },
+      { hotspots: [{ ...validHotspot, cyclomatic: Number.POSITIVE_INFINITY }] },
+    ]
+    for (const candidate of invalidCases) {
+      const checked = validateGateMetrics(candidate, { rejectUnknownKeys: true })
+      expect(checked.ok, JSON.stringify(candidate)).toBe(false)
+    }
+
+    expect(() =>
+      verdict('dupes', {
+        tool: 'jscpd',
+        inputs: 1,
+        unit: 'files',
+        findings: 0,
+        report: '',
+        baselineAllowed: -1,
+      }),
+    ).toThrow(GateError)
+    expect(() =>
+      verdict('suppressions', {
+        tool: 'suppressions',
+        inputs: 1,
+        unit: 'files',
+        findings: 0,
+        report: '',
+        suppressions: 1.5,
+      }),
+    ).toThrow(GateError)
+  })
+
+  const GITHUB_CI_ENV_KEYS = [
+    'GITHUB_ACTIONS',
+    'GITHUB_EVENT_NAME',
+    'GITHUB_SHA',
+    'GITHUB_EVENT_PATH',
+  ] as const
+
+  function restoreEnv(saved: ReadonlyMap<string, string | undefined>): void {
+    for (const [key, value] of saved) {
+      if (value === undefined) {
+        delete process.env[key]
+        continue
+      }
+      process.env[key] = value
+    }
+  }
+
+  function withoutGitHubEnv<T>(fn: () => T): T {
+    const saved = new Map<string, string | undefined>()
+    for (const key of GITHUB_CI_ENV_KEYS) {
+      saved.set(key, process.env[key])
+      delete process.env[key]
+    }
+    try {
+      return fn()
+    } finally {
+      restoreEnv(saved)
+    }
+  }
+
+  test('judgeBaseline records baselineAllowed in baseline and zero modes and omits it on zero-input failure', () => {
+    withoutGitHubEnv(() => {
+      const repo = join(scratch, 'baseline-allowed-metrics')
+      const baselineFile = join(repo, '.baselines', 'dupes.json')
+      mkdirSync(join(repo, '.baselines'), { recursive: true })
+      writeFileSync(
+        baselineFile,
+        `${JSON.stringify({
+          entries: [
+            { key: 'dup-a', allowance: 2, reason: 'tracked debt a' },
+            { key: 'dup-b', allowance: 1, reason: 'tracked debt b' },
+          ],
+        })}\n`,
+      )
+      const gitEnv = {
+        GIT_AUTHOR_NAME: 'test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      }
+      for (const gitArgs of [
+        ['init', '-q', '-b', 'main'],
+        ['add', '-A'],
+        ['commit', '-q', '-m', 'base'],
+        ['update-ref', 'refs/remotes/origin/main', 'HEAD'],
+      ]) {
+        const res = Bun.spawnSync(['git'].concat(gitArgs), { cwd: repo, env: gitEnv })
+        expect(res.exitCode).toBe(0)
+      }
+
+      // Baseline mode with 2 allowed records and 1 unlisted finding -> baselineAllowed = 2.
+      const mixedProduced: Produced = {
+        command: 'dupes',
+        tool: 'jscpd 5.4.3',
+        unit: 'files',
+        scan: {
+          inputs: 5,
+          coverage: 'full',
+          records: [
+            { key: 'dup-a', measure: 2 },
+            { key: 'dup-b', measure: 1 },
+            { key: 'dup-new', measure: 1 },
+          ],
+        },
+        details: new Map(),
+      }
+      resetGateNote()
+      const mixedExit = judgeBaseline(mixedProduced, repo, baselineFile, false)
+      const mixedNote = consumeGateNote()
+      expect(mixedExit).toBe(EXIT.findings)
+      expect(mixedNote?.metrics).toEqual({
+        inputs: 5,
+        unit: 'files',
+        findings: 1,
+        baselineAllowed: 2,
+      })
+
+      // Zero mode (no baseline file) -> baselineAllowed = 0.
+      const zeroProduced: Produced = {
+        command: 'dupes',
+        tool: 'jscpd 5.4.3',
+        unit: 'files',
+        scan: { inputs: 4, coverage: 'full', records: [] },
+        details: new Map(),
+      }
+      resetGateNote()
+      const zeroExit = judgeBaseline(
+        zeroProduced,
+        repo,
+        join(repo, '.baselines', 'missing.json'),
+        false,
+      )
+      const zeroNote = consumeGateNote()
+      expect(zeroExit).toBe(EXIT.pass)
+      expect(zeroNote?.metrics).toEqual({
+        inputs: 4,
+        unit: 'files',
+        findings: 0,
+        baselineAllowed: 0,
+      })
+
+      // Zero-input scan failure -> baselineAllowed must NOT be emitted.
+      const emptyProduced: Produced = {
+        command: 'dupes',
+        tool: 'jscpd 5.4.3',
+        unit: 'files',
+        scan: { inputs: 0, coverage: 'full', records: [] },
+        details: new Map(),
+      }
+      resetGateNote()
+      const emptyExit = judgeBaseline(emptyProduced, repo, baselineFile, false)
+      const emptyNote = consumeGateNote()
+      expect(emptyExit).toBe(EXIT.failed)
+      expect(emptyNote?.metrics).toEqual({ inputs: 0, unit: 'files', findings: 0 })
+      expect(emptyNote?.metrics?.baselineAllowed).toBeUndefined()
+
+      // Base-policy enforcement: entries missing at base or raised above base are NOT counted
+      // as allowed debt, while valid base-permitted entries still are.
+      writeFileSync(
+        baselineFile,
+        `${JSON.stringify({
+          entries: [
+            { key: 'dup-a', allowance: 2, reason: 'unchanged valid debt' },
+            { key: 'dup-b', allowance: 2, reason: 'illegally raised from 1 to 2' },
+            { key: 'dup-added', allowance: 1, reason: 'missing at comparison base' },
+          ],
+        })}\n`,
+      )
+      const policyProduced: Produced = {
+        command: 'dupes',
+        tool: 'jscpd 5.4.3',
+        unit: 'files',
+        scan: {
+          inputs: 6,
+          coverage: 'full',
+          records: [
+            { key: 'dup-a', measure: 2 },
+            { key: 'dup-b', measure: 2 },
+            { key: 'dup-added', measure: 1 },
+            { key: 'dup-unlisted', measure: 1 },
+          ],
+        },
+        details: new Map(),
+      }
+      resetGateNote()
+      const policyExit = judgeBaseline(policyProduced, repo, baselineFile, false)
+      const policyNote = consumeGateNote()
+      expect(policyExit).toBe(EXIT.findings)
+      expect(policyNote?.metrics).toEqual({
+        inputs: 6,
+        unit: 'files',
+        findings: 3,
+        baselineAllowed: 1,
+      })
+
+      // Shrinking evaluates against the post-shrink baseline: lowering a raised allowance back
+      // to its base allowance restores it as allowed debt.
+      const shrinkProduced: Produced = {
+        command: 'dupes',
+        tool: 'jscpd 5.4.3',
+        unit: 'files',
+        scan: {
+          inputs: 6,
+          coverage: 'full',
+          records: [
+            { key: 'dup-a', measure: 2 },
+            { key: 'dup-b', measure: 1 },
+          ],
+        },
+        details: new Map(),
+      }
+      resetGateNote()
+      const shrinkExit = judgeBaseline(shrinkProduced, repo, baselineFile, true)
+      const shrinkNote = consumeGateNote()
+      expect(shrinkExit).toBe(EXIT.pass)
+      expect(shrinkNote?.metrics).toEqual({
+        inputs: 6,
+        unit: 'files',
+        findings: 0,
+        baselineAllowed: 2,
+      })
+    })
+  })
+
+  test('standards report record rejects hotspot arrays exceeding area caps', async () => {
+    const dir = join(scratch, 'record-hotspot-cap')
+    const baseHotspot = {
+      path: 'src/a.ts',
+      name: 'fn',
+      kind: 'function',
+      line: 1,
+      area: 'production',
+      module: 'src',
+      language: 'TypeScript',
+      cognitive: 5,
+      cyclomatic: 3,
+    }
+    const tooManyProd = Array.from({ length: 26 }, (_, index) => ({
+      ...baseHotspot,
+      path: `src/f${index}.ts`,
+    }))
+    const prodRun = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'codequality',
+        '--status',
+        'pass',
+        '--summary',
+        'too many hotspots',
+        '--metrics-json',
+        JSON.stringify({ hotspots: tooManyProd }),
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(prodRun.exitCode).toBe(2)
+    expect(prodRun.stderr).toContain('at most 25 production entries')
+
+    const tooManyNonProd = Array.from({ length: 11 }, (_, index) => ({
+      ...baseHotspot,
+      path: `tests/t${index}.test.ts`,
+      area: 'tests',
+      module: 'tests',
+    }))
+    const nonProdRun = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'codequality',
+        '--status',
+        'pass',
+        '--summary',
+        'too many test hotspots',
+        '--metrics-json',
+        JSON.stringify({ hotspots: tooManyNonProd }),
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(nonProdRun.exitCode).toBe(2)
+    expect(nonProdRun.stderr).toContain('at most 10 non-production entries')
+
+    for (const badPath of ['./C:/src/task.ts', './C:task.ts']) {
+      const driveRun = await runCliAsync(
+        [
+          'report',
+          'record',
+          '--gate',
+          'codequality',
+          '--status',
+          'pass',
+          '--summary',
+          'drive path',
+          '--metrics-json',
+          JSON.stringify({ hotspots: [{ ...baseHotspot, path: badPath }] }),
+          '--dir',
+          dir,
+        ],
+        REPO_ROOT,
+      )
+      expect(driveRun.exitCode, badPath).toBe(2)
+      expect(driveRun.stderr, badPath).toContain('relative source file path')
+    }
+  })
+
+  test('suppressions gate records metrics.suppressions for clean and mixed directive runs', async () => {
+    const cleanProject = join(scratch, 'suppressions-clean')
+    const cleanReport = join(scratch, 'suppressions-clean-report')
+    mkdirSync(cleanProject, { recursive: true })
+    writeFileSync(join(cleanProject, 'index.ts'), 'export const value = 1\n')
+    Bun.spawnSync(['git', 'init', '-q'], { cwd: cleanProject })
+
+    const cleanRun = await runCliAsync(['suppressions'], cleanProject, {
+      STANDARDS_REPORT_DIR: cleanReport,
+    })
+    expect(cleanRun.exitCode).toBe(0)
+    const cleanLoaded = readReportDir(cleanReport)
+    expect(cleanLoaded.invalid).toEqual([])
+    expect(cleanLoaded.gates[0]?.metrics).toEqual({
+      inputs: 1,
+      unit: 'files',
+      findings: 0,
+      suppressions: 0,
+    })
+
+    const mixedProject = join(scratch, 'suppressions-mixed')
+    const mixedReport = join(scratch, 'suppressions-mixed-report')
+    mkdirSync(mixedProject, { recursive: true })
+    writeFileSync(
+      join(mixedProject, 'index.ts'),
+      [
+        '// oxlint-disable-next-line no-console -- CLI entry logs directly',
+        'console.log(1)',
+        '// oxlint-disable-next-line no-console',
+        'console.log(2)',
+        '',
+      ].join('\n'),
+    )
+    Bun.spawnSync(['git', 'init', '-q'], { cwd: mixedProject })
+
+    const mixedRun = await runCliAsync(['suppressions'], mixedProject, {
+      STANDARDS_REPORT_DIR: mixedReport,
+    })
+    expect(mixedRun.exitCode).toBe(1)
+    const mixedLoaded = readReportDir(mixedReport)
+    expect(mixedLoaded.invalid).toEqual([])
+    expect(mixedLoaded.gates[0]?.metrics).toEqual({
+      inputs: 1,
+      unit: 'files',
+      findings: 1,
+      suppressions: 2,
+    })
+  })
+
+  test('buildIngestPayload preserves complexity medians, hotspots, baselineAllowed, and suppressions', () => {
+    const hotspot: ComplexityHotspot = {
+      path: 'src/core.ts',
+      name: 'parse / loop',
+      kind: 'function',
+      line: 18,
+      area: 'production',
+      module: 'src',
+      language: 'TypeScript',
+      cognitive: 14,
+      cyclomatic: 7,
+    }
+    const gates: GateRecord[] = [
+      {
+        kind: 'gate',
+        gate: 'codequality',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 250,
+        timestamp: 2000,
+        summary: 'private summary',
+        details: 'private details',
+        metrics: {
+          inputs: 8,
+          unit: 'files',
+          complexity: [
+            {
+              scopeKind: 'overall',
+              scopeName: 'all',
+              files: 8,
+              functions: 20,
+              cognitiveMax: 14,
+              cognitiveMedian: 3,
+              cognitiveP95: 10,
+              cyclomaticMax: 7,
+              cyclomaticMedian: 2,
+              cyclomaticP95: 5,
+            },
+          ],
+          hotspots: [hotspot],
+        },
+      },
+      {
+        kind: 'gate',
+        gate: 'dupes',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 120,
+        timestamp: 2100,
+        metrics: { inputs: 8, unit: 'files', findings: 0, baselineAllowed: 3 },
+      },
+      {
+        kind: 'gate',
+        gate: 'suppressions',
+        status: 'pass',
+        exitCode: 0,
+        durationMs: 40,
+        timestamp: 2200,
+        metrics: { inputs: 8, unit: 'files', findings: 0, suppressions: 5 },
+      },
+    ]
+
+    const payload = buildIngestPayload({
+      reportSource: 'check',
+      status: 'success',
+      gates,
+    })
+    expect(payload.gates[0]?.metrics?.complexity?.[0]).toEqual({
+      scopeKind: 'overall',
+      scopeName: 'all',
+      files: 8,
+      functions: 20,
+      cognitiveMax: 14,
+      cognitiveMedian: 3,
+      cognitiveP95: 10,
+      cyclomaticMax: 7,
+      cyclomaticMedian: 2,
+      cyclomaticP95: 5,
+    })
+    expect(payload.gates[0]?.metrics?.hotspots).toEqual([hotspot])
+    expect(payload.gates[1]?.metrics?.baselineAllowed).toBe(3)
+    expect(payload.gates[2]?.metrics?.suppressions).toBe(5)
+    expect('summary' in (payload.gates[0] as unknown as Record<string, unknown>)).toBe(false)
+    expect('details' in (payload.gates[0] as unknown as Record<string, unknown>)).toBe(false)
   })
 })
 
