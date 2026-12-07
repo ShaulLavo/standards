@@ -27,6 +27,7 @@ export interface ComplexityHotspot {
 }
 
 export type ArtifactScope = 'measure' | 'head' | 'base'
+export type CacheStatus = 'hit' | 'miss' | 'partial'
 
 export interface ArtifactSize {
   readonly name: string
@@ -57,6 +58,7 @@ export interface GateMetrics {
   readonly suppressions?: number
   readonly warnings?: number
   readonly tests?: TestMetrics
+  readonly cache?: CacheStatus
   readonly complexity?: readonly ComplexitySnapshot[]
   readonly hotspots?: readonly ComplexityHotspot[]
   readonly artifacts?: readonly ArtifactSize[]
@@ -78,6 +80,7 @@ export const MAX_TEST_FILE_PATH_LEN = 256
 const COMPLEXITY_SCOPE_KINDS = new Set<string>(['overall', 'area', 'language', 'module'])
 const SOURCE_AREAS = new Set<string>(['production', 'tests', 'tooling'])
 const ARTIFACT_SCOPES = new Set<string>(['measure', 'head', 'base'])
+const CACHE_STATUSES = new Set<string>(['hit', 'miss', 'partial'])
 const METRICS_KEYS = new Set([
   'inputs',
   'unit',
@@ -86,6 +89,7 @@ const METRICS_KEYS = new Set([
   'suppressions',
   'warnings',
   'tests',
+  'cache',
   'complexity',
   'hotspots',
   'artifacts',
@@ -140,6 +144,10 @@ function isSourceArea(value: unknown): value is SourceArea {
 
 function isArtifactScope(value: unknown): value is ArtifactScope {
   return typeof value === 'string' && ARTIFACT_SCOPES.has(value)
+}
+
+export function isCacheStatus(value: unknown): value is CacheStatus {
+  return typeof value === 'string' && CACHE_STATUSES.has(value)
 }
 
 function trimmedNonEmpty(value: unknown): string | undefined {
@@ -658,6 +666,9 @@ export function validateGateMetrics(
   const tests =
     raw.tests !== undefined ? validateTestMetrics(raw.tests, rejectUnknownKeys) : undefined
   if (tests !== undefined && !tests.ok) return tests
+  if (raw.cache !== undefined && !isCacheStatus(raw.cache)) {
+    return { ok: false, reason: 'metrics.cache must be hit, miss, or partial when present' }
+  }
   const complexity =
     raw.complexity !== undefined
       ? validateComplexityArray(raw.complexity, rejectUnknownKeys)
@@ -683,6 +694,7 @@ export function validateGateMetrics(
       ...(raw.suppressions !== undefined ? { suppressions: raw.suppressions } : {}),
       ...(raw.warnings !== undefined ? { warnings: raw.warnings } : {}),
       ...(tests !== undefined ? { tests: tests.value } : {}),
+      ...(raw.cache !== undefined ? { cache: raw.cache } : {}),
       ...(complexity !== undefined ? { complexity: complexity.value } : {}),
       ...(hotspots !== undefined ? { hotspots: hotspots.value } : {}),
       ...(artifacts !== undefined ? { artifacts: artifacts.value } : {}),

@@ -20,8 +20,14 @@ import {
   type GateStatus,
   type ReportStatus,
 } from '../report.ts'
-import { ingestReport } from '../report-ingest.ts'
-import { envProducerAttempt, envProducerJob, validateGateMetrics } from '../report-metrics.ts'
+import { ingestReport, type IngestOutcome } from '../report-ingest.ts'
+import {
+  envProducerAttempt,
+  envProducerJob,
+  isCacheStatus,
+  validateGateMetrics,
+  type CacheStatus,
+} from '../report-metrics.ts'
 import { createTestTelemetryCollector, type TestTelemetryResult } from '../report-tests.ts'
 import {
   collectEnvSecrets,
@@ -46,6 +52,7 @@ interface ReportOptions {
   readonly ingestAudience?: string
   readonly reportSource?: string
   readonly ingestToken?: string
+  readonly baselineTimings?: string
 }
 
 interface PullRequestEvent {
@@ -75,11 +82,11 @@ const DEFAULT_API_URL = 'https://api.github.com'
 const DEFAULT_SERVER_URL = 'https://github.com'
 const POST_EXIT_DRAIN_MS = 2_000
 const USAGE =
-  'usage: standards report --status <success|failure|cancelled> [--dir <path>] [--summary-file <path>] [--comment] [--repo <owner/repo>] [--pr <number>] [--sha <sha>] [--run-url <url>] [--marker <id>] [--ingest-url <url>] [--ingest-audience <aud>] [--report-source <id>] [--ingest-token <token>]'
+  'usage: standards report --status <success|failure|cancelled> [--dir <path>] [--summary-file <path>] [--comment] [--repo <owner/repo>] [--pr <number>] [--sha <sha>] [--run-url <url>] [--marker <id>] [--baseline-timings <path>] [--ingest-url <url>] [--ingest-audience <aud>] [--report-source <id>] [--ingest-token <token>]'
 const RECORD_USAGE =
-  'usage: standards report record --gate <name> --status <pass|findings|failed> --summary <text> [--duration-ms <n>] [--exit-code <n>] [--details <md> | --details-file <path>] [--excerpt <text> | --excerpt-file <path>] [--log-file <path>] [--metrics-json <json> | --metrics-file <path>] [--producer-job <job>] [--producer-attempt <n>] [--dir <path>]'
+  'usage: standards report record --gate <name> --status <pass|findings|failed> --summary <text> [--duration-ms <n>] [--exit-code <n>] [--details <md> | --details-file <path>] [--excerpt <text> | --excerpt-file <path>] [--log-file <path>] [--cache <hit|miss|partial>] [--metrics-json <json> | --metrics-file <path>] [--producer-job <job>] [--producer-attempt <n>] [--dir <path>]'
 const RUN_USAGE =
-  'usage: standards report run --gate <name> [--summary <text>] [--fail-on-warnings] [--dir <path>] [--producer-job <job>] [--producer-attempt <n>] -- <command> [args...]'
+  'usage: standards report run --gate <name> [--summary <text>] [--fail-on-warnings] [--cache <hit|miss|partial>] [--dir <path>] [--producer-job <job>] [--producer-attempt <n>] -- <command> [args...]'
 
 /**
  * `standards report`: summarizes recorded gate results into a Markdown step summary and/or
@@ -108,10 +115,19 @@ export async function report(cwd: string, args: readonly string[]): Promise<numb
   const expectedHeadSha = options.sha ?? (eventMatchesTarget ? event.sha : undefined)
   const sha = expectedHeadSha ?? nonEmpty(env.GITHUB_SHA)
 
+  const localBaselines =
+    options.baselineTimings !== undefined
+      ? readBaselineTimingsFile(cwd, options.baselineTimings)
+      : undefined
+
   const loaded = readReportDir(dir)
   for (const problem of loaded.invalid) {
     process.stderr.write(`standards report: invalid record ${problem.file}: ${problem.reason}.\n`)
   }
+
+  const ingestOutcome = await maybeIngestReport(options, loaded.gates, env)
+  const baselineGateP50Ms =
+    localBaselines ?? (ingestOutcome?.ok === true ? ingestOutcome.baselineGateP50Ms : undefined)
 
   const renderInput = {
     status: options.status,
@@ -122,6 +138,8 @@ export async function report(cwd: string, args: readonly string[]): Promise<numb
     repo,
     serverUrl,
     runUrl,
+    baselineGateP50Ms,
+    currentAttempt: envProducerAttempt(env),
   }
   const summaryMarkdown = renderReport(renderInput)
 
@@ -142,9 +160,37 @@ export async function report(cwd: string, args: readonly string[]): Promise<numb
     })
   }
 
-  await maybeIngestReport(options, loaded.gates, env)
-
   return EXIT.pass
+}
+
+function readBaselineTimingsFile(cwd: string, filePath: string): Readonly<Record<string, number>> {
+  const fullPath = resolve(cwd, filePath)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(fullPath, 'utf8'))
+  } catch (error) {
+    throw new GateError(
+      `cannot read --baseline-timings ${fullPath}: ${error instanceof Error ? error.message : String(error)}.`,
+    )
+  }
+  if (!isRecord(parsed)) {
+    throw new GateError(`invalid --baseline-timings ${fullPath}: expected a JSON object.`)
+  }
+  const out = Object.create(null) as Record<string, number>
+  for (const [gate, value] of Object.entries(parsed)) {
+    if (gate.trim() === '' || typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      throw new GateError(
+        `invalid --baseline-timings entry "${gate}": expected a non-negative finite number.`,
+      )
+    }
+    Object.defineProperty(out, gate, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    })
+  }
+  return out
 }
 
 type ResolvedIngestOption =
@@ -155,13 +201,13 @@ async function maybeIngestReport(
   options: ReportOptions,
   gates: readonly GateRecord[],
   env: NodeJS.ProcessEnv,
-): Promise<void> {
+): Promise<IngestOutcome | undefined> {
   const ingestUrl = resolveIngestFlag(options.ingestUrl, env.STANDARDS_INGEST_URL, '--ingest-url')
   if (ingestUrl.kind === 'blank') {
     warnSkipIngest(ingestUrl.reason)
-    return
+    return undefined
   }
-  if (ingestUrl.value === undefined) return
+  if (ingestUrl.value === undefined) return undefined
 
   const audience = resolveIngestFlag(
     options.ingestAudience,
@@ -170,7 +216,7 @@ async function maybeIngestReport(
   )
   if (audience.kind === 'blank') {
     warnSkipIngest(audience.reason)
-    return
+    return undefined
   }
   const reportSource = resolveIngestFlag(
     options.reportSource,
@@ -179,15 +225,15 @@ async function maybeIngestReport(
   )
   if (reportSource.kind === 'blank') {
     warnSkipIngest(reportSource.reason)
-    return
+    return undefined
   }
   const token = resolveIngestFlag(options.ingestToken, undefined, '--ingest-token')
   if (token.kind === 'blank') {
     warnSkipIngest(token.reason)
-    return
+    return undefined
   }
 
-  await ingestReport({
+  return ingestReport({
     ingestUrl: ingestUrl.value,
     audience: audience.value,
     token: token.value,
@@ -233,6 +279,8 @@ interface MaybeCommentInput {
     readonly repo?: string
     readonly serverUrl?: string
     readonly runUrl?: string
+    readonly baselineGateP50Ms?: Readonly<Record<string, number>>
+    readonly currentAttempt?: number
   }
 }
 
@@ -275,6 +323,7 @@ interface RunOptions {
   readonly gate: string
   readonly summary?: string
   readonly failOnWarnings: boolean
+  readonly cache?: CacheStatus
   readonly dir?: string
   readonly producerJob?: string
   readonly producerAttempt?: number
@@ -286,6 +335,7 @@ const RUN_PARSE_OPTIONS = {
   gate: { type: 'string' },
   summary: { type: 'string' },
   'fail-on-warnings': { type: 'boolean' },
+  cache: { type: 'string' },
   dir: { type: 'string' },
   'producer-job': { type: 'string' },
   'producer-attempt': { type: 'string' },
@@ -349,6 +399,7 @@ function parseRunArgs(args: readonly string[]): RunOptions {
   const parsed = parseRunFlags(flagArgs)
   const gate = requireNonBlankWithUsage(parsed.gate, '--gate', RUN_USAGE)
   const summary = optionalNonBlankWithUsage(parsed.summary, '--summary', RUN_USAGE)
+  const cache = parsed.cache !== undefined ? parseCacheArg(parsed.cache) : undefined
   const dir = optionalNonBlankWithUsage(parsed.dir, '--dir', RUN_USAGE)
   const producerJob = optionalNonBlankWithUsage(parsed['producer-job'], '--producer-job', RUN_USAGE)
   const producerAttempt =
@@ -359,6 +410,7 @@ function parseRunArgs(args: readonly string[]): RunOptions {
     gate,
     summary,
     failOnWarnings: parsed['fail-on-warnings'] === true,
+    cache,
     dir,
     producerJob,
     producerAttempt,
@@ -371,6 +423,7 @@ function parseRunFlags(args: readonly string[]): {
   readonly gate?: string
   readonly summary?: string
   readonly 'fail-on-warnings'?: boolean
+  readonly cache?: string
   readonly dir?: string
   readonly 'producer-job'?: string
   readonly 'producer-attempt'?: string
@@ -633,6 +686,7 @@ function resolveRunOutcome(
       stderrNote: `standards report run: cannot spawn ${command}: ${detail}.\n`,
       record: {
         ...base,
+        durationMeasured: false,
         status: GATE_STATUS.failed,
         exitCode: EXIT.failed,
         summary: `failed to spawn ${command}: ${detail}`,
@@ -645,7 +699,12 @@ function resolveRunOutcome(
   const testResult = spawnResult.tests
   const incomplete = scan.scanIncompleteReason
   const includeWarningsMetric = incomplete === undefined || scan.totalWarnings > 0
-  const metrics = buildScannedMetrics(undefined, scan, testResult, includeWarningsMetric)
+  const metrics = buildScannedMetrics(
+    options.cache !== undefined ? { cache: options.cache } : undefined,
+    scan,
+    testResult,
+    includeWarningsMetric,
+  )
   if (testResult?.slowestOmittedDueToCap === true) {
     safeWriteStderr(
       `standards report run: note: omitted slowest test files for ${options.gate} (exceeded 2000 tracked files).\n`,
@@ -665,6 +724,7 @@ function resolveRunOutcome(
       returnCode: code,
       record: {
         ...base,
+        durationMeasured: false,
         status: GATE_STATUS.failed,
         exitCode: code,
         summary: `killed by ${sig}`,
@@ -748,13 +808,14 @@ interface RecordOptions {
   readonly gate: string
   readonly status: GateStatus
   readonly summary: string
-  readonly durationMs: number
+  readonly durationMs?: number
   readonly exitCode: number
   readonly details?: string
   readonly detailsFile?: string
   readonly excerpt?: string
   readonly excerptFile?: string
   readonly logFile?: string
+  readonly cache?: CacheStatus
   readonly metrics?: GateMetrics
   readonly metricsFile?: string
   readonly producerJob?: string
@@ -773,6 +834,7 @@ const RECORD_PARSE_OPTIONS = {
   excerpt: { type: 'string' },
   'excerpt-file': { type: 'string' },
   'log-file': { type: 'string' },
+  cache: { type: 'string' },
   'metrics-json': { type: 'string' },
   'metrics-file': { type: 'string' },
   'producer-job': { type: 'string' },
@@ -782,6 +844,22 @@ const RECORD_PARSE_OPTIONS = {
 
 async function recordCustomGate(cwd: string, args: readonly string[]): Promise<number> {
   const options = parseRecordArgs(args)
+  let metrics =
+    options.metricsFile !== undefined
+      ? parseMetricsJson(
+          readTextArgFile(cwd, options.metricsFile, '--metrics-file'),
+          '--metrics-file',
+        )
+      : options.metrics
+  if (options.cache !== undefined) {
+    if (metrics?.cache !== undefined) {
+      throw new GateError('pass either --cache or metrics.cache, not both.')
+    }
+    metrics = { ...metrics, cache: options.cache }
+  }
+  if (options.logFile !== undefined && metrics?.warnings !== undefined) {
+    throw new GateError('pass either --log-file or metrics.warnings, not both.')
+  }
   const dir = options.dir ?? nonEmpty(process.env.STANDARDS_REPORT_DIR)
   if (dir === undefined) return EXIT.pass
   const details =
@@ -792,18 +870,8 @@ async function recordCustomGate(cwd: string, args: readonly string[]): Promise<n
     options.excerptFile !== undefined
       ? readTextArgFile(cwd, options.excerptFile, '--excerpt-file')
       : options.excerpt
-  let metrics =
-    options.metricsFile !== undefined
-      ? parseMetricsJson(
-          readTextArgFile(cwd, options.metricsFile, '--metrics-file'),
-          '--metrics-file',
-        )
-      : options.metrics
   let warnings: string | undefined
   if (options.logFile !== undefined) {
-    if (metrics?.warnings !== undefined) {
-      throw new GateError('pass either --log-file or metrics.warnings, not both.')
-    }
     const { scan, tests } = await scanRecordLogFile(cwd, options.logFile)
     if (scan.scanIncompleteReason !== undefined) {
       safeWriteStderr(
@@ -829,7 +897,8 @@ async function recordCustomGate(cwd: string, args: readonly string[]): Promise<n
       gate: options.gate,
       status: options.status,
       exitCode: options.exitCode,
-      durationMs: options.durationMs,
+      durationMs: options.durationMs ?? 0,
+      ...(options.durationMs === undefined ? { durationMeasured: false } : {}),
       timestamp: Date.now(),
       summary: options.summary,
       excerpt,
@@ -857,12 +926,14 @@ function buildScannedMetrics(
     existing?.inputs === undefined &&
     existing?.unit === undefined &&
     testResult?.derivedInputsCount !== undefined
+  const resolvedCache = existing?.cache ?? scan.detectedCache ?? testResult?.detectedCache
   const merged: GateMetrics = {
     ...existing,
     ...(includeWarnings ? { warnings: scan.totalWarnings } : {}),
     ...(existing?.tests === undefined && testResult?.tests !== undefined
       ? { tests: testResult.tests }
       : {}),
+    ...(resolvedCache !== undefined ? { cache: resolvedCache } : {}),
     ...(canDeriveInputs ? { inputs: testResult.derivedInputsCount, unit: 'tests' } : {}),
   }
   return Object.keys(merged).length > 0 ? merged : undefined
@@ -894,6 +965,7 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
   const excerpt = values.excerpt
   const excerptFile = optionalNonBlank(values['excerpt-file'], '--excerpt-file')
   const logFile = optionalNonBlank(values['log-file'], '--log-file')
+  const cache = values.cache !== undefined ? parseCacheArg(values.cache) : undefined
   const metricsJson = optionalNonBlank(values['metrics-json'], '--metrics-json')
   const metricsFile = optionalNonBlank(values['metrics-file'], '--metrics-file')
   const producerJob = optionalNonBlank(values['producer-job'], '--producer-job')
@@ -913,9 +985,6 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
   }
   const metrics =
     metricsJson !== undefined ? parseMetricsJson(metricsJson, '--metrics-json') : undefined
-  if (logFile !== undefined && metrics?.warnings !== undefined) {
-    throw new GateError('pass either --log-file or metrics.warnings, not both.')
-  }
   return {
     gate,
     status,
@@ -923,7 +992,7 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
     durationMs:
       values['duration-ms'] !== undefined
         ? parseNonNegativeInt(values['duration-ms'], '--duration-ms')
-        : 0,
+        : undefined,
     exitCode:
       values['exit-code'] !== undefined
         ? parseNonNegativeInt(values['exit-code'], '--exit-code')
@@ -933,6 +1002,7 @@ function parseRecordArgs(args: readonly string[]): RecordOptions {
     excerpt,
     excerptFile,
     logFile,
+    cache,
     metrics,
     metricsFile,
     producerJob,
@@ -997,6 +1067,11 @@ function requireNonBlankWithUsage(value: string | undefined, flag: string, usage
   const text = requirePresent(value, flag, usage).trim()
   if (text === '') throw new GateError(`${flag} must not be blank.`)
   return text
+}
+
+function parseCacheArg(raw: string): CacheStatus {
+  if (isCacheStatus(raw)) return raw
+  throw new GateError(`invalid --cache "${raw}": expected hit, miss, or partial.`)
 }
 
 function parseGateStatusArg(raw: string): GateStatus {
@@ -1065,6 +1140,7 @@ interface MutableOptions {
   ingestAudience?: string
   reportSource?: string
   ingestToken?: string
+  baselineTimings?: string
 }
 
 const VALUE_FLAGS = new Set([
@@ -1076,6 +1152,7 @@ const VALUE_FLAGS = new Set([
   '--sha',
   '--run-url',
   '--marker',
+  '--baseline-timings',
   '--ingest-url',
   '--ingest-audience',
   '--report-source',
@@ -1118,6 +1195,7 @@ function parseArgs(args: readonly string[]): ReportOptions {
     ingestAudience: parsed.ingestAudience,
     reportSource: parsed.reportSource,
     ingestToken: parsed.ingestToken,
+    baselineTimings: parsed.baselineTimings,
   }
 }
 
@@ -1193,6 +1271,10 @@ function assignFlag(flag: string, value: string, target: MutableOptions): void {
   }
   if (flag === '--ingest-token') {
     target.ingestToken = value
+    return
+  }
+  if (flag === '--baseline-timings') {
+    target.baselineTimings = requireNonBlankWithUsage(value, '--baseline-timings', USAGE)
   }
 }
 

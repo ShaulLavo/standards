@@ -1,6 +1,7 @@
 import { createReadStream } from 'node:fs'
 import { StringDecoder } from 'node:string_decoder'
 import { stripVTControlCharacters } from 'node:util'
+import type { CacheStatus } from './report-metrics.ts'
 
 export const MAX_LINE_BUFFER_CHARS = 16_384
 export const MAX_WARNING_LINE_CHARS = 500
@@ -52,6 +53,8 @@ const RUNTIME_ERROR_PATTERNS: readonly RegExp[] = [
   /^(?:console\.error:|\[console\.error\]|pageerror:|PageError:|\[pageerror\]|\[browser error\])\s*\S/,
 ]
 const GH_WARNING_PATTERN = /^::warning(?:\s+[^:]+)?::\s*\S/
+const TURBO_FULL_CACHE_PATTERN = /^>>> FULL TURBO$/
+const TURBO_CACHED_SUMMARY_PATTERN = /^\s*Cached:\s+(\d+)\s+cached,\s+(\d+)\s+total$/
 
 // Curated Rollup/Rolldown warning-only codes. Excludes mixed-use or fatal error codes such as
 // UNRESOLVED_IMPORT, PARSE_ERROR, and PLUGIN_ERROR, which require explicit warning severity.
@@ -104,6 +107,7 @@ export interface LogScanResult {
   readonly excerpt?: string
   readonly scanIncompleteReason?: string
   readonly droppedOversizedLines: number
+  readonly detectedCache?: CacheStatus
 }
 
 export interface LogScanner {
@@ -466,6 +470,7 @@ export function createLogScanner(options: LogScannerOptions = {}): LogScanner {
   const streams = new Map<LogStreamName, StreamState>()
   let droppedOversizedLines = 0
   let forcedIncompleteReason: string | undefined
+  let turboCache: CacheStatus | undefined
 
   function getStream(name: LogStreamName): StreamState {
     const existing = streams.get(name)
@@ -491,6 +496,11 @@ export function createLogScanner(options: LogScannerOptions = {}): LogScanner {
     }
     const cleaned = preprocessLine(streamName, raw, secrets)
     tail.push(cleaned.displayLine)
+    const detected =
+      cleaned.taskPrefix === '' && !SHELL_ECHO_PATTERN.test(cleaned.matchLine.trim())
+        ? detectTurboCache(cleaned.matchLine)
+        : undefined
+    if (detected !== undefined) turboCache = mergeCacheStatus(turboCache, detected)
     state.parser.feed(cleaned)
     for (const sub of subscribers) {
       sub.onLine(cleaned)
@@ -575,9 +585,37 @@ export function createLogScanner(options: LogScannerOptions = {}): LogScanner {
         excerpt: tail.toExcerpt(),
         ...(incompleteReason !== undefined ? { scanIncompleteReason: incompleteReason } : {}),
         droppedOversizedLines,
+        ...(incompleteReason === undefined && turboCache !== undefined
+          ? { detectedCache: turboCache }
+          : {}),
       }
     },
   }
+}
+
+function detectTurboCache(matchLine: string): CacheStatus | undefined {
+  if (TURBO_FULL_CACHE_PATTERN.test(matchLine.trim())) return 'hit'
+  const match = TURBO_CACHED_SUMMARY_PATTERN.exec(matchLine)
+  if (match === null) return undefined
+  const cached = Number(match[1])
+  const total = Number(match[2])
+  if (
+    !Number.isSafeInteger(cached) ||
+    !Number.isSafeInteger(total) ||
+    total <= 0 ||
+    cached < 0 ||
+    cached > total
+  ) {
+    return undefined
+  }
+  if (cached === total) return 'hit'
+  if (cached > 0) return 'partial'
+  return 'miss'
+}
+
+function mergeCacheStatus(current: CacheStatus | undefined, next: CacheStatus): CacheStatus {
+  if (current === undefined || current === next) return next
+  return 'partial'
 }
 
 function appendSpan(state: StreamState, text: string, start: number, end: number): void {

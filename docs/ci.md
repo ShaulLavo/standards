@@ -36,6 +36,8 @@ standards report run --gate unit --summary "tests passed" --fail-on-warnings -- 
 
 `standards report run` also extracts test-runner telemetry (`passed`, `failed`, `skipped`, `todo`, `retried`, and the top 5 slowest test files or packages) from `bun test`, Vitest, Playwright, `cargo test`, and `go test` output in the same streaming pass. Non-zero skipped/todo/retried counts appear in the gate table row, the top 5 slowest files render in a collapsed `<details>` table, and only the compact counters (`skipped`, `todo`, `retried`) are forwarded to `ci-metrics` ingest.
 
+`standards report run` and `standards report record` also accept `--cache <hit|miss|partial>` (or auto-detect Turborepo and `go test` cache summaries when omitted), displaying `cache: hit|miss|partial` in the gate row and forwarding `metrics.cache` to `ci-metrics`. When `STANDARDS_INGEST_URL` is configured (or `--baseline-timings <path>` is passed), `standards report` renders notable per-gate duration deltas (`>= 1s` and `>= 20%`) against comparable 14-day default-branch medians (`baselineGateP50Ms`), suppressing deltas for duplicate gate names and carried-over rerun rows.
+
 Workflows that already capture a step's log file can append a row via `standards report record`:
 
 ```sh

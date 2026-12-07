@@ -1,6 +1,7 @@
 import {
   MAX_SLOWEST_TEST_FILES,
   MAX_TEST_FILE_PATH_LEN,
+  type CacheStatus,
   type SlowestTestFile,
   type TestMetrics,
 } from './report-metrics.ts'
@@ -35,13 +36,17 @@ const CARGO_DOCTEST_PATTERN = /^\s{3}Doc-tests\s+([A-Za-z_][A-Za-z0-9_-]*)\s*$/
 const CARGO_RESULT_PATTERN =
   /^test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;\s+\d+\s+measured;\s+\d+\s+filtered out;\s+finished in\s+([\d.]+)s$/
 
-const GO_PKG_PATTERN = /^(?:ok|FAIL)\s+(\S+)\s+(?:([\d.]+)s|(\(cached\)))/
+const GO_OK_PKG_PATTERN =
+  /^ok {2}\t(\S+)\t(?:(\d+(?:\.\d+)?)s|(\(cached\)))(?:\tcoverage: (?:\d+(?:\.\d+)?% of statements(?: in [^\t]+)?|\[no statements\]))?(?:\s?\[(?:no tests to run|no fuzz tests to fuzz|-fuzz matches more than one fuzz test, won't fuzz)\])?$/
+const GO_FAIL_PKG_PATTERN = /^FAIL\t(\S+)\t(\d+(?:\.\d+)?)s$/
+const GO_FAIL_UNTIMED_PKG_PATTERN = /^FAIL\t(\S+) \[(?:build|setup) failed\]$/
 const GO_VERBOSE_TEST_PATTERN = /^--- (PASS|FAIL|SKIP):\s+\S+\s+\([\d.]+s\)$/
 
 export interface TestTelemetryResult {
   readonly tests?: TestMetrics
   readonly derivedInputsCount?: number
   readonly slowestOmittedDueToCap: boolean
+  readonly detectedCache?: CacheStatus
 }
 
 export interface TestTelemetryCollector extends LogLineSubscriber {
@@ -112,6 +117,8 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
   let sawAnySummary = false
   let hasUnreconciledRunner = false
   let reconciledTotal = 0
+  let goCachedPackages = 0
+  let goUncachedPackages = 0
 
   function scopeKey(line: CleanedLogLine): string {
     return `${line.stream}\0${line.taskPrefix}`
@@ -498,12 +505,14 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
       if (verbose[1] === 'SKIP') scope.goVerboseSkipped += 1
       return true
     }
-    const pkg = GO_PKG_PATTERN.exec(matchLine)
-    if (pkg?.[1] === undefined) return false
-    const isCached = pkg[3] !== undefined
-    if (!isCached) {
-      const ms = parseDurationToMs(pkg[2], 's')
-      if (ms !== undefined) recordFileDuration(stream, taskPrefix, pkg[1], ms, true)
+    const pkg = parseGoPackageLine(matchLine)
+    if (pkg === undefined) return false
+    if (pkg.cached) {
+      goCachedPackages += 1
+    } else {
+      goUncachedPackages += 1
+      const ms = parseDurationToMs(pkg.durationSeconds, 's')
+      if (ms !== undefined) recordFileDuration(stream, taskPrefix, pkg.pkg, ms, true)
     }
     const scope = peekScope(line)
     if (scope !== undefined) {
@@ -557,11 +566,17 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
       }
       scopes.clear()
       finalizeCargoSplitQueues()
+      const detectedCache = scanIncomplete
+        ? undefined
+        : resolveGoCacheStatus(goCachedPackages, goUncachedPackages)
       const slowest = slowestOmittedDueToCap ? undefined : selectTopSlowest(fileDurations)
       const hasCounts = sawAnySummary
       const hasSlowest = slowest !== undefined && slowest.length > 0
       if (!hasCounts && !hasSlowest) {
-        return { slowestOmittedDueToCap }
+        return {
+          slowestOmittedDueToCap,
+          ...(detectedCache !== undefined ? { detectedCache } : {}),
+        }
       }
       const tests: TestMetrics = {
         ...(passed !== undefined ? { passed } : {}),
@@ -582,6 +597,7 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
         tests,
         ...(canDeriveInputs ? { derivedInputsCount: reconciledTotal } : {}),
         slowestOmittedDueToCap,
+        ...(detectedCache !== undefined ? { detectedCache } : {}),
       }
     },
   }
@@ -630,6 +646,46 @@ function applyPlaywrightCount(
   if (kind === 'skipped') pending.skipped = (pending.skipped ?? 0) + value
   if (kind === 'did not run') pending.didNotRun = (pending.didNotRun ?? 0) + value
   if (kind === 'interrupted') pending.interrupted = (pending.interrupted ?? 0) + value
+}
+
+interface ParsedGoPackage {
+  readonly pkg: string
+  readonly durationSeconds?: string
+  readonly cached: boolean
+}
+
+function parseGoPackageLine(matchLine: string): ParsedGoPackage | undefined {
+  const okPkg = GO_OK_PKG_PATTERN.exec(matchLine)
+  if (okPkg?.[1] !== undefined) {
+    return {
+      pkg: okPkg[1],
+      durationSeconds: okPkg[2],
+      cached: okPkg[3] !== undefined,
+    }
+  }
+  const failPkg = GO_FAIL_PKG_PATTERN.exec(matchLine)
+  if (failPkg?.[1] !== undefined) {
+    return {
+      pkg: failPkg[1],
+      durationSeconds: failPkg[2],
+      cached: false,
+    }
+  }
+  const untimedFail = GO_FAIL_UNTIMED_PKG_PATTERN.exec(matchLine)
+  if (untimedFail?.[1] !== undefined) {
+    return {
+      pkg: untimedFail[1],
+      cached: false,
+    }
+  }
+  return undefined
+}
+
+function resolveGoCacheStatus(cached: number, timed: number): CacheStatus | undefined {
+  if (cached === 0 && timed === 0) return undefined
+  if (cached > 0 && timed === 0) return 'hit'
+  if (cached > 0 && timed > 0) return 'partial'
+  return 'miss'
 }
 
 function selectTopSlowest(
