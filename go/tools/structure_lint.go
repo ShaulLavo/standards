@@ -155,27 +155,6 @@ func RunStructureLint(ctx context.Context, bin, dir, lang string) (StructureScan
 	return ParseStructureLintReport(exitCode, outBuf.Bytes(), errBuf.Bytes(), lang)
 }
 
-type rawStructureReport struct {
-	SchemaVersion      *json.Number           `json:"schema_version"`
-	Complete           *bool                  `json:"complete"`
-	Files              *json.Number           `json:"files"`
-	Languages          map[string]json.Number `json:"languages"`
-	UnresolvedInternal *json.Number           `json:"unresolved_internal"`
-	Findings           *[]json.RawMessage     `json:"findings"`
-}
-
-type rawStructureFinding struct {
-	Rule     *string      `json:"rule"`
-	Language *string      `json:"language"`
-	Key      *string      `json:"key"`
-	Measure  *json.Number `json:"measure"`
-	Unit     *string      `json:"unit"`
-	Title    *string      `json:"title"`
-	At       *string      `json:"at"`
-	Notes    *[]string    `json:"notes"`
-	Body     *[]string    `json:"body"`
-}
-
 // ParseStructureLintReport enforces the strict Schema v2 report boundary before baseline judgment.
 func ParseStructureLintReport(exitCode int, stdout, stderr []byte, expectedLang string) (StructureScanResult, error) {
 	if expectedLang == "" {
@@ -185,15 +164,15 @@ func ParseStructureLintReport(exitCode int, stdout, stderr []byte, expectedLang 
 		combined := strings.TrimSpace(string(stdout) + "\n" + string(stderr))
 		return StructureScanResult{}, fmt.Errorf("structure-lint failed with exit code %d:\n%s", exitCode, combined)
 	}
-	report, err := decodeStrictStructureReport(stdout)
+	report, err := decodeStrictJSONObject(stdout)
 	if err != nil {
 		return StructureScanResult{}, err
 	}
-	files, err := validateStructureEnvelope(report, expectedLang)
+	files, rawFindings, err := validateStructureEnvelope(report, expectedLang)
 	if err != nil {
 		return StructureScanResult{}, err
 	}
-	records, details, err := parseStructureFindings(*report.Findings, expectedLang)
+	records, details, err := parseStructureFindings(rawFindings, expectedLang)
 	if err != nil {
 		return StructureScanResult{}, err
 	}
@@ -215,64 +194,71 @@ func ParseStructureLintReport(exitCode int, stdout, stderr []byte, expectedLang 
 	}, nil
 }
 
-func decodeStrictStructureReport(raw []byte) (rawStructureReport, error) {
-	var report rawStructureReport
+func decodeStrictJSONObject(raw []byte) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	if err := dec.Decode(&report); err != nil {
-		return rawStructureReport{}, fmt.Errorf("structure-lint printed a truncated or malformed JSON report: %w", err)
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, fmt.Errorf("structure-lint printed a truncated or malformed JSON report: %w", err)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return rawStructureReport{}, errors.New("structure-lint printed trailing data after its JSON report")
+		return nil, errors.New("structure-lint printed trailing data after its JSON report")
 	}
-	return report, nil
-}
-
-func validateStructureEnvelope(report rawStructureReport, expectedLang string) (int, error) {
-	schemaVer, ok := parseStrictNonNegInt(report.SchemaVersion)
-	if !ok || schemaVer != 2 {
-		return 0, fmt.Errorf("structure-lint reported schema_version %v, expected 2", report.SchemaVersion)
-	}
-	if report.Complete == nil || !*report.Complete {
-		return 0, errors.New("structure-lint reported an incomplete scan (complete !== true)")
-	}
-	unresolved, ok := parseStrictNonNegInt(report.UnresolvedInternal)
-	if !ok || unresolved != 0 {
-		return 0, fmt.Errorf("structure-lint reported invalid or non-zero unresolved_internal (%v)", report.UnresolvedInternal)
-	}
-	files, ok := parseStrictPositiveInt(report.Files)
+	obj, ok := value.(map[string]any)
 	if !ok {
-		return 0, fmt.Errorf("structure-lint reported an invalid scanned file count (%v)", report.Files)
+		return nil, errors.New("structure-lint printed a truncated or malformed JSON report: expected a JSON object")
 	}
-	if err := validateStructureLanguages(report.Languages, expectedLang, files); err != nil {
-		return 0, err
-	}
-	if report.Findings == nil {
-		return 0, errors.New(`structure-lint printed a JSON report without a non-null "findings" list`)
-	}
-	return files, nil
+	return obj, nil
 }
 
-func validateStructureLanguages(langs map[string]json.Number, expectedLang string, expectedFiles int) error {
-	if langs == nil {
+func validateStructureEnvelope(report map[string]any, expectedLang string) (int, []any, error) {
+	schemaVer, ok := exactNonNegIntField(report, "schema_version")
+	if !ok || schemaVer != 2 {
+		return 0, nil, fmt.Errorf("structure-lint reported schema_version %v, expected 2", report["schema_version"])
+	}
+	complete, ok := report["complete"].(bool)
+	if !ok || !complete {
+		return 0, nil, errors.New("structure-lint reported an incomplete scan (complete !== true)")
+	}
+	unresolved, ok := exactNonNegIntField(report, "unresolved_internal")
+	if !ok || unresolved != 0 {
+		return 0, nil, fmt.Errorf("structure-lint reported invalid or non-zero unresolved_internal (%v)", report["unresolved_internal"])
+	}
+	files, ok := exactPositiveIntField(report, "files")
+	if !ok {
+		return 0, nil, fmt.Errorf("structure-lint reported an invalid scanned file count (%v)", report["files"])
+	}
+	if err := validateStructureLanguages(report["languages"], expectedLang, files); err != nil {
+		return 0, nil, err
+	}
+	findings, ok := report["findings"].([]any)
+	if !ok {
+		return 0, nil, errors.New(`structure-lint printed a JSON report without a non-null "findings" list`)
+	}
+	return files, findings, nil
+}
+
+func validateStructureLanguages(raw any, expectedLang string, expectedFiles int) error {
+	langs, ok := raw.(map[string]any)
+	if !ok {
 		return errors.New(`structure-lint printed a JSON report without a "languages" map`)
 	}
 	if len(langs) != 1 {
 		return fmt.Errorf("structure-lint reported %d languages, expected only %q", len(langs), expectedLang)
 	}
-	rawCount, ok := langs[expectedLang]
-	if !ok {
+	rawCount, exists := langs[expectedLang]
+	if !exists {
 		return fmt.Errorf("structure-lint report is missing requested language %q", expectedLang)
 	}
-	count, ok := parseStrictPositiveInt(&rawCount)
+	count, ok := exactPositiveInt(rawCount)
 	if !ok || count != expectedFiles {
 		return fmt.Errorf("structure-lint language %q file count %v does not match report.files %d", expectedLang, rawCount, expectedFiles)
 	}
 	return nil
 }
 
-func parseStructureFindings(rawFindings []json.RawMessage, expectedLang string) ([]baseline.ScanRecord, map[string]string, error) {
+func parseStructureFindings(rawFindings []any, expectedLang string) ([]baseline.ScanRecord, map[string]string, error) {
 	records := make([]baseline.ScanRecord, 0, len(rawFindings))
 	details := make(map[string]string, len(rawFindings))
 	for _, rawItem := range rawFindings {
@@ -300,32 +286,25 @@ type validatedFinding struct {
 	body    []string
 }
 
-func decodeStructureFinding(rawItem json.RawMessage, expectedLang string) (validatedFinding, error) {
-	var item rawStructureFinding
-	dec := json.NewDecoder(bytes.NewReader(rawItem))
-	dec.UseNumber()
-	if err := dec.Decode(&item); err != nil {
+func decodeStructureFinding(rawItem any, expectedLang string) (validatedFinding, error) {
+	obj, ok := rawItem.(map[string]any)
+	if !ok {
 		return validatedFinding{}, errors.New("structure-lint printed a malformed finding object")
 	}
-	rule, okRule := nonBlankString(item.Rule)
-	lang, okLang := nonBlankString(item.Language)
-	key, okKey := nonBlankString(item.Key)
-	_, okUnit := nonBlankString(item.Unit)
-	title, okTitle := nonBlankString(item.Title)
-	at, okAt := nonBlankString(item.At)
-	measure, okMeasure := parseStrictPositiveInt(item.Measure)
-	if !okRule || !okLang || !okKey || !okUnit || !okTitle || !okAt || !okMeasure {
+	rule, okRule := nonBlankStringField(obj, "rule")
+	lang, okLang := nonBlankStringField(obj, "language")
+	key, okKey := nonBlankStringField(obj, "key")
+	_, okUnit := nonBlankStringField(obj, "unit")
+	title, okTitle := nonBlankStringField(obj, "title")
+	at, okAt := nonBlankStringField(obj, "at")
+	measure, okMeasure := exactPositiveIntField(obj, "measure")
+	notes, okNotes := optionalStringSliceField(obj, "notes")
+	body, okBody := optionalStringSliceField(obj, "body")
+	if !okRule || !okLang || !okKey || !okUnit || !okTitle || !okAt || !okMeasure || !okNotes || !okBody {
 		return validatedFinding{}, errors.New("structure-lint printed a finding missing a valid rule, language, key, measure, unit, title, or location")
 	}
 	if lang != expectedLang {
 		return validatedFinding{}, fmt.Errorf("structure-lint reported finding for out-of-scope language %q (expected %q)", lang, expectedLang)
-	}
-	var notes, body []string
-	if item.Notes != nil {
-		notes = *item.Notes
-	}
-	if item.Body != nil {
-		body = *item.Body
 	}
 	return validatedFinding{
 		rule:    rule,
@@ -365,15 +344,57 @@ func checkAgreeingExit(exitCode, findings int) error {
 	return nil
 }
 
-func nonBlankString(s *string) (string, bool) {
-	if s == nil || strings.TrimSpace(*s) == "" {
+func nonBlankStringField(obj map[string]any, name string) (string, bool) {
+	raw, exists := obj[name]
+	if !exists {
 		return "", false
 	}
-	return *s, true
+	s, ok := raw.(string)
+	if !ok || strings.TrimSpace(s) == "" {
+		return "", false
+	}
+	return s, true
 }
 
-func parseStrictNonNegInt(n *json.Number) (int, bool) {
-	if n == nil {
+func optionalStringSliceField(obj map[string]any, name string) ([]string, bool) {
+	raw, exists := obj[name]
+	if !exists {
+		return nil, true
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	return out, true
+}
+
+func exactNonNegIntField(obj map[string]any, name string) (int, bool) {
+	raw, exists := obj[name]
+	if !exists {
+		return 0, false
+	}
+	return exactNonNegInt(raw)
+}
+
+func exactPositiveIntField(obj map[string]any, name string) (int, bool) {
+	raw, exists := obj[name]
+	if !exists {
+		return 0, false
+	}
+	return exactPositiveInt(raw)
+}
+
+func exactNonNegInt(raw any) (int, bool) {
+	n, ok := raw.(json.Number)
+	if !ok {
 		return 0, false
 	}
 	v, err := strconv.ParseInt(n.String(), 10, 64)
@@ -383,8 +404,8 @@ func parseStrictNonNegInt(n *json.Number) (int, bool) {
 	return int(v), true
 }
 
-func parseStrictPositiveInt(n *json.Number) (int, bool) {
-	v, ok := parseStrictNonNegInt(n)
+func exactPositiveInt(raw any) (int, bool) {
+	v, ok := exactNonNegInt(raw)
 	if !ok || v <= 0 {
 		return 0, false
 	}
