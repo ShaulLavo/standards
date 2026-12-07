@@ -8,22 +8,33 @@ import { Writable, type Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGzip } from 'node:zlib'
 import { GateError } from './gate.ts'
-import { escapeTableCell } from './report.ts'
+import { escapeTableCell, type ArtifactScope, type ArtifactSize } from './report.ts'
+
+const GZIP_SUFFIX = ' (gzip)'
 
 export interface MeasureOptions {
   readonly gzip: boolean
 }
 
-/** Measures raw (via `lstat`) and optional streaming-gzip byte sizes of explicit `path` or `label=path` specs. */
+export interface MeasuredSizeResult {
+  readonly sizes: Map<string, number>
+  readonly artifacts: readonly ArtifactSize[]
+}
+
+/**
+ * Measures raw (via `lstat`) and optional streaming-gzip byte sizes of explicit `path` or
+ * `label=path` specs, preserving exact artifact identity before encoding the flat JSON map.
+ */
 export async function measureArtifacts(
   cwd: string,
   specs: readonly string[],
   options: MeasureOptions,
-): Promise<Map<string, number>> {
+): Promise<MeasuredSizeResult> {
   if (specs.length === 0) {
     throw new GateError('size measure requires at least one <path> or <label=path> argument.')
   }
   const sizes = new Map<string, number>()
+  const artifacts: ArtifactSize[] = []
   for (const spec of specs) {
     const { label, filePath } = parseArtifactSpec(cwd, spec)
     const rawBytes = statRegularArtifact(filePath, label)
@@ -32,11 +43,14 @@ export async function measureArtifacts(
     }
     setUniqueSize(sizes, label, rawBytes)
     if (options.gzip && !/\.(?:gz|tgz)$/i.test(filePath)) {
-      const compressedBytes = await measureGzipStream(createReadStream(filePath), label, filePath)
-      setUniqueSize(sizes, `${label} (gzip)`, compressedBytes)
+      const gzipBytes = await measureGzipStream(createReadStream(filePath), label, filePath)
+      setUniqueSize(sizes, `${label}${GZIP_SUFFIX}`, gzipBytes)
+      artifacts.push({ name: label, scope: 'measure', bytes: rawBytes, gzipBytes })
+      continue
     }
+    artifacts.push({ name: label, scope: 'measure', bytes: rawBytes })
   }
-  return sizes
+  return { sizes, artifacts }
 }
 
 /** Strictly parses a JSON artifact-size map (`Record<string, positive safe integer>`). */
@@ -129,6 +143,42 @@ export function summarizeSizes(
   if (added > 0) parts.push(`${added} new`)
   if (removed > 0) parts.push(`${removed} removed`)
   return parts.join(', ')
+}
+
+/**
+ * Extracts structured artifact size metrics from an imported flat `head` or `base` JSON map.
+ *
+ * Flat JSON maps store only `label -> bytes` and cannot distinguish a literal label ending in
+ * ` (gzip)` from a generated companion when its base key also exists. By explicit suffix
+ * convention, keys are grouped along chains of existing ` (gzip)`-stripped ancestors: odd chain
+ * depth marks a gzip companion of its immediate base key, and even depth marks a primary artifact
+ * paired with `${name} (gzip)` when present (independent of map key order).
+ */
+export function extractArtifactSizes(
+  sizes: ReadonlyMap<string, number>,
+  scope: Exclude<ArtifactScope, 'measure'>,
+): ArtifactSize[] {
+  const artifacts: ArtifactSize[] = []
+  for (const [name, bytes] of sizes) {
+    if (gzipChainDepth(name, sizes) % 2 === 1) continue
+    const gzipBytes = sizes.get(`${name}${GZIP_SUFFIX}`)
+    artifacts.push(
+      gzipBytes !== undefined ? { name, scope, bytes, gzipBytes } : { name, scope, bytes },
+    )
+  }
+  return artifacts
+}
+
+function gzipChainDepth(name: string, sizes: ReadonlyMap<string, number>): number {
+  let depth = 0
+  let current = name
+  while (current.endsWith(GZIP_SUFFIX)) {
+    const parent = current.slice(0, -GZIP_SUFFIX.length)
+    if (parent === '' || !sizes.has(parent)) break
+    depth += 1
+    current = parent
+  }
+  return depth
 }
 
 function parseArtifactSpec(

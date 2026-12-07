@@ -1,9 +1,8 @@
 import { afterAll, describe, expect, test } from 'bun:test'
-import { execFile } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { marked } from 'marked'
 import { renderCodequalityDetails, renderCodequalityReport } from '../src/codequality/render.ts'
 import type { Report as CodequalityReport } from '../src/codequality/report.ts'
@@ -21,21 +20,21 @@ import {
   type GateRecord,
 } from '../src/report.ts'
 import { isolatedPath } from './harness/case.ts'
+import {
+  CLI,
+  REPO_ROOT,
+  parseJsonOrRaw,
+  readRequestBody,
+  runCliAsync as runCliWithHome,
+  type CliRun,
+} from './report-helpers.ts'
 
-const REPO_ROOT = resolve(import.meta.dir, '..')
-const CLI = join(REPO_ROOT, 'dist/cli.js')
 const scratch = mkdtempSync(join(tmpdir(), 'standards-report-'))
 const HEAD_SHA = '1234567890abcdef1234567890abcdef12345678'
 
 afterAll(() => {
   rmSync(scratch, { recursive: true, force: true })
 })
-
-interface CliRun {
-  readonly exitCode: number
-  readonly stdout: string
-  readonly stderr: string
-}
 
 function runCli(
   args: readonly string[],
@@ -66,26 +65,7 @@ function runCliAsync(
   cwd: string,
   extraEnv: Record<string, string> = {},
 ): Promise<CliRun> {
-  return new Promise((resolveRun) => {
-    execFile(
-      'node',
-      [CLI].concat(args),
-      {
-        cwd,
-        env: { PATH: isolatedPath(), HOME: scratch, LANG: 'C.UTF-8', ...extraEnv },
-        encoding: 'utf8',
-      },
-      (error, stdout, stderr) => {
-        resolveRun({ exitCode: execExitCode(error), stdout, stderr })
-      },
-    )
-  })
-}
-
-function execExitCode(error: { readonly code?: string | number | null } | null): number {
-  if (!error) return 0
-  if (typeof error.code === 'number') return error.code
-  return 1
+  return runCliWithHome(args, cwd, scratch, extraEnv)
 }
 
 interface RecordedRequest {
@@ -259,23 +239,6 @@ function respondWriteComment(
       html_url: `https://github.com/example/widget/pull/42#issuecomment-${id}`,
     }),
   )
-}
-
-function readRequestBody(req: IncomingMessage): Promise<string> {
-  return new Promise((resolveBody, rejectBody) => {
-    const chunks: Buffer[] = []
-    req.on('data', (chunk: Buffer) => chunks.push(chunk))
-    req.on('end', () => resolveBody(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', rejectBody)
-  })
-}
-
-function parseJsonOrRaw(text: string): unknown {
-  try {
-    return JSON.parse(text)
-  } catch {
-    return text
-  }
 }
 
 function writeEventFile(name: string, payload: unknown): string {

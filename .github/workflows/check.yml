@@ -29,6 +29,21 @@ on:
         required: false
         type: boolean
         default: false
+      ingest-url:
+        description: Optional HTTPS endpoint URL for structured report metrics ingest via GitHub Actions OIDC. Defaults to caller vars.STANDARDS_INGEST_URL.
+        required: false
+        type: string
+        default: ''
+      ingest-audience:
+        description: Optional OIDC JWT audience for metrics ingest. Defaults to caller vars.STANDARDS_INGEST_AUDIENCE or the ingest URL origin.
+        required: false
+        type: string
+        default: ''
+      report-source:
+        description: Optional publisher identifier for metrics ingest. Defaults to caller vars.STANDARDS_REPORT_SOURCE or the GitHub Actions job ID.
+        required: false
+        type: string
+        default: ''
 
 jobs:
   check:
@@ -193,6 +208,9 @@ jobs:
           COMMENT: ${{ inputs.comment }}
           GITHUB_TOKEN: ${{ github.token }}
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+          STANDARDS_INGEST_URL: ${{ inputs.ingest-url || vars.STANDARDS_INGEST_URL }}
+          STANDARDS_INGEST_AUDIENCE: ${{ inputs.ingest-audience || vars.STANDARDS_INGEST_AUDIENCE }}
+          STANDARDS_REPORT_SOURCE: ${{ inputs.report-source || vars.STANDARDS_REPORT_SOURCE }}
         run: |
           set -euo pipefail
           args=(report --status "$JOB_STATUS")

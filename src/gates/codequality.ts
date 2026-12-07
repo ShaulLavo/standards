@@ -9,7 +9,11 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
-import { summarizeBreakdowns } from '../codequality/breakdown.ts'
+import {
+  summarizeBreakdowns,
+  type BreakdownGroup,
+  type Breakdowns,
+} from '../codequality/breakdown.ts'
 import { summarizeChanges } from '../codequality/changes.ts'
 import { readGitComparison, readLineMaps } from '../codequality/git.ts'
 import {
@@ -21,7 +25,13 @@ import {
 import { parseReport, type Report } from '../codequality/report.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { extractBinary, platformTool, verifiedArchive } from '../native-tool.ts'
-import { MAX_DETAILS_CHARS, MAX_DETAILS_LINES, recordGateNote } from '../report.ts'
+import {
+  MAX_DETAILS_CHARS,
+  MAX_DETAILS_LINES,
+  recordGateNote,
+  type ComplexityScopeKind,
+  type ComplexitySnapshot,
+} from '../report.ts'
 
 const execute = promisify(execFile)
 const MAX_BUFFER = 64 * 1024 * 1024
@@ -335,13 +345,14 @@ async function executeCodequality(
     }
   }
 
+  const currentBreakdowns = summarizeBreakdowns(current)
   const reportPayload = comparison
     ? {
         current,
         ...comparison,
         mergeBase: metadata?.mergeBase,
         breakdowns: {
-          current: summarizeBreakdowns(current),
+          current: currentBreakdowns,
           base: summarizeBreakdowns(comparison.base),
         },
       }
@@ -359,8 +370,47 @@ async function executeCodequality(
   recordGateNote({
     summary: summarizeNote(expectedVersion, current, comparison),
     details: renderCodequalityDetails(current, comparison, MAX_DETAILS_LINES, MAX_DETAILS_CHARS),
+    metrics: {
+      inputs: current.summary.file_count,
+      unit: 'files',
+      complexity: buildComplexitySnapshots(current, currentBreakdowns),
+    },
   })
   const output = options.json ? json : renderCodequalitySummary(current, comparison)
   process.stdout.write(`${output}\n`)
   return EXIT.pass
+}
+
+function buildComplexitySnapshots(current: Report, breakdowns: Breakdowns): ComplexitySnapshot[] {
+  const overall: ComplexitySnapshot = {
+    scopeKind: 'overall',
+    scopeName: 'all',
+    files: current.summary.file_count,
+    functions: current.summary.function_count,
+    cognitiveMax: current.summary.cognitive.max,
+    cognitiveP95: current.summary.cognitive.p95,
+    cyclomaticMax: current.summary.cyclomatic.max,
+    cyclomaticP95: current.summary.cyclomatic.p95,
+  }
+  return [overall].concat(
+    mapBreakdownSnapshots('area', breakdowns.areas),
+    mapBreakdownSnapshots('language', breakdowns.languages),
+    mapBreakdownSnapshots('module', breakdowns.modules),
+  )
+}
+
+function mapBreakdownSnapshots(
+  scopeKind: Exclude<ComplexityScopeKind, 'overall'>,
+  groups: readonly BreakdownGroup[],
+): ComplexitySnapshot[] {
+  return groups.map((group) => ({
+    scopeKind,
+    scopeName: group.label,
+    files: group.fileCount,
+    functions: group.functionCount,
+    cognitiveMax: group.cognitive.max,
+    cognitiveP95: group.cognitive.p95,
+    cyclomaticMax: group.cyclomatic.max,
+    cyclomaticP95: group.cyclomatic.p95,
+  }))
 }

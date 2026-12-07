@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readReportDir } from '../src/report.ts'
 import {
+  extractArtifactSizes,
   measureArtifacts,
   measureGzipStream,
   readSizeFile,
@@ -134,8 +135,175 @@ describe('size table and measurements', () => {
     expect(records.gates).toHaveLength(2)
     expect(records.gates[0]?.gate).toBe('size')
     expect(records.gates[0]?.summary).toContain('5 artifacts measured')
+    expect(records.gates[0]?.metrics?.artifacts).toEqual([
+      {
+        name: 'cli',
+        scope: 'measure',
+        bytes: measured.get('cli') ?? 0,
+        gzipBytes: measured.get('cli (gzip)'),
+      },
+      {
+        name: 'extra.js',
+        scope: 'measure',
+        bytes: measured.get('extra.js') ?? 0,
+        gzipBytes: measured.get('extra.js (gzip)'),
+      },
+      {
+        name: 'tarball',
+        scope: 'measure',
+        bytes: measured.get('tarball') ?? 0,
+      },
+    ])
     expect(records.gates[1]?.summary).toContain('new')
     expect(records.gates[1]?.summary).toContain('removed')
+    expect(records.gates[1]?.metrics?.artifacts).toEqual([
+      {
+        name: 'cli',
+        scope: 'head',
+        bytes: measured.get('cli') ?? 0,
+        gzipBytes: measured.get('cli (gzip)'),
+      },
+      {
+        name: 'extra.js',
+        scope: 'head',
+        bytes: measured.get('extra.js') ?? 0,
+        gzipBytes: measured.get('extra.js (gzip)'),
+      },
+      {
+        name: 'tarball',
+        scope: 'head',
+        bytes: measured.get('tarball') ?? 0,
+      },
+      {
+        name: 'cli',
+        scope: 'base',
+        bytes: 500,
+        gzipBytes: 60,
+      },
+      {
+        name: 'removed.js',
+        scope: 'base',
+        bytes: 42,
+      },
+    ])
+  })
+
+  test('preserves literal "(gzip)" labels during measure and follows explicit suffix convention on imported maps', async () => {
+    const dir = join(scratch, 'measure-literal-gzip')
+    mkdirSync(dir, { recursive: true })
+    const rawContent = 'export const alpha = 1;\n'.repeat(10)
+    const companionContent = 'export const beta = 2;\n'.repeat(4)
+    writeFileSync(join(dir, 'a.js'), rawContent)
+    writeFileSync(join(dir, 'b.js'), companionContent)
+
+    // Two independent artifacts labeled `bundle` and `bundle (gzip)` without `--gzip` stay distinct.
+    const noGzipReportDir = join(dir, 'report-no-gzip')
+    const noGzipRun = runCmd(
+      ['node', CLI, 'size', 'measure', '--json', 'bundle=a.js', 'bundle (gzip)=b.js'],
+      dir,
+      { ...process.env, STANDARDS_REPORT_DIR: noGzipReportDir },
+    )
+    expect({ exitCode: noGzipRun.exitCode, output: noGzipRun.output }).toMatchObject({
+      exitCode: 0,
+    })
+    expect(JSON.parse(noGzipRun.stdout)).toEqual({
+      bundle: rawContent.length,
+      'bundle (gzip)': companionContent.length,
+    })
+    const noGzipLoaded = readReportDir(noGzipReportDir)
+    expect(noGzipLoaded.invalid).toEqual([])
+    expect(noGzipLoaded.gates[0]?.metrics?.artifacts).toEqual([
+      { name: 'bundle', scope: 'measure', bytes: rawContent.length },
+      { name: 'bundle (gzip)', scope: 'measure', bytes: companionContent.length },
+    ])
+
+    // One literal `bundle (gzip)` label measured with `--gzip` emits a single paired artifact metric
+    // while keeping the unchanged flat JSON encoding (`bundle (gzip)` + `bundle (gzip) (gzip)`).
+    const withGzipReportDir = join(dir, 'report-with-gzip')
+    const withGzipJson = join(dir, 'literal-gzip.json')
+    const withGzipRun = runCmd(
+      [
+        'node',
+        CLI,
+        'size',
+        'measure',
+        '--gzip',
+        '--json',
+        '--out',
+        withGzipJson,
+        'bundle (gzip)=a.js',
+      ],
+      dir,
+      { ...process.env, STANDARDS_REPORT_DIR: withGzipReportDir },
+    )
+    expect({ exitCode: withGzipRun.exitCode, output: withGzipRun.output }).toMatchObject({
+      exitCode: 0,
+    })
+    const flatWithGzip = readSizeFile(withGzipJson)
+    const doubleGzipBytes = flatWithGzip.get('bundle (gzip) (gzip)') ?? 0
+    expect(flatWithGzip.get('bundle (gzip)')).toBe(rawContent.length)
+    expect(doubleGzipBytes).toBeGreaterThan(0)
+    const withGzipLoaded = readReportDir(withGzipReportDir)
+    expect(withGzipLoaded.invalid).toEqual([])
+    expect(withGzipLoaded.gates[0]?.metrics?.artifacts).toEqual([
+      {
+        name: 'bundle (gzip)',
+        scope: 'measure',
+        bytes: rawContent.length,
+        gzipBytes: doubleGzipBytes,
+      },
+    ])
+
+    // Measuring `bundle` with `--gzip` alongside a literal `bundle (gzip)` still fails closed on collision.
+    await expect(
+      measureArtifacts(dir, ['bundle=a.js', 'bundle (gzip)=b.js'], { gzip: true }),
+    ).rejects.toThrow('duplicate artifact label "bundle (gzip)"')
+
+    // Imported head/base flat maps follow the explicit ` (gzip)` suffix convention regardless of key order.
+    expect(
+      extractArtifactSizes(
+        new Map([
+          ['bundle (gzip)', 40],
+          ['bundle', 100],
+        ]),
+        'head',
+      ),
+    ).toEqual([{ name: 'bundle', scope: 'head', bytes: 100, gzipBytes: 40 }])
+
+    expect(extractArtifactSizes(new Map([['bundle (gzip)', 40]]), 'base')).toEqual([
+      { name: 'bundle (gzip)', scope: 'base', bytes: 40 },
+    ])
+
+    expect(
+      extractArtifactSizes(
+        new Map([
+          ['bundle (gzip)', rawContent.length],
+          ['bundle (gzip) (gzip)', doubleGzipBytes],
+        ]),
+        'head',
+      ),
+    ).toEqual([
+      {
+        name: 'bundle (gzip)',
+        scope: 'head',
+        bytes: rawContent.length,
+        gzipBytes: doubleGzipBytes,
+      },
+    ])
+
+    expect(
+      extractArtifactSizes(
+        new Map([
+          ['a', 100],
+          ['a (gzip)', 40],
+          ['a (gzip) (gzip)', 20],
+        ]),
+        'head',
+      ),
+    ).toEqual([
+      { name: 'a', scope: 'head', bytes: 100, gzipBytes: 40 },
+      { name: 'a (gzip) (gzip)', scope: 'head', bytes: 20 },
+    ])
   })
 
   test('measures raw and already-compressed large sparse files via lstat without buffering into memory', () => {

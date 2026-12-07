@@ -10,6 +10,20 @@ import {
 import { join } from 'node:path'
 import { parseDocument } from 'htmlparser2'
 import { marked, type Token } from 'marked'
+import {
+  envProducerAttempt,
+  envProducerJob,
+  validateGateMetrics,
+  validateProducerAttempt,
+  validateProducerJob,
+  type ArtifactScope,
+  type ArtifactSize,
+  type ComplexityScopeKind,
+  type ComplexitySnapshot,
+  type GateMetrics,
+} from './report-metrics.ts'
+
+export type { ArtifactScope, ArtifactSize, ComplexityScopeKind, ComplexitySnapshot, GateMetrics }
 
 export type GateStatus = 'pass' | 'findings' | 'failed'
 export type ReportStatus = 'success' | 'failure' | 'cancelled'
@@ -24,6 +38,9 @@ export interface GateRecord {
   readonly summary?: string
   readonly excerpt?: string
   readonly details?: string
+  readonly metrics?: GateMetrics
+  readonly producerJob?: string
+  readonly producerAttempt?: number
 }
 
 interface InvalidRecord {
@@ -40,6 +57,9 @@ interface GateNote {
   readonly summary: string
   readonly excerpt?: string
   readonly details?: string
+  readonly metrics?: GateMetrics
+  readonly producerJob?: string
+  readonly producerAttempt?: number
 }
 
 interface RenderReportInput {
@@ -183,6 +203,9 @@ export function writeGateRecord(
   const summary = capSummary(input.summary)
   const excerpt = capExcerpt(input.excerpt)
   const details = capDetails(input.details)
+  const metrics = resolveWriteMetrics(input.metrics)
+  const producerJob = resolveWriteProducerJob(input.producerJob)
+  const producerAttempt = resolveWriteProducerAttempt(input.producerAttempt)
   const record: GateRecord = {
     kind: 'gate',
     gate: input.gate,
@@ -193,6 +216,9 @@ export function writeGateRecord(
     ...(summary !== undefined ? { summary } : {}),
     ...(excerpt !== undefined ? { excerpt } : {}),
     ...(details !== undefined ? { details } : {}),
+    ...(metrics !== undefined ? { metrics } : {}),
+    ...(producerJob !== undefined ? { producerJob } : {}),
+    ...(producerAttempt !== undefined ? { producerAttempt } : {}),
   }
   const safeGate = input.gate.replace(/[^a-z0-9._-]/gi, '_')
   const id = randomBytes(4).toString('hex')
@@ -202,6 +228,27 @@ export function writeGateRecord(
   writeFileSync(partialPath, `${JSON.stringify(record)}\n`)
   renameSync(partialPath, finalPath)
   return finalPath
+}
+
+function resolveWriteMetrics(raw: GateMetrics | undefined): GateMetrics | undefined {
+  if (raw === undefined) return undefined
+  const validated = validateGateMetrics(raw)
+  if (!validated.ok) throw new Error(validated.reason)
+  return validated.value
+}
+
+function resolveWriteProducerJob(raw: string | undefined): string | undefined {
+  if (raw === undefined) return envProducerJob()
+  const validated = validateProducerJob(raw)
+  if (!validated.ok) throw new Error(validated.reason)
+  return validated.value
+}
+
+function resolveWriteProducerAttempt(raw: number | undefined): number | undefined {
+  if (raw === undefined) return envProducerAttempt()
+  const validated = validateProducerAttempt(raw)
+  if (!validated.ok) throw new Error(validated.reason)
+  return validated.value
 }
 
 /** Reads and strictly validates all `.json` gate records in `dir`. */
@@ -336,6 +383,14 @@ function validateGateRecord(
   if (raw.details !== undefined && typeof raw.details !== 'string') {
     return { ok: false, reason: 'details must be a string when present' }
   }
+  const metrics = raw.metrics !== undefined ? validateGateMetrics(raw.metrics) : undefined
+  if (metrics !== undefined && !metrics.ok) return metrics
+  const producerJob =
+    raw.producerJob !== undefined ? validateProducerJob(raw.producerJob) : undefined
+  if (producerJob !== undefined && !producerJob.ok) return producerJob
+  const producerAttempt =
+    raw.producerAttempt !== undefined ? validateProducerAttempt(raw.producerAttempt) : undefined
+  if (producerAttempt !== undefined && !producerAttempt.ok) return producerAttempt
   const summary = capSummary(raw.summary)
   const excerpt = capExcerpt(raw.excerpt)
   const details = capDetails(raw.details)
@@ -351,6 +406,9 @@ function validateGateRecord(
       ...(summary !== undefined ? { summary } : {}),
       ...(excerpt !== undefined ? { excerpt } : {}),
       ...(details !== undefined ? { details } : {}),
+      ...(metrics !== undefined ? { metrics: metrics.value } : {}),
+      ...(producerJob !== undefined ? { producerJob: producerJob.value } : {}),
+      ...(producerAttempt !== undefined ? { producerAttempt: producerAttempt.value } : {}),
     },
   }
 }

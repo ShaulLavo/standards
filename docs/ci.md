@@ -19,17 +19,30 @@ jobs:
 
 `comment` defaults to `false`. Existing callers with read-only `contents: read` permissions keep working without changes and still receive a GitHub Actions step summary.
 
+Optional workflow inputs `ingest-url`, `ingest-audience`, and `report-source` forward to `standards report` (`STANDARDS_INGEST_URL`, `STANDARDS_INGEST_AUDIENCE`, and `STANDARDS_REPORT_SOURCE`). When omitted, they fall back to the caller repository's `vars.STANDARDS_INGEST_URL`, `vars.STANDARDS_INGEST_AUDIENCE`, and `vars.STANDARDS_REPORT_SOURCE`. `check.yml` declares no `permissions:` block so callers without `id-token: write` continue passing unchanged; callers that opt into OIDC metrics ingest grant `id-token: write` on the calling workflow or job.
+
 ## Sticky PR comments and `standards report`
 
 When `STANDARDS_REPORT_DIR` is set to a directory path, every gate command writes a JSON record of its status, summary, failure excerpt, optional collapsible details Markdown (such as `size` artifact tables and `codequality` complexity breakdowns), and duration into that directory. Local runs leave `STANDARDS_REPORT_DIR` unset and write nothing.
 
-Custom repo steps (unit/browser tests, benchmarks, bundle checks) can append their own row and optional Markdown details to the same table:
+Custom repo steps (unit/browser tests, benchmarks, bundle checks) can append their own row, optional Markdown details, structured metrics, and producer provenance to the same table:
 
 ```sh
-standards report record --gate tests --status pass --summary "501 passed" --duration-ms 4200 --details-file tests-summary.md
+standards report record --gate tests --status pass --summary "501 passed" --duration-ms 4200 --details-file tests-summary.md --metrics-json '{"inputs":501,"unit":"tests","findings":0}'
 ```
 
+`standards report record` also accepts `--metrics-file <path>`, `--producer-job <job>` (defaults to `GITHUB_JOB`), and `--producer-attempt <n>` (defaults to `GITHUB_RUN_ATTEMPT`).
+
 `standards report` reads that directory, writes the unified Markdown table and collapsible detail sections to `GITHUB_STEP_SUMMARY` (or `--summary-file`), and with `--comment` creates or updates one sticky PR comment identified by `<!-- standards:ci-report:<marker> -->` (default marker `check`). Before updating a PR comment, `standards report` checks the pull request's current live `head.sha` so superseded or manually re-run older runs keep their step summary without overwriting a newer commit's comment. PR comments cap trailing detail sections to stay within GitHub's comment size limit while preserving the main table and failure excerpts. Fork pull requests, non-PR runs, stale heads, missing `GITHUB_TOKEN`, and read-only comment API errors skip or warn without failing CI.
+
+### Structured metrics ingest
+
+When `--ingest-url <url>` or `STANDARDS_INGEST_URL` is configured, `standards report` posts a structured JSON payload (`schemaVersion: 1`) containing only gate metadata, provenance, and numeric metrics—never free-text `summary`, `excerpt`, or `details`. Ingest runs independently of `--comment` and fails open (10-second total timeout, at most one retry on 5xx or network errors, redacted stderr warnings) without affecting step summaries, PR comments, or exit code:
+
+- `--ingest-url <url>` / `STANDARDS_INGEST_URL`: HTTPS endpoint URL (`http://localhost` and `http://127.0.0.1` are allowed for local tests).
+- `--ingest-audience <aud>` / `STANDARDS_INGEST_AUDIENCE`: OIDC JWT audience (defaults to the ingest URL's origin).
+- `--report-source <id>` / `STANDARDS_REPORT_SOURCE`: publisher identifier distinct from `--marker` (defaults to `GITHUB_JOB` or `default`).
+- `--ingest-token <token>`: optional explicit bearer token; when omitted, `standards report` exchanges a GitHub Actions OIDC JWT via `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`.
 
 Jobs that use `uses: ShaulLavo/standards/actions/setup@<sha>` instead of `check.yml` can add the same report in two steps:
 
