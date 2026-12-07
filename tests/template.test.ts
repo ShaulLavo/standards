@@ -995,18 +995,24 @@ describe('Copier template rendering (no Git history)', () => {
         rustMin !== undefined &&
         compareSemver(parsedVersion, rustMin) >= 0
 
-      // Equivalent < 0.2.2, unpinned, and malformed registry specs are always rejected for Rust templates.
-      for (const badSpec of [
+      // Equivalent < 0.2.2, unpinned, malformed, and out-of-range registry specs are always rejected for Rust templates.
+      const badSpecs: readonly string[] = [
         '0.2.1',
         'v0.2.1',
         'latest',
         '0.2.2-rc.1',
         '0.2.2+bad build',
+        '0.2.2+build ',
         '0.2.2+',
         '00.2.2',
         '0.3.0-01',
-      ]) {
-        const oldSpecDir = join(scratch, `rust-old-spec-${badSpec.replace(/[^a-z0-9]/gi, '_')}`)
+        '0.2.2٢',
+        '0.3.0-1١',
+        '9007199254740992.0.0',
+        `0.2.2+${'a'.repeat(251)}`,
+      ]
+      for (const [index, badSpec] of badSpecs.entries()) {
+        const oldSpecDir = join(scratch, `rust-old-spec-${index}`)
         const oldSpecRun = runCmd(
           [
             'copier',
@@ -1030,7 +1036,7 @@ describe('Copier template rendering (no Git history)', () => {
         expect(oldSpecRun.output).toContain('Rust templates require @shaulavo/standards >= 0.2.2')
         expect(existsSync(oldSpecDir)).toBe(false)
 
-        const badCliTarget = join(scratch, `rust-cli-bad-${badSpec.replace(/[^a-z0-9]/gi, '_')}`)
+        const badCliTarget = join(scratch, `rust-cli-bad-${index}`)
         const badCliRun = runCmd(
           [
             'node',

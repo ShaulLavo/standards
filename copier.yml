@@ -186,10 +186,12 @@ adopt_configs_only:
   default: false
   validator: >-
     {%- set pkg_is_file = standards_package.startswith('file:') and (standards_package | length) > 5 -%}
-    {%- set pkg_no_build = standards_package.lstrip('^~').split('+')[0] -%}
-    {%- set pkg_is_semver = standards_package | regex_search('\A[\^~]?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z') -%}
+    {%- set pkg_raw_semver = standards_package[1:] if standards_package.startswith('^') or standards_package.startswith('~') else standards_package -%}
+    {%- set pkg_no_build = pkg_raw_semver.split('+')[0] -%}
+    {%- set pkg_is_semver = (pkg_raw_semver | length) <= 256 and (standards_package | regex_search('\A[\^~]?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z')) -%}
     {%- set pkg_parts = pkg_no_build.split('-')[0].split('.') | map('int') | list if pkg_is_semver else [] -%}
-    {%- set pkg_ok_for_rust = pkg_is_file or (pkg_is_semver and (pkg_parts > [0, 2, 2] or (pkg_parts == [0, 2, 2] and '-' not in pkg_no_build))) -%}
+    {%- set pkg_in_range = pkg_is_semver and pkg_parts[0] <= 9007199254740991 and pkg_parts[1] <= 9007199254740991 and pkg_parts[2] <= 9007199254740991 -%}
+    {%- set pkg_ok_for_rust = pkg_is_file or (pkg_in_range and (pkg_parts > [0, 2, 2] or (pkg_parts == [0, 2, 2] and '-' not in pkg_no_build))) -%}
     {%- if _copier_operation != 'update' and not adopt_configs_only and visibility == 'public' and 'go' in languages and not standards_workflow_sha and not (_copier_conf.vcs_ref_hash | default('', true)) -%}
     public Go templates require a Git template checkout or explicit standards_workflow_sha
     {%- elif _copier_operation != 'update' and not adopt_configs_only and visibility == 'public' and 'rust' in languages and not standards_workflow_sha and not (_copier_conf.vcs_ref_hash | default('', true)) -%}

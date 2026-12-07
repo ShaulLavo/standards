@@ -302,7 +302,8 @@ function validatePreset(value: string): string {
   throw new GateError(`unknown preset "${value}". Supported presets: ${valid}.`)
 }
 
-const RUST_SEMVER_SPEC = /^[\^~]?\d+\.\d+\.\d+(?:[-+].*)?$/
+const RUST_SEMVER_SPEC =
+  /^[\^~]?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 
 function assertRustPresetSupported(
   preset: string | undefined,
