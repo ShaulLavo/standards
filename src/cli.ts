@@ -75,7 +75,7 @@ Gates:
   doctor        run every preflight and repo-contract check together
   merge         verify approval and checks, then squash-merge  <pr> [--repo [<host>/]<owner>/<repo>] [--dry-run]
   new           create a new project from the template  <dir> [--preset ts-library]
-  report        summarize recorded gates (or record custom rows)  --status <success|failure|cancelled> [--comment] | record ...
+  report        summarize recorded gates, run a wrapped command, or record custom rows  --status <success|failure|cancelled> [--comment] | run ... | record ...
   skills        validate skill manifests/frontmatter or install skills  <validate|install> [options]
   tools         native tools this package owns       [--json]
 `

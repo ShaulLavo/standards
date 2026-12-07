@@ -1,12 +1,16 @@
 import { afterAll, describe, expect, test } from 'bun:test'
+import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough, Writable } from 'node:stream'
 import { marked } from 'marked'
 import { renderCodequalityDetails, renderCodequalityReport } from '../src/codequality/render.ts'
 import type { Report as CodequalityReport } from '../src/codequality/report.ts'
+import { attachPipeStream, runReportedCommand } from '../src/gates/report.ts'
 import { parseCandidateVerdicts } from '../src/merge/verdicts.ts'
+import { createLogScanner } from '../src/report-warnings.ts'
 import {
   MAX_DETAILS_CHARS,
   MAX_DETAILS_LINES,
@@ -1913,3 +1917,562 @@ describe('rich gate details and standards report record', () => {
     expect(cappedChars.startsWith('[scan incomplete: pipe drain timed out]')).toBe(true)
   })
 })
+
+describe('standards report run and report record --log-file', () => {
+  test('report run streams stdout/stderr live, extracts warnings on exit 0, and flushes unterminated EOF lines', async () => {
+    const dir = join(scratch, 'report-run-pass')
+    const script = [
+      "process.stdout.write('stdout-line-1\\n')",
+      "process.stderr.write('[plugin builtin:vite-reporter]\\n(!) Some chunks are larger than 500 kB\\n- Split chunks\\n')",
+      "process.stderr.write('go: warning: trailing eof without newline')",
+    ].join('\n')
+
+    const run = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'build',
+        '--summary',
+        'packages built',
+        '--dir',
+        dir,
+        '--',
+        'node',
+        '-e',
+        script,
+      ],
+      REPO_ROOT,
+    )
+    expect(run.exitCode).toBe(0)
+    expect(run.stdout).toBe('stdout-line-1\n')
+    expect(run.stderr).toContain('[plugin builtin:vite-reporter]')
+    expect(run.stderr).toContain('trailing eof without newline')
+
+    const loaded = readReportDir(dir)
+    expect(loaded.invalid).toEqual([])
+    expect(loaded.gates).toHaveLength(1)
+    expect(loaded.gates[0]?.status).toBe('pass')
+    expect(loaded.gates[0]?.summary).toBe('packages built')
+    expect(loaded.gates[0]?.metrics).toEqual({ warnings: 2 })
+    expect(loaded.gates[0]?.warnings).toContain('[plugin builtin:vite-reporter]')
+    expect(loaded.gates[0]?.warnings).toContain('go: warning: trailing eof without newline')
+  })
+
+  test('report run enforces --fail-on-warnings, preserves non-zero exits, and handles unset/unwritable dirs', async () => {
+    const dir = join(scratch, 'report-run-policy')
+    const warnRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'build',
+        '--fail-on-warnings',
+        '--dir',
+        dir,
+        '--',
+        'node',
+        '-e',
+        "console.error('go: warning: deprecated flag')",
+      ],
+      REPO_ROOT,
+    )
+    expect(warnRun.exitCode).toBe(1)
+    expect(warnRun.stderr).toContain('failed warning policy (1 warning)')
+    const loaded = readReportDir(dir)
+    expect(loaded.gates[0]?.status).toBe('findings')
+    expect(loaded.gates[0]?.exitCode).toBe(1)
+    expect(loaded.gates[0]?.summary).toBe('warnings denied')
+    expect(loaded.gates[0]?.metrics).toEqual({ warnings: 1 })
+
+    // Clean pass under --fail-on-warnings exits 0 and records warnings: 0.
+    const cleanDir = join(scratch, 'report-run-clean')
+    const cleanRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'build',
+        '--fail-on-warnings',
+        '--dir',
+        cleanDir,
+        '--',
+        'node',
+        '-e',
+        "console.log('all clean')",
+      ],
+      REPO_ROOT,
+    )
+    expect(cleanRun.exitCode).toBe(0)
+    expect(readReportDir(cleanDir).gates[0]?.metrics).toEqual({ warnings: 0 })
+
+    // Non-zero child exit is preserved even with --fail-on-warnings and captures redacted excerpt.
+    const failDir = join(scratch, 'report-run-fail')
+    const failRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'test',
+        '--fail-on-warnings',
+        '--dir',
+        failDir,
+        '--',
+        'node',
+        '-e',
+        "console.error('fatal Bearer secret_tok_999'); process.exit(3)",
+      ],
+      REPO_ROOT,
+    )
+    expect(failRun.exitCode).toBe(3)
+    const failRecord = readReportDir(failDir).gates[0]
+    expect(failRecord?.status).toBe('failed')
+    expect(failRecord?.exitCode).toBe(3)
+    expect(failRecord?.excerpt).toContain('Bearer [REDACTED]')
+    expect(failRecord?.excerpt).not.toContain('secret_tok_999')
+
+    // Unset report dir still executes and enforces --fail-on-warnings.
+    const unsetRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'build',
+        '--fail-on-warnings',
+        '--',
+        'node',
+        '-e',
+        "console.error('go: warning: still caught')",
+      ],
+      REPO_ROOT,
+    )
+    expect(unsetRun.exitCode).toBe(1)
+
+    // Unwritable --dir fails open on write and preserves resolved exit code (including exit 1).
+    const occupied = join(scratch, 'run-occupied-file')
+    writeFileSync(occupied, 'file\n')
+    const unwritableRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'build',
+        '--fail-on-warnings',
+        '--dir',
+        occupied,
+        '--',
+        'node',
+        '-e',
+        "console.error('go: warning: policy fail')",
+      ],
+      REPO_ROOT,
+    )
+    expect(unwritableRun.exitCode).toBe(1)
+    expect(unwritableRun.stderr).toContain('could not write report record')
+  })
+
+  test('report run handles incomplete scans (oversized lines and lingering descendant pipes), spawn errors, and signals', async () => {
+    const oversizedDir = join(scratch, 'report-run-oversized')
+    const hugeScript = "process.stdout.write('x'.repeat(20000) + '\\n')"
+
+    // Without --fail-on-warnings: exits 0 and omits metrics.warnings (never reports 0).
+    const softRun = await runCliAsync(
+      ['report', 'run', '--gate', 'huge', '--dir', oversizedDir, '--', 'node', '-e', hugeScript],
+      REPO_ROOT,
+    )
+    expect(softRun.exitCode).toBe(0)
+    expect(softRun.stderr).toContain('incomplete log scan')
+    expect(readReportDir(oversizedDir).gates[0]?.metrics).toBeUndefined()
+
+    // With --fail-on-warnings: fails closed with exit 2.
+    const strictDir = join(scratch, 'report-run-oversized-strict')
+    const strictRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'huge',
+        '--fail-on-warnings',
+        '--dir',
+        strictDir,
+        '--',
+        'node',
+        '-e',
+        hugeScript,
+      ],
+      REPO_ROOT,
+    )
+    expect(strictRun.exitCode).toBe(2)
+    expect(readReportDir(strictDir).gates[0]?.status).toBe('failed')
+    expect(readReportDir(strictDir).gates[0]?.metrics).toBeUndefined()
+
+    // Lingering descendant holding stdout open triggers post-exit drain cap and fails closed under --fail-on-warnings.
+    const drainDir = join(scratch, 'report-run-drain')
+    const lingerScript = [
+      "const { spawn } = require('node:child_process');",
+      "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 1500)'], { stdio: 'inherit' });",
+      'child.unref();',
+    ].join(' ')
+    const drainCode = await runReportedCommand(
+      REPO_ROOT,
+      [
+        '--gate',
+        'linger',
+        '--fail-on-warnings',
+        '--dir',
+        drainDir,
+        '--',
+        'node',
+        '-e',
+        lingerScript,
+      ],
+      120,
+    )
+    expect(drainCode).toBe(2)
+    const drainRecord = readReportDir(drainDir).gates[0]
+    expect(drainRecord?.status).toBe('failed')
+    expect(drainRecord?.summary).toContain('pipe drain timed out')
+    expect(drainRecord?.metrics).toBeUndefined()
+
+    // Spawn error omits metrics entirely (no scan ran).
+    const enoentDir = join(scratch, 'report-run-enoent')
+    const enoentRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'missing',
+        '--dir',
+        enoentDir,
+        '--',
+        'standards-nonexistent-binary-xyz',
+      ],
+      REPO_ROOT,
+    )
+    expect(enoentRun.exitCode).toBe(2)
+    const enoentRecord = readReportDir(enoentDir).gates[0]
+    expect(enoentRecord?.status).toBe('failed')
+    expect(enoentRecord?.metrics).toBeUndefined()
+
+    // Signal termination records killed status and POSIX 128 + signal exit code.
+    const sigDir = join(scratch, 'report-run-signal')
+    const sigRun = await runCliAsync(
+      [
+        'report',
+        'run',
+        '--gate',
+        'killed',
+        '--dir',
+        sigDir,
+        '--',
+        'node',
+        '-e',
+        "process.kill(process.pid, 'SIGTERM')",
+      ],
+      REPO_ROOT,
+    )
+    expect(sigRun.exitCode).toBe(143)
+    expect(readReportDir(sigDir).gates[0]?.summary).toBe('killed by SIGTERM')
+  })
+
+  test.each([
+    ['missing separator', ['report', 'run', '--gate', 'build'], 'missing "-- <command>"'],
+    ['missing command', ['report', 'run', '--gate', 'build', '--'], 'missing command after "--"'],
+    ['missing --gate', ['report', 'run', '--', 'node', '-v'], 'missing --gate'],
+    [
+      'unknown flag',
+      ['report', 'run', '--gate', 'build', '--bogus', '--', 'node'],
+      'Unknown option',
+    ],
+  ])('report run %s fails closed with exit 2', (_label, args, expected) => {
+    const run = runCli(args, REPO_ROOT)
+    expect(run.exitCode).toBe(2)
+    expect(run.stderr).toContain(expected)
+  })
+
+  test('report record --log-file extracts warnings, captures failure tail excerpt, and rejects conflicts', async () => {
+    const dir = join(scratch, 'record-log-file-dir')
+    const passLog = join(scratch, 'pass.log')
+    writeFileSync(passLog, 'ok\ngo: warning: deprecated option\ngo: warning: deprecated option\n')
+
+    const passRec = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'build',
+        '--status',
+        'pass',
+        '--summary',
+        'built',
+        '--log-file',
+        passLog,
+        '--metrics-json',
+        '{"inputs":10,"unit":"files"}',
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(passRec.exitCode).toBe(0)
+
+    const failLog = join(scratch, 'fail.log')
+    writeFileSync(
+      failLog,
+      'step 1\ngo: warning: warn before crash\nError: boom Bearer secret_999\n',
+    )
+    const failRec = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'tests',
+        '--status',
+        'failed',
+        '--summary',
+        'failed (exit 1)',
+        '--log-file',
+        failLog,
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(failRec.exitCode).toBe(0)
+
+    const loaded = readReportDir(dir)
+    expect(loaded.invalid).toEqual([])
+    expect(loaded.gates).toHaveLength(2)
+    expect(loaded.gates[0]?.metrics).toEqual({ inputs: 10, unit: 'files', warnings: 2 })
+    expect(loaded.gates[0]?.warnings).toBe('(×2) go: warning: deprecated option')
+    expect(loaded.gates[1]?.metrics).toEqual({ warnings: 1 })
+    expect(loaded.gates[1]?.excerpt).toContain('Bearer [REDACTED]')
+    expect(loaded.gates[1]?.excerpt).not.toContain('secret_999')
+
+    // Rejects conflicting --log-file + explicit metrics.warnings.
+    const conflict = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'build',
+        '--status',
+        'pass',
+        '--summary',
+        'built',
+        '--log-file',
+        passLog,
+        '--metrics-json',
+        '{"warnings":1}',
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(conflict.exitCode).toBe(2)
+    expect(conflict.stderr).toContain('pass either --log-file or metrics.warnings')
+
+    // Missing --log-file fails closed when report dir is set, and is skipped when report dir is unset.
+    const missing = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'build',
+        '--status',
+        'pass',
+        '--summary',
+        'built',
+        '--log-file',
+        join(scratch, 'does-not-exist.log'),
+        '--dir',
+        dir,
+      ],
+      REPO_ROOT,
+    )
+    expect(missing.exitCode).toBe(2)
+    expect(missing.stderr).toContain('cannot read --log-file')
+
+    const noDir = await runCliAsync(
+      [
+        'report',
+        'record',
+        '--gate',
+        'build',
+        '--status',
+        'pass',
+        '--summary',
+        'built',
+        '--log-file',
+        join(scratch, 'does-not-exist.log'),
+      ],
+      REPO_ROOT,
+    )
+    expect(noDir.exitCode).toBe(0)
+  })
+
+  test('report run preserves child exit code and gate record when stdout or stderr consumer closes early (EPIPE)', async () => {
+    // Case 1: stdout closed immediately via `| head -c 0`.
+    const dir = join(scratch, 'report-run-epipe')
+    const proc = spawn(
+      'bash',
+      [
+        '-c',
+        `set +e; node "$1" report run --gate probe --dir "$2" -- node -e 'console.log("hi"); process.exitCode = 7' | head -c 0; printf '%s' "\${PIPESTATUS[0]}"`,
+        '--',
+        CLI,
+        dir,
+      ],
+      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+    proc.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk))
+    proc.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk))
+    await new Promise<void>((resolveDone, rejectDone) => {
+      proc.once('error', rejectDone)
+      proc.once('close', () => resolveDone())
+    })
+    expect(Buffer.concat(stdoutChunks).toString('utf8')).toBe('7')
+    expect(Buffer.concat(stderrChunks).toString('utf8')).not.toContain('EPIPE')
+    const rec = readReportDir(dir).gates[0]
+    expect(rec?.gate).toBe('probe')
+    expect(rec?.exitCode).toBe(7)
+    expect(rec?.status).toBe('failed')
+
+    // Case 2: pending stdout writes remain buffered when child exits 7, then reader closes after record is written.
+    const pendingDir = join(scratch, 'report-run-epipe-pending')
+    const pendingProc = spawn(
+      'node',
+      [
+        CLI,
+        'report',
+        'run',
+        '--gate',
+        'pending',
+        '--dir',
+        pendingDir,
+        '--',
+        'node',
+        '-e',
+        "const fs = require('node:fs'); const line = 'x'.repeat(4095) + '\\n'; for (let i = 0; i < 64; i += 1) fs.writeSync(1, line); process.exitCode = 7;",
+      ],
+      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    const pendingStderr: Buffer[] = []
+    pendingProc.stderr.on('data', (chunk: Buffer) => pendingStderr.push(chunk))
+    const pendingExitPromise = new Promise<number | null>((resolveExit, rejectExit) => {
+      pendingProc.once('error', rejectExit)
+      pendingProc.once('exit', (code) => resolveExit(code))
+    })
+    await waitForRecordCount(pendingDir, 1, 3_000)
+    pendingProc.stdout.destroy()
+    const pendingExit = await pendingExitPromise
+    expect(pendingExit).toBe(7)
+    expect(Buffer.concat(pendingStderr).toString('utf8')).not.toContain('EPIPE')
+    expect(readReportDir(pendingDir).gates[0]?.exitCode).toBe(7)
+
+    // Case 3: spawn error diagnostic written to closed stderr via `2>&1 | head -c 0` preserves exit 2.
+    const spawnEpipeDir = join(scratch, 'report-run-epipe-spawn')
+    const spawnProc = spawn(
+      'bash',
+      [
+        '-c',
+        `set +e; node "$1" report run --gate probe --dir "$2" -- /missing/standards-epipe-probe 2>&1 | head -c 0; printf '%s' "\${PIPESTATUS[0]}"`,
+        '--',
+        CLI,
+        spawnEpipeDir,
+      ],
+      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    const spawnOut: Buffer[] = []
+    spawnProc.stdout.on('data', (chunk: Buffer) => spawnOut.push(chunk))
+    await new Promise<void>((resolveDone, rejectDone) => {
+      spawnProc.once('error', rejectDone)
+      spawnProc.once('close', () => resolveDone())
+    })
+    expect(Buffer.concat(spawnOut).toString('utf8')).toBe('2')
+    expect(readReportDir(spawnEpipeDir).gates[0]?.exitCode).toBe(2)
+  })
+
+  test('report run redacts secrets from spawn error stderr, summary, and failure excerpt', async () => {
+    const dir = join(scratch, 'report-run-spawn-redact')
+    const token = 'synthetic-ci-token-987654'
+    const res = await runCliAsync(
+      ['report', 'run', '--gate', 'probe', '--dir', dir, '--', `/missing/${token}`],
+      REPO_ROOT,
+      { GITHUB_TOKEN: token },
+    )
+    expect(res.exitCode).toBe(2)
+    expect(res.stderr).toContain('[REDACTED]')
+    expect(res.stderr).not.toContain(token)
+    const rec = readReportDir(dir).gates[0]
+    expect(rec?.status).toBe('failed')
+    expect(rec?.summary).toContain('[REDACTED]')
+    expect(rec?.summary).not.toContain(token)
+    expect(rec?.excerpt).toContain('[REDACTED]')
+    expect(rec?.excerpt).not.toContain(token)
+  })
+
+  test('attachPipeStream reasserts pause on backpressure after external resume while deduplicating drain listeners', () => {
+    const src = new PassThrough()
+    const received: string[] = []
+    let releasePending: (() => void) | undefined
+    let holdWrites = true
+    const dest = new Writable({
+      highWaterMark: 16,
+      write(chunk: Buffer, _encoding, callback) {
+        received.push(chunk.toString('utf8'))
+        if (holdWrites) {
+          releasePending = () => callback()
+          return
+        }
+        callback()
+      },
+    })
+    const scanner = createLogScanner()
+    const detach = attachPipeStream(src, dest, 'stdout', scanner)
+    try {
+      // Chunk 1 exceeds dest highWaterMark while write is held -> backpressure pauses src and registers one drain listener.
+      src.write('a'.repeat(32) + '\n')
+      expect(src.isPaused()).toBe(true)
+      expect(dest.listenerCount('drain')).toBe(1)
+
+      // Simulate Node resuming child stdio on direct child exit while drain is still pending.
+      src.resume()
+      expect(src.isPaused()).toBe(false)
+
+      // Chunk 2 arrives from a descendant while drain is still pending -> src must pause again and keep exactly one drain listener.
+      src.write('go: warning: post-exit warning\n')
+      expect(src.isPaused()).toBe(true)
+      expect(dest.listenerCount('drain')).toBe(1)
+
+      // Releasing the destination drains pending chunks, resumes src, and delivers subsequent chunks cleanly.
+      holdWrites = false
+      const release = releasePending
+      releasePending = undefined
+      release?.()
+      expect(src.isPaused()).toBe(false)
+      expect(dest.listenerCount('drain')).toBe(0)
+
+      src.write('after-drain\n')
+      src.end()
+      expect(received.join('')).toBe(
+        `${'a'.repeat(32)}\ngo: warning: post-exit warning\nafter-drain\n`,
+      )
+      const scanned = scanner.finalize()
+      expect(scanned.totalWarnings).toBe(1)
+      expect(scanned.warningsText).toContain('post-exit warning')
+    } finally {
+      detach()
+    }
+  })
+})
+
+async function waitForRecordCount(dir: string, count: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (readReportDir(dir).gates.length < count) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} gate record(s)`)
+    await new Promise((resolveTick) => setTimeout(resolveTick, 20))
+  }
+}

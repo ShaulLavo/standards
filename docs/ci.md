@@ -25,19 +25,28 @@ Optional workflow inputs `ingest-url`, `ingest-audience`, and `report-source` fo
 
 When `STANDARDS_REPORT_DIR` is set to a directory path, every gate command writes a JSON record of its status, summary, failure excerpt, optional collapsible details Markdown (such as `size` artifact tables and `codequality` complexity breakdowns), and duration into that directory. Local runs leave `STANDARDS_REPORT_DIR` unset and write nothing.
 
-Custom repo steps (unit/browser tests, benchmarks, bundle checks) can append their own row, optional Markdown details, structured metrics, and producer provenance to the same table:
+Custom repo steps (builds, unit/browser tests, benchmarks, bundle checks) can run directly under `standards report run` to stream output live, capture non-fatal build/tool warnings and runtime test errors even on exit `0`, capture failure excerpts on non-zero exits, and record the row automatically:
 
 ```sh
-standards report record --gate tests --status pass --summary "501 passed" --duration-ms 4200 --details-file tests-summary.md --metrics-json '{"inputs":501,"unit":"tests","findings":0}'
+standards report run --gate build --summary "packages built" -- bun run build
+standards report run --gate unit --summary "tests passed" --fail-on-warnings -- bun test
 ```
 
-`standards report record` also accepts `--metrics-file <path>`, `--producer-job <job>` (defaults to `GITHUB_JOB`), and `--producer-attempt <n>` (defaults to `GITHUB_RUN_ATTEMPT`).
+`standards report run` extracts and deduplicates warnings from Vite/Rolldown, Astro, esbuild/Bun, Cargo/rustc, `tsc`, Go/cgo/ld/clang, Node/Bun runtime deprecations, GitHub `::warning::` commands, and out-of-the-box runtime test errors (React 18/19 warnings, `UnhandledPromiseRejection`, uncaught JS errors). Because plain Node/Bun `console.error()` and browser `pageerror` events emit no default severity prefix, test harnesses wanting those captured on passing runs should log them prefixed with `console.error:`, `[console.error]`, `pageerror:`, `[pageerror]`, or `[browser error]`. With `--fail-on-warnings`, a passing command that emits warnings exits `1` (`findings`) — including when an incomplete scan still observed warnings — while an incomplete scan that observed no warnings (such as a dropped line over 16 KiB or a forced post-exit pipe close) fails closed with exit `2`.
+
+Workflows that already capture a step's log file can append a row via `standards report record`:
+
+```sh
+standards report record --gate tests --status pass --summary "501 passed" --duration-ms 4200 --log-file test.log --details-file tests-summary.md --metrics-json '{"inputs":501,"unit":"tests","findings":0}'
+```
+
+`standards report record` also accepts `--metrics-file <path>`, `--producer-job <job>` (defaults to `GITHUB_JOB`), and `--producer-attempt <n>` (defaults to `GITHUB_RUN_ATTEMPT`). When `--log-file` is passed, warnings are extracted into `metrics.warnings` and a collapsed `<details>` block (and for non-passing rows without `--excerpt`/`--excerpt-file`, the redacted 30-line tail is captured as the failure excerpt).
 
 `standards report` reads that directory, writes the unified Markdown table and collapsible detail sections to `GITHUB_STEP_SUMMARY` (or `--summary-file`), and with `--comment` creates or updates one sticky PR comment identified by `<!-- standards:ci-report:<marker> -->` (default marker `check`). Before updating a PR comment, `standards report` checks the pull request's current live `head.sha` so superseded or manually re-run older runs keep their step summary without overwriting a newer commit's comment. PR comments cap trailing detail sections to stay within GitHub's comment size limit while preserving the main table and failure excerpts. Fork pull requests, non-PR runs, stale heads, missing `GITHUB_TOKEN`, and read-only comment API errors skip or warn without failing CI.
 
 ### Structured metrics ingest
 
-When `--ingest-url <url>` or `STANDARDS_INGEST_URL` is configured, `standards report` posts a structured JSON payload (`schemaVersion: 1`) containing gate metadata, provenance, and structured `metrics`, never free-text `summary`, `excerpt`, or `details`. Recorded `metrics` fields include input and finding counts (`inputs`, `unit`, `findings`), baseline-allowed debt counts (`baselineAllowed`), inline suppression directive counts (`suppressions`), artifact byte sizes (`artifacts`), complexity snapshots with max, median, and P95 scores (`complexity`), and bounded worst-function hotspots (`hotspots`, top 25 production plus top 10 test or tooling functions). Ingest runs independently of `--comment` and fails open (10-second total timeout, at most one retry on 5xx or network errors, redacted stderr warnings) without affecting step summaries, PR comments, or exit code:
+When `--ingest-url <url>` or `STANDARDS_INGEST_URL` is configured, `standards report` posts a structured JSON payload (`schemaVersion: 1`) containing gate metadata, provenance, and structured `metrics`, never free-text `summary`, `excerpt`, `warnings`, or `details`. Recorded `metrics` fields include input and finding counts (`inputs`, `unit`, `findings`), baseline-allowed debt counts (`baselineAllowed`), inline suppression directive counts (`suppressions`), extracted warning counts (`warnings`), artifact byte sizes (`artifacts`), complexity snapshots with max, median, and P95 scores (`complexity`), and bounded worst-function hotspots (`hotspots`, top 25 production plus top 10 test or tooling functions). Ingest runs independently of `--comment` and fails open (10-second total timeout, at most one retry on 5xx or network errors, redacted stderr warnings) without affecting step summaries, PR comments, or exit code:
 
 - `--ingest-url <url>` / `STANDARDS_INGEST_URL`: HTTPS endpoint URL (`http://localhost` and `http://127.0.0.1` are allowed for local tests).
 - `--ingest-audience <aud>` / `STANDARDS_INGEST_AUDIENCE`: OIDC JWT audience (defaults to the ingest URL's origin).
