@@ -4,6 +4,7 @@ pub mod extract_body;
 pub mod facts;
 pub mod projects;
 pub mod sfc;
+pub mod string_domains;
 pub mod workspace;
 
 use std::path::Path;

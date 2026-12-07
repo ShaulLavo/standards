@@ -11,7 +11,8 @@ use structure_lint_core::config::Config;
 use structure_lint_core::discover::{IgnoreFilter, normalize_rel_path};
 use structure_lint_core::engine::{CollectMode, ScanError};
 use structure_lint_core::model::{
-    EdgeKind, Finding, ImportEdge, Model, NodeId, PackageId, UnresolvedImport, dir_of, plural,
+    EdgeKind, Finding, ImportEdge, Model, NodeId, PackageId, UnresolvedImport, dir_of,
+    escape_key_atom, plural, scoped_key,
 };
 use structure_lint_core::rules::Language;
 
@@ -160,6 +161,7 @@ pub fn collect_ts(
     lang_findings.extend(rule_prop_drilling(&facts, &sym_index, config));
     lang_findings.extend(rule_wide_components(&facts, config));
     lang_findings.extend(rule_duplicate_types(&facts, config));
+    lang_findings.extend(rule_scattered_string_domains(&facts));
 
     model.language_findings.extend(lang_findings);
     Ok(())
@@ -1776,6 +1778,77 @@ fn normalize_version_folder(rel: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
+}
+
+fn rule_scattered_string_domains(facts: &[FileFacts]) -> Vec<Finding> {
+    type PerFileStats<'a> = BTreeMap<&'a str, (u32, u32)>;
+    let mut pkg_evidenced: BTreeMap<&str, FxHashSet<&str>> = BTreeMap::new();
+    let mut pkg_literals: BTreeMap<&str, BTreeMap<&str, PerFileStats<'_>>> = BTreeMap::new();
+
+    for file in facts {
+        let pkg = file.package_dir.as_str();
+        let ev = pkg_evidenced.entry(pkg).or_default();
+        for lit in &file.string_domains.cluster_evidenced {
+            ev.insert(lit.as_str());
+        }
+        let by_lit = pkg_literals.entry(pkg).or_default();
+        for disc in &file.string_domains.discriminators {
+            let entry = by_lit
+                .entry(disc.value.as_str())
+                .or_default()
+                .entry(file.rel_path.as_str())
+                .or_insert((disc.line, 0));
+            if disc.line < entry.0 {
+                entry.0 = disc.line;
+            }
+            entry.1 += 1;
+        }
+    }
+
+    let mut out = Vec::new();
+    for (pkg, by_lit) in pkg_literals {
+        let Some(evidenced) = pkg_evidenced.get(pkg) else {
+            continue;
+        };
+        for (val, per_file) in by_lit {
+            if !evidenced.contains(val) || per_file.len() < 2 {
+                continue;
+            }
+            let total_sites: u32 = per_file.values().map(|(_, count)| *count).sum();
+            let first_file = per_file.keys().next().expect("at least 2 files");
+            let (first_line, _) = per_file[first_file];
+            let mut body = Vec::new();
+            if per_file.len() > 8 {
+                body.push(format!("and {} more files", per_file.len() - 8));
+            }
+            let raw_key = format!("{}::{}", escape_key_atom(pkg), escape_key_atom(val));
+            out.push(Finding {
+                rule: "scattered-string-domain".to_string(),
+                language: Language::Ts,
+                key: scoped_key(Language::Ts, "", raw_key),
+                measure: total_sites,
+                unit: "sites".to_string(),
+                title: format!(
+                    "`\"{val}\"` is compared across {} in `{pkg}` ({})",
+                    plural(per_file.len(), "file", "files"),
+                    plural(total_sites as usize, "site", "sites")
+                ),
+                at: format!("{first_file}:{first_line}"),
+                notes: per_file
+                    .iter()
+                    .take(8)
+                    .map(|(file, (line, count))| {
+                        format!(
+                            "{file}:{line}: compares \"{val}\" ({})",
+                            plural(*count as usize, "site", "sites")
+                        )
+                    })
+                    .collect(),
+                body,
+            });
+        }
+    }
+    out
 }
 
 fn fnv1a_64_hex(input: &str) -> String {

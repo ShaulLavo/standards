@@ -71,6 +71,7 @@ impl RuleSpec {
 const TS_ONLY: &[Language] = &[Language::Ts];
 const RUST_ONLY: &[Language] = &[Language::Rust];
 const GO_ONLY: &[Language] = &[Language::Go];
+const TS_GO: &[Language] = &[Language::Ts, Language::Go];
 const TS_RUST_ZIG: &[Language] = &[Language::Ts, Language::Rust, Language::Zig];
 const RUST_ZIG: &[Language] = &[Language::Rust, Language::Zig];
 const ALL_LANGS: &[Language] = &[Language::Ts, Language::Rust, Language::Go, Language::Zig];
@@ -209,10 +210,10 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "scattered-string-domain",
         unit: "sites",
-        languages: GO_ONLY,
+        languages: TS_GO,
         options: &[],
-        summary: "An identifier-like string literal participating in a multi-value comparison or switch is scattered across multiple files of the same Go package.",
-        fix: "Define a typed string or iota const enum in the owning package and reference its constants instead of raw string literals.",
+        summary: "An identifier-like string literal participating in a multi-value comparison or switch is scattered across multiple files of the same package.",
+        fix: "Define the domain values once in a typed constant object or enum (TypeScript `as const` object or `enum`; Go typed `const` / `iota` enum) in the owning package and reference those constants instead of raw string literals.",
     },
     RuleSpec {
         id: "wide-directory",
@@ -240,6 +241,21 @@ pub const RULES: &[RuleSpec] = &[
 
 pub fn find_rule(id: &str) -> Option<&'static RuleSpec> {
     RULES.iter().find(|rule| rule.id == id)
+}
+
+/// Shared eligibility predicate for `scattered-string-domain` literals across language frontends:
+/// ASCII identifier-like tokens of length 2..=48 (`^[a-zA-Z][a-zA-Z0-9_-]{1,47}$`).
+pub fn is_domain_ident_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 48 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
 
 pub fn format_rule_list() -> String {

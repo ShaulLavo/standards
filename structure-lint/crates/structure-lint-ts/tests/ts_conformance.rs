@@ -2557,3 +2557,325 @@ export function rewriteExtra(
         "GenericParamAlias<Empty> must not suppress field-leak: {field_leaks:?}"
     );
 }
+
+#[test]
+fn scattered_string_domain_catches_cross_file_clusters_and_skips_noise() {
+    let dir = tempdir().unwrap();
+    let deep_path = format!(
+        "deep.{}",
+        (0..70)
+            .map(|n| format!("s{n}"))
+            .collect::<Vec<_>>()
+            .join(".")
+    );
+    let src_a = format!(
+        r#"
+export type Kind = "open" | "closed";
+export type UnionOnly = "alpha" | "beta";
+export type Foo = string;
+export type Bar = string;
+export type Box<T> = T;
+export const Safe = {{ Open: "open", Closed: "closed" }} as const;
+export enum SafeEnum {{ Open = "open", Closed = "closed" }}
+
+export function route(
+  kind: Kind,
+  sole: UnionOnly,
+  step: string,
+  other: string,
+  fallback: boolean,
+  val: unknown,
+  m: Record<string, string>,
+  nums: Record<number, string>,
+  states: Record<string, string>,
+  zone: string,
+  slot: string,
+  i: number,
+  j: number,
+  k: number,
+  a: {{ kind: string }} | undefined,
+  deep: any,
+  pick: () => string,
+): number {{
+  switch (kind) {{
+    case "open":
+    case "closed":
+      return 1;
+    case "only_here":
+      return 2;
+    case "--json":
+    case "/tmp/x":
+    case "human prose with spaces":
+      return 3;
+  }}
+  if (sole === "alpha") return 4;
+  if (step === "nest_a" || step === "nest_b") {{
+    return 5;
+  }} else if (step === "nest_c") {{
+    return 6;
+  }}
+  if (step === "if_a") {{
+    return 60;
+  }} else if (step === "if_b") {{
+    return 61;
+  }}
+  if (step === "if_or_leak" || fallback) {{
+    return 62;
+  }} else if (step !== "if_or_other") {{
+    return 63;
+  }}
+  if (step !== "mixed_a" && step !== "mixed_b" || fallback) return 64;
+  if ((step !== "mixed_p1" && step !== "mixed_p2") || fallback) return 65;
+  if (states[[zone, slot].join(":")] === "arr_one" || states[[zone, slot].join(":")] === "arr_two") return 66;
+  if ({deep_path} === "deep_one" || {deep_path} === "deep_two") return 67;
+  if ((val as Foo) === "cast_same_a" || (/* ok */ val as Foo) === "cast_same_b") return 68;
+  if ((val as Foo) === "cast_diff_a" || (val as Bar) === "cast_diff_b") return 69;
+  if ((val as Box<Box<string>>) === "generic_a" || (val as Box<Box<string> >) === "generic_b") return 70;
+  if (pick() === "pure_a" || (/*#__PURE__*/ pick()) === "pure_b") return 701;
+  if ((() => {{ return val; }})() === "asi_one" || (() => {{
+    return
+    val;
+  }})() === "asi_two") return 71;
+  if ((/* route */ step) === "retry" || step === (/* tag */ "abort")) return 7;
+  if (step === "esc\x61ped" || step === `alt_esc`) return 8;
+  if (typeof val === "string" || typeof val === "number") return 9;
+  switch (typeof val) {{
+    case "boolean":
+    case "object":
+      if (step === "nested_in_typeof" || step === "nested_peer") return 10;
+      return 11;
+  }}
+  if (m["a b"] === "sp_one" || m["a  b"] === "sp_two") return 12;
+  if (m["a b"] === "esc_sp_one" || m["a\x20b"] === "esc_sp_two") return 120;
+  if (nums[(i + j) * k] === "grp_one" || nums[i + j * k] === "grp_two") return 13;
+  if (a?.kind === "opt_one" || a.kind === "opt_two") return 14;
+  if (step === "left" || other === "right") return 15;
+  if (step === `interp-${{other}}`) return 16;
+  return 0;
+}}
+"#
+    );
+    write_files(
+        dir.path(),
+        &[
+            (
+                "package.json",
+                r#"{"name":"root","workspaces":["packages/*","[go]"]}"#,
+            ),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","jsx":"react-jsx"},"include":["src/**/*","packages/**/*"]}"#,
+            ),
+            ("src/a.ts", &src_a),
+            (
+                "src/jsx.tsx",
+                r#"
+export function checkJsx(): boolean {
+  return (<i>a b</i>).props.children === "jsx_one" || (<i>a  b</i>).props.children === "jsx_two";
+}
+"#,
+            ),
+            (
+                "src/b.ts",
+                r#"
+export function check(
+  kind: string,
+  sole: string,
+  step: string,
+  other: string,
+  third: string,
+  fourth: string,
+  fifth: string,
+  sixth: string,
+  seventh: string,
+  val: unknown,
+): boolean {
+  if (kind === "open") return true;
+  if (sole === "alpha") return true;
+  if (step === "nest_a") return true;
+  if (step === "nest_c") return true;
+  if (step === "if_a") return true;
+  if (step === "if_or_leak") return true;
+  if (step === "mixed_a") return true;
+  if (step === "mixed_p1") return true;
+  if (step === "arr_one") return true;
+  if (step === "deep_one") return true;
+  if (step === "cast_same_a") return true;
+  if (step === "generic_a") return true;
+  if (step === "pure_a") return true;
+  if (step === "esc_sp_one") return true;
+  if (step !== "retry" && step !== "abort") return false;
+  if (step === `escaped`) return true;
+  if (typeof val === "string" || typeof val === "boolean") return true;
+  if (step === "nested_in_typeof") return true;
+  if (
+    step === "sp_one" ||
+    other === "grp_one" ||
+    third === "opt_one" ||
+    fourth === "cast_diff_a" ||
+    fifth === "asi_one" ||
+    sixth === "jsx_one" ||
+    seventh === "non_existent"
+  ) {
+    return true;
+  }
+  if (step === "left" || other === "right") return false;
+  return kind === "open";
+}
+"#,
+            ),
+            (
+                "src/a.test.ts",
+                r#"
+export function checkTest(kind: string): boolean {
+  return kind === "only_here";
+}
+"#,
+            ),
+            // Separate package: must not pool with root package.
+            ("packages/other/package.json", r#"{"name":"other"}"#),
+            (
+                "packages/other/src/one.ts",
+                r#"
+export function parse(kind: string): number {
+  switch (kind) {
+    case "open":
+    case "closed":
+      return 1;
+  }
+  return 0;
+}
+"#,
+            ),
+            // Package directory starting with `[go]` must escape with `[ts] ` prefix.
+            ("[go]/package.json", r#"{"name":"bracket-go"}"#),
+            (
+                "[go]/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "[go]/a.ts",
+                r#"
+export function checkA(mode: string): boolean {
+  return mode === "shared" || mode === "other_mode";
+}
+"#,
+            ),
+            (
+                "[go]/b.ts",
+                r#"
+export function checkB(mode: string): boolean {
+  return mode === "shared";
+}
+"#,
+            ),
+        ],
+    );
+
+    let (_model, outcome) = run_ts(dir.path()).unwrap();
+    assert!(outcome.report.complete);
+    let mut got: Vec<(String, u32)> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "scattered-string-domain")
+        .map(|f| {
+            assert_eq!(f.unit, "sites");
+            (f.key.clone(), f.measure)
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            (".::abort".to_string(), 2),
+            (".::arr_one".to_string(), 2),
+            (".::cast_same_a".to_string(), 2),
+            (".::deep_one".to_string(), 2),
+            (".::esc_sp_one".to_string(), 2),
+            (".::escaped".to_string(), 2),
+            (".::generic_a".to_string(), 2),
+            (".::if_a".to_string(), 2),
+            (".::mixed_a".to_string(), 2),
+            (".::mixed_p1".to_string(), 2),
+            (".::nest_a".to_string(), 2),
+            (".::nested_in_typeof".to_string(), 2),
+            (".::open".to_string(), 3),
+            (".::pure_a".to_string(), 2),
+            (".::retry".to_string(), 2),
+            ("[ts] [go]::shared".to_string(), 2),
+        ]
+    );
+}
+
+#[test]
+fn scattered_string_domain_sfc_two_blocks_count_as_one_file_and_keep_original_lines() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("package.json", r#"{"name":"sfc-app"}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/Widget.vue",
+                r#"<template>
+  <div>widget</div>
+</template>
+<script lang="ts">
+export function classify(mode: string): boolean {
+  return mode === "compact" || mode === "expanded";
+}
+</script>
+<script setup lang="ts">
+function isCompact(mode: string): boolean {
+  return mode === "compact";
+}
+</script>
+"#,
+            ),
+        ],
+    );
+
+    // One two-block SFC alone counts as one file -> no cross-file finding.
+    let (_m1, out1) = run_ts(dir.path()).unwrap();
+    assert_eq!(out1.exit_code, EXIT_CLEAN);
+    assert!(
+        out1.report
+            .findings
+            .iter()
+            .all(|f| f.rule != "scattered-string-domain"),
+        "two script blocks in one SFC must count as a single file: {:?}",
+        out1.report.findings
+    );
+
+    // Adding a second file triggers the finding with the original line numbers in Widget.vue.
+    write_files(
+        dir.path(),
+        &[(
+            "src/helper.ts",
+            "export function isCompactMode(mode: string): boolean {\n  return mode === \"compact\";\n}\n",
+        )],
+    );
+    let (_m2, out2) = run_ts(dir.path()).unwrap();
+    assert_eq!(out2.exit_code, EXIT_FINDINGS);
+    let findings: Vec<_> = out2
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "scattered-string-domain")
+        .collect();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].key, ".::compact");
+    assert_eq!(findings[0].measure, 3);
+    assert_eq!(findings[0].at, "src/Widget.vue:6");
+    assert_eq!(
+        findings[0].notes,
+        vec![
+            "src/Widget.vue:6: compares \"compact\" (2 sites)",
+            "src/helper.ts:2: compares \"compact\" (1 site)",
+        ]
+    );
+}
