@@ -1,0 +1,1715 @@
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::path::Path;
+use structure_lint_core::engine::CollectMode;
+use tree_sitter::{Node, Parser};
+
+#[derive(Debug, Clone)]
+pub struct ZigImport {
+    pub specifier: String,
+    pub binding: Option<String>,
+    pub member: Option<String>,
+    pub is_pub: bool,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZigTypeRef {
+    pub pkg_alias: Option<String>,
+    pub name: String,
+    pub is_callable: bool,
+    pub is_primitive: bool,
+    pub raw: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZigField {
+    pub name: String,
+    pub type_ref: Option<ZigTypeRef>,
+    pub raw_type: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZigParam {
+    pub name: Option<String>,
+    pub type_ref: Option<ZigTypeRef>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZigForwardTarget {
+    pub qualifier: String,
+    pub member: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZigFn {
+    pub name: String,
+    pub owner_struct: Option<String>,
+    pub is_pub: bool,
+    pub is_export: bool,
+    pub is_extern: bool,
+    pub is_c_callconv: bool,
+    pub line: u32,
+    pub params: Vec<ZigParam>,
+    pub return_type: Option<ZigTypeRef>,
+    pub forward_target: Option<ZigForwardTarget>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZigStruct {
+    pub name: String,
+    pub is_pub: bool,
+    pub is_ffi: bool,
+    pub is_file_struct: bool,
+    pub line: u32,
+    pub fields: Vec<ZigField>,
+    pub has_methods: bool,
+    pub init_params: Vec<ZigParam>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZigPubVar {
+    pub name: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZigTypeKind {
+    Struct,
+    Enum,
+    Union,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZigTypeShape {
+    pub name: String,
+    pub kind: ZigTypeKind,
+    pub members: Vec<(String, String)>,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZigTypeEdge {
+    pub from_type: String,
+    pub to_pkg: Option<String>,
+    pub to_type: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZigFieldWrite {
+    pub target_pkg: Option<String>,
+    pub target_type: String,
+    pub field_name: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZigVarWrite {
+    pub target_pkg: Option<String>,
+    pub var_name: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ZigFileFacts {
+    pub code_lines: u32,
+    pub imports: Vec<ZigImport>,
+    pub opaque_imports: u32,
+    pub c_imports: u32,
+    pub structs: Vec<ZigStruct>,
+    pub pub_vars: Vec<ZigPubVar>,
+    pub top_fns: Vec<ZigFn>,
+    pub type_shapes: Vec<ZigTypeShape>,
+    pub type_edges: Vec<ZigTypeEdge>,
+    pub field_writes: Vec<ZigFieldWrite>,
+    pub var_writes: Vec<ZigVarWrite>,
+    pub type_aliases: Vec<(String, ZigTypeRef)>,
+    pub self_aliases: FxHashSet<String>,
+    pub file_struct_name: String,
+}
+
+pub fn extract_zig_file(
+    source: &str,
+    rel_path: &str,
+    mode: CollectMode,
+) -> Result<ZigFileFacts, String> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_zig::LANGUAGE.into())
+        .map_err(|err| format!("failed to load tree-sitter-zig: {err}"))?;
+    let tree = parser
+        .parse(source, None)
+        .ok_or_else(|| format!("{rel_path}: failed to parse Zig source"))?;
+    let root = tree.root_node();
+    if root.has_error() {
+        let line = find_first_error_line(root).unwrap_or(1);
+        return Err(format!("{rel_path}:{line}: Zig syntax error"));
+    }
+
+    let file_struct_name = file_stem_name(rel_path);
+    let mut facts = ZigFileFacts {
+        file_struct_name,
+        ..ZigFileFacts::default()
+    };
+
+    let mut excluded_line_spans: Vec<(usize, usize)> = Vec::new();
+    collect_excluded_spans(root, source, &mut excluded_line_spans);
+    facts.code_lines = count_code_lines(source, &excluded_line_spans);
+
+    extract_imports_iterative(root, source, rel_path, &mut facts)?;
+
+    if mode == CollectMode::GraphOnly {
+        return Ok(facts);
+    }
+
+    extract_top_level_decls(root, source, &mut facts);
+    extract_body_facts(root, source, &mut facts);
+
+    Ok(facts)
+}
+
+fn file_stem_name(rel_path: &str) -> String {
+    Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string()
+}
+
+fn find_first_error_line(root: Node<'_>) -> Option<u32> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            return Some(u32::try_from(node.start_position().row + 1).unwrap_or(1));
+        }
+        push_children_reversed(node, &mut stack);
+    }
+    None
+}
+
+fn push_children_reversed<'a>(node: Node<'a>, stack: &mut Vec<Node<'a>>) {
+    let count = node.child_count();
+    for i in (0..count).rev() {
+        if let Some(child) = node.child(i as u32) {
+            stack.push(child);
+        }
+    }
+}
+
+fn collect_excluded_spans(root: Node<'_>, source: &str, out: &mut Vec<(usize, usize)>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some(span) = excluded_node_span(node, source) {
+            out.push(span);
+            continue;
+        }
+        push_children_reversed(node, &mut stack);
+    }
+}
+
+fn excluded_node_span(node: Node<'_>, source: &str) -> Option<(usize, usize)> {
+    let start = node.start_position().row;
+    let end = node.end_position().row;
+    match node.kind() {
+        "test_declaration" => Some((start, end)),
+        "multiline_string" if end.saturating_sub(start) >= 4 => Some((start, end)),
+        "initializer_list" if is_large_data_literal(node, source) => Some((start, end)),
+        _ => None,
+    }
+}
+
+fn is_large_data_literal(node: Node<'_>, _source: &str) -> bool {
+    let start = node.start_position().row;
+    let end = node.end_position().row;
+    if end.saturating_sub(start) < 4 {
+        return false;
+    }
+    let mut cursor = node.walk();
+    let mut named_count = 0usize;
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "comment" {
+            continue;
+        }
+        named_count += 1;
+        if !is_pure_literal_expr(child) {
+            return false;
+        }
+    }
+    named_count >= 4
+}
+
+fn is_pure_literal_expr(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "integer"
+            | "float"
+            | "string"
+            | "character"
+            | "multiline_string"
+            | "boolean"
+            | "null"
+            | "undefined"
+            | "unary_expression"
+            | "anonymous_struct_initializer"
+            | "initializer_list"
+    )
+}
+
+fn count_code_lines(source: &str, excluded_spans: &[(usize, usize)]) -> u32 {
+    let mut count = 0u32;
+    for (row, raw_line) in source.lines().enumerate() {
+        if is_row_excluded(row, excluded_spans) {
+            continue;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        count += 1;
+    }
+    count
+}
+
+fn is_row_excluded(row: usize, spans: &[(usize, usize)]) -> bool {
+    spans.iter().any(|&(start, end)| row >= start && row <= end)
+}
+
+fn extract_imports_iterative(
+    root: Node<'_>,
+    source: &str,
+    rel_path: &str,
+    facts: &mut ZigFileFacts,
+) -> Result<(), String> {
+    let mut stack = vec![(root, true)];
+    while let Some((node, parent_is_root)) = stack.pop() {
+        let kind = node.kind();
+        if kind == "test_declaration" {
+            continue;
+        }
+        if kind == "variable_declaration"
+            && parent_is_root
+            && handle_import_var_decl(node, source, rel_path, facts)?
+        {
+            continue;
+        }
+        if kind == "builtin_function" {
+            handle_bare_builtin_import(node, source, rel_path, facts)?;
+            continue;
+        }
+        let child_is_top = kind == "source_file";
+        push_children_with_flag(node, child_is_top, &mut stack);
+    }
+    Ok(())
+}
+
+fn push_children_with_flag<'a>(node: Node<'a>, flag: bool, stack: &mut Vec<(Node<'a>, bool)>) {
+    let count = node.child_count();
+    for i in (0..count).rev() {
+        if let Some(child) = node.child(i as u32) {
+            stack.push((child, flag));
+        }
+    }
+}
+
+fn handle_import_var_decl(
+    node: Node<'_>,
+    source: &str,
+    rel_path: &str,
+    facts: &mut ZigFileFacts,
+) -> Result<bool, String> {
+    let Some((binding, is_pub, is_const, rhs)) = parse_var_decl_header(node, source) else {
+        return Ok(false);
+    };
+    if !is_const {
+        return Ok(false);
+    }
+    if is_this_builtin(rhs, source) {
+        facts.self_aliases.insert(binding);
+        return Ok(true);
+    }
+    if rhs.kind() == "builtin_function" {
+        return record_bound_builtin(rhs, &binding, None, is_pub, source, rel_path, facts);
+    }
+    if rhs.kind() == "field_expression" {
+        return handle_member_import_rhs(rhs, &binding, is_pub, source, rel_path, facts);
+    }
+    Ok(false)
+}
+
+fn handle_member_import_rhs(
+    rhs: Node<'_>,
+    binding: &str,
+    is_pub: bool,
+    source: &str,
+    rel_path: &str,
+    facts: &mut ZigFileFacts,
+) -> Result<bool, String> {
+    let Some(obj) = rhs.child_by_field_name("object") else {
+        return Ok(false);
+    };
+    let Some(member_node) = rhs.child_by_field_name("member") else {
+        return Ok(false);
+    };
+    if obj.kind() != "builtin_function" {
+        return Ok(false);
+    }
+    let member = node_text(member_node, source).to_string();
+    record_bound_builtin(obj, binding, Some(member), is_pub, source, rel_path, facts)
+}
+
+fn record_bound_builtin(
+    builtin: Node<'_>,
+    binding: &str,
+    member: Option<String>,
+    is_pub: bool,
+    source: &str,
+    rel_path: &str,
+    facts: &mut ZigFileFacts,
+) -> Result<bool, String> {
+    let Some(name) = builtin_name(builtin, source) else {
+        return Ok(false);
+    };
+    if name == "@cImport" {
+        facts.c_imports = facts.c_imports.saturating_add(1);
+        return Ok(true);
+    }
+    if name != "@import" {
+        return Ok(false);
+    }
+    record_import_call(
+        builtin,
+        Some(binding.to_string()),
+        member,
+        is_pub,
+        source,
+        rel_path,
+        facts,
+    )?;
+    Ok(true)
+}
+
+fn handle_bare_builtin_import(
+    builtin: Node<'_>,
+    source: &str,
+    rel_path: &str,
+    facts: &mut ZigFileFacts,
+) -> Result<(), String> {
+    let Some(name) = builtin_name(builtin, source) else {
+        return Ok(());
+    };
+    if name == "@cImport" {
+        facts.c_imports = facts.c_imports.saturating_add(1);
+        return Ok(());
+    }
+    if name != "@import" {
+        return Ok(());
+    }
+    record_import_call(builtin, None, None, false, source, rel_path, facts)
+}
+
+fn record_import_call(
+    builtin: Node<'_>,
+    binding: Option<String>,
+    member: Option<String>,
+    is_pub: bool,
+    source: &str,
+    rel_path: &str,
+    facts: &mut ZigFileFacts,
+) -> Result<(), String> {
+    let line = node_line(builtin);
+    let Some(arg) = first_builtin_arg(builtin) else {
+        facts.opaque_imports = facts.opaque_imports.saturating_add(1);
+        return Ok(());
+    };
+    if arg.kind() != "string" {
+        facts.opaque_imports = facts.opaque_imports.saturating_add(1);
+        return Ok(());
+    }
+    let raw = node_text(arg, source);
+    let specifier = decode_zig_string_literal(raw)
+        .map_err(|err| format!("{rel_path}:{line}: invalid @import string literal: {err}"))?;
+    facts.imports.push(ZigImport {
+        specifier,
+        binding,
+        member,
+        is_pub,
+        line,
+    });
+    Ok(())
+}
+
+fn builtin_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "builtin_identifier" {
+            return Some(node_text(child, source));
+        }
+    }
+    None
+}
+
+fn is_this_builtin(node: Node<'_>, source: &str) -> bool {
+    node.kind() == "builtin_function" && builtin_name(node, source) == Some("@This")
+}
+
+fn first_builtin_arg(builtin: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = builtin.walk();
+    let args = builtin
+        .children(&mut cursor)
+        .find(|c| c.kind() == "arguments")?;
+    let mut arg_cursor = args.walk();
+    args.named_children(&mut arg_cursor)
+        .find(|c| c.kind() != "comment")
+}
+
+pub fn decode_zig_string_literal(raw: &str) -> Result<String, String> {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(|| "missing surrounding quotes".to_string())?;
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i = decode_zig_escape(bytes, i + 1, &mut out)?;
+    }
+    String::from_utf8(out).map_err(|_| "decoded string is not valid UTF-8".to_string())
+}
+
+fn decode_zig_escape(bytes: &[u8], pos: usize, out: &mut Vec<u8>) -> Result<usize, String> {
+    let Some(&esc) = bytes.get(pos) else {
+        return Err("unterminated escape sequence".to_string());
+    };
+    match esc {
+        b'n' => out.push(b'\n'),
+        b'r' => out.push(b'\r'),
+        b't' => out.push(b'\t'),
+        b'\\' => out.push(b'\\'),
+        b'\'' => out.push(b'\''),
+        b'"' => out.push(b'"'),
+        b'x' => return decode_zig_hex_byte(bytes, pos + 1, out),
+        b'u' => return decode_zig_unicode(bytes, pos + 1, out),
+        _ => return Err(format!("unknown escape \\{}", esc as char)),
+    }
+    Ok(pos + 1)
+}
+
+fn decode_zig_hex_byte(bytes: &[u8], pos: usize, out: &mut Vec<u8>) -> Result<usize, String> {
+    let slice = bytes
+        .get(pos..pos + 2)
+        .ok_or_else(|| "truncated \\x escape".to_string())?;
+    let hex = std::str::from_utf8(slice).map_err(|_| "invalid \\x escape".to_string())?;
+    let val = u8::from_str_radix(hex, 16).map_err(|_| "invalid hex digits in \\x".to_string())?;
+    out.push(val);
+    Ok(pos + 2)
+}
+
+fn decode_zig_unicode(bytes: &[u8], pos: usize, out: &mut Vec<u8>) -> Result<usize, String> {
+    if bytes.get(pos) != Some(&b'{') {
+        return Err("expected '{' after \\u".to_string());
+    }
+    let start = pos + 1;
+    let rel_end = bytes[start..]
+        .iter()
+        .position(|&b| b == b'}')
+        .ok_or_else(|| "unterminated \\u{...} escape".to_string())?;
+    let hex = std::str::from_utf8(&bytes[start..start + rel_end])
+        .map_err(|_| "invalid \\u escape".to_string())?;
+    let cp = u32::from_str_radix(hex, 16).map_err(|_| "invalid \\u hex".to_string())?;
+    let ch = char::from_u32(cp).ok_or_else(|| "invalid Unicode scalar".to_string())?;
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    Ok(start + rel_end + 1)
+}
+
+fn extract_top_level_decls(root: Node<'_>, source: &str, facts: &mut ZigFileFacts) {
+    let mut file_fields: Vec<ZigField> = Vec::new();
+    let mut file_methods: Vec<ZigFn> = Vec::new();
+    let mut file_init_params: Vec<ZigParam> = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        extract_single_top_level_node(
+            child,
+            source,
+            facts,
+            &mut file_fields,
+            &mut file_methods,
+            &mut file_init_params,
+        );
+    }
+
+    if !file_fields.is_empty() || !facts.self_aliases.is_empty() {
+        let line = file_fields.first().map_or(1, |f| f.line);
+        let has_methods = !file_methods.is_empty();
+        let owner = facts.file_struct_name.clone();
+        record_field_type_edges(&owner, &file_fields, &mut facts.type_edges);
+        for method in &file_methods {
+            record_fn_signature_type_edges(&owner, method, &mut facts.type_edges);
+        }
+        facts.structs.push(ZigStruct {
+            name: owner,
+            is_pub: true,
+            is_ffi: false,
+            is_file_struct: true,
+            line,
+            fields: file_fields,
+            has_methods,
+            init_params: file_init_params,
+        });
+    }
+}
+
+fn record_field_type_edges(owner: &str, fields: &[ZigField], edges: &mut Vec<ZigTypeEdge>) {
+    for field in fields {
+        if let Some(tref) = &field.type_ref
+            && !tref.is_primitive
+            && !tref.is_callable
+        {
+            edges.push(ZigTypeEdge {
+                from_type: owner.to_string(),
+                to_pkg: tref.pkg_alias.clone(),
+                to_type: tref.name.clone(),
+                line: field.line,
+            });
+        }
+    }
+}
+
+fn extract_single_top_level_node(
+    child: Node<'_>,
+    source: &str,
+    facts: &mut ZigFileFacts,
+    file_fields: &mut Vec<ZigField>,
+    file_methods: &mut Vec<ZigFn>,
+    file_init_params: &mut Vec<ZigParam>,
+) {
+    match child.kind() {
+        "container_field" => {
+            if let Some(field) = extract_container_field(child, source) {
+                file_fields.push(field);
+            }
+        }
+        "variable_declaration" => extract_top_var_decl(child, source, facts),
+        "function_declaration" => {
+            extract_top_fn_decl(child, source, facts, file_methods, file_init_params);
+        }
+        _ => {}
+    }
+}
+
+fn extract_top_var_decl(node: Node<'_>, source: &str, facts: &mut ZigFileFacts) {
+    if has_keyword_child(node, "extern") {
+        return;
+    }
+    let Some((name, is_pub, is_const, rhs)) = parse_var_decl_header(node, source) else {
+        return;
+    };
+    if !is_const {
+        if is_pub {
+            facts.pub_vars.push(ZigPubVar {
+                name,
+                line: node_line(node),
+            });
+        }
+        return;
+    }
+    match rhs.kind() {
+        "struct_declaration" => extract_struct_decl(&name, is_pub, rhs, source, facts),
+        "enum_declaration" => extract_enum_or_union_shape(
+            &name,
+            ZigTypeKind::Enum,
+            rhs,
+            source,
+            &mut facts.type_shapes,
+        ),
+        "union_declaration" => extract_enum_or_union_shape(
+            &name,
+            ZigTypeKind::Union,
+            rhs,
+            source,
+            &mut facts.type_shapes,
+        ),
+        _ => {
+            if let Some(tref) = parse_type_ref(rhs, source) {
+                facts.type_aliases.push((name, tref));
+            }
+        }
+    }
+}
+
+fn extract_top_fn_decl(
+    node: Node<'_>,
+    source: &str,
+    facts: &mut ZigFileFacts,
+    file_methods: &mut Vec<ZigFn>,
+    file_init_params: &mut Vec<ZigParam>,
+) {
+    let Some(func) = extract_fn_decl(node, None, source) else {
+        return;
+    };
+    let is_file_method = func.params.first().is_some_and(|p| {
+        p.type_ref.as_ref().is_some_and(|t| {
+            is_self_type_name(&t.name, &facts.file_struct_name, &facts.self_aliases)
+        })
+    });
+    let returns_self = func
+        .return_type
+        .as_ref()
+        .is_some_and(|t| is_self_type_name(&t.name, &facts.file_struct_name, &facts.self_aliases));
+    if is_init_fn_name(&func.name) && returns_self && func.params.len() > file_init_params.len() {
+        *file_init_params = func.params.clone();
+    }
+    if is_file_method {
+        file_methods.push(func.clone());
+    }
+    facts.top_fns.push(func);
+}
+
+fn is_self_type_name(name: &str, struct_name: &str, self_aliases: &FxHashSet<String>) -> bool {
+    name == struct_name || name == "@This()" || self_aliases.contains(name)
+}
+
+fn is_init_fn_name(name: &str) -> bool {
+    name == "init" || name.starts_with("init")
+}
+
+fn extract_struct_decl(
+    name: &str,
+    is_pub: bool,
+    struct_node: Node<'_>,
+    source: &str,
+    facts: &mut ZigFileFacts,
+) {
+    let is_ffi =
+        has_keyword_child(struct_node, "extern") || has_keyword_child(struct_node, "packed");
+    let mut fields = Vec::new();
+    let mut has_methods = false;
+    let mut init_params = Vec::new();
+    let mut local_self_aliases: FxHashSet<String> = FxHashSet::default();
+    let mut members_shape: Vec<(String, String)> = Vec::new();
+
+    let mut acc = StructAcc {
+        fields: &mut fields,
+        members_shape: &mut members_shape,
+        self_aliases: &mut local_self_aliases,
+        has_methods: &mut has_methods,
+        init_params: &mut init_params,
+    };
+    let mut cursor = struct_node.walk();
+    for child in struct_node.children(&mut cursor) {
+        extract_struct_member_with_acc(child, name, source, &mut acc, facts);
+    }
+
+    if !members_shape.is_empty() {
+        facts.type_shapes.push(ZigTypeShape {
+            name: name.to_string(),
+            kind: ZigTypeKind::Struct,
+            members: members_shape,
+            line: node_line(struct_node),
+        });
+    }
+
+    for field in &fields {
+        if let Some(tref) = &field.type_ref
+            && !tref.is_primitive
+            && !tref.is_callable
+        {
+            facts.type_edges.push(ZigTypeEdge {
+                from_type: name.to_string(),
+                to_pkg: tref.pkg_alias.clone(),
+                to_type: tref.name.clone(),
+                line: field.line,
+            });
+        }
+    }
+
+    facts.structs.push(ZigStruct {
+        name: name.to_string(),
+        is_pub,
+        is_ffi,
+        is_file_struct: false,
+        line: node_line(struct_node),
+        fields,
+        has_methods,
+        init_params,
+    });
+}
+
+struct StructAcc<'a> {
+    fields: &'a mut Vec<ZigField>,
+    members_shape: &'a mut Vec<(String, String)>,
+    self_aliases: &'a mut FxHashSet<String>,
+    has_methods: &'a mut bool,
+    init_params: &'a mut Vec<ZigParam>,
+}
+
+fn extract_struct_member_with_acc(
+    child: Node<'_>,
+    struct_name: &str,
+    source: &str,
+    acc: &mut StructAcc<'_>,
+    facts: &mut ZigFileFacts,
+) {
+    match child.kind() {
+        "container_field" => {
+            if let Some(field) = extract_container_field(child, source) {
+                acc.members_shape
+                    .push((field.name.clone(), field.raw_type.clone()));
+                acc.fields.push(field);
+            }
+        }
+        "variable_declaration" => {
+            if let Some((alias, _, true, rhs)) = parse_var_decl_header(child, source)
+                && is_this_builtin(rhs, source)
+            {
+                acc.self_aliases.insert(alias);
+            }
+        }
+        "function_declaration" => {
+            record_struct_method(
+                child,
+                struct_name,
+                acc.self_aliases,
+                source,
+                acc.has_methods,
+                acc.init_params,
+                facts,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn record_struct_method(
+    fn_node: Node<'_>,
+    struct_name: &str,
+    self_aliases: &FxHashSet<String>,
+    source: &str,
+    has_methods: &mut bool,
+    init_params: &mut Vec<ZigParam>,
+    facts: &mut ZigFileFacts,
+) {
+    let Some(func) = extract_fn_decl(fn_node, Some(struct_name.to_string()), source) else {
+        return;
+    };
+    *has_methods = true;
+    let returns_self = func
+        .return_type
+        .as_ref()
+        .is_some_and(|t| is_self_type_name(&t.name, struct_name, self_aliases));
+    if is_init_fn_name(&func.name) && returns_self && func.params.len() > init_params.len() {
+        *init_params = func.params.clone();
+    }
+    record_fn_signature_type_edges(struct_name, &func, &mut facts.type_edges);
+    facts.top_fns.push(func);
+}
+
+fn record_fn_signature_type_edges(owner_name: &str, func: &ZigFn, edges: &mut Vec<ZigTypeEdge>) {
+    for param in &func.params {
+        if let Some(tref) = &param.type_ref
+            && !tref.is_primitive
+            && !tref.is_callable
+        {
+            edges.push(ZigTypeEdge {
+                from_type: owner_name.to_string(),
+                to_pkg: tref.pkg_alias.clone(),
+                to_type: tref.name.clone(),
+                line: func.line,
+            });
+        }
+    }
+    if let Some(ret) = &func.return_type
+        && !ret.is_primitive
+        && !ret.is_callable
+    {
+        edges.push(ZigTypeEdge {
+            from_type: owner_name.to_string(),
+            to_pkg: ret.pkg_alias.clone(),
+            to_type: ret.name.clone(),
+            line: func.line,
+        });
+    }
+}
+
+fn extract_enum_or_union_shape(
+    name: &str,
+    kind: ZigTypeKind,
+    decl_node: Node<'_>,
+    source: &str,
+    out: &mut Vec<ZigTypeShape>,
+) {
+    let mut members = Vec::new();
+    let mut cursor = decl_node.walk();
+    for child in decl_node.children(&mut cursor) {
+        if child.kind() != "container_field" {
+            continue;
+        }
+        if let Some(field) = extract_container_field(child, source) {
+            members.push((field.name, field.raw_type));
+        }
+    }
+    if !members.is_empty() {
+        out.push(ZigTypeShape {
+            name: name.to_string(),
+            kind,
+            members,
+            line: node_line(decl_node),
+        });
+    }
+}
+
+fn extract_container_field(node: Node<'_>, source: &str) -> Option<ZigField> {
+    let name_node = node.child_by_field_name("name")?;
+    let name = node_text(name_node, source).to_string();
+    let type_node = node.child_by_field_name("type");
+    let raw_type = type_node
+        .map(|n| normalize_type_text(node_text(n, source)))
+        .unwrap_or_default();
+    let type_ref = type_node.and_then(|n| parse_type_ref(n, source));
+    Some(ZigField {
+        name,
+        type_ref,
+        raw_type,
+        line: node_line(node),
+    })
+}
+
+fn extract_fn_decl(node: Node<'_>, owner_struct: Option<String>, source: &str) -> Option<ZigFn> {
+    let name_node = node.child_by_field_name("name")?;
+    let name = node_text(name_node, source).to_string();
+    let is_pub = has_keyword_child(node, "pub");
+    let is_export = has_keyword_child(node, "export");
+    let is_extern = has_keyword_child(node, "extern");
+    let is_c_callconv = has_c_calling_convention(node, source);
+    let params = extract_fn_params(node, source);
+    let return_type = node
+        .child_by_field_name("type")
+        .and_then(|n| parse_type_ref(n, source));
+    let forward_target = node
+        .child_by_field_name("body")
+        .and_then(|body| detect_forward_call(body, source));
+    Some(ZigFn {
+        name,
+        owner_struct,
+        is_pub,
+        is_export,
+        is_extern,
+        is_c_callconv,
+        line: node_line(node),
+        params,
+        return_type,
+        forward_target,
+    })
+}
+
+fn has_c_calling_convention(fn_node: Node<'_>, source: &str) -> bool {
+    let mut cursor = fn_node.walk();
+    for child in fn_node.children(&mut cursor) {
+        if child.kind() != "calling_convention" {
+            continue;
+        }
+        let text = normalize_type_text(node_text(child, source));
+        if text.contains("(.c)") || text.contains("(.C)") || text.contains("(.stdcall)") {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_fn_params(fn_node: Node<'_>, source: &str) -> Vec<ZigParam> {
+    let mut cursor = fn_node.walk();
+    let Some(params_node) = fn_node
+        .children(&mut cursor)
+        .find(|c| c.kind() == "parameters")
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut pcur = params_node.walk();
+    for child in params_node.children(&mut pcur) {
+        if child.kind() != "parameter" {
+            continue;
+        }
+        let name = child
+            .child_by_field_name("name")
+            .map(|n| node_text(n, source).to_string());
+        let type_ref = child
+            .child_by_field_name("type")
+            .and_then(|n| parse_type_ref(n, source));
+        out.push(ZigParam { name, type_ref });
+    }
+    out
+}
+
+fn detect_forward_call(body: Node<'_>, source: &str) -> Option<ZigForwardTarget> {
+    let mut cursor = body.walk();
+    let mut stmts = Vec::new();
+    for child in body.named_children(&mut cursor) {
+        if child.kind() != "comment" {
+            stmts.push(child);
+        }
+    }
+    if stmts.len() != 1 {
+        return None;
+    }
+    let expr = unwrap_single_forward_stmt(stmts[0])?;
+    if expr.kind() != "call_expression" {
+        return None;
+    }
+    let func = expr.child_by_field_name("function")?;
+    if func.kind() != "field_expression" {
+        return None;
+    }
+    let obj = func.child_by_field_name("object")?;
+    let member = func.child_by_field_name("member")?;
+    let qualifier = root_qualifier_name(obj, source)?;
+    Some(ZigForwardTarget {
+        qualifier,
+        member: node_text(member, source).to_string(),
+    })
+}
+
+fn unwrap_single_forward_stmt<'a>(node: Node<'a>) -> Option<Node<'a>> {
+    let mut cur = node;
+    loop {
+        match cur.kind() {
+            "expression_statement" | "return_expression" | "try_expression" => {
+                cur = first_named_non_comment_child(cur)?;
+            }
+            _ => return Some(cur),
+        }
+    }
+}
+
+fn root_qualifier_name(node: Node<'_>, source: &str) -> Option<String> {
+    let mut cur = unwrap_type_wrappers(node);
+    while cur.kind() == "field_expression" {
+        cur = unwrap_type_wrappers(cur.child_by_field_name("object")?);
+    }
+    if cur.kind() == "identifier" {
+        return Some(node_text(cur, source).to_string());
+    }
+    None
+}
+
+fn first_named_non_comment_child(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|c| c.kind() != "comment")
+}
+
+fn parse_var_decl_header<'a>(
+    node: Node<'a>,
+    source: &str,
+) -> Option<(String, bool, bool, Node<'a>)> {
+    let mut is_pub = false;
+    let mut is_const = false;
+    let mut is_var = false;
+    let mut name: Option<String> = None;
+    let mut saw_eq = false;
+    let mut rhs: Option<Node<'a>> = None;
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        let k = child.kind();
+        if k == "pub" {
+            is_pub = true;
+        } else if k == "const" {
+            is_const = true;
+        } else if k == "var" {
+            is_var = true;
+        } else if k == "identifier" && name.is_none() && (is_const || is_var) {
+            name = Some(node_text(child, source).to_string());
+        } else if k == "=" {
+            saw_eq = true;
+        } else if saw_eq && child.is_named() && k != "comment" {
+            rhs = Some(child);
+            break;
+        }
+    }
+
+    if !is_const && !is_var {
+        return None;
+    }
+    Some((name?, is_pub, is_const, rhs?))
+}
+
+fn has_keyword_child(node: Node<'_>, kw: &str) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|c| c.kind() == kw)
+}
+
+fn parse_type_ref(node: Node<'_>, source: &str) -> Option<ZigTypeRef> {
+    let raw = normalize_type_text(node_text(node, source));
+    let inner = unwrap_type_wrappers(node);
+    if is_callable_type_node(inner, &raw) {
+        return Some(ZigTypeRef {
+            pkg_alias: None,
+            name: raw.clone(),
+            is_callable: true,
+            is_primitive: false,
+            raw,
+        });
+    }
+    if inner.kind() == "builtin_type" {
+        let name = node_text(inner, source).to_string();
+        return Some(ZigTypeRef {
+            pkg_alias: None,
+            name,
+            is_callable: false,
+            is_primitive: true,
+            raw,
+        });
+    }
+    if is_this_builtin(inner, source) {
+        return Some(ZigTypeRef {
+            pkg_alias: None,
+            name: "@This()".to_string(),
+            is_callable: false,
+            is_primitive: false,
+            raw,
+        });
+    }
+    if inner.kind() == "identifier" {
+        let name = node_text(inner, source).to_string();
+        let is_primitive = is_zig_primitive_name(&name);
+        return Some(ZigTypeRef {
+            pkg_alias: None,
+            name,
+            is_callable: false,
+            is_primitive,
+            raw,
+        });
+    }
+    if inner.kind() == "field_expression" {
+        return parse_qualified_type_ref(inner, source, raw);
+    }
+    None
+}
+
+fn parse_qualified_type_ref(node: Node<'_>, source: &str, raw: String) -> Option<ZigTypeRef> {
+    let obj = node.child_by_field_name("object")?;
+    let member = node.child_by_field_name("member")?;
+    let name = node_text(member, source).to_string();
+    let pkg_alias = root_qualifier_name(obj, source);
+    let is_primitive = pkg_alias.as_deref() == Some("std") || is_zig_primitive_name(&name);
+    Some(ZigTypeRef {
+        pkg_alias,
+        name,
+        is_callable: false,
+        is_primitive,
+        raw,
+    })
+}
+
+fn unwrap_type_wrappers(mut node: Node<'_>) -> Node<'_> {
+    loop {
+        let next = match node.kind() {
+            "pointer_type"
+            | "nullable_type"
+            | "slice_type"
+            | "array_type"
+            | "comptime_type_expression" => last_named_non_comment_child(node),
+            "error_union_type" => node
+                .child_by_field_name("ok")
+                .or_else(|| last_named_non_comment_child(node)),
+            _ => None,
+        };
+        let Some(child) = next else {
+            return node;
+        };
+        node = child;
+    }
+}
+
+fn last_named_non_comment_child(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|c| c.kind() != "comment")
+        .last()
+}
+
+fn is_callable_type_node(node: Node<'_>, raw: &str) -> bool {
+    node.kind() == "function_signature" || raw.contains("fn(") || raw.contains("fn (")
+}
+
+fn is_zig_primitive_name(name: &str) -> bool {
+    matches!(
+        name,
+        "void"
+            | "bool"
+            | "noreturn"
+            | "type"
+            | "anyerror"
+            | "anyopaque"
+            | "anytype"
+            | "comptime_int"
+            | "comptime_float"
+            | "usize"
+            | "isize"
+            | "c_char"
+            | "c_short"
+            | "c_ushort"
+            | "c_int"
+            | "c_uint"
+            | "c_long"
+            | "c_ulong"
+            | "c_longlong"
+            | "c_ulonglong"
+            | "c_longdouble"
+            | "f16"
+            | "f32"
+            | "f64"
+            | "f80"
+            | "f128"
+    ) || is_zig_int_width(name)
+}
+
+fn is_zig_int_width(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('u').or_else(|| name.strip_prefix('i')) else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn normalize_type_text(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+struct ScopedLocals {
+    current: FxHashMap<String, Option<ZigTypeRef>>,
+    undo_log: Vec<(String, Option<Option<ZigTypeRef>>)>,
+    checkpoints: Vec<usize>,
+}
+
+impl ScopedLocals {
+    fn new() -> Self {
+        Self {
+            current: FxHashMap::default(),
+            undo_log: Vec::new(),
+            checkpoints: Vec::new(),
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.checkpoints.push(self.undo_log.len());
+    }
+
+    fn pop_scope(&mut self) {
+        let Some(mark) = self.checkpoints.pop() else {
+            return;
+        };
+        while self.undo_log.len() > mark {
+            if let Some((name, prev)) = self.undo_log.pop() {
+                restore_local(&mut self.current, name, prev);
+            }
+        }
+    }
+
+    fn bind(&mut self, name: String, ty: Option<ZigTypeRef>) {
+        let prev = self.current.insert(name.clone(), ty);
+        self.undo_log.push((name, prev));
+    }
+
+    fn is_shadowed(&self, name: &str) -> bool {
+        self.current.contains_key(name)
+    }
+
+    fn get_type(&self, name: &str) -> Option<&ZigTypeRef> {
+        self.current.get(name).and_then(|opt| opt.as_ref())
+    }
+}
+
+fn restore_local(
+    map: &mut FxHashMap<String, Option<ZigTypeRef>>,
+    name: String,
+    prev: Option<Option<ZigTypeRef>>,
+) {
+    match prev {
+        Some(old) => {
+            map.insert(name, old);
+        }
+        None => {
+            map.remove(&name);
+        }
+    }
+}
+
+enum WalkStep<'a> {
+    Visit(Node<'a>),
+    PopScope,
+}
+
+fn extract_body_facts(root: Node<'_>, source: &str, facts: &mut ZigFileFacts) {
+    let mut fn_entries: Vec<(Option<String>, Node<'_>)> = Vec::new();
+    collect_function_nodes(root, source, &mut fn_entries);
+
+    let import_bindings: FxHashSet<String> = facts
+        .imports
+        .iter()
+        .filter_map(|imp| imp.binding.clone())
+        .collect();
+
+    for (owner_struct, fn_node) in fn_entries {
+        scan_function_body(
+            owner_struct.as_deref(),
+            fn_node,
+            source,
+            &import_bindings,
+            facts,
+        );
+    }
+}
+
+fn collect_function_nodes<'a>(
+    root: Node<'a>,
+    source: &str,
+    out: &mut Vec<(Option<String>, Node<'a>)>,
+) {
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        match child.kind() {
+            "function_declaration" => out.push((None, child)),
+            "variable_declaration" => collect_struct_fn_nodes(child, source, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_struct_fn_nodes<'a>(
+    var_decl: Node<'a>,
+    source: &str,
+    out: &mut Vec<(Option<String>, Node<'a>)>,
+) {
+    let Some((name, _, true, rhs)) = parse_var_decl_header(var_decl, source) else {
+        return;
+    };
+    if rhs.kind() != "struct_declaration" {
+        return;
+    }
+    let mut cursor = rhs.walk();
+    for child in rhs.children(&mut cursor) {
+        if child.kind() == "function_declaration" {
+            out.push((Some(name.clone()), child));
+        }
+    }
+}
+
+fn scan_function_body(
+    owner_struct: Option<&str>,
+    fn_node: Node<'_>,
+    source: &str,
+    import_bindings: &FxHashSet<String>,
+    facts: &mut ZigFileFacts,
+) {
+    let Some(body) = fn_node.child_by_field_name("body") else {
+        return;
+    };
+    let mut locals = ScopedLocals::new();
+    locals.push_scope();
+    let params = extract_fn_params(fn_node, source);
+    let effective_owner = resolve_effective_owner(owner_struct, &params, facts);
+    for param in &params {
+        if let Some(name) = &param.name {
+            locals.bind(name.clone(), param.type_ref.clone());
+        }
+    }
+
+    let mut stack = vec![WalkStep::Visit(body)];
+    while let Some(step) = stack.pop() {
+        match step {
+            WalkStep::PopScope => locals.pop_scope(),
+            WalkStep::Visit(node) => process_body_node(
+                node,
+                effective_owner.as_deref(),
+                source,
+                import_bindings,
+                &mut locals,
+                &mut stack,
+                facts,
+            ),
+        }
+    }
+    locals.pop_scope();
+}
+
+fn resolve_effective_owner(
+    explicit_owner: Option<&str>,
+    params: &[ZigParam],
+    facts: &ZigFileFacts,
+) -> Option<String> {
+    if let Some(name) = explicit_owner {
+        return Some(name.to_string());
+    }
+    let first = params.first()?.type_ref.as_ref()?;
+    if is_self_type_name(&first.name, &facts.file_struct_name, &facts.self_aliases) {
+        return Some(facts.file_struct_name.clone());
+    }
+    None
+}
+
+fn process_body_node<'a>(
+    node: Node<'a>,
+    owner_struct: Option<&str>,
+    source: &str,
+    import_bindings: &FxHashSet<String>,
+    locals: &mut ScopedLocals,
+    stack: &mut Vec<WalkStep<'a>>,
+    facts: &mut ZigFileFacts,
+) {
+    let kind = node.kind();
+    if kind == "block" {
+        locals.push_scope();
+        stack.push(WalkStep::PopScope);
+        push_walk_children(node, stack);
+        return;
+    }
+    if kind == "payload" {
+        bind_payload_captures(node, source, locals);
+        return;
+    }
+    if kind == "variable_declaration" {
+        handle_body_var_or_assign(node, source, import_bindings, locals, facts);
+        push_walk_children(node, stack);
+        return;
+    }
+    if kind == "assignment_expression" {
+        handle_assignment_expr(node, source, import_bindings, locals, facts);
+        push_walk_children(node, stack);
+        return;
+    }
+    if kind == "call_expression" {
+        handle_body_call_expr(node, owner_struct, source, locals, facts);
+    }
+    push_walk_children(node, stack);
+}
+
+fn push_walk_children<'a>(node: Node<'a>, stack: &mut Vec<WalkStep<'a>>) {
+    let count = node.child_count();
+    for i in (0..count).rev() {
+        if let Some(child) = node.child(i as u32) {
+            stack.push(WalkStep::Visit(child));
+        }
+    }
+}
+
+fn bind_payload_captures(payload: Node<'_>, source: &str, locals: &mut ScopedLocals) {
+    let mut cursor = payload.walk();
+    for child in payload.children(&mut cursor) {
+        if child.kind() == "identifier" {
+            locals.bind(node_text(child, source).to_string(), None);
+        }
+    }
+}
+
+fn handle_body_var_or_assign(
+    node: Node<'_>,
+    source: &str,
+    import_bindings: &FxHashSet<String>,
+    locals: &mut ScopedLocals,
+    facts: &mut ZigFileFacts,
+) {
+    if has_keyword_child(node, "const") || has_keyword_child(node, "var") {
+        bind_local_var_decl(node, source, locals);
+        return;
+    }
+    // `tree-sitter-zig` parses statement assignments (`x.f = 1;`, `g += 1;`) as `variable_declaration`.
+    let Some((lhs, is_assign_op)) = extract_stmt_assign_lhs(node) else {
+        return;
+    };
+    if is_assign_op {
+        record_write_target(lhs, source, import_bindings, locals, facts);
+    }
+}
+
+fn bind_local_var_decl(node: Node<'_>, source: &str, locals: &mut ScopedLocals) {
+    let mut name: Option<String> = None;
+    let mut explicit_type: Option<ZigTypeRef> = None;
+    let mut saw_eq = false;
+    let mut rhs: Option<Node<'_>> = None;
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "identifier" && name.is_none() {
+            name = Some(node_text(child, source).to_string());
+        } else if child.kind() == "=" {
+            saw_eq = true;
+        } else if !saw_eq && child.is_named() && child.kind() != "comment" && name.is_some() {
+            explicit_type = parse_type_ref(child, source);
+        } else if saw_eq && child.is_named() && child.kind() != "comment" {
+            rhs = Some(child);
+            break;
+        }
+    }
+
+    let Some(var_name) = name else {
+        return;
+    };
+    if var_name == "_" {
+        return;
+    }
+    let inferred = explicit_type.or_else(|| rhs.and_then(|r| infer_rhs_type(r, source)));
+    locals.bind(var_name, inferred);
+}
+
+fn infer_rhs_type(rhs: Node<'_>, source: &str) -> Option<ZigTypeRef> {
+    let expr = unwrap_try_or_addr(rhs);
+    if expr.kind() == "struct_initializer" {
+        let ty = first_named_non_comment_child(expr)?;
+        return parse_type_ref(ty, source);
+    }
+    if expr.kind() == "call_expression" {
+        return infer_call_ctor_type(expr, source);
+    }
+    None
+}
+
+fn unwrap_try_or_addr(mut node: Node<'_>) -> Node<'_> {
+    while matches!(
+        node.kind(),
+        "try_expression" | "address_of_expression" | "parenthesized_expression"
+    ) {
+        let Some(inner) = first_named_non_comment_child(node) else {
+            return node;
+        };
+        node = inner;
+    }
+    node
+}
+
+fn infer_call_ctor_type(call: Node<'_>, source: &str) -> Option<ZigTypeRef> {
+    let func = call.child_by_field_name("function")?;
+    if func.kind() != "field_expression" {
+        return None;
+    }
+    let member = func.child_by_field_name("member")?;
+    if !is_init_fn_name(node_text(member, source)) {
+        return None;
+    }
+    let obj = func.child_by_field_name("object")?;
+    parse_type_ref(obj, source)
+}
+
+fn extract_stmt_assign_lhs(node: Node<'_>) -> Option<(Node<'_>, bool)> {
+    let mut lhs: Option<Node<'_>> = None;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if lhs.is_none() && child.is_named() && child.kind() != "comment" {
+            lhs = Some(child);
+            continue;
+        }
+        if is_assign_operator(child.kind()) {
+            return Some((lhs?, true));
+        }
+    }
+    None
+}
+
+fn is_assign_operator(kind: &str) -> bool {
+    matches!(
+        kind,
+        "=" | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "&="
+            | "|="
+            | "^="
+            | "<<="
+            | ">>="
+            | "+%="
+            | "-%="
+            | "*%="
+            | "+|="
+            | "-|="
+            | "*|="
+    )
+}
+
+fn handle_assignment_expr(
+    node: Node<'_>,
+    source: &str,
+    import_bindings: &FxHashSet<String>,
+    locals: &ScopedLocals,
+    facts: &mut ZigFileFacts,
+) {
+    let Some(lhs) = node.child_by_field_name("left") else {
+        return;
+    };
+    let Some(op) = node.child_by_field_name("operator") else {
+        return;
+    };
+    if !is_assign_operator(op.kind()) {
+        return;
+    }
+    // Skip struct-literal `.field = val` initializers (leading dot, no object).
+    if lhs.kind() == "field_expression" && lhs.child_by_field_name("object").is_none() {
+        return;
+    }
+    record_write_target(lhs, source, import_bindings, locals, facts);
+}
+
+fn record_write_target(
+    lhs: Node<'_>,
+    source: &str,
+    import_bindings: &FxHashSet<String>,
+    locals: &ScopedLocals,
+    facts: &mut ZigFileFacts,
+) {
+    let line = node_line(lhs);
+    if lhs.kind() == "identifier" {
+        let name = node_text(lhs, source);
+        if !locals.is_shadowed(name) {
+            facts.var_writes.push(ZigVarWrite {
+                target_pkg: None,
+                var_name: name.to_string(),
+                line,
+            });
+        }
+        return;
+    }
+    if lhs.kind() != "field_expression" {
+        return;
+    }
+    let Some(obj) = lhs.child_by_field_name("object") else {
+        return;
+    };
+    let Some(member) = lhs.child_by_field_name("member") else {
+        return;
+    };
+    let field_name = node_text(member, source);
+    let base = unwrap_deref_expr(obj);
+    if base.kind() != "identifier" {
+        return;
+    }
+    let base_name = node_text(base, source);
+    if let Some(tref) = locals.get_type(base_name) {
+        facts.field_writes.push(ZigFieldWrite {
+            target_pkg: tref.pkg_alias.clone(),
+            target_type: tref.name.clone(),
+            field_name: field_name.to_string(),
+            line,
+        });
+        return;
+    }
+    if !locals.is_shadowed(base_name) && import_bindings.contains(base_name) {
+        facts.var_writes.push(ZigVarWrite {
+            target_pkg: Some(base_name.to_string()),
+            var_name: field_name.to_string(),
+            line,
+        });
+    }
+}
+
+fn unwrap_deref_expr(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "dereference_expression" {
+        let Some(inner) = first_named_non_comment_child(node) else {
+            return node;
+        };
+        node = inner;
+    }
+    node
+}
+
+fn handle_body_call_expr(
+    call: Node<'_>,
+    owner_struct: Option<&str>,
+    source: &str,
+    locals: &ScopedLocals,
+    facts: &mut ZigFileFacts,
+) {
+    let Some(owner) = owner_struct else {
+        return;
+    };
+    let Some(func) = call.child_by_field_name("function") else {
+        return;
+    };
+    if func.kind() != "field_expression" {
+        return;
+    }
+    let Some(obj) = func.child_by_field_name("object") else {
+        return;
+    };
+    let base = unwrap_deref_expr(obj);
+    if base.kind() != "identifier" {
+        return;
+    }
+    let Some(tref) = locals.get_type(node_text(base, source)) else {
+        return;
+    };
+    if tref.is_primitive || tref.is_callable {
+        return;
+    }
+    facts.type_edges.push(ZigTypeEdge {
+        from_type: owner.to_string(),
+        to_pkg: tref.pkg_alias.clone(),
+        to_type: tref.name.clone(),
+        line: node_line(call),
+    });
+}
+
+fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    &source[node.byte_range()]
+}
+
+fn node_line(node: Node<'_>) -> u32 {
+    u32::try_from(node.start_position().row + 1).unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_zig_string_escapes() {
+        assert_eq!(decode_zig_string_literal(r#""std""#).unwrap(), "std");
+        assert_eq!(
+            decode_zig_string_literal(r#""sub/\x61\u{62}.zig""#).unwrap(),
+            "sub/ab.zig"
+        );
+        assert_eq!(
+            decode_zig_string_literal(r#""a\\b\"c""#).unwrap(),
+            "a\\b\"c"
+        );
+        assert!(decode_zig_string_literal(r#""\xZ""#).is_err());
+        assert!(decode_zig_string_literal(r#""\u{110000}""#).is_err());
+    }
+
+    #[test]
+    fn parses_optional_error_union_slice_and_callable_type_refs() {
+        let src = r#"
+const m = @import("m.zig");
+pub fn check(a: ?*m.Svc, b: []const m.Svc, c: anyerror!m.Svc, cb: *const fn (u32) void) void {
+    _ = a;
+    _ = b;
+    _ = c;
+    _ = cb;
+}
+"#;
+        let facts = extract_zig_file(src, "check.zig", CollectMode::Full).unwrap();
+        let params = &facts.top_fns[0].params;
+        assert_eq!(
+            params[0].type_ref.as_ref().unwrap().pkg_alias.as_deref(),
+            Some("m")
+        );
+        assert_eq!(params[0].type_ref.as_ref().unwrap().name, "Svc");
+        assert_eq!(
+            params[1].type_ref.as_ref().unwrap().pkg_alias.as_deref(),
+            Some("m")
+        );
+        assert_eq!(params[1].type_ref.as_ref().unwrap().name, "Svc");
+        assert_eq!(
+            params[2].type_ref.as_ref().unwrap().pkg_alias.as_deref(),
+            Some("m")
+        );
+        assert_eq!(params[2].type_ref.as_ref().unwrap().name, "Svc");
+        assert!(params[3].type_ref.as_ref().unwrap().is_callable);
+    }
+}

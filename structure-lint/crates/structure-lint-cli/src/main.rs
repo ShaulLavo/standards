@@ -318,5 +318,6 @@ fn registered_frontends() -> Vec<Box<dyn LanguageFrontend>> {
         Box::new(structure_lint_ts::TsFrontend),
         Box::new(structure_lint_rust::RustFrontend),
         Box::new(structure_lint_go::GoFrontend),
+        Box::new(structure_lint_zig::ZigFrontend),
     ]
 }

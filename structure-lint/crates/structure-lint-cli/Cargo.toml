@@ -18,6 +18,7 @@ structure-lint-core = { path = "../structure-lint-core" }
 structure-lint-go = { path = "../structure-lint-go" }
 structure-lint-rust = { path = "../structure-lint-rust" }
 structure-lint-ts = { path = "../structure-lint-ts" }
+structure-lint-zig = { path = "../structure-lint-zig" }
 
 [dev-dependencies]
 tempfile = "3"

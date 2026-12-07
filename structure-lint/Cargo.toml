@@ -5,6 +5,7 @@ members = [
   "crates/structure-lint-ts",
   "crates/structure-lint-rust",
   "crates/structure-lint-go",
+  "crates/structure-lint-zig",
   "crates/structure-lint-cli",
 ]
 
@@ -41,6 +42,7 @@ thiserror = "2"
 toml = "0.9"
 tree-sitter = "0.26"
 tree-sitter-go = "0.25"
+tree-sitter-zig = "1.1"
 
 [workspace.lints.clippy]
 allow_attributes_without_reason = "deny"

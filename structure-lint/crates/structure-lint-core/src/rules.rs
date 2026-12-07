@@ -71,7 +71,6 @@ impl RuleSpec {
 const TS_ONLY: &[Language] = &[Language::Ts];
 const RUST_ONLY: &[Language] = &[Language::Rust];
 const GO_ONLY: &[Language] = &[Language::Go];
-const TS_RUST_GO: &[Language] = &[Language::Ts, Language::Rust, Language::Go];
 const TS_RUST_ZIG: &[Language] = &[Language::Ts, Language::Rust, Language::Zig];
 const RUST_ZIG: &[Language] = &[Language::Rust, Language::Zig];
 const ALL_LANGS: &[Language] = &[Language::Ts, Language::Rust, Language::Go, Language::Zig];
@@ -98,7 +97,7 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "tangle",
         unit: "pair",
-        languages: TS_RUST_GO,
+        languages: ALL_LANGS,
         options: &[],
         summary: "Two classes or types in separate files reference each other at runtime or call methods on each other.",
         fix: "Move the shared protocol to an interface, trait, or third coordinator, or invert one direction into a callback.",
@@ -106,7 +105,7 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "field-leak",
         unit: "files",
-        languages: TS_RUST_GO,
+        languages: ALL_LANGS,
         options: &[RuleOptionSpec {
             name: "minUsers",
             default_value: 1,
@@ -117,7 +116,7 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "shared-state",
         unit: "files",
-        languages: TS_RUST_GO,
+        languages: ALL_LANGS,
         options: &[RuleOptionSpec {
             name: "minWriters",
             default_value: 2,
@@ -128,7 +127,7 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "shallow-module",
         unit: "forwards",
-        languages: TS_RUST_GO,
+        languages: ALL_LANGS,
         options: &[RuleOptionSpec {
             name: "minForwards",
             default_value: 3,
@@ -139,7 +138,7 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "wide-injection",
         unit: "collaborators",
-        languages: TS_RUST_GO,
+        languages: ALL_LANGS,
         options: &[RuleOptionSpec {
             name: "max",
             default_value: 9,
@@ -180,7 +179,7 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         id: "duplicate-type",
         unit: "copies",
-        languages: TS_RUST_GO,
+        languages: ALL_LANGS,
         options: &[RuleOptionSpec {
             name: "minMembers",
             default_value: 4,
