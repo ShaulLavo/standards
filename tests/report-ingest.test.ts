@@ -1006,6 +1006,15 @@ describe('standards report OIDC metrics ingest', () => {
     const hangingPost = await startMockServer((_req, _res) => {
       // Intentionally never respond so the shared deadline aborts the POST stage.
     })
+    const originalFetch = globalThis.fetch
+    const observedSignals: (AbortSignal | null | undefined)[] = []
+    globalThis.fetch = ((
+      input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1],
+    ) => {
+      observedSignals.push(init?.signal)
+      return originalFetch(input, init)
+    }) as typeof fetch
     try {
       const stderrLines: string[] = []
       const stdoutLines: string[] = []
@@ -1046,12 +1055,18 @@ describe('standards report OIDC metrics ingest', () => {
       expect(outcome.ok).toBe(false)
       expect(oidcServer.requests).toHaveLength(2)
       expect(hangingPost.requests).toHaveLength(1)
+      expect(observedSignals).toHaveLength(3)
+      expect(observedSignals[0]).toBeInstanceOf(AbortSignal)
+      expect(observedSignals[1]).toBe(observedSignals[0])
+      expect(observedSignals[2]).toBe(observedSignals[0])
+      expect(observedSignals[0]?.aborted).toBe(true)
       expect(stdoutLines).toEqual([])
       expect(stderrLines).toHaveLength(1)
       expect(stderrLines[0]).toContain('ingest POST timed out after 250ms')
       expect(stderrLines[0]).not.toContain('timeout_oidc_secret_999')
       expect(stderrLines[0]).not.toContain('jwt_combined_deadline_secret')
     } finally {
+      globalThis.fetch = originalFetch
       await oidcServer.close()
       await hangingPost.close()
     }
