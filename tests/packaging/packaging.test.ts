@@ -203,7 +203,7 @@ function checkConsumer(consumer: Consumer): void {
   }
   expectRun([standards, 'knip'], dir, 0, 'knip 6.41.0 checked')
   expectRun([standards, 'dupes'], dir, 0, 'jscpd 5.4.2 checked')
-  expectRun([standards, 'structure'], dir, 0, 'structure-lint 0.1.1 checked')
+  expectRun([standards, 'structure'], dir, 0, 'structure-lint 0.1.2 checked')
   expectRun([standards, 'source'], dir, 0, 'no findings')
   expectRun([standards, 'suppressions'], dir, 0, 'no findings')
   // Competing tools in devDependencies are caught by doctor's owned-tools contract check.

@@ -51,13 +51,13 @@ const CCCC_ARCHIVES: Readonly<Record<string, readonly [string, string]>> = {
   ],
 }
 
-const STRUCTURE_LINT_VERSION = '0.1.1'
-// From structure-lint-v0.1.1 SHA256SUMS in ShaulLavo/standards releases.
+const STRUCTURE_LINT_VERSION = '0.1.2'
+// From structure-lint-v0.1.2 SHA256SUMS in ShaulLavo/standards releases.
 const STRUCTURE_LINT_ARCHIVES: Readonly<Record<string, string>> = {
-  'linux-x64': 'db2a2a4450f9271845eef7fb99ba1bbe8a03cb1984da6e77bd3a6b8fe5f3e2ec',
-  'linux-arm64': '9674111cac5c68294145f1e8d7c108109d81bffbed6ab7c8daaba532ebee3c25',
-  'darwin-x64': 'aaa5ed226d0ff80cede125ee5ff9d75e613b5be05c7f833e40722e4e351b6f99',
-  'darwin-arm64': 'd68cb32563dcbd9109ca7d22607429556d699864270add65ed534d9958d44b56',
+  'linux-x64': '4d69fd021fe6de5fdeec6b7f2e45d8ba77a33319ee1591b0d093a52e3f02af01',
+  'linux-arm64': '848ae67527b9552107b6b12421f63b3e4e6b00d6a28235495c6f667b7e55b988',
+  'darwin-x64': 'a5393f7f31ec140052078037bf949a7abe62e9e7516ec256c216d82dd5013833',
+  'darwin-arm64': '410a41be1f851dfc848053f449b2a61d45ac1aac96303089718f20bdc4163999',
 }
 
 export const CARGO_MACHETE_VERSION = '0.9.2'
