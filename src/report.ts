@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { parseDocument } from 'htmlparser2'
+import { ElementType, parseDocument } from 'htmlparser2'
 import { marked, type Token } from 'marked'
 import {
   envProducerAttempt,
@@ -33,8 +33,19 @@ export type {
   GateMetrics,
 }
 
-export type GateStatus = 'pass' | 'findings' | 'failed'
-export type ReportStatus = 'success' | 'failure' | 'cancelled'
+export const GATE_STATUS = {
+  pass: 'pass',
+  findings: 'findings',
+  failed: 'failed',
+} as const
+export type GateStatus = (typeof GATE_STATUS)[keyof typeof GATE_STATUS]
+
+export const REPORT_STATUS = {
+  success: 'success',
+  failure: 'failure',
+  cancelled: 'cancelled',
+} as const
+export type ReportStatus = (typeof REPORT_STATUS)[keyof typeof REPORT_STATUS]
 
 export interface GateRecord {
   readonly kind: 'gate'
@@ -309,7 +320,7 @@ export function renderReport(input: RenderReportInput): string {
 function renderHeading(status: ReportStatus, gates: readonly GateRecord[]): string {
   const base = `### ${REPORT_HEADING[status]}`
   if (gates.length === 0) return base
-  const passed = gates.filter((gate) => gate.status === 'pass').length
+  const passed = gates.filter((gate) => gate.status === GATE_STATUS.pass).length
   const failed = gates.length - passed
   if (failed === 0) {
     return `${base} · ${passed}/${gates.length} ${gates.length === 1 ? 'gate' : 'gates'}`
@@ -465,17 +476,17 @@ function renderStatusNote(
 ): string | undefined {
   const runSuffix =
     runUrl !== undefined && runUrl !== '' ? ` See the [workflow run](${runUrl}) for details.` : ''
-  if (status === 'failure') {
+  if (status === REPORT_STATUS.failure) {
     if (gates.length === 0) {
       return `> **Note:** No standards gates were recorded before CI failed. A non-standards step (such as install, build, or tests) failed.${runSuffix}`
     }
-    if (gates.every((gate) => gate.status === 'pass')) {
+    if (gates.every((gate) => gate.status === GATE_STATUS.pass)) {
       return `> **Note:** Every recorded standards gate passed, but a non-standards step (such as build or tests) failed.${runSuffix}`
     }
     return undefined
   }
   if (gates.length > 0) return undefined
-  if (status === 'cancelled') {
+  if (status === REPORT_STATUS.cancelled) {
     return `> **Note:** CI was cancelled before any standards gates were recorded.${runSuffix}`
   }
   return '> **Note:** No standards gates were recorded for this run.'
@@ -484,7 +495,7 @@ function renderStatusNote(
 function renderFailureExcerpts(gates: readonly GateRecord[]): string[] {
   const blocks: string[] = []
   for (const gate of gates) {
-    if (gate.status === 'pass') continue
+    if (gate.status === GATE_STATUS.pass) continue
     const excerpt = capExcerpt(gate.excerpt)
     if (excerpt === undefined) continue
     const summaryText = escapeHtml(
@@ -581,16 +592,16 @@ function tableHasRawHtml(
 }
 
 function isSignificantDomNode(node: DomNode): boolean {
-  if (node.type === 'tag' || node.type === 'comment') return true
-  return node.type === 'text' && node.data.trim() !== ''
+  if (node.type === ElementType.Tag || node.type === ElementType.Comment) return true
+  return node.type === ElementType.Text && node.data.trim() !== ''
 }
 
 function isTagNode(node: DomNode | undefined, name: string): boolean {
-  return node !== undefined && node.type === 'tag' && node.name === name
+  return node !== undefined && node.type === ElementType.Tag && node.name === name
 }
 
 function containsSentinelTable(node: DomNode): boolean {
-  if (node.type === 'tag' && node.name === 'table') {
+  if (node.type === ElementType.Tag && node.name === 'table') {
     return containsSentinelCell(node)
   }
   if (!('children' in node) || !Array.isArray(node.children)) return false
@@ -598,7 +609,7 @@ function containsSentinelTable(node: DomNode): boolean {
 }
 
 function containsSentinelCell(node: DomNode): boolean {
-  if (node.type === 'tag' && node.name === 'td') {
+  if (node.type === ElementType.Tag && node.name === 'td') {
     return extractDomText(node).trim() === DETAIL_PROBE_SENTINEL
   }
   if (!('children' in node) || !Array.isArray(node.children)) return false
@@ -606,7 +617,7 @@ function containsSentinelCell(node: DomNode): boolean {
 }
 
 function extractDomText(node: DomNode): string {
-  if (node.type === 'text') return node.data
+  if (node.type === ElementType.Text) return node.data
   if (!('children' in node) || !Array.isArray(node.children)) return ''
   return node.children.map(extractDomText).join('')
 }

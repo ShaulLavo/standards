@@ -82,7 +82,7 @@ var golangciArchives = []archiveSpec{
 
 // NativeTools returns all pinned Go native-tool archives.
 func NativeTools() []NativeTool {
-	tools := make([]NativeTool, 0, len(golangciArchives))
+	tools := make([]NativeTool, 0, len(golangciArchives)+len(structureLintPlatforms))
 	for _, spec := range golangciArchives {
 		prefix := fmt.Sprintf("golangci-lint-%s-%s-%s", GolangciLintVersion, spec.goos, spec.goarch)
 		tools = append(tools, NativeTool{
@@ -94,7 +94,7 @@ func NativeTools() []NativeTool {
 			SHA256:   spec.sha256,
 		})
 	}
-	return tools
+	return append(tools, StructureLintTools()...)
 }
 
 // ManifestJSON renders `checkgate tools --json` output.
@@ -116,13 +116,9 @@ func ToolForHost() (NativeTool, error) {
 
 // ToolForPlatform returns the pinned golangci-lint archive for a GOOS/GOARCH pair.
 func ToolForPlatform(goos, goarch string) (NativeTool, error) {
-	arch := goarch
-	if arch == "amd64" {
-		arch = "x64"
-	}
-	platform := goos + "-" + arch
+	platform := normalizePlatform(goos, goarch)
 	for _, tool := range NativeTools() {
-		if tool.Platform == platform {
+		if tool.Name == "golangci-lint" && tool.Platform == platform {
 			return tool, nil
 		}
 	}

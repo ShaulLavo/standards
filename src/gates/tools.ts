@@ -1,3 +1,4 @@
+import structureLintManifest from '../../go/tools/structure-lint.json' with { type: 'json' }
 import { GateError } from '../gate.ts'
 
 /** A native tool this package owns, as one archive per platform with its pinned digest. */
@@ -51,14 +52,9 @@ const CCCC_ARCHIVES: Readonly<Record<string, readonly [string, string]>> = {
   ],
 }
 
-const STRUCTURE_LINT_VERSION = '0.1.2'
-// From structure-lint-v0.1.2 SHA256SUMS in ShaulLavo/standards releases.
-const STRUCTURE_LINT_ARCHIVES: Readonly<Record<string, string>> = {
-  'linux-x64': '4d69fd021fe6de5fdeec6b7f2e45d8ba77a33319ee1591b0d093a52e3f02af01',
-  'linux-arm64': '848ae67527b9552107b6b12421f63b3e4e6b00d6a28235495c6f667b7e55b988',
-  'darwin-x64': 'a5393f7f31ec140052078037bf949a7abe62e9e7516ec256c216d82dd5013833',
-  'darwin-arm64': '410a41be1f851dfc848053f449b2a61d45ac1aac96303089718f20bdc4163999',
-}
+const STRUCTURE_LINT_VERSION = structureLintManifest.version
+// From go/tools/structure-lint.json (single pin manifest shared with Go checkgate).
+const STRUCTURE_LINT_ARCHIVES: Readonly<Record<string, string>> = structureLintManifest.archives
 
 export const CARGO_MACHETE_VERSION = '0.10.1'
 // From bnjbvr/cargo-machete v0.10.1 release assets.

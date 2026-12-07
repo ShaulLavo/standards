@@ -87,7 +87,7 @@ test(
     const result = runStructure(dir)
     expect(result).toMatchObject({ exitCode: 0 })
     expect(result.stdout).toContain(
-      'standards structure: structure-lint 0.1.2 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.3 checked 2 files, no findings.',
     )
     expect(existsSync(join(cache, 'standards'))).toBe(true)
   },
@@ -107,7 +107,7 @@ test(
     })
     const result = runStructure(dir)
     expect(result).toMatchObject({ exitCode: 0 })
-    expect(result.stdout).toContain('structure-lint 0.1.2 checked 1 file, no findings.')
+    expect(result.stdout).toContain('structure-lint 0.1.3 checked 1 file, no findings.')
   },
   DOWNLOAD_CAP_MS,
 )
@@ -166,7 +166,7 @@ test(
     expect(allowed.exitCode).toBe(0)
     expect(allowed.stdout).toContain('1 allowed by .baselines/structure.json')
     expect(allowed.stdout).toContain(
-      'standards structure: structure-lint 0.1.2 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.3 checked 2 files, no findings.',
     )
 
     // Pure line shift inside the cycle keeps the same key and edge measure -> still passes.
@@ -238,6 +238,76 @@ test(
     expect(broken.exitCode).toBe(2)
     expect(broken.stderr).toContain('structure-lint failed with exit code 2')
     expect(readFileSync(join(dir, '.baselines/structure.json'), 'utf8')).toBe(updatedBaseline)
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
+  'scattered-string-domain reports TypeScript cross-file site counts and ratchets cleanly with --shrink',
+  () => {
+    const dir = join(scratch, 'scattered-string-domain-ts')
+    writeFiles(dir, {
+      'package.json': JSON.stringify({ name: 'domain-demo' }, null, 2),
+      'tsconfig.json': TS_CONFIG,
+      'src/a.ts': [
+        'export type Kind = "open" | "closed"',
+        'export function route(kind: Kind): number {',
+        '  switch (kind) {',
+        '    case "open":',
+        '      return 1',
+        '    case "closed":',
+        '      return 2',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      'src/b.ts': [
+        'export function describe(kind: string): string {',
+        '  if (kind === "open") return "active"',
+        '  return kind === "open" ? "active" : "idle"',
+        '}',
+        '',
+      ].join('\n'),
+    })
+
+    const initial = runStructure(dir)
+    expect(initial.exitCode).toBe(1)
+    expect(initial.stdout).toContain(
+      'scattered-string-domain .::open: measures 3 and has no baseline entry',
+    )
+
+    writeFiles(dir, {
+      '.baselines/structure.json': `${JSON.stringify(
+        {
+          entries: [
+            {
+              key: 'scattered-string-domain .::open',
+              allowance: 3,
+              reason: 'migrate Kind union to as const object',
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+    })
+    initGitRepo(dir)
+    expect(runStructure(dir).exitCode).toBe(0)
+
+    // Remove one comparison site (3 -> 2) while preserving the cluster and cross-file spread.
+    writeFiles(dir, {
+      'src/b.ts': [
+        'export function describe(kind: string): string {',
+        '  return kind === "open" ? "active" : "idle"',
+        '}',
+        '',
+      ].join('\n'),
+    })
+    const shrunk = runStructure(dir, ['--shrink'])
+    expect(shrunk.exitCode).toBe(0)
+    const updatedBaseline = readFileSync(join(dir, '.baselines/structure.json'), 'utf8')
+    expect(updatedBaseline).toContain('"key": "scattered-string-domain .::open"')
+    expect(updatedBaseline).toContain('"allowance": 2')
   },
   DOWNLOAD_CAP_MS,
 )
@@ -356,41 +426,26 @@ test.each([
     'finding missing a valid',
   ],
   [
-    'unknown rule',
-    1,
-    validReport({ findings: [{ ...VALID_FINDING, rule: 'knot-of-the-future' }] }),
-    '',
-    'has no spec for',
-  ],
-  [
-    'mismatched unit',
-    1,
-    validReport({ findings: [{ ...VALID_FINDING, unit: 'modules' }] }),
-    '',
-    'with unit "modules", expected "edges"',
-  ],
-  [
-    'unsupported finding language',
-    1,
-    validReport({
-      findings: [{ ...VALID_FINDING, rule: 'import-cycle', unit: 'files', language: 'ts' }],
-    }),
-    '',
-    'unsupported or out-of-scope language',
-  ],
-  [
     'out-of-scope finding language',
     1,
     validReport({ findings: [{ ...VALID_FINDING, language: 'rust' }] }),
     '',
-    'unsupported or out-of-scope language',
+    'out-of-scope language',
   ],
+  [
+    'missing requested language in map',
+    0,
+    validReport({ files: 2, languages: {} }),
+    '',
+    'missing requested language "ts"',
+  ],
+  ['null findings list', 0, validReport({ findings: null }), '', 'without a "findings" list'],
   [
     'finding for zero-file language',
     1,
     validReport({ files: 2, languages: { ts: 0 } }),
     '',
-    'language file counts sum to 0',
+    'invalid file count for language "ts"',
   ],
   [
     'findings with exit 0',
@@ -453,52 +508,81 @@ test('blank finding key fails closed before judgeBaseline --shrink and leaves ba
   expect(readFileSync(join(dir, '.baselines/structure.json'), 'utf8')).toBe(baseline)
 })
 
-test('structurePreflight rejects an empty unknown TOML key and non-string-array scope values', () => {
-  const emptyKeyDir = join(scratch, 'empty-toml-key')
-  writeFiles(emptyKeyDir, { 'structure-lint.toml': '"" = 1\n' })
-  expect(() => structurePreflight(emptyKeyDir)).toThrow('structure-lint.toml sets ""')
+test(
+  'structurePreflight reports pinned readiness offline and --managed enforces scope-only structure-lint.toml',
+  () => {
+    expect(structurePreflight(scratch)).toContain('structure-lint 0.1.3')
+    expect(structurePreflight(scratch)).toContain('managed mode, default rules')
 
-  const badProjectsDir = join(scratch, 'bad-projects-type')
-  writeFiles(badProjectsDir, { 'structure-lint.toml': 'projects = 1\n' })
-  expect(() => structurePreflight(badProjectsDir)).toThrow(
-    'structure-lint.toml "projects" must be an array of strings',
-  )
+    const emptyKeyDir = join(scratch, 'empty-toml-key')
+    writeFiles(emptyKeyDir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/a.ts': 'export const a = 1\n',
+      'structure-lint.toml': '"" = 1\n',
+    })
+    const emptyKey = runStructure(emptyKeyDir)
+    expect(emptyKey.exitCode).toBe(2)
+    expect(emptyKey.stderr).toContain('structure-lint.toml sets ""')
 
-  const badIgnoreDir = join(scratch, 'bad-ignore-type')
-  writeFiles(badIgnoreDir, { 'structure-lint.toml': 'ignore = ["src/legacy/**", 2]\n' })
-  expect(() => structurePreflight(badIgnoreDir)).toThrow(
-    'structure-lint.toml "ignore" must be an array of strings',
-  )
+    const badProjectsDir = join(scratch, 'bad-projects-type')
+    writeFiles(badProjectsDir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/a.ts': 'export const a = 1\n',
+      'structure-lint.toml': 'projects = 1\n',
+    })
+    const badProjects = runStructure(badProjectsDir)
+    expect(badProjects.exitCode).toBe(2)
+    expect(badProjects.stderr).toContain('structure-lint failed with exit code 2')
 
-  const emptyProjectsDir = join(scratch, 'empty-projects-list')
-  writeFiles(emptyProjectsDir, { 'structure-lint.toml': 'projects = []\n' })
-  expect(() => structurePreflight(emptyProjectsDir)).toThrow(
-    'structure-lint.toml "projects" must not be empty',
-  )
+    const badIgnoreDir = join(scratch, 'bad-ignore-type')
+    writeFiles(badIgnoreDir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/a.ts': 'export const a = 1\n',
+      'structure-lint.toml': 'ignore = ["src/legacy/**", 2]\n',
+    })
+    const badIgnore = runStructure(badIgnoreDir)
+    expect(badIgnore.exitCode).toBe(2)
+    expect(badIgnore.stderr).toContain('structure-lint failed with exit code 2')
 
-  const emptyIgnoreDir = join(scratch, 'empty-ignore-list')
-  writeFiles(emptyIgnoreDir, { 'structure-lint.toml': 'ignore = []\n' })
-  expect(structurePreflight(emptyIgnoreDir)).toContain('structure-lint.toml selects scope only')
+    const emptyProjectsDir = join(scratch, 'empty-projects-list')
+    writeFiles(emptyProjectsDir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/a.ts': 'export const a = 1\n',
+      'structure-lint.toml': 'projects = []\n',
+    })
+    const emptyProjects = runStructure(emptyProjectsDir)
+    expect(emptyProjects.exitCode).toBe(2)
+    expect(emptyProjects.stderr).toContain('structure-lint.toml "projects" must not be empty')
 
-  const danglingDir = join(scratch, 'dangling-config-symlink')
-  mkdirSync(danglingDir, { recursive: true })
-  symlinkSync(join(danglingDir, 'missing.toml'), join(danglingDir, 'structure-lint.toml'))
-  expect(() => structurePreflight(danglingDir)).toThrow('cannot read structure-lint.toml')
+    const emptyIgnoreDir = join(scratch, 'empty-ignore-list')
+    writeFiles(emptyIgnoreDir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/a.ts': 'export const a = 1\n',
+      'structure-lint.toml': 'ignore = []\n',
+    })
+    expect(runStructure(emptyIgnoreDir).exitCode).toBe(0)
 
-  const invalidUtf8Dir = join(scratch, 'invalid-utf8-config')
-  mkdirSync(invalidUtf8Dir, { recursive: true })
-  writeFileSync(
-    join(invalidUtf8Dir, 'structure-lint.toml'),
-    Buffer.concat([Buffer.from([0x23, 0x20, 0xff, 0x0a]), Buffer.from('ignore = []\n')]),
-  )
-  expect(() => structurePreflight(invalidUtf8Dir)).toThrow('cannot read structure-lint.toml')
+    const danglingDir = join(scratch, 'dangling-config-symlink')
+    writeFiles(danglingDir, { 'tsconfig.json': TS_CONFIG, 'src/a.ts': 'export const a = 1\n' })
+    symlinkSync(join(danglingDir, 'missing.toml'), join(danglingDir, 'structure-lint.toml'))
+    expect(runStructure(danglingDir).exitCode).toBe(2)
 
-  const fileArgDir = join(scratch, 'file-as-scan-dir')
-  writeFiles(fileArgDir, { 'src/a.ts': 'export const a = 1\n' })
-  const fileResult = runStructure(fileArgDir, ['src/a.ts'])
-  expect(fileResult.exitCode).toBe(2)
-  expect(fileResult.stderr).toContain('is not a directory')
-})
+    const invalidUtf8Dir = join(scratch, 'invalid-utf8-config')
+    writeFiles(invalidUtf8Dir, { 'tsconfig.json': TS_CONFIG, 'src/a.ts': 'export const a = 1\n' })
+    writeFileSync(
+      join(invalidUtf8Dir, 'structure-lint.toml'),
+      Buffer.concat([Buffer.from([0x23, 0x20, 0xff, 0x0a]), Buffer.from('ignore = []\n')]),
+    )
+    expect(runStructure(invalidUtf8Dir).exitCode).toBe(2)
+
+    const fileArgDir = join(scratch, 'file-as-scan-dir')
+    writeFiles(fileArgDir, { 'src/a.ts': 'export const a = 1\n' })
+    const fileResult = runStructure(fileArgDir, ['src/a.ts'])
+    expect(fileResult.exitCode).toBe(2)
+    expect(fileResult.stderr).toContain('is not a directory')
+  },
+  DOWNLOAD_CAP_MS,
+)
 
 test('owned-tools reports direct unknot dependency as retired rather than supplied by standards', () => {
   const dir = join(scratch, 'retired-unknot-only')

@@ -2,7 +2,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { relative } from 'node:path'
 import { GateError, verdict } from '../gate.ts'
 import { isRecord } from '../files.ts'
-import { readAtBase } from './base.ts'
+import { FS_ERROR_CODE, readAtBase } from './base.ts'
 import {
   compareWithStats,
   shrink,
@@ -58,7 +58,7 @@ function readBaseline(path: string, display: string): string | null {
   try {
     return readFileSync(path, 'utf8')
   } catch (error) {
-    if (isRecord(error) && error.code === 'ENOENT') return null
+    if (isRecord(error) && error.code === FS_ERROR_CODE.ENOENT) return null
     throw new GateError(`cannot read ${display}: ${errorMessage(error)}.`)
   }
 }

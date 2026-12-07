@@ -5,7 +5,9 @@ import { isRecord } from '../files.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { validateRepo } from '../merge/github.ts'
 import {
+  GATE_STATUS,
   MAX_COMMENT_CHARS,
+  REPORT_STATUS,
   isReportOwnedComment,
   readReportDir,
   renderReport,
@@ -426,7 +428,9 @@ function requireNonBlank(value: string | undefined, flag: string): string {
 }
 
 function parseGateStatusArg(raw: string): GateStatus {
-  if (raw === 'pass' || raw === 'findings' || raw === 'failed') return raw
+  if (raw === GATE_STATUS.pass || raw === GATE_STATUS.findings || raw === GATE_STATUS.failed) {
+    return raw
+  }
   throw new GateError(`invalid --status "${raw}": expected pass, findings, or failed.`)
 }
 
@@ -459,8 +463,8 @@ function parseMetricsJson(raw: string, flag: string): GateMetrics {
 }
 
 function defaultExitForStatus(status: GateStatus): number {
-  if (status === 'pass') return 0
-  if (status === 'findings') return 1
+  if (status === GATE_STATUS.pass) return 0
+  if (status === GATE_STATUS.findings) return 1
   return 2
 }
 
@@ -621,7 +625,13 @@ function assignFlag(flag: string, value: string, target: MutableOptions): void {
 }
 
 function parseStatus(raw: string): ReportStatus {
-  if (raw === 'success' || raw === 'failure' || raw === 'cancelled') return raw
+  if (
+    raw === REPORT_STATUS.success ||
+    raw === REPORT_STATUS.failure ||
+    raw === REPORT_STATUS.cancelled
+  ) {
+    return raw
+  }
   throw new GateError(
     `invalid --status "${raw}": expected ${Array.from(VALID_STATUSES).join(', ')}.`,
   )

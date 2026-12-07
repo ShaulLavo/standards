@@ -20,3 +20,4 @@ if (fmt.stdout.trim() !== '') {
 run('go', ['vet', './...'])
 run('go', ['test', './...'])
 run('go', ['run', './cmd/checkgate', 'golangci'])
+run('go', ['run', './cmd/checkgate', 'structure'])

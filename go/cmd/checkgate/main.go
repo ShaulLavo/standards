@@ -36,6 +36,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runCompare(args[1:], stdin, stdout, stderr)
 	case "golangci":
 		return runGolangci(args[1:], stdout, stderr)
+	case "structure":
+		return runStructure(args[1:], stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stderr, "checkgate: unknown subcommand %q\n", args[0])
 		printUsage(stderr)
@@ -44,10 +46,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: checkgate <tools|compare|golangci> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: checkgate <tools|compare|golangci|structure> [flags]")
 	_, _ = fmt.Fprintln(w, "  checkgate tools [--json]")
 	_, _ = fmt.Fprintln(w, "  checkgate compare [--baseline <path>] [--scan <path|->] [--shrink] [--cwd <dir>]")
 	_, _ = fmt.Fprintln(w, "  checkgate golangci [--cwd <dir>] [packages/flags...]")
+	_, _ = fmt.Fprintln(w, "  checkgate structure [--cwd <dir>] [--shrink]")
 }
 
 func runTools(args []string, stdout, stderr io.Writer) int {
@@ -224,4 +227,66 @@ func parseGolangciArgs(args []string) (string, []string, error) {
 		passThrough = append(passThrough, arg)
 	}
 	return cwd, passThrough, nil
+}
+
+func runStructure(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("structure", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cwd := fs.String("cwd", ".", "working directory to scan")
+	shrink := fs.Bool("shrink", false, "delete gone entries and lower stale allowances in .baselines/structure-go.json")
+	if err := fs.Parse(args); err != nil {
+		return baseline.ExitError
+	}
+	if fs.NArg() != 0 {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return baseline.ExitError
+	}
+	realCwd, err := baseline.ResolveWorkingDir(*cwd)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
+		return baseline.ExitError
+	}
+	tool, err := tools.StructureLintToolForHost()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
+		return baseline.ExitError
+	}
+	archivePath, err := tools.EnsureVerifiedArchive(tool, "")
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
+		return baseline.ExitError
+	}
+	tmpDir, err := os.MkdirTemp("", "checkgate-structure-lint-*")
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: cannot create temporary extraction directory: %v\n", err)
+		return baseline.ExitError
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	bin, err := tools.ExtractFreshBinary(archivePath, tool, tmpDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
+		return baseline.ExitError
+	}
+	result, err := tools.RunStructureLint(context.Background(), bin, realCwd, "go")
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
+		return baseline.ExitError
+	}
+	baselinePath := filepath.Join(realCwd, ".baselines", "structure-go.json")
+	code := baseline.Judge(result.Scan, baseline.JudgeOptions{
+		Cwd:          realCwd,
+		BaselinePath: baselinePath,
+		Shrink:       *shrink,
+		Details:      result.Details,
+		Stdout:       stdout,
+		Stderr:       stderr,
+	})
+	if code == baseline.ExitPass {
+		unit := "files"
+		if result.Scan.Inputs() == 1 {
+			unit = "file"
+		}
+		_, _ = fmt.Fprintf(stdout, "checkgate structure: structure-lint %s checked %d %s, no findings.\n", tool.Version, result.Scan.Inputs(), unit)
+	}
+	return code
 }

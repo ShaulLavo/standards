@@ -2,7 +2,7 @@
  * Git comparison metadata and per-file zero-context diff reader for codequality comparisons.
  * Ported from ShaulLavo/waffle (`scripts/codequality-git.ts`, commit `03b5e11`).
  */
-import { parseDiffHunks, type ChangedFile } from './changes.ts'
+import { CHANGED_FILE_STATUS, parseDiffHunks, type ChangedFile } from './changes.ts'
 import { ownerScriptKind } from './owners.ts'
 import type { Report } from './report.ts'
 
@@ -119,7 +119,7 @@ export async function readLineMaps(
   )
   const files: ChangedFile[] = []
   for (const file of comparison.files) {
-    if (file.status !== 'modified' || !measured.has(file.path)) {
+    if (file.status !== CHANGED_FILE_STATUS.modified || !measured.has(file.path)) {
       files.push(file)
       continue
     }
