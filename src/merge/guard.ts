@@ -30,15 +30,10 @@ export interface RawMergeInputs {
   /** Paginated GraphQL pullRequest.commits(last: 1) statusCheckRollup response (single page or array of pages) */
   readonly statusCheckRollup: unknown
   /**
-   * GET /repos/{owner}/{repo}/compare/{approvedSha}...{head},
+   * Structured Git post-approval history from `approvedSha` to `head`,
    * required when the resolved writer verdict is an approval at a SHA different from head.
    */
-  readonly compare?: unknown
-  /**
-   * Additional `GET /repos/{owner}/{repo}/compare/{left}...{right}` responses keyed by
-   * `${left}...${right}`, required when `approvedSha..head` contains 2-parent merge commits.
-   */
-  readonly comparisons?: unknown
+  readonly postApprovalHistory?: unknown
 }
 
 export interface ParsedMergeContext {
@@ -47,17 +42,18 @@ export interface ParsedMergeContext {
   readonly branchProtectionChecks: unknown
   readonly branchRules: unknown
   readonly statusCheckRollup: unknown
-  readonly compare?: unknown
-  readonly comparisons?: unknown
+  readonly postApprovalHistory?: unknown
 }
 
 export type MergeDecision =
   | {
       readonly verdict: 'allow'
       readonly head: string
+      readonly base: string
       readonly approvedSha: string
       readonly requiredChecks: readonly string[]
       readonly postApprovalSummary?: string
+      readonly verifiedBaseSha?: string
     }
   | {
       readonly verdict: 'refuse'
@@ -99,7 +95,7 @@ export function parsePullRequest(
   return { ok: true, pr: { number, state, draft: raw.draft as boolean, head, base } }
 }
 
-/** Pure merge-guard decision engine over recorded GitHub API JSON payloads. */
+/** Pure merge-guard decision engine over recorded GitHub API and Git inspection payloads. */
 export function evaluateMerge(inputs: RawMergeInputs): MergeDecision {
   const prResult = parsePullRequest(inputs.pullRequest)
   if (!prResult.ok) return { verdict: 'invalid', errors: prResult.errors }
@@ -114,8 +110,7 @@ export function evaluateMerge(inputs: RawMergeInputs): MergeDecision {
     branchProtectionChecks: inputs.branchProtectionChecks,
     branchRules: inputs.branchRules,
     statusCheckRollup: inputs.statusCheckRollup,
-    compare: inputs.compare,
-    comparisons: inputs.comparisons,
+    postApprovalHistory: inputs.postApprovalHistory,
   })
 }
 
@@ -138,26 +133,30 @@ export function evaluateParsedMerge(context: ParsedMergeContext): MergeDecision 
     verdictResult.ok && verdictResult.outcome.kind === 'approved'
       ? verdictResult.outcome.sha
       : undefined
-  const compareOutcome =
+  const ancestryOutcome =
     approvedSha !== undefined && approvedSha !== pr.head
       ? evaluateAncestry({
-          compare: context.compare,
-          comparisons: context.comparisons,
+          history: context.postApprovalHistory,
           approvedSha,
           head: pr.head,
           base: pr.base,
         })
-      : { ok: true as const, refusals: [] as readonly string[], summary: undefined }
-  if (!compareOutcome.ok) errors.push(...compareOutcome.errors)
+      : {
+          ok: true as const,
+          refusals: [] as readonly string[],
+          summary: undefined,
+          verifiedBaseSha: undefined,
+        }
+  if (!ancestryOutcome.ok) errors.push(...ancestryOutcome.errors)
 
-  if (errors.length > 0 || !verdictResult.ok || !checksResult.ok || !compareOutcome.ok) {
+  if (errors.length > 0 || !verdictResult.ok || !checksResult.ok || !ancestryOutcome.ok) {
     return { verdict: 'invalid', errors }
   }
 
   const reasons: string[] = []
   collectPrStateRefusals(pr, reasons)
   if (verdictResult.outcome.kind === 'refused') reasons.push(verdictResult.outcome.reason)
-  reasons.push(...compareOutcome.refusals)
+  reasons.push(...ancestryOutcome.refusals)
   reasons.push(...checksResult.refusals)
 
   if (reasons.length > 0) return { verdict: 'refuse', head: pr.head, reasons }
@@ -167,11 +166,15 @@ export function evaluateParsedMerge(context: ParsedMergeContext): MergeDecision 
   return {
     verdict: 'allow',
     head: pr.head,
+    base: pr.base,
     approvedSha,
     requiredChecks: checksResult.requiredChecks,
-    ...(compareOutcome.summary === undefined
+    ...(ancestryOutcome.summary === undefined
       ? {}
-      : { postApprovalSummary: compareOutcome.summary }),
+      : { postApprovalSummary: ancestryOutcome.summary }),
+    ...(ancestryOutcome.verifiedBaseSha === undefined
+      ? {}
+      : { verifiedBaseSha: ancestryOutcome.verifiedBaseSha }),
   }
 }
 

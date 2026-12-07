@@ -3,6 +3,7 @@ import {
   executeMerge,
   fetchMergeContext,
   mergeCommandArgs,
+  recheckMergeTarget,
   resolveRepo,
   validateRepo,
 } from '../merge/github.ts'
@@ -46,6 +47,15 @@ export async function merge(cwd: string, args: readonly string[]): Promise<numbe
     decision.postApprovalSummary === undefined
       ? `approved @ ${decision.approvedSha}`
       : `approved @ ${decision.approvedSha}, ${decision.postApprovalSummary}`
+  if (!options.dryRun) {
+    const targetCheck = await recheckMergeTarget(cwd, repo, options.pr, decision)
+    if (!targetCheck.ok) {
+      process.stderr.write(
+        `standards merge: refused to merge PR #${options.pr} (head ${decision.head}):\n  - ${targetCheck.reason}\n`,
+      )
+      return EXIT.findings
+    }
+  }
   process.stdout.write(
     `standards merge: PR #${options.pr} (${decision.head}) passed merge guard (${approvalDetail}, ${decision.requiredChecks.length} required check${decision.requiredChecks.length === 1 ? '' : 's'} passed).\n`,
   )

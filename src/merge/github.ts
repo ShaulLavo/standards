@@ -1,7 +1,7 @@
 import { isRecord } from '../files.ts'
 import { GateError } from '../gate.ts'
 import { runProcess, type ToolRun } from '../package.ts'
-import { requiredComparisons, type ComparePair } from './ancestry.ts'
+import { fetchAndInspectPostApprovalHistory } from './git.ts'
 import { parsePullRequest, type ParsedMergeContext } from './guard.ts'
 import {
   candidateAuthorLogins,
@@ -11,6 +11,7 @@ import {
 } from './verdicts.ts'
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+const FULL_SHA = /^[0-9a-f]{40}$/
 const PROTECTION_ABSENT_MESSAGES = new Set([
   'Branch not protected',
   'Required status checks not enabled',
@@ -96,6 +97,10 @@ const ROLLUP_QUERY = `query($owner: String!, $name: String!, $pr: Int!, $endCurs
   }
 }`
 
+export type TargetRecheckResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string }
+
 /** Validates an explicit or resolved `owner/repo` string. */
 export function validateRepo(repo: string): string {
   if (!REPO_PATTERN.test(repo)) {
@@ -124,7 +129,7 @@ export async function resolveRepo(cwd: string, explicitRepo: string | undefined)
   return validateRepo(parsed.nameWithOwner)
 }
 
-/** Fetches every GitHub API payload needed to evaluate the merge guard once, without re-parsing PR or verdicts. */
+/** Fetches every GitHub API payload and Git post-approval proof needed to evaluate the merge guard once. */
 export async function fetchMergeContext(
   cwd: string,
   repo: string,
@@ -152,19 +157,16 @@ export async function fetchMergeContext(
     verdictResult.ok && verdictResult.outcome.kind === 'approved'
       ? verdictResult.outcome.sha
       : undefined
-  const compare =
-    approvedSha !== undefined && approvedSha !== pr.head
-      ? await fetchCompare(cwd, repo, approvedSha, pr.head)
-      : undefined
-  const topKey = approvedSha === undefined ? undefined : `${approvedSha}...${pr.head}`
-  const requiredPairs =
-    approvedSha !== undefined && approvedSha !== pr.head
-      ? requiredComparisons(compare, approvedSha, pr.head, pr.base)
-      : []
-  const comparisons =
-    requiredPairs.length > 0 && topKey !== undefined
-      ? await fetchRequiredComparisons(cwd, repo, requiredPairs, topKey, compare)
-      : undefined
+
+  let postApprovalHistory: unknown
+  if (approvedSha !== undefined && approvedSha !== pr.head) {
+    const baseSha = await fetchBaseBranchSha(cwd, repo, pr.base)
+    postApprovalHistory = await fetchAndInspectPostApprovalHistory(repo, {
+      approvedSha,
+      head: pr.head,
+      baseSha,
+    })
+  }
 
   return {
     pr,
@@ -172,9 +174,143 @@ export async function fetchMergeContext(
     branchProtectionChecks,
     branchRules,
     statusCheckRollup,
-    compare,
-    comparisons,
+    postApprovalHistory,
   }
+}
+
+/**
+ * Re-verifies PR state, head, base branch target, and (when a base merge was verified) that the
+ * verified base snapshot is still an ancestor of `refs/heads/<base>` right before squash-merging.
+ */
+export async function recheckMergeTarget(
+  cwd: string,
+  repo: string,
+  prNumber: number,
+  expected: {
+    readonly head: string
+    readonly base: string
+    readonly verifiedBaseSha?: string
+  },
+): Promise<TargetRecheckResult> {
+  const pullRequest = await ghApiJson(cwd, `repos/${repo}/pulls/${prNumber}`)
+  const parsedPr = parsePullRequest(pullRequest)
+  if (!parsedPr.ok) {
+    throw new GateError(
+      `malformed pull request response during pre-merge recheck:\n  ${parsedPr.errors.join('\n  ')}`,
+    )
+  }
+  const { pr } = parsedPr
+  if (pr.state !== 'open') {
+    return { ok: false, reason: `PR #${prNumber} is now ${pr.state}, not open` }
+  }
+  if (pr.draft) {
+    return { ok: false, reason: `PR #${prNumber} was converted to draft before merge` }
+  }
+  if (pr.head !== expected.head) {
+    return {
+      ok: false,
+      reason: `PR #${prNumber} head changed from ${expected.head} to ${pr.head} before merge`,
+    }
+  }
+  if (pr.base !== expected.base) {
+    return {
+      ok: false,
+      reason: `PR #${prNumber} base branch retargeted from "${expected.base}" to "${pr.base}" before merge`,
+    }
+  }
+  if (expected.verifiedBaseSha === undefined) return { ok: true }
+  return recheckBaseSnapshot(cwd, repo, expected.base, expected.verifiedBaseSha)
+}
+
+async function recheckBaseSnapshot(
+  cwd: string,
+  repo: string,
+  base: string,
+  verifiedBaseSha: string,
+): Promise<TargetRecheckResult> {
+  const currentBaseSha = await fetchBaseBranchSha(cwd, repo, base)
+  if (currentBaseSha === verifiedBaseSha) return { ok: true }
+  const compare = await fetchCompare(cwd, repo, verifiedBaseSha, currentBaseSha)
+  if (isRecord(compare) && compare.status === '404' && typeof compare.message === 'string') {
+    return {
+      ok: false,
+      reason: `base branch "${base}" was rewritten from ${verifiedBaseSha} to ${currentBaseSha} before merge (GitHub compare returned 404: ${compare.message})`,
+    }
+  }
+  return verifyBaseFastForward(compare, base, verifiedBaseSha, currentBaseSha)
+}
+
+function verifyBaseFastForward(
+  compare: unknown,
+  base: string,
+  verifiedBaseSha: string,
+  currentBaseSha: string,
+): TargetRecheckResult {
+  if (!isRecord(compare)) {
+    throw new GateError(
+      `compare response for base branch "${base}" (${verifiedBaseSha}...${currentBaseSha}) must be a JSON object.`,
+    )
+  }
+  const status = compare.status
+  const behindBy = compare.behind_by
+  const mergeBase = isRecord(compare.merge_base_commit) ? compare.merge_base_commit.sha : undefined
+  if (
+    (status !== 'ahead' &&
+      status !== 'behind' &&
+      status !== 'diverged' &&
+      status !== 'identical') ||
+    typeof behindBy !== 'number' ||
+    !Number.isSafeInteger(behindBy) ||
+    behindBy < 0 ||
+    typeof mergeBase !== 'string' ||
+    !FULL_SHA.test(mergeBase)
+  ) {
+    throw new GateError(
+      `compare response for base branch "${base}" (${verifiedBaseSha}...${currentBaseSha}) is malformed.`,
+    )
+  }
+  if (
+    (status === 'ahead' || status === 'identical') &&
+    behindBy === 0 &&
+    mergeBase === verifiedBaseSha
+  ) {
+    return { ok: true }
+  }
+  return {
+    ok: false,
+    reason: `base branch "${base}" was rewritten from ${verifiedBaseSha} to ${currentBaseSha} before merge (compare status "${status}", behind ${behindBy})`,
+  }
+}
+
+async function fetchBaseBranchSha(cwd: string, repo: string, base: string): Promise<string> {
+  const endpoint = `repos/${repo}/git/ref/heads/${encodeRefPath(base)}`
+  const payload = await ghApiJson(cwd, endpoint)
+  if (!isRecord(payload)) {
+    throw new GateError(
+      `gh api ${endpoint} did not return a single ref object for "refs/heads/${base}".`,
+    )
+  }
+  const expectedRef = `refs/heads/${base}`
+  if (payload.ref !== expectedRef) {
+    throw new GateError(
+      `gh api ${endpoint} returned ref "${String(payload.ref)}" instead of "${expectedRef}".`,
+    )
+  }
+  const object = isRecord(payload.object) ? payload.object : undefined
+  const sha =
+    object !== undefined && object.type === 'commit' && typeof object.sha === 'string'
+      ? object.sha
+      : undefined
+  if (sha === undefined || !FULL_SHA.test(sha)) {
+    throw new GateError(
+      `gh api ${endpoint} did not return a 40-character commit SHA for "${expectedRef}".`,
+    )
+  }
+  return sha
+}
+
+function encodeRefPath(branch: string): string {
+  return branch.split('/').map(encodeURIComponent).join('/')
 }
 
 async function resolveFetchedVerdicts(
@@ -268,47 +404,6 @@ async function fetchBranchProtectionChecks(
     return null
   }
   throw new GateError(`gh api ${endpoint} failed (exit ${run.exitCode}): ${describeFailure(run)}`)
-}
-
-const COMPARE_FETCH_CONCURRENCY = 6
-
-async function fetchRequiredComparisons(
-  cwd: string,
-  repo: string,
-  pairs: readonly ComparePair[],
-  topKey: string,
-  topCompare: unknown,
-): Promise<Record<string, unknown>> {
-  const results: Record<string, unknown> = {}
-  const toFetch: ComparePair[] = []
-  for (const pair of pairs) {
-    if (pair.key === topKey) {
-      results[pair.key] = topCompare
-      continue
-    }
-    toFetch.push(pair)
-  }
-  const state = { nextIndex: 0 }
-  const workerCount = Math.min(COMPARE_FETCH_CONCURRENCY, toFetch.length)
-  await Promise.all(
-    Array.from({ length: workerCount }, () => runCompareWorker(cwd, repo, toFetch, state, results)),
-  )
-  return results
-}
-
-async function runCompareWorker(
-  cwd: string,
-  repo: string,
-  pairs: readonly ComparePair[],
-  state: { nextIndex: number },
-  results: Record<string, unknown>,
-): Promise<void> {
-  while (state.nextIndex < pairs.length) {
-    const pair = pairs[state.nextIndex]
-    state.nextIndex += 1
-    if (pair === undefined) return
-    results[pair.key] = await fetchCompare(cwd, repo, pair.base, pair.head)
-  }
 }
 
 async function fetchCompare(

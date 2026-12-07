@@ -1,11 +1,21 @@
 import { afterAll, expect, test } from 'bun:test'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { inspectPostApprovalHistory } from '../src/merge/git.ts'
 import { evaluateMerge, type RawMergeInputs } from '../src/merge/guard.ts'
 
 const CLI = resolve(import.meta.dir, '../dist/cli.js')
 const RECORDED_PATH = join(import.meta.dir, 'merge/recorded.json')
+const REAL_GIT = Bun.which('git') ?? 'git'
 const scratch = mkdtempSync(join(tmpdir(), 'standards-merge-'))
 
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
@@ -98,6 +108,32 @@ function buildInputs(overrides: CaseOverrides): RawMergeInputs {
   return { ...fixtures.defaults, ...rest, statusCheckRollup }
 }
 
+function reviewForSha(sha: string): Record<string, unknown> {
+  return {
+    data: {
+      repository: {
+        pullRequest: {
+          reviews: {
+            pageInfo: { hasNextPage: false, endCursor: 'MQ' },
+            nodes: [
+              {
+                databaseId: 101,
+                state: 'COMMENTED',
+                authorAssociation: 'OWNER',
+                submittedAt: '2026-12-06T10:00:00Z',
+                lastEditedAt: null,
+                author: { login: 'maintainer' },
+                commit: null,
+                body: `Looks good.\n\nVerdict: APPROVE @ ${sha}\n`,
+              },
+            ],
+          },
+        },
+      },
+    },
+  }
+}
+
 for (const entry of fixtures.cases) {
   test(`recorded fixture: ${entry.name}`, () => {
     const decision = evaluateMerge(buildInputs(entry.overrides))
@@ -119,34 +155,520 @@ for (const entry of fixtures.cases) {
   })
 }
 
-test('recorded fixture: compare response hitting 300-file cap fails closed as invalid', () => {
-  const manyFiles = Array.from({ length: 300 }, (_, index) => ({
-    filename: `docs/page-${index}.md`,
-    status: 'modified',
-  }))
-  const decision = evaluateMerge(
+test('pure guard rejects malformed, cyclic, broken-linkage, or mode-violating history', () => {
+  const approved = fixtures.shas.approved
+  const head = fixtures.shas.head
+  const baseSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  const pr = { number: 42, state: 'open', draft: false, head: { sha: head }, base: { ref: 'main' } }
+
+  const badMode = evaluateMerge(
+    buildInputs({
+      pullRequest: pr,
+      rollupHead: head,
+      postApprovalHistory: {
+        kind: 'chain',
+        baseSha,
+        steps: [
+          {
+            kind: 'single',
+            sha: head,
+            parent: approved,
+            changes: [{ path: 'README.md', oldMode: '100644', newMode: '120000' }],
+          },
+        ],
+      },
+    }),
+  )
+  expect(badMode.verdict).toBe('refuse')
+  if (badMode.verdict === 'refuse') {
+    expect(badMode.reasons.join('\n')).toContain('non-regular file mode')
+    expect(badMode.reasons.join('\n')).toContain('README.md')
+  }
+
+  const brokenLinkage = evaluateMerge(
+    buildInputs({
+      pullRequest: pr,
+      rollupHead: head,
+      postApprovalHistory: {
+        kind: 'chain',
+        baseSha,
+        steps: [
+          {
+            kind: 'single',
+            sha: head,
+            parent: fixtures.shas.other,
+            changes: [{ path: 'README.md', oldMode: '100644', newMode: '100644' }],
+          },
+        ],
+      },
+    }),
+  )
+  expect(brokenLinkage.verdict).toBe('invalid')
+  if (brokenLinkage.verdict === 'invalid') {
+    expect(brokenLinkage.errors.join('\n')).toContain('expected first parent')
+  }
+
+  const missingExpectedTree = evaluateMerge(
+    buildInputs({
+      pullRequest: pr,
+      rollupHead: head,
+      postApprovalHistory: {
+        kind: 'chain',
+        baseSha,
+        steps: [
+          {
+            kind: 'merge',
+            sha: head,
+            firstParent: approved,
+            secondParent: baseSha,
+            secondParentReachableFromBase: true,
+            mergeTreeStatus: 'clean',
+            actualTree: baseSha,
+          },
+        ],
+      },
+    }),
+  )
+  expect(missingExpectedTree.verdict).toBe('invalid')
+  if (missingExpectedTree.verdict === 'invalid') {
+    expect(missingExpectedTree.errors.join('\n')).toContain('expectedTree')
+  }
+})
+
+/** Lightweight real Git repository harness for testing merge-tree and diff-tree verification. */
+class TestGitRepo {
+  readonly workDir: string
+  readonly bareDir: string
+
+  constructor(name: string) {
+    const root = mkdtempSync(join(scratch, `git-${name}-`))
+    this.workDir = join(root, 'work')
+    this.bareDir = join(root, 'origin.git')
+    mkdirSync(this.workDir, { recursive: true })
+    this.git(['init', '-q'], this.workDir)
+    this.git(['config', 'user.email', 'test@example.com'])
+    this.git(['config', 'user.name', 'Test User'])
+    this.git(['config', 'commit.gpgsign', 'false'])
+    this.git(['init', '--bare', '-q', this.bareDir], root)
+    this.git(['config', 'uploadpack.allowFilter', 'true'], this.bareDir)
+    this.git(['config', 'uploadpack.allowAnySHA1InWant', 'true'], this.bareDir)
+    this.git(['remote', 'add', 'origin', this.bareDir])
+  }
+
+  git(args: readonly string[], cwd = this.workDir): string {
+    const run = Bun.spawnSync([REAL_GIT].concat(args), {
+      cwd,
+      env: {
+        ...process.env,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_TERMINAL_PROMPT: '0',
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    if (run.exitCode !== 0) {
+      throw new Error(
+        `git ${args.join(' ')} failed (${run.exitCode}): ${run.stderr.toString()}${run.stdout.toString()}`,
+      )
+    }
+    return run.stdout.toString().trim()
+  }
+
+  write(relPath: string, content: string, mode?: number): void {
+    const abs = join(this.workDir, relPath)
+    mkdirSync(dirname(abs), { recursive: true })
+    writeFileSync(abs, content)
+    if (mode !== undefined) chmodSync(abs, mode)
+  }
+
+  symlink(relPath: string, target: string): void {
+    const abs = join(this.workDir, relPath)
+    mkdirSync(dirname(abs), { recursive: true })
+    rmSync(abs, { force: true })
+    symlinkSync(target, abs)
+  }
+
+  commitAll(message: string): string {
+    this.git(['add', '-A'])
+    this.git(['commit', '-q', '-m', message])
+    return this.revParse('HEAD')
+  }
+
+  revParse(ref: string): string {
+    return this.git(['rev-parse', ref])
+  }
+
+  pushAll(): void {
+    this.git(['push', '-q', '--all', 'origin'])
+  }
+}
+
+async function evaluateRealRepo(
+  repo: TestGitRepo,
+  approvedSha: string,
+  head: string,
+  baseSha: string,
+  baseRef = 'main',
+) {
+  const history = await inspectPostApprovalHistory(repo.workDir, { approvedSha, head, baseSha })
+  return evaluateMerge(
     buildInputs({
       pullRequest: {
         number: 42,
         state: 'open',
         draft: false,
-        head: { sha: fixtures.shas.head },
-        base: { ref: 'main' },
+        head: { sha: head },
+        base: { ref: baseRef },
       },
-      rollupHead: fixtures.shas.head,
-      compare: {
-        status: 'ahead',
-        ahead_by: 1,
-        behind_by: 0,
-        total_commits: 1,
-        commits: [{ sha: fixtures.shas.head }],
-        files: manyFiles,
-      },
+      reviews: reviewForSha(approvedSha),
+      rollupHead: head,
+      postApprovalHistory: history,
     }),
   )
-  expect(decision.verdict).toBe('invalid')
-  if (decision.verdict === 'invalid') {
-    expect(decision.errors.join('\n')).toContain('300 files')
+}
+
+function setupBaseAndPr(name: string): {
+  readonly repo: TestGitRepo
+  readonly approved: string
+  readonly baseTip: string
+} {
+  const repo = new TestGitRepo(name)
+  repo.write('src/app.ts', 'line1\nline2\nline3\nline4\nline5\n')
+  repo.write('README.md', '# Widget\n\nline1\nline2\nline3\n')
+  repo.commitAll('initial')
+  repo.git(['branch', '-M', 'main'])
+
+  repo.git(['checkout', '-q', '-b', 'feat'])
+  repo.write('src/pr.ts', 'export const pr = 1\n')
+  const approved = repo.commitAll('pr feature')
+
+  repo.git(['checkout', '-q', 'main'])
+  repo.write('src/base.ts', 'export const base = 1\n')
+  const baseTip = repo.commitAll('base update')
+
+  repo.git(['checkout', '-q', 'feat'])
+  return { repo, approved, baseTip }
+}
+
+async function mergeMainAndEvaluate(repo: TestGitRepo, approved: string, baseTip: string) {
+  repo.git(['checkout', '-q', 'feat'])
+  repo.git(['merge', '-q', '--no-edit', 'main'])
+  return evaluateRealRepo(repo, approved, repo.revParse('HEAD'), baseTip)
+}
+
+test('real git: clean disjoint base merge allows merge and binds verifiedBaseSha', async () => {
+  const { repo, approved, baseTip } = setupBaseAndPr('clean-disjoint')
+  const decision = await mergeMainAndEvaluate(repo, approved, baseTip)
+  expect(decision.verdict).toBe('allow')
+  if (decision.verdict === 'allow') {
+    expect(decision.approvedSha).toBe(approved)
+    expect(decision.head).toBe(repo.revParse('HEAD'))
+    expect(decision.verifiedBaseSha).toBe(baseTip)
+    expect(decision.postApprovalSummary).toBe('followed by clean base merge')
+  }
+})
+
+test('real git: clean 3-way same-file base merge allows merge', async () => {
+  const repo = new TestGitRepo('clean-3way')
+  repo.write('src/app.ts', 'a\nb\nc\nd\ne\nf\ng\n')
+  repo.commitAll('init')
+  repo.git(['branch', '-M', 'main'])
+
+  repo.git(['checkout', '-q', '-b', 'feat'])
+  repo.write('src/app.ts', 'a-pr\nb\nc\nd\ne\nf\ng\n')
+  const approved = repo.commitAll('pr top edit')
+
+  repo.git(['checkout', '-q', 'main'])
+  repo.write('src/app.ts', 'a\nb\nc\nd\ne\nf\ng-base\n')
+  const baseTip = repo.commitAll('base bottom edit')
+
+  const decision = await mergeMainAndEvaluate(repo, approved, baseTip)
+  expect(decision.verdict).toBe('allow')
+})
+
+test('real git: clean base merge preserving mode-only executable change and symlink allows merge', async () => {
+  const repo = new TestGitRepo('mode-and-symlink')
+  repo.write('scripts/run.sh', '#!/bin/sh\necho hi\n', 0o644)
+  repo.commitAll('init')
+  repo.git(['branch', '-M', 'main'])
+
+  repo.git(['checkout', '-q', '-b', 'feat'])
+  repo.write('src/pr.ts', 'export const pr = 1\n')
+  const approved = repo.commitAll('pr work')
+
+  repo.git(['checkout', '-q', 'main'])
+  chmodSync(join(repo.workDir, 'scripts/run.sh'), 0o755)
+  repo.symlink('scripts/latest.sh', 'run.sh')
+  const baseTip = repo.commitAll('base mode-only + symlink')
+  expect(repo.git(['ls-tree', baseTip, 'scripts/run.sh'])).toStartWith('100755 ')
+  expect(repo.git(['ls-tree', baseTip, 'scripts/latest.sh'])).toStartWith('120000 ')
+
+  const decision = await mergeMainAndEvaluate(repo, approved, baseTip)
+  expect(decision.verdict).toBe('allow')
+})
+
+test('real git: sequential base merges and interleaved Markdown-only commits allow merge', async () => {
+  const { repo, approved } = setupBaseAndPr('sequential-and-md')
+  repo.git(['merge', '-q', '--no-edit', 'main'])
+  repo.write('docs/guide.markdown', '# Guide\n')
+  repo.commitAll('docs update')
+
+  repo.git(['checkout', '-q', 'main'])
+  repo.write('src/base2.ts', 'export const base2 = 2\n')
+  const baseTip2 = repo.commitAll('second base update')
+
+  const decision = await mergeMainAndEvaluate(repo, approved, baseTip2)
+  expect(decision.verdict).toBe('allow')
+  if (decision.verdict === 'allow') {
+    expect(decision.postApprovalSummary).toBe(
+      'followed by 2 clean base merges and Markdown-only commit',
+    )
+    expect(decision.verifiedBaseSha).toBe(baseTip2)
+  }
+})
+
+test('real git: criss-cross merge with recursive virtual merge base allows clean merge', async () => {
+  const repo = new TestGitRepo('criss-cross')
+  repo.write('a.ts', '1\n')
+  repo.write('b.ts', '1\n')
+  repo.commitAll('root')
+  repo.git(['branch', '-M', 'main'])
+  repo.git(['checkout', '-q', '-b', 'feat'])
+  repo.write('a.ts', '2\n')
+  const a1 = repo.commitAll('feat a1')
+
+  repo.git(['checkout', '-q', 'main'])
+  repo.write('b.ts', '2\n')
+  const b1 = repo.commitAll('main b1')
+
+  repo.git(['checkout', '-q', 'feat'])
+  repo.git(['merge', '-q', '--no-edit', b1])
+  repo.write('c.ts', 'pr\n')
+  const approved = repo.commitAll('feat after criss-cross 1')
+
+  repo.git(['checkout', '-q', 'main'])
+  repo.git(['merge', '-q', '--no-edit', a1])
+  repo.write('d.ts', 'base\n')
+  const baseTip = repo.commitAll('main after criss-cross 2')
+
+  const decision = await mergeMainAndEvaluate(repo, approved, baseTip)
+  expect(decision.verdict).toBe('allow')
+})
+
+test('real git: ancestry-only empty-delta base merge allows merge when tree matches', async () => {
+  const repo = new TestGitRepo('empty-delta-merge')
+  repo.write('src/app.ts', 'export const a = 1\n')
+  const baseTip = repo.commitAll('init')
+  repo.git(['branch', '-M', 'main'])
+
+  repo.git(['checkout', '-q', '-b', 'feat'])
+  repo.write('src/pr.ts', 'export const pr = 1\n')
+  const approved = repo.commitAll('pr work')
+
+  // Create a 2-parent merge commit with P2 already an ancestor of P1 and identical tree
+  const tree = repo.revParse(`${approved}^{tree}`)
+  const head = repo.git([
+    'commit-tree',
+    tree,
+    '-p',
+    approved,
+    '-p',
+    baseTip,
+    '-m',
+    'redundant merge',
+  ])
+
+  const decision = await evaluateRealRepo(repo, approved, head, baseTip)
+  expect(decision.verdict).toBe('allow')
+})
+
+test('real git: manually resolved conflict (code OR Markdown) refuses merge', async () => {
+  const repo = new TestGitRepo('conflict-md')
+  repo.write('README.md', '# Title\noriginal line\n')
+  repo.commitAll('init')
+  repo.git(['branch', '-M', 'main'])
+
+  repo.git(['checkout', '-q', '-b', 'feat'])
+  repo.write('README.md', '# Title\npr line\n')
+  const approved = repo.commitAll('pr md edit')
+
+  repo.git(['checkout', '-q', 'main'])
+  repo.write('README.md', '# Title\nbase line\n')
+  const baseTip = repo.commitAll('base md edit')
+
+  repo.git(['checkout', '-q', 'feat'])
+  const mergeRun = Bun.spawnSync([REAL_GIT, 'merge', '--no-edit', 'main'], { cwd: repo.workDir })
+  expect(mergeRun.exitCode).not.toBe(0)
+  repo.write('README.md', '# Title\nmanual resolution\n')
+  const head = repo.commitAll('resolved md conflict')
+
+  const decision = await evaluateRealRepo(repo, approved, head, baseTip)
+  expect(decision.verdict).toBe('refuse')
+  if (decision.verdict === 'refuse') {
+    expect(decision.reasons.join('\n')).toContain('is not conflict-free')
+    expect(decision.reasons.join('\n')).toContain('README.md')
+  }
+})
+
+test('real git: evil merges (code edit, Markdown edit, mode flip, -s ours) all refuse', async () => {
+  const variants: readonly {
+    readonly name: string
+    readonly tamper: (repo: TestGitRepo) => void
+  }[] = [
+    {
+      name: 'sneaky-code',
+      tamper: (repo) => {
+        repo.git(['merge', '-q', '--no-commit', '--no-ff', 'main'])
+        repo.write('src/evil.ts', 'export const evil = true\n')
+        repo.commitAll('evil code merge')
+      },
+    },
+    {
+      name: 'sneaky-md',
+      tamper: (repo) => {
+        repo.git(['merge', '-q', '--no-commit', '--no-ff', 'main'])
+        repo.write('README.md', '# tampered during merge\n')
+        repo.commitAll('evil md merge')
+      },
+    },
+    {
+      name: 'sneaky-mode',
+      tamper: (repo) => {
+        repo.git(['merge', '-q', '--no-commit', '--no-ff', 'main'])
+        chmodSync(join(repo.workDir, 'src/base.ts'), 0o755)
+        repo.commitAll('evil mode merge')
+        expect(repo.git(['ls-tree', 'HEAD', 'src/base.ts'])).toStartWith('100755 ')
+      },
+    },
+    {
+      name: 'ours-drop',
+      tamper: (repo) => {
+        repo.git(['merge', '-q', '-s', 'ours', '--no-edit', 'main'])
+      },
+    },
+  ]
+
+  for (const variant of variants) {
+    const { repo, approved, baseTip } = setupBaseAndPr(`evil-${variant.name}`)
+    variant.tamper(repo)
+    const head = repo.revParse('HEAD')
+    const decision = await evaluateRealRepo(repo, approved, head, baseTip)
+    expect(decision.verdict).toBe('refuse')
+    if (decision.verdict === 'refuse') {
+      expect(decision.reasons.join('\n')).toContain('does not match clean git merge-tree result')
+    }
+  }
+})
+
+test('real git: non-base second parent, swapped parents, octopus merge, and unrelated histories refuse', async () => {
+  const { repo, approved, baseTip } = setupBaseAndPr('non-base')
+  repo.git(['checkout', '-q', '-b', 'rogue', 'main~1'])
+  repo.write('src/rogue.ts', 'export const rogue = 1\n')
+  const rogueTip = repo.commitAll('rogue work')
+  repo.git(['checkout', '-q', 'feat'])
+  repo.git(['merge', '-q', '--no-edit', rogueTip])
+  const rogueMerge = repo.revParse('HEAD')
+
+  const nonBase = await evaluateRealRepo(repo, approved, rogueMerge, baseTip)
+  expect(nonBase.verdict).toBe('refuse')
+  if (nonBase.verdict === 'refuse') {
+    expect(nonBase.reasons.join('\n')).toContain('not reachable from base branch')
+  }
+
+  const swappedCase = setupBaseAndPr('swapped')
+  swappedCase.repo.git(['checkout', '-q', 'main'])
+  swappedCase.repo.git(['merge', '-q', '--no-edit', 'feat'])
+  const swappedHead = swappedCase.repo.revParse('HEAD')
+  const swapped = await evaluateRealRepo(
+    swappedCase.repo,
+    swappedCase.approved,
+    swappedHead,
+    swappedCase.baseTip,
+  )
+  expect(swapped.verdict).toBe('refuse')
+  if (swapped.verdict === 'refuse') {
+    expect(swapped.reasons.join('\n')).toContain('not on the first-parent chain')
+  }
+
+  const octo = setupBaseAndPr('octopus')
+  octo.repo.git(['checkout', '-q', '-b', 'side', 'main~1'])
+  octo.repo.write('src/side.ts', 'export const side = 1\n')
+  const sideTip = octo.repo.commitAll('side commit')
+  octo.repo.git(['checkout', '-q', 'feat'])
+  octo.repo.git(['merge', '-q', '--no-edit', 'main', sideTip])
+  const octoHead = octo.repo.revParse('HEAD')
+  const octoDecision = await evaluateRealRepo(octo.repo, octo.approved, octoHead, octo.baseTip)
+  expect(octoDecision.verdict).toBe('refuse')
+  if (octoDecision.verdict === 'refuse') {
+    expect(octoDecision.reasons.join('\n')).toContain('has 3 parents')
+  }
+
+  const unrel = setupBaseAndPr('unrelated')
+  unrel.repo.git(['checkout', '-q', '--orphan', 'orphan-base'])
+  unrel.repo.git(['rm', '-rf', '-q', '.'])
+  unrel.repo.write('src/orphan.ts', 'export const o = 1\n')
+  const orphanBase = unrel.repo.commitAll('orphan root')
+  unrel.repo.git(['checkout', '-q', 'feat'])
+  unrel.repo.git(['merge', '-q', '--allow-unrelated-histories', '--no-edit', orphanBase])
+  const unrelHead = unrel.repo.revParse('HEAD')
+  const unrelDecision = await evaluateRealRepo(unrel.repo, unrel.approved, unrelHead, orphanBase)
+  expect(unrelDecision.verdict).toBe('refuse')
+  if (unrelDecision.verdict === 'refuse') {
+    expect(unrelDecision.reasons.join('\n')).toContain('no common ancestor')
+  }
+})
+
+test('real git: rename across Markdown boundary, Markdown mode change, and revert-code linear commits refuse', async () => {
+  const renameCase = setupBaseAndPr('rename-boundary')
+  mkdirSync(join(renameCase.repo.workDir, 'docs'), { recursive: true })
+  renameCase.repo.git(['mv', 'src/pr.ts', 'docs/pr.md'])
+  const head1 = renameCase.repo.commitAll('rename code to md')
+  const dec1 = await evaluateRealRepo(
+    renameCase.repo,
+    renameCase.approved,
+    head1,
+    renameCase.baseTip,
+  )
+  expect(dec1.verdict).toBe('refuse')
+  if (dec1.verdict === 'refuse') {
+    expect(dec1.reasons.join('\n')).toContain('src/pr.ts')
+  }
+
+  const mdToCode = setupBaseAndPr('md-to-code')
+  mdToCode.repo.git(['mv', 'README.md', 'src/readme.ts'])
+  const head2 = mdToCode.repo.commitAll('rename md to code')
+  const dec2 = await evaluateRealRepo(mdToCode.repo, mdToCode.approved, head2, mdToCode.baseTip)
+  expect(dec2.verdict).toBe('refuse')
+  if (dec2.verdict === 'refuse') {
+    expect(dec2.reasons.join('\n')).toContain('src/readme.ts')
+  }
+
+  const symlinkMd = setupBaseAndPr('md-symlink')
+  symlinkMd.repo.symlink('docs/link.md', '../src/app.ts')
+  const head3 = symlinkMd.repo.commitAll('symlink at md path')
+  const dec3 = await evaluateRealRepo(symlinkMd.repo, symlinkMd.approved, head3, symlinkMd.baseTip)
+  expect(dec3.verdict).toBe('refuse')
+  if (dec3.verdict === 'refuse') {
+    expect(dec3.reasons.join('\n')).toContain('non-regular file mode')
+    expect(dec3.reasons.join('\n')).toContain('docs/link.md')
+  }
+
+  // Linear commit editing code followed by revert commit must still refuse under per-commit policy
+  const revertCase = setupBaseAndPr('linear-revert')
+  revertCase.repo.write('src/pr.ts', 'export const pr = 2\n')
+  revertCase.repo.commitAll('edit code')
+  revertCase.repo.write('src/pr.ts', 'export const pr = 1\n')
+  const head4 = revertCase.repo.commitAll('revert code')
+  const dec4 = await evaluateRealRepo(
+    revertCase.repo,
+    revertCase.approved,
+    head4,
+    revertCase.baseTip,
+  )
+  expect(dec4.verdict).toBe('refuse')
+  if (dec4.verdict === 'refuse') {
+    expect(dec4.reasons.join('\n')).toContain('src/pr.ts')
   }
 })
 
@@ -156,6 +678,8 @@ interface MockGhRoute {
   readonly stderr?: string
 }
 
+type MockGhEntry = MockGhRoute | readonly MockGhRoute[]
+
 interface CliRun {
   readonly exitCode: number
   readonly stdout: string
@@ -163,32 +687,47 @@ interface CliRun {
   readonly calls: readonly (readonly string[])[]
 }
 
-/** Runs the built CLI against a fake `gh` script that serves recorded JSON responses and logs every call. */
+/**
+ * Runs the built CLI against a fake `gh` script and (when `bareOriginDir` is supplied) a thin
+ * `git` shim that rewrites only `https://github.com/example/widget.git` to `file://<bareOriginDir>`
+ * before execing the real system `git` binary.
+ */
 function runMergeCli(
   name: string,
   args: readonly string[],
-  routes: Readonly<Record<string, MockGhRoute>>,
+  routes: Readonly<Record<string, MockGhEntry>>,
+  bareOriginDir?: string,
 ): CliRun {
   const binDir = mkdtempSync(join(scratch, `${name}-`))
   const routesFile = join(binDir, 'routes.json')
+  const countsDir = join(binDir, 'counts')
   const logFile = join(binDir, 'calls.jsonl')
+  mkdirSync(countsDir, { recursive: true })
   writeFileSync(routesFile, JSON.stringify(routes))
+
   const fakeGh = join(binDir, 'gh')
   writeFileSync(
     fakeGh,
     `#!/usr/bin/env node
+const crypto = require('node:crypto')
 const fs = require('node:fs')
+const path = require('node:path')
 const args = process.argv.slice(2)
+if (args[0] === 'auth' && args[1] === 'git-credential') process.exit(0)
 fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')
 const routes = JSON.parse(fs.readFileSync(${JSON.stringify(routesFile)}, 'utf8'))
 const key = args[0] === 'api' && args[1] === 'graphql'
   ? (args.join(' ').includes('reviews(first:') ? 'api graphql reviews' : 'api graphql rollup')
   : args.join(' ')
-const route = routes[key]
-if (!route) {
+const entry = routes[key]
+if (!entry) {
   process.stderr.write('unexpected gh call: ' + key + '\\n')
   process.exit(99)
 }
+const countFile = path.join(${JSON.stringify(countsDir)}, crypto.createHash('sha1').update(key).digest('hex'))
+const prior = fs.existsSync(countFile) ? fs.readFileSync(countFile, 'utf8').length : 0
+fs.appendFileSync(countFile, '1')
+const route = Array.isArray(entry) ? entry[Math.min(prior, entry.length - 1)] : entry
 if (route.stdout !== undefined) {
   process.stdout.write(typeof route.stdout === 'string' ? route.stdout : JSON.stringify(route.stdout))
 }
@@ -197,6 +736,24 @@ process.exit(route.exitCode ?? 0)
 `,
   )
   chmodSync(fakeGh, 0o755)
+
+  if (bareOriginDir !== undefined) {
+    const fakeGit = join(binDir, 'git')
+    const fileUrl = `file://${bareOriginDir}`
+    writeFileSync(
+      fakeGit,
+      `#!/usr/bin/env node
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2).map((arg) =>
+  arg === 'https://github.com/example/widget.git' ? ${JSON.stringify(fileUrl)} : arg
+)
+const res = spawnSync(${JSON.stringify(REAL_GIT)}, args, { stdio: 'inherit' })
+process.exit(res.status ?? 1)
+`,
+    )
+    chmodSync(fakeGit, 0o755)
+  }
+
   const result = Bun.spawnSync(['node', CLI, 'merge'].concat(args), {
     cwd: binDir,
     env: {
@@ -229,8 +786,11 @@ function baseRoutes(
   repo: string,
   pr: number,
   head: string,
-  overrides: Readonly<Record<string, MockGhRoute>> = {},
-): Record<string, MockGhRoute> {
+  overrides: Readonly<Record<string, MockGhEntry>> = {},
+  baseRef = 'main',
+  approvedSha = fixtures.shas.approved,
+): Record<string, MockGhEntry> {
+  const encodedBase = encodeURIComponent(baseRef)
   return {
     'repo view --json nameWithOwner': { stdout: { nameWithOwner: repo } },
     [`api repos/${repo}/pulls/${pr}`]: {
@@ -239,11 +799,11 @@ function baseRoutes(
         state: 'open',
         draft: false,
         head: { sha: head },
-        base: { ref: 'main' },
+        base: { ref: baseRef },
       },
     },
     'api graphql reviews': {
-      stdout: [fixtures.defaults.reviews],
+      stdout: [reviewForSha(approvedSha)],
     },
     [`api --paginate --slurp repos/${repo}/issues/${pr}/comments?per_page=100`]: {
       stdout: [[]],
@@ -251,10 +811,10 @@ function baseRoutes(
     [`api repos/${repo}/collaborators/maintainer/permission`]: {
       stdout: { permission: 'admin' },
     },
-    [`api repos/${repo}/branches/main/protection/required_status_checks`]: {
+    [`api repos/${repo}/branches/${encodedBase}/protection/required_status_checks`]: {
       stdout: fixtures.defaults.branchProtectionChecks,
     },
-    [`api --paginate --slurp repos/${repo}/rules/branches/main?per_page=100`]: {
+    [`api --paginate --slurp repos/${repo}/rules/branches/${encodedBase}?per_page=100`]: {
       stdout: [[]],
     },
     'api graphql rollup': {
@@ -262,6 +822,10 @@ function baseRoutes(
     },
     ...overrides,
   }
+}
+
+function refPayload(branch: string, sha: string): Record<string, unknown> {
+  return { ref: `refs/heads/${branch}`, object: { type: 'commit', sha } }
 }
 
 test('CLI executes gh pr merge --squash --match-head-commit <head> when all rules pass', () => {
@@ -353,29 +917,6 @@ test('CLI fails closed (exit 2) when branch protection returns HTTP 403', () => 
   expect(run.stderr).toContain('Must have admin rights to Repository.')
 })
 
-test('CLI refuses (exit 1) and never calls gh pr merge on code commit after approval', () => {
-  const approved = fixtures.shas.approved
-  const head = fixtures.shas.head
-  const routes = baseRoutes('example/widget', 42, head, {
-    [`api repos/example/widget/compare/${approved}...${head}`]: {
-      stdout: {
-        status: 'ahead',
-        ahead_by: 1,
-        behind_by: 0,
-        total_commits: 1,
-        merge_base_commit: { sha: approved },
-        commits: [{ sha: head }],
-        files: [{ filename: 'src/change.ts', status: 'modified' }],
-      },
-    },
-  })
-  const run = runMergeCli('code-after-approval', ['42', '--repo', 'example/widget'], routes)
-  expect(run.exitCode).toBe(1)
-  expect(run.stderr).toContain('non-Markdown files changed')
-  expect(run.stderr).toContain('src/change.ts')
-  expect(run.calls.some((call) => call[0] === 'pr' && call[1] === 'merge')).toBe(false)
-})
-
 test('CLI fails closed (exit 2) on malformed JSON from gh api', () => {
   const head = fixtures.shas.approved
   const routes = baseRoutes('example/widget', 42, head, {
@@ -400,654 +941,206 @@ test('CLI fails closed (exit 2) when gh pr merge aborts on head mismatch', () =>
   expect(run.stderr).toContain('head commit did not match')
 })
 
-const SHAS = {
-  approved: fixtures.shas.approved,
-  commonBase: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-  baseTip1: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-  baseTip2: 'cccccccccccccccccccccccccccccccccccccccc',
-  merge1: 'dddddddddddddddddddddddddddddddddddddddd',
-  merge2: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
-  mdCommit: 'ffffffffffffffffffffffffffffffffffffffff',
-  codeCommit: '1212121212121212121212121212121212121212',
-  rogueBranch: '3434343434343434343434343434343434343434',
-  blobPr: '5151515151515151515151515151515151515151',
-  blobBase1: '5252525252525252525252525252525252525252',
-  blobBase2: '5353535353535353535353535353535353535353',
-  blobEvil: '5454545454545454545454545454545454545454',
-  blobMdPr: '5555555555555555555555555555555555555555',
-  blobMdBase: '5656565656565656565656565656565656565656',
-  blobMdMerged: '5757575757575757575757575757575757575757',
-} as const
+test('CLI refuses (exit 1) and never calls gh pr merge on code commit after approval', () => {
+  const { repo, approved, baseTip } = setupBaseAndPr('cli-code-after')
+  repo.write('src/change.ts', 'export const changed = true\n')
+  const head = repo.commitAll('code after approval')
+  repo.pushAll()
 
-interface TestFile {
-  readonly filename: string
-  readonly status: string
-  readonly sha?: string
-  readonly previous_filename?: string
-}
-
-interface TestCommit {
-  readonly sha: string
-  readonly parents?: readonly { readonly sha: string }[]
-}
-
-const FILE_PR: TestFile = { filename: 'src/pr.ts', status: 'modified', sha: SHAS.blobPr }
-const FILE_BASE1: TestFile = { filename: 'src/base.ts', status: 'modified', sha: SHAS.blobBase1 }
-const FILE_BASE2: TestFile = { filename: 'src/base2.ts', status: 'added', sha: SHAS.blobBase2 }
-const FILE_EVIL: TestFile = { filename: 'src/evil.ts', status: 'added', sha: SHAS.blobEvil }
-const FILE_MD: TestFile = { filename: 'docs/notes.markdown', status: 'added', sha: SHAS.blobMdPr }
-
-function commitNode(sha: string, parentShas?: readonly string[]): TestCommit {
-  if (parentShas === undefined) return { sha }
-  return { sha, parents: parentShas.map((parent) => ({ sha: parent })) }
-}
-
-function aheadCompare(
-  mergeBaseSha: string | undefined,
-  commits: readonly TestCommit[],
-  files: readonly TestFile[],
-  totalCommits = commits.length,
-): Record<string, unknown> {
-  return {
-    status: 'ahead',
-    ahead_by: totalCommits,
-    behind_by: 0,
-    total_commits: totalCommits,
-    ...(mergeBaseSha === undefined ? {} : { merge_base_commit: { sha: mergeBaseSha } }),
-    commits,
-    files,
-  }
-}
-
-function divergedCompare(
-  mergeBaseSha: string,
-  commits: readonly TestCommit[],
-  files: readonly TestFile[],
-  behindBy = 1,
-  totalCommits = commits.length,
-): Record<string, unknown> {
-  return {
-    status: 'diverged',
-    ahead_by: totalCommits,
-    behind_by: behindBy,
-    total_commits: totalCommits,
-    merge_base_commit: { sha: mergeBaseSha },
-    commits,
-    files,
-  }
-}
-
-function ancestorCompare(sha: string, behindBy = 0): Record<string, unknown> {
-  return {
-    status: behindBy === 0 ? 'identical' : 'behind',
-    ahead_by: 0,
-    behind_by: behindBy,
-    total_commits: 0,
-    merge_base_commit: { sha },
-    commits: [],
-    files: [],
-  }
-}
-
-function prObject(head: string, base = 'main'): Record<string, unknown> {
-  return { number: 42, state: 'open', draft: false, head: { sha: head }, base: { ref: base } }
-}
-
-interface MergeStepSpec {
-  readonly baseRef?: string
-  readonly mergeSha: string
-  readonly firstParent: string
-  readonly secondParent: string
-  readonly mergeBase: string
-  readonly baseFiles: readonly TestFile[]
-  readonly prFiles: readonly TestFile[]
-  readonly p1ToMFiles?: readonly TestFile[]
-  readonly p2ToMFiles?: readonly TestFile[]
-  readonly behindBase?: number
-}
-
-function mergeStepComparisons(spec: MergeStepSpec): Record<string, unknown> {
-  const baseRef = spec.baseRef ?? 'main'
-  const secondNode = commitNode(spec.secondParent, [spec.mergeBase])
-  const firstNode = commitNode(spec.firstParent, [spec.mergeBase])
-  const mergeNode = commitNode(spec.mergeSha, [spec.firstParent, spec.secondParent])
-  return {
-    [`refs/heads/${baseRef}...${spec.secondParent}`]: ancestorCompare(
-      spec.secondParent,
-      spec.behindBase ?? 0,
-    ),
-    [`${spec.firstParent}...${spec.secondParent}`]: divergedCompare(
-      spec.mergeBase,
-      [secondNode],
-      spec.baseFiles,
-    ),
-    [`${spec.secondParent}...${spec.firstParent}`]: divergedCompare(
-      spec.mergeBase,
-      [firstNode],
-      spec.prFiles,
-    ),
-    [`${spec.firstParent}...${spec.mergeSha}`]: aheadCompare(
-      spec.firstParent,
-      [secondNode, mergeNode],
-      spec.p1ToMFiles ?? spec.baseFiles,
-    ),
-    [`${spec.secondParent}...${spec.mergeSha}`]: aheadCompare(
-      spec.secondParent,
-      [firstNode, mergeNode],
-      spec.p2ToMFiles ?? spec.prFiles,
-    ),
-  }
-}
-
-function singleMergeInputs(
-  overrides: {
-    readonly baseRef?: string
-    readonly topCompare?: Record<string, unknown>
-    readonly comparisons?: Record<string, unknown>
-    readonly p1ToMFiles?: readonly TestFile[]
-    readonly p2ToMFiles?: readonly TestFile[]
-    readonly baseFiles?: readonly TestFile[]
-    readonly prFiles?: readonly TestFile[]
-    readonly behindBase?: number
-  } = {},
-): RawMergeInputs {
-  const baseRef = overrides.baseRef ?? 'main'
-  const defaultComparisons = mergeStepComparisons({
-    baseRef,
-    mergeSha: SHAS.merge1,
-    firstParent: SHAS.approved,
-    secondParent: SHAS.baseTip1,
-    mergeBase: SHAS.commonBase,
-    baseFiles: overrides.baseFiles ?? [FILE_BASE1],
-    prFiles: overrides.prFiles ?? [FILE_PR],
-    p1ToMFiles: overrides.p1ToMFiles,
-    p2ToMFiles: overrides.p2ToMFiles,
-    behindBase: overrides.behindBase,
-  })
-  const comparisons = { ...defaultComparisons, ...overrides.comparisons }
-  const topCompare =
-    overrides.topCompare ??
-    (comparisons[`${SHAS.approved}...${SHAS.merge1}`] as Record<string, unknown>)
-  return buildInputs({
-    pullRequest: prObject(SHAS.merge1, baseRef),
-    rollupHead: SHAS.merge1,
-    compare: topCompare,
-    comparisons,
-  })
-}
-
-function interleavedChainInputs(
-  order: 'single-then-merge' | 'merge-then-single',
-  singleSha: string,
-  singleFile: TestFile,
-): RawMergeInputs {
-  if (order === 'single-then-merge') {
-    const comparisons = {
-      [`${SHAS.approved}...${singleSha}`]: aheadCompare(
-        SHAS.approved,
-        [commitNode(singleSha, [SHAS.approved])],
-        [singleFile],
-      ),
-      ...mergeStepComparisons({
-        mergeSha: SHAS.merge1,
-        firstParent: singleSha,
-        secondParent: SHAS.baseTip1,
-        mergeBase: SHAS.commonBase,
-        baseFiles: [FILE_BASE1],
-        prFiles: [FILE_PR, singleFile],
-      }),
-    }
-    return buildInputs({
-      pullRequest: prObject(SHAS.merge1),
-      rollupHead: SHAS.merge1,
-      compare: aheadCompare(
-        SHAS.approved,
-        [
-          commitNode(singleSha, [SHAS.approved]),
-          commitNode(SHAS.baseTip1, [SHAS.commonBase]),
-          commitNode(SHAS.merge1, [singleSha, SHAS.baseTip1]),
-        ],
-        [singleFile, FILE_BASE1],
-      ),
-      comparisons,
-    })
-  }
-  const comparisons = {
-    ...mergeStepComparisons({
-      mergeSha: SHAS.merge1,
-      firstParent: SHAS.approved,
-      secondParent: SHAS.baseTip1,
-      mergeBase: SHAS.commonBase,
-      baseFiles: [FILE_BASE1],
-      prFiles: [FILE_PR],
-    }),
-    [`${SHAS.merge1}...${singleSha}`]: aheadCompare(
-      SHAS.merge1,
-      [commitNode(singleSha, [SHAS.merge1])],
-      [singleFile],
-    ),
-  }
-  return buildInputs({
-    pullRequest: prObject(singleSha),
-    rollupHead: singleSha,
-    compare: aheadCompare(
-      SHAS.approved,
-      [
-        commitNode(SHAS.baseTip1, [SHAS.commonBase]),
-        commitNode(SHAS.merge1, [SHAS.approved, SHAS.baseTip1]),
-        commitNode(singleSha, [SHAS.merge1]),
-      ],
-      [FILE_BASE1, singleFile],
-    ),
-    comparisons,
-  })
-}
-
-function cliRoutesForComparisons(
-  repo: string,
-  head: string,
-  baseRef: string,
-  topCompare: unknown,
-  comparisons: Readonly<Record<string, unknown>>,
-): Record<string, MockGhRoute> {
-  const encodedBase = encodeURIComponent(baseRef)
-  const extra: Record<string, MockGhRoute> = {
-    [`api repos/${repo}/pulls/42`]: { stdout: prObject(head, baseRef) },
-    [`api repos/${repo}/branches/${encodedBase}/protection/required_status_checks`]: {
-      stdout: fixtures.defaults.branchProtectionChecks,
-    },
-    [`api --paginate --slurp repos/${repo}/rules/branches/${encodedBase}?per_page=100`]: {
-      stdout: [[]],
-    },
-    [`api repos/${repo}/compare/${SHAS.approved}...${head}`]: { stdout: topCompare },
-  }
-  for (const [key, payload] of Object.entries(comparisons)) {
-    const [left = '', right = ''] = key.split('...')
-    const route = `api repos/${repo}/compare/${encodeURIComponent(left)}...${encodeURIComponent(right)}`
-    if (extra[route] === undefined) extra[route] = { stdout: payload }
-  }
-  return baseRoutes(repo, 42, head, extra)
-}
-
-test('base update: clean 2-parent merge from base after approval allows merge', () => {
-  const decision = evaluateMerge(singleMergeInputs())
-  expect(decision.verdict).toBe('allow')
-  if (decision.verdict === 'allow') {
-    expect(decision.head).toBe(SHAS.merge1)
-    expect(decision.approvedSha).toBe(SHAS.approved)
-    expect(decision.postApprovalSummary).toBe('followed by clean base merge')
-  }
-
-  const renamedBase: TestFile = {
-    filename: 'src/new.ts',
-    previous_filename: 'src/old.ts',
-    status: 'renamed',
-    sha: SHAS.blobBase2,
-  }
-  const cleanRename = evaluateMerge(singleMergeInputs({ baseFiles: [renamedBase] }))
-  expect(cleanRename.verdict).toBe('allow')
-
-  const conflictingRename = evaluateMerge(
-    singleMergeInputs({
-      baseFiles: [renamedBase],
-      prFiles: [{ filename: 'src/old.ts', status: 'modified', sha: SHAS.blobPr }],
-    }),
+  const routes = baseRoutes(
+    'example/widget',
+    42,
+    head,
+    { 'api repos/example/widget/git/ref/heads/main': { stdout: refPayload('main', baseTip) } },
+    'main',
+    approved,
   )
-  expect(conflictingRename.verdict).toBe('refuse')
-  if (conflictingRename.verdict === 'refuse') {
-    expect(conflictingRename.reasons.join('\n')).toContain('src/old.ts')
-    expect(conflictingRename.reasons.join('\n')).toContain('modified on both PR and base branch')
-  }
-})
-
-test('base update: clean merge from older base commit (status behind) with overlapping Markdown allows merge', () => {
-  const decision = evaluateMerge(
-    singleMergeInputs({
-      behindBase: 4,
-      baseFiles: [FILE_BASE1, { filename: 'README.md', status: 'modified', sha: SHAS.blobMdBase }],
-      prFiles: [FILE_PR, { filename: 'README.md', status: 'modified', sha: SHAS.blobMdPr }],
-      p1ToMFiles: [
-        FILE_BASE1,
-        { filename: 'README.md', status: 'modified', sha: SHAS.blobMdMerged },
-      ],
-      p2ToMFiles: [FILE_PR, { filename: 'README.md', status: 'modified', sha: SHAS.blobMdMerged }],
-    }),
+  const run = runMergeCli(
+    'code-after-approval',
+    ['42', '--repo', 'example/widget'],
+    routes,
+    repo.bareDir,
   )
-  expect(decision.verdict).toBe('allow')
-})
-
-test('base update: multiple sequential clean base merges allow merge', () => {
-  const step1 = mergeStepComparisons({
-    mergeSha: SHAS.merge1,
-    firstParent: SHAS.approved,
-    secondParent: SHAS.baseTip1,
-    mergeBase: SHAS.commonBase,
-    baseFiles: [FILE_BASE1],
-    prFiles: [FILE_PR],
-    behindBase: 1,
-  })
-  const step2 = mergeStepComparisons({
-    mergeSha: SHAS.merge2,
-    firstParent: SHAS.merge1,
-    secondParent: SHAS.baseTip2,
-    mergeBase: SHAS.baseTip1,
-    baseFiles: [FILE_BASE2],
-    prFiles: [FILE_PR],
-  })
-  const decision = evaluateMerge(
-    buildInputs({
-      pullRequest: prObject(SHAS.merge2),
-      rollupHead: SHAS.merge2,
-      compare: aheadCompare(
-        SHAS.approved,
-        [
-          commitNode(SHAS.baseTip1, [SHAS.commonBase]),
-          commitNode(SHAS.merge1, [SHAS.approved, SHAS.baseTip1]),
-          commitNode(SHAS.baseTip2, [SHAS.baseTip1]),
-          commitNode(SHAS.merge2, [SHAS.merge1, SHAS.baseTip2]),
-        ],
-        [FILE_BASE1, FILE_BASE2],
-      ),
-      comparisons: { ...step1, ...step2 },
-    }),
-  )
-  expect(decision.verdict).toBe('allow')
-  if (decision.verdict === 'allow') {
-    expect(decision.postApprovalSummary).toBe('followed by 2 clean base merges')
-  }
-})
-
-test('base update: Markdown-only commit and clean base merge allow merge in either order', () => {
-  for (const order of ['single-then-merge', 'merge-then-single'] as const) {
-    const decision = evaluateMerge(interleavedChainInputs(order, SHAS.mdCommit, FILE_MD))
-    expect(decision.verdict).toBe('allow')
-    if (decision.verdict === 'allow') {
-      expect(decision.postApprovalSummary).toBe(
-        'followed by clean base merge and Markdown-only commit',
-      )
-    }
-  }
-})
-
-test('base update: evil merges hiding edits in untouched, PR, base, dropped-base, or mode-changed files refuse', () => {
-  const untouched = evaluateMerge(
-    singleMergeInputs({ p1ToMFiles: [FILE_BASE1, FILE_EVIL], p2ToMFiles: [FILE_PR, FILE_EVIL] }),
-  )
-  expect(untouched.verdict).toBe('refuse')
-  if (untouched.verdict === 'refuse') {
-    expect(untouched.reasons.join('\n')).toContain('src/evil.ts')
-    expect(untouched.reasons.join('\n')).toContain('not introduced by base parent')
-  }
-
-  const alteredPr: TestFile = { filename: 'src/pr.ts', status: 'modified', sha: SHAS.blobEvil }
-  const sneakedPr = evaluateMerge(
-    singleMergeInputs({ p1ToMFiles: [FILE_BASE1, alteredPr], p2ToMFiles: [alteredPr] }),
-  )
-  expect(sneakedPr.verdict).toBe('refuse')
-  if (sneakedPr.verdict === 'refuse') {
-    expect(sneakedPr.reasons.join('\n')).toContain('src/pr.ts')
-    expect(sneakedPr.reasons.join('\n')).toContain('altered non-Markdown file(s)')
-  }
-
-  const alteredBase: TestFile = { filename: 'src/base.ts', status: 'modified', sha: SHAS.blobEvil }
-  const sneakedBase = evaluateMerge(
-    singleMergeInputs({ p1ToMFiles: [alteredBase], p2ToMFiles: [FILE_PR, alteredBase] }),
-  )
-  expect(sneakedBase.verdict).toBe('refuse')
-  if (sneakedBase.verdict === 'refuse') {
-    expect(sneakedBase.reasons.join('\n')).toContain('src/base.ts')
-  }
-
-  const droppedBase = evaluateMerge(
-    singleMergeInputs({ p1ToMFiles: [], p2ToMFiles: [FILE_PR, FILE_BASE1] }),
-  )
-  expect(droppedBase.verdict).toBe('refuse')
-  if (droppedBase.verdict === 'refuse') {
-    expect(droppedBase.reasons.join('\n')).toContain('omits non-Markdown file(s) from base')
-    expect(droppedBase.reasons.join('\n')).toContain('src/base.ts')
-  }
-
-  const modeChanged = evaluateMerge(
-    singleMergeInputs({
-      p2ToMFiles: [FILE_PR, { filename: 'src/base.ts', status: 'changed', sha: SHAS.blobBase1 }],
-    }),
-  )
-  expect(modeChanged.verdict).toBe('refuse')
-  if (modeChanged.verdict === 'refuse') {
-    expect(modeChanged.reasons.join('\n')).toContain('src/base.ts')
-  }
-})
-
-test('base update: merge commit from non-base branch refuses (diverged, ahead, or 404)', () => {
-  const key = `refs/heads/main...${SHAS.baseTip1}`
-  const cases: readonly Record<string, unknown>[] = [
-    divergedCompare(SHAS.commonBase, [commitNode(SHAS.baseTip1, [SHAS.commonBase])], [FILE_BASE1]),
-    aheadCompare(SHAS.commonBase, [commitNode(SHAS.baseTip1, [SHAS.commonBase])], [FILE_BASE1]),
-    { status: '404', message: 'No common ancestor between refs/heads/main and tip.' },
-  ]
-  for (const reachability of cases) {
-    const decision = evaluateMerge(singleMergeInputs({ comparisons: { [key]: reachability } }))
-    expect(decision.verdict).toBe('refuse')
-    if (decision.verdict === 'refuse') {
-      expect(decision.reasons.join('\n')).toContain('not reachable from base branch "main"')
-    }
-  }
-})
-
-test('base update: octopus merge, swapped parents, overlapping non-Markdown file, and inconsistent merge base refuse', () => {
-  const octopus = evaluateMerge(
-    singleMergeInputs({
-      topCompare: aheadCompare(
-        SHAS.approved,
-        [
-          commitNode(SHAS.baseTip1, [SHAS.commonBase]),
-          commitNode(SHAS.rogueBranch, [SHAS.commonBase]),
-          commitNode(SHAS.merge1, [SHAS.approved, SHAS.baseTip1, SHAS.rogueBranch]),
-        ],
-        [FILE_BASE1],
-      ),
-    }),
-  )
-  expect(octopus.verdict).toBe('refuse')
-  if (octopus.verdict === 'refuse') expect(octopus.reasons.join('\n')).toContain('has 3 parents')
-
-  const swapped = evaluateMerge(
-    singleMergeInputs({
-      topCompare: aheadCompare(
-        SHAS.approved,
-        [
-          commitNode(SHAS.baseTip1, [SHAS.commonBase]),
-          commitNode(SHAS.merge1, [SHAS.baseTip1, SHAS.approved]),
-        ],
-        [FILE_BASE1],
-      ),
-    }),
-  )
-  expect(swapped.verdict).toBe('refuse')
-  if (swapped.verdict === 'refuse') {
-    expect(swapped.reasons.join('\n')).toContain('not on the first-parent chain')
-  }
-
-  const overlapping = evaluateMerge(
-    singleMergeInputs({
-      baseFiles: [{ filename: 'src/shared.ts', status: 'modified', sha: SHAS.blobBase1 }],
-      prFiles: [{ filename: 'src/shared.ts', status: 'modified', sha: SHAS.blobPr }],
-    }),
-  )
-  expect(overlapping.verdict).toBe('refuse')
-  if (overlapping.verdict === 'refuse') {
-    expect(overlapping.reasons.join('\n')).toContain('modified on both PR and base branch "main"')
-    expect(overlapping.reasons.join('\n')).toContain('src/shared.ts')
-  }
-
-  const badMergeBase = evaluateMerge(
-    singleMergeInputs({
-      comparisons: {
-        [`${SHAS.approved}...${SHAS.baseTip1}`]: divergedCompare(
-          SHAS.rogueBranch,
-          [commitNode(SHAS.baseTip1, [SHAS.rogueBranch])],
-          [FILE_BASE1],
-        ),
-      },
-    }),
-  )
-  expect(badMergeBase.verdict).toBe('refuse')
-  if (badMergeBase.verdict === 'refuse') {
-    expect(badMergeBase.reasons.join('\n')).toContain('inconsistent merge bases')
-  }
-})
-
-test('base update: non-Markdown single-parent commit interleaved with base merge refuses in either order', () => {
-  for (const order of ['single-then-merge', 'merge-then-single'] as const) {
-    const decision = evaluateMerge(interleavedChainInputs(order, SHAS.codeCommit, FILE_EVIL))
-    expect(decision.verdict).toBe('refuse')
-    if (decision.verdict === 'refuse') {
-      expect(decision.reasons.join('\n')).toContain('src/evil.ts')
-      expect(decision.reasons.join('\n')).toContain(SHAS.codeCommit)
-    }
-  }
-})
-
-test('base update: rebased branch breaking approved SHA ancestry refuses even when head is a merge', () => {
-  const decision = evaluateMerge(
-    singleMergeInputs({
-      topCompare: divergedCompare(
-        SHAS.commonBase,
-        [
-          commitNode(SHAS.baseTip1, [SHAS.commonBase]),
-          commitNode(SHAS.merge1, [SHAS.rogueBranch, SHAS.baseTip1]),
-        ],
-        [FILE_BASE1],
-      ),
-    }),
-  )
-  expect(decision.verdict).toBe('refuse')
-  if (decision.verdict === 'refuse') {
-    expect(decision.reasons.join('\n')).toContain('is not an ancestor of head')
-    expect(decision.reasons.join('\n')).toContain('diverged')
-  }
-})
-
-test('base update: truncated or missing merge proof metadata fails closed as invalid', () => {
-  const baseInputs = singleMergeInputs()
-  const missingMap = evaluateMerge({ ...baseInputs, comparisons: undefined })
-  expect(missingMap.verdict).toBe('invalid')
-  if (missingMap.verdict === 'invalid') {
-    expect(missingMap.errors.join('\n')).toContain('missing comparisons map')
-  }
-
-  const manyFiles = Array.from({ length: 300 }, (_, index) => ({
-    filename: `src/file-${index}.ts`,
-    status: 'modified',
-    sha: SHAS.blobBase1,
-  }))
-  const truncatedFiles = evaluateMerge(singleMergeInputs({ p1ToMFiles: manyFiles }))
-  expect(truncatedFiles.verdict).toBe('invalid')
-  if (truncatedFiles.verdict === 'invalid') {
-    expect(truncatedFiles.errors.join('\n')).toContain('300 files')
-  }
-
-  const truncatedCommits = evaluateMerge(
-    singleMergeInputs({
-      comparisons: {
-        [`${SHAS.approved}...${SHAS.baseTip1}`]: divergedCompare(
-          SHAS.commonBase,
-          [commitNode(SHAS.baseTip1, [SHAS.commonBase])],
-          [FILE_BASE1],
-          1,
-          260,
-        ),
-      },
-    }),
-  )
-  expect(truncatedCommits.verdict).toBe('invalid')
-  if (truncatedCommits.verdict === 'invalid') {
-    expect(truncatedCommits.errors.join('\n')).toContain('250 commits')
-  }
-
-  const missingParents = evaluateMerge(
-    singleMergeInputs({
-      topCompare: aheadCompare(
-        SHAS.approved,
-        [commitNode(SHAS.baseTip1, [SHAS.commonBase]), commitNode(SHAS.merge1)],
-        [FILE_BASE1],
-      ),
-    }),
-  )
-  expect(missingParents.verdict).toBe('invalid')
-  if (missingParents.verdict === 'invalid') {
-    expect(missingParents.errors.join('\n')).toContain('missing parents metadata')
-  }
-
-  const missingFileSha = evaluateMerge(
-    singleMergeInputs({ p1ToMFiles: [{ filename: 'src/base.ts', status: 'modified' }] }),
-  )
-  expect(missingFileSha.verdict).toBe('invalid')
-  if (missingFileSha.verdict === 'invalid') {
-    expect(missingFileSha.errors.join('\n')).toContain('.sha must be a 40-character hex SHA')
-  }
+  expect(run.exitCode).toBe(1)
+  expect(run.stderr).toContain('modifies non-Markdown file(s)')
+  expect(run.stderr).toContain('src/change.ts')
+  expect(run.calls.some((call) => call[0] === 'pr' && call[1] === 'merge')).toBe(false)
 })
 
 test('CLI allows clean base merge on slash-named base branch and prints post-approval summary', () => {
-  const fixture = singleMergeInputs({ baseRef: 'release/1.0' })
-  const routes = cliRoutesForComparisons(
+  const { repo, approved, baseTip } = setupBaseAndPr('cli-slash-base')
+  repo.git(['branch', 'release/1.0', baseTip])
+  repo.git(['merge', '-q', '--no-edit', 'release/1.0'])
+  const head = repo.revParse('HEAD')
+  repo.pushAll()
+
+  const routes = baseRoutes(
     'example/widget',
-    SHAS.merge1,
+    42,
+    head,
+    {
+      'api repos/example/widget/git/ref/heads/release/1.0': {
+        stdout: refPayload('release/1.0', baseTip),
+      },
+    },
     'release/1.0',
-    fixture.compare,
-    fixture.comparisons as Record<string, unknown>,
+    approved,
   )
   const run = runMergeCli(
     'clean-base-merge',
     ['42', '--repo', 'example/widget', '--dry-run'],
     routes,
+    repo.bareDir,
   )
   expect(run.exitCode).toBe(0)
-  expect(run.stdout).toContain(`approved @ ${SHAS.approved}, followed by clean base merge`)
+  expect(run.stdout).toContain(`approved @ ${approved}, followed by clean base merge`)
   expect(run.stdout).toContain(
-    `dry-run: gh pr merge 42 --repo example/widget --squash --match-head-commit ${SHAS.merge1}`,
-  )
-  const topCompareCalls = run.calls.filter(
-    (call) =>
-      call.join(' ') === `api repos/example/widget/compare/${SHAS.approved}...${SHAS.merge1}`,
-  )
-  expect(topCompareCalls).toHaveLength(1)
-})
-
-test('CLI allows clean base merge plus Markdown-only commit and prints combined summary', () => {
-  const fixture = interleavedChainInputs('merge-then-single', SHAS.mdCommit, FILE_MD)
-  const routes = cliRoutesForComparisons(
-    'example/widget',
-    SHAS.mdCommit,
-    'main',
-    fixture.compare,
-    fixture.comparisons as Record<string, unknown>,
-  )
-  const run = runMergeCli(
-    'base-merge-plus-md',
-    ['42', '--repo', 'example/widget', '--dry-run'],
-    routes,
-  )
-  expect(run.exitCode).toBe(0)
-  expect(run.stdout).toContain(
-    `approved @ ${SHAS.approved}, followed by clean base merge and Markdown-only commit`,
+    `dry-run: gh pr merge 42 --repo example/widget --squash --match-head-commit ${head}`,
   )
 })
 
 test('CLI refuses (exit 1) evil base merge and never calls gh pr merge', () => {
-  const fixture = singleMergeInputs({
-    p1ToMFiles: [FILE_BASE1, FILE_EVIL],
-    p2ToMFiles: [FILE_PR, FILE_EVIL],
-  })
-  const routes = cliRoutesForComparisons(
+  const { repo, approved, baseTip } = setupBaseAndPr('cli-evil-merge')
+  repo.git(['merge', '-q', '--no-commit', '--no-ff', 'main'])
+  repo.write('src/evil.ts', 'export const evil = 1\n')
+  const head = repo.commitAll('evil merge')
+  repo.pushAll()
+
+  const routes = baseRoutes(
     'example/widget',
-    SHAS.merge1,
+    42,
+    head,
+    { 'api repos/example/widget/git/ref/heads/main': { stdout: refPayload('main', baseTip) } },
     'main',
-    fixture.compare,
-    fixture.comparisons as Record<string, unknown>,
+    approved,
   )
-  const run = runMergeCli('evil-base-merge', ['42', '--repo', 'example/widget'], routes)
+  const run = runMergeCli(
+    'evil-base-merge',
+    ['42', '--repo', 'example/widget'],
+    routes,
+    repo.bareDir,
+  )
   expect(run.exitCode).toBe(1)
-  expect(run.stderr).toContain('src/evil.ts')
+  expect(run.stderr).toContain('does not match clean git merge-tree result')
   expect(run.calls.some((call) => call[0] === 'pr' && call[1] === 'merge')).toBe(false)
+})
+
+test('CLI rechecks base target before merging: allows base fast-forward, refuses retarget or base rewrite', () => {
+  const { repo, approved, baseTip } = setupBaseAndPr('cli-recheck')
+  repo.git(['merge', '-q', '--no-edit', 'main'])
+  const head = repo.revParse('HEAD')
+  repo.git(['checkout', '-q', 'main'])
+  repo.write('src/later.ts', 'export const later = 1\n')
+  const baseTipNext = repo.commitAll('base fast-forward')
+  repo.pushAll()
+
+  // 1. Base fast-forwards cleanly before squash -> allowed
+  const ffRoutes = baseRoutes(
+    'example/widget',
+    42,
+    head,
+    {
+      'api repos/example/widget/git/ref/heads/main': [
+        { stdout: refPayload('main', baseTip) },
+        { stdout: refPayload('main', baseTipNext) },
+      ],
+      [`api repos/example/widget/compare/${baseTip}...${baseTipNext}`]: {
+        stdout: {
+          status: 'ahead',
+          behind_by: 0,
+          merge_base_commit: { sha: baseTip },
+        },
+      },
+      [`pr merge 42 --repo example/widget --squash --match-head-commit ${head}`]: {
+        stdout: 'Merged PR #42\n',
+      },
+    },
+    'main',
+    approved,
+  )
+  const ffRun = runMergeCli('base-ff', ['42', '--repo', 'example/widget'], ffRoutes, repo.bareDir)
+  expect(ffRun.exitCode).toBe(0)
+  expect(ffRun.calls).toContainEqual([
+    'pr',
+    'merge',
+    '42',
+    '--repo',
+    'example/widget',
+    '--squash',
+    '--match-head-commit',
+    head,
+  ])
+
+  // 2. PR retargeted from main to other before squash -> refused, never merges
+  const retargetRoutes = baseRoutes(
+    'example/widget',
+    42,
+    head,
+    {
+      'api repos/example/widget/pulls/42': [
+        {
+          stdout: {
+            number: 42,
+            state: 'open',
+            draft: false,
+            head: { sha: head },
+            base: { ref: 'main' },
+          },
+        },
+        {
+          stdout: {
+            number: 42,
+            state: 'open',
+            draft: false,
+            head: { sha: head },
+            base: { ref: 'other' },
+          },
+        },
+      ],
+      'api repos/example/widget/git/ref/heads/main': { stdout: refPayload('main', baseTip) },
+    },
+    'main',
+    approved,
+  )
+  const retargetRun = runMergeCli(
+    'base-retarget',
+    ['42', '--repo', 'example/widget'],
+    retargetRoutes,
+    repo.bareDir,
+  )
+  expect(retargetRun.exitCode).toBe(1)
+  expect(retargetRun.stderr).toContain('base branch retargeted from "main" to "other"')
+  expect(retargetRun.calls.some((call) => call[0] === 'pr' && call[1] === 'merge')).toBe(false)
+
+  // 3. Base branch rewritten / force-pushed before squash -> refused, never merges
+  const rewrittenSha = '9999999999999999999999999999999999999999'
+  const rewriteRoutes = baseRoutes(
+    'example/widget',
+    42,
+    head,
+    {
+      'api repos/example/widget/git/ref/heads/main': [
+        { stdout: refPayload('main', baseTip) },
+        { stdout: refPayload('main', rewrittenSha) },
+      ],
+      [`api repos/example/widget/compare/${baseTip}...${rewrittenSha}`]: {
+        stdout: {
+          status: 'diverged',
+          behind_by: 1,
+          merge_base_commit: { sha: approved },
+        },
+      },
+    },
+    'main',
+    approved,
+  )
+  const rewriteRun = runMergeCli(
+    'base-rewrite',
+    ['42', '--repo', 'example/widget'],
+    rewriteRoutes,
+    repo.bareDir,
+  )
+  expect(rewriteRun.exitCode).toBe(1)
+  expect(rewriteRun.stderr).toContain('base branch "main" was rewritten')
+  expect(rewriteRun.calls.some((call) => call[0] === 'pr' && call[1] === 'merge')).toBe(false)
 })
