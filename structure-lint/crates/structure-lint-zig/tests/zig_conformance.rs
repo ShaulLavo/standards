@@ -645,3 +645,282 @@ fn deeply_nested_blocks_and_deterministic_json() {
     let json2 = render_json(&evaluate(&model2, &Config::default(), &[]).report);
     assert_eq!(json1, json2);
 }
+
+#[test]
+fn round1_nested_import_exclusions_empty_project_and_same_line_test() {
+    // 1. Missing literal @import nested inside @TypeOf must fail closed.
+    let nested_dir = tempdir().unwrap();
+    write_file(
+        nested_dir.path(),
+        "main.zig",
+        "pub const T = @TypeOf(@import(\"missing.zig\").value);\n",
+    );
+    let nested_model = scan_zig(
+        nested_dir.path(),
+        &Config::default(),
+        CollectMode::GraphOnly,
+    )
+    .unwrap();
+    assert_eq!(
+        nested_model.unresolved_imports.len(),
+        1,
+        "missing @import inside @TypeOf must fail closed"
+    );
+    assert_eq!(nested_model.unresolved_imports[0].specifier, "missing.zig");
+
+    // 2. Import closure excludes fixtures/ and generated/ consistently with seed discovery.
+    let excl_dir = tempdir().unwrap();
+    write_file(
+        excl_dir.path(),
+        "src/main.zig",
+        r#"
+const fix = @import("../fixtures/data.zig");
+const gen = @import("../generated/out.zig");
+pub fn run() void { _ = fix; _ = gen; }
+"#,
+    );
+    write_file(
+        excl_dir.path(),
+        "fixtures/data.zig",
+        "const nope = @import(\"broken_fixture_dep.zig\");\npub const x = nope;\n",
+    );
+    write_file(
+        excl_dir.path(),
+        "generated/out.zig",
+        "const nope = @import(\"broken_gen_dep.zig\");\npub const y = nope;\n",
+    );
+    let excl_model = scan_zig(excl_dir.path(), &Config::default(), CollectMode::GraphOnly).unwrap();
+    let excl_files: Vec<&str> = excl_model
+        .files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert_eq!(excl_files, vec!["src/main.zig"]);
+    assert!(
+        excl_model.unresolved_imports.is_empty(),
+        "excluded fixture/generated imports must not pull broken files into closure"
+    );
+
+    // 3. Explicit test file (`probe.test.zig`) and empty explicit project alongside non-empty project fail closed.
+    let proj_dir = tempdir().unwrap();
+    write_file(proj_dir.path(), "src/main.zig", "pub fn ok() void {}\n");
+    write_file(proj_dir.path(), "empty/noise.test.zig", "test \"x\" {}\n");
+    write_file(proj_dir.path(), "probe.test.zig", "test \"y\" {}\n");
+
+    let cfg_empty = Config {
+        projects: Some(vec!["src".to_string(), "empty".to_string()]),
+        ..Config::default()
+    };
+    let err_empty = scan_zig(proj_dir.path(), &cfg_empty, CollectMode::GraphOnly).unwrap_err();
+    assert!(
+        err_empty.contains("empty") && err_empty.contains("zero production"),
+        "empty explicit project must fail closed, got: {err_empty}"
+    );
+
+    let cfg_test_file = Config {
+        projects: Some(vec!["probe.test.zig".to_string()]),
+        ..Config::default()
+    };
+    let err_test = scan_zig(proj_dir.path(), &cfg_test_file, CollectMode::GraphOnly).unwrap_err();
+    assert!(
+        err_test.contains("probe.test.zig"),
+        "explicit *.test.zig must fail closed, got: {err_test}"
+    );
+
+    // 4. Production code sharing a line with a test block must keep code_lines == 1.
+    let line_dir = tempdir().unwrap();
+    write_file(
+        line_dir.path(),
+        "inline.zig",
+        "test \"one\" {} pub fn prod() void {}\n",
+    );
+    let line_model = scan_zig(line_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    assert_eq!(line_model.files[0].code_lines, 1);
+}
+
+#[test]
+fn round1_bidirectional_ffi_static_tangle_member_shared_state_self_order_and_enum_values() {
+    // 1. Bidirectional FFI exemptions:
+    //    - export fn and callconv(.c) writing a normal behavior struct's field do NOT trigger field-leak
+    //    - forwarding methods inside extern struct do NOT trigger shallow-module
+    let ffi_dir = tempdir().unwrap();
+    write_file(
+        ffi_dir.path(),
+        "svc.zig",
+        r#"
+pub const Svc = struct {
+    count: u32,
+    pub fn inc(self: *Svc) void { self.count += 1; }
+};
+pub fn f1(x: u32) u32 { return x + 1; }
+pub fn f2(x: u32) u32 { return x + 2; }
+pub fn f3(x: u32) u32 { return x + 3; }
+"#,
+    );
+    write_file(
+        ffi_dir.path(),
+        "ffi_writer.zig",
+        r#"
+const svc = @import("svc.zig");
+export fn c_write(s: *svc.Svc) void { s.count = 1; }
+pub fn cc_write(s: *svc.Svc) callconv(.c) void { s.count = 2; }
+pub const ExternFacade = extern struct {
+    raw: u32,
+    pub fn a(x: u32) u32 { return svc.f1(x); }
+    pub fn b(x: u32) u32 { return svc.f2(x); }
+    pub fn c(x: u32) u32 { return svc.f3(x); }
+};
+"#,
+    );
+    write_file(
+        ffi_dir.path(),
+        "normal_writer.zig",
+        r#"
+const svc = @import("svc.zig");
+pub fn badWrite(s: *svc.Svc) void { s.count = 9; }
+"#,
+    );
+    let ffi_model = scan_zig(ffi_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let ffi_outcome = evaluate(
+        &ffi_model,
+        &Config::default(),
+        &["field-leak".to_string(), "shallow-module".to_string()],
+    );
+    let ffi_leaks: Vec<&str> = ffi_outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "field-leak")
+        .map(|f| f.at.as_str())
+        .collect();
+    assert_eq!(
+        ffi_leaks,
+        vec!["normal_writer.zig:3"],
+        "only non-FFI writer must report field-leak: {:?}",
+        ffi_outcome.report.findings
+    );
+    assert!(
+        !ffi_outcome
+            .report
+            .findings
+            .iter()
+            .any(|f| f.rule == "shallow-module"),
+        "extern struct forwarding methods must be exempt from shallow-module"
+    );
+
+    // 2. Static methods with primitive-only signatures calling partner behavior trigger tangle
+    //    (while constructor-only init wiring does not).
+    let st_dir = tempdir().unwrap();
+    write_file(
+        st_dir.path(),
+        "a.zig",
+        r#"
+const b = @import("b.zig");
+pub const A = struct {
+    pub fn run() u32 { return b.B.value(); }
+    pub fn value() u32 { return 1; }
+};
+"#,
+    );
+    write_file(
+        st_dir.path(),
+        "b.zig",
+        r#"
+const a = @import("a.zig");
+pub const B = struct {
+    pub fn run() u32 { return a.A.value(); }
+    pub fn value() u32 { return 2; }
+};
+"#,
+    );
+    let st_model = scan_zig(st_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let st_outcome = evaluate(&st_model, &Config::default(), &["tangle".to_string()]);
+    assert_eq!(st_outcome.report.findings.len(), 1);
+    assert_eq!(st_outcome.report.findings[0].key, "[zig] a.zig#A ~ b.zig#B");
+
+    // 3. Direct member writes to a pub var global (`state.metrics.total += 1`) trigger shared-state.
+    let mem_dir = tempdir().unwrap();
+    write_file(
+        mem_dir.path(),
+        "state.zig",
+        "pub const Metrics = struct { total: u32 = 0 };\npub var metrics: Metrics = .{};\n",
+    );
+    write_file(
+        mem_dir.path(),
+        "w1.zig",
+        "const state = @import(\"state.zig\");\npub fn f() void { state.metrics.total += 1; }\n",
+    );
+    write_file(
+        mem_dir.path(),
+        "w2.zig",
+        "const state = @import(\"state.zig\");\npub fn g() void { state.metrics.total = 5; }\n",
+    );
+    let mem_model = scan_zig(mem_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let mem_outcome = evaluate(
+        &mem_model,
+        &Config::default(),
+        &["shared-state".to_string()],
+    );
+    assert_eq!(mem_outcome.report.findings.len(), 1);
+    assert_eq!(
+        mem_outcome.report.findings[0].key,
+        "[zig] state.zig#metrics"
+    );
+
+    // 4. `const Self = @This();` placed BELOW `init` still triggers wide-injection identically.
+    let self_dir = tempdir().unwrap();
+    write_file(
+        self_dir.path(),
+        "dep.zig",
+        "pub const Dep = struct { v: u32 };\n",
+    );
+    write_file(
+        self_dir.path(),
+        "below.zig",
+        r#"
+const d = @import("dep.zig");
+pub const Widget = struct {
+    pub fn init(a: *d.Dep, b: *d.Dep) Self {
+        _ = a;
+        _ = b;
+        return .{};
+    }
+    const Self = @This();
+};
+"#,
+    );
+    write_file(
+        self_dir.path(),
+        "structure-lint.toml",
+        "[rules.wide-injection]\nmax = 1\n",
+    );
+    let cfg_wide = Config::load(self_dir.path()).unwrap();
+    let self_model = scan_zig(self_dir.path(), &cfg_wide, CollectMode::Full).unwrap();
+    let self_outcome = evaluate(&self_model, &cfg_wide, &["wide-injection".to_string()]);
+    assert_eq!(self_outcome.report.findings.len(), 1);
+    assert_eq!(self_outcome.report.findings[0].measure, 2);
+
+    // 5. Enums with different explicit tag values must NOT be conflated by duplicate-type.
+    let enum_dir = tempdir().unwrap();
+    write_file(
+        enum_dir.path(),
+        "e1.zig",
+        "pub const Status = enum(u8) { idle = 0, running = 1, paused = 2, done = 3 };\n",
+    );
+    write_file(
+        enum_dir.path(),
+        "e2.zig",
+        "pub const Status = enum(u8) { idle = 4, running = 5, paused = 6, done = 7 };\n",
+    );
+    let enum_model = scan_zig(enum_dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let enum_outcome = evaluate(
+        &enum_model,
+        &Config::default(),
+        &["duplicate-type".to_string()],
+    );
+    assert!(
+        enum_outcome.report.findings.is_empty(),
+        "enums with different tag values must not match: {:?}",
+        enum_outcome.report.findings
+    );
+}

@@ -563,6 +563,7 @@ fn check_file_shallow_module(
 
 fn is_shallow_eligible_fn(func: &crate::extract::ZigFn) -> bool {
     func.is_pub
+        && !func.owner_is_ffi
         && !func.is_export
         && !func.is_extern
         && !func.is_c_callconv
@@ -712,6 +713,10 @@ fn shape_hash8(shape: &ZigTypeShape) -> String {
         ZigTypeKind::Union => b"union\0".as_slice(),
     };
     fnv1a_update(&mut h, kind_tag);
+    if let Some(tag) = &shape.tag_type {
+        fnv1a_update(&mut h, tag.as_bytes());
+    }
+    fnv1a_update(&mut h, b"\0");
     for (name, ty) in &shape.members {
         fnv1a_update(&mut h, name.as_bytes());
         fnv1a_update(&mut h, b":");

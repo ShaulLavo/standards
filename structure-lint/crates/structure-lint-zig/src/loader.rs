@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use structure_lint_core::config::Config;
 use structure_lint_core::discover::{
-    IgnoreFilter, has_generated_header, normalize_rel_path, walk_product_files_matching,
+    IgnoreFilter, has_generated_header, is_excluded_rel_path, normalize_rel_path,
+    walk_product_files_matching,
 };
 use structure_lint_core::engine::{CollectMode, ScanError};
 use structure_lint_core::model::UnresolvedImport;
@@ -163,7 +164,14 @@ fn discover_explicit_projects(
 ) -> Result<Vec<(String, PathBuf)>, ScanError> {
     let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
     for entry in entries {
-        collect_explicit_entry(root, entry, filter, &mut found)?;
+        let mut entry_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+        collect_explicit_entry(root, entry, filter, &mut entry_files)?;
+        if entry_files.is_empty() {
+            return Err(ScanError::Setup(format!(
+                "explicit Zig project \"{entry}\" matched zero production Zig files"
+            )));
+        }
+        found.extend(entry_files);
     }
     Ok(found.into_iter().collect())
 }
@@ -184,25 +192,42 @@ fn collect_explicit_entry(
         )));
     }
     if canonical.is_file() {
-        let name = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name == "build.zig.zon" {
-            let dir = canonical.parent().unwrap_or(root);
-            return walk_explicit_zig_dir(root, dir, filter, out);
-        }
-        if !name.ends_with(".zig") {
-            return Err(ScanError::Setup(format!(
-                "explicit Zig project \"{entry}\" is not a .zig file or directory"
-            )));
-        }
-        let rel = normalize_rel_path(root, &canonical)
-            .map_err(|e| ScanError::Setup(e.to_string()))?
-            .ok_or_else(|| {
-                ScanError::Setup(format!("explicit Zig project \"{entry}\" escapes root"))
-            })?;
-        out.insert(rel, canonical);
-        return Ok(());
+        return collect_explicit_file(root, entry, &canonical, filter, out);
     }
     walk_explicit_zig_dir(root, &canonical, filter, out)
+}
+
+fn collect_explicit_file(
+    root: &Path,
+    entry: &str,
+    canonical: &Path,
+    filter: &IgnoreFilter,
+    out: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), ScanError> {
+    let name = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name == "build.zig.zon" {
+        let dir = canonical.parent().unwrap_or(root);
+        return walk_explicit_zig_dir(root, dir, filter, out);
+    }
+    if !name.ends_with(".zig") {
+        return Err(ScanError::Setup(format!(
+            "explicit Zig project \"{entry}\" is not a .zig file or directory"
+        )));
+    }
+    let rel = normalize_rel_path(root, canonical)
+        .map_err(|e| ScanError::Setup(e.to_string()))?
+        .ok_or_else(|| {
+            ScanError::Setup(format!("explicit Zig project \"{entry}\" escapes root"))
+        })?;
+    if !is_admittable_zig_name(name)
+        || is_excluded_rel_path(name, filter)
+        || filter.is_ignored(&rel)
+        || has_generated_header(canonical)
+    {
+        return Ok(());
+    }
+    out.insert(rel, canonical.to_path_buf());
+    Ok(())
 }
 
 fn walk_explicit_zig_dir(
@@ -215,7 +240,7 @@ fn walk_explicit_zig_dir(
     while let Some(dir) = stack.pop() {
         let entries = read_sorted_dir_entries(&dir)?;
         for entry in entries {
-            process_explicit_dir_entry(root, entry, filter, &mut stack, out)?;
+            process_explicit_dir_entry(root, start_dir, entry, filter, &mut stack, out)?;
         }
     }
     Ok(())
@@ -223,6 +248,7 @@ fn walk_explicit_zig_dir(
 
 fn process_explicit_dir_entry(
     root: &Path,
+    project_root: &Path,
     entry: fs::DirEntry,
     filter: &IgnoreFilter,
     stack: &mut Vec<PathBuf>,
@@ -245,7 +271,13 @@ fn process_explicit_dir_entry(
     let rel = normalize_rel_path(root, &path)
         .map_err(|e| ScanError::Setup(e.to_string()))?
         .ok_or_else(|| ScanError::Setup(format!("path escapes root: {}", path.display())))?;
-    if filter.is_ignored(&rel) || has_generated_header(&path) {
+    let rel_in_project = normalize_rel_path(project_root, &path)
+        .map_err(|e| ScanError::Setup(e.to_string()))?
+        .unwrap_or_else(|| name.to_string());
+    if filter.is_ignored(&rel)
+        || is_excluded_rel_path(&rel_in_project, filter)
+        || has_generated_header(&path)
+    {
         return Ok(());
     }
     out.insert(rel, path);
@@ -439,26 +471,10 @@ fn apply_zig_import(
 ) {
     match resolve_single_zig_import(ctx, file, &imp.specifier) {
         ZigImportTarget::Internal(target_idx) => {
-            record_internal_binding(imp, target_idx, &mut acc.bindings);
-            if target_idx != from_idx && acc.seen_targets.insert(target_idx) {
-                acc.edges.push(ResolvedZigEdge {
-                    from_file_idx: from_idx,
-                    to_file_idx: target_idx,
-                    line: imp.line,
-                });
-            }
+            record_internal_edge(from_idx, imp, target_idx, acc);
         }
-        ZigImportTarget::Builtin => {
-            if let Some(binding) = &imp.binding {
-                acc.bindings.external_bindings.insert(binding.clone());
-            }
-        }
-        ZigImportTarget::External => {
-            *acc.external_unresolved = acc.external_unresolved.saturating_add(1);
-            if let Some(binding) = &imp.binding {
-                acc.bindings.external_bindings.insert(binding.clone());
-            }
-        }
+        ZigImportTarget::Builtin => record_external_binding(imp, acc, false),
+        ZigImportTarget::External => record_external_binding(imp, acc, true),
         ZigImportTarget::Broken(reason) => {
             acc.unresolved.push(UnresolvedImport {
                 file: file.rel_path.clone(),
@@ -467,6 +483,31 @@ fn apply_zig_import(
                 reason,
             });
         }
+    }
+}
+
+fn record_internal_edge(
+    from_idx: usize,
+    imp: &ZigImport,
+    target_idx: usize,
+    acc: &mut ZigImportAcc<'_>,
+) {
+    record_internal_binding(imp, target_idx, &mut acc.bindings);
+    if target_idx != from_idx && acc.seen_targets.insert(target_idx) {
+        acc.edges.push(ResolvedZigEdge {
+            from_file_idx: from_idx,
+            to_file_idx: target_idx,
+            line: imp.line,
+        });
+    }
+}
+
+fn record_external_binding(imp: &ZigImport, acc: &mut ZigImportAcc<'_>, count_external: bool) {
+    if count_external {
+        *acc.external_unresolved = acc.external_unresolved.saturating_add(1);
+    }
+    if let Some(binding) = &imp.binding {
+        acc.bindings.external_bindings.insert(binding.clone());
     }
 }
 
@@ -552,7 +593,7 @@ fn is_excluded_zig_target(
     rel_path: &str,
     filter: &IgnoreFilter,
 ) -> bool {
-    if filter.is_ignored(rel_path) {
+    if is_excluded_rel_path(rel_path, filter) {
         return true;
     }
     let name = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -625,13 +666,17 @@ fn resolve_lexical_path(base: &Path, rel: &str) -> PathBuf {
     let joined = base.join(rel);
     let mut out = PathBuf::new();
     for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
+        apply_path_component(comp, &mut out);
     }
     out
+}
+
+fn apply_path_component(comp: Component<'_>, out: &mut PathBuf) {
+    match comp {
+        Component::CurDir => {}
+        Component::ParentDir => {
+            out.pop();
+        }
+        other => out.push(other.as_os_str()),
+    }
 }
