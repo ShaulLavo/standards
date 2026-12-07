@@ -51,13 +51,13 @@ const CCCC_ARCHIVES: Readonly<Record<string, readonly [string, string]>> = {
   ],
 }
 
-const STRUCTURE_LINT_VERSION = '0.1.0'
-// From structure-lint-v0.1.0 SHA256SUMS in ShaulLavo/standards releases.
+const STRUCTURE_LINT_VERSION = '0.1.1'
+// From structure-lint-v0.1.1 SHA256SUMS in ShaulLavo/standards releases.
 const STRUCTURE_LINT_ARCHIVES: Readonly<Record<string, string>> = {
-  'linux-x64': 'bf30d9734b507cb6c0ca85726e7b894828dd7524f50e0d944c68e000e31beb4a',
-  'linux-arm64': 'bc720e15f443ba7419b2c10fbee3b840f8282f472e38d105920739149fb14ffb',
-  'darwin-x64': '7f76c402e7dca8621aa12b6d4daa942e3041ec1762c25ad7241cf4d8c0743e78',
-  'darwin-arm64': 'e328ef2cfda44739d23fed3d30071403356c4ec0080404e77775553eaac47eb7',
+  'linux-x64': 'db2a2a4450f9271845eef7fb99ba1bbe8a03cb1984da6e77bd3a6b8fe5f3e2ec',
+  'linux-arm64': '9674111cac5c68294145f1e8d7c108109d81bffbed6ab7c8daaba532ebee3c25',
+  'darwin-x64': 'aaa5ed226d0ff80cede125ee5ff9d75e613b5be05c7f833e40722e4e351b6f99',
+  'darwin-arm64': 'd68cb32563dcbd9109ca7d22607429556d699864270add65ed534d9958d44b56',
 }
 
 const ACTIONLINT_TOOLS: readonly NativeTool[] = Object.entries(ACTIONLINT_ARCHIVES).map(

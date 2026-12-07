@@ -3,7 +3,7 @@
   "command": [
     "sh",
     "-c",
-    "mkdir -p \"$XDG_CACHE_HOME/standards\" && for p in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do echo corrupt > \"$XDG_CACHE_HOME/standards/structure-lint_0.1.0_$p.tar.gz\"; done && node \"$STANDARDS_REPO/dist/cli.js\" structure"
+    "mkdir -p \"$XDG_CACHE_HOME/standards\" && for p in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do echo corrupt > \"$XDG_CACHE_HOME/standards/structure-lint_0.1.1_$p.tar.gz\"; done && node \"$STANDARDS_REPO/dist/cli.js\" structure"
   ],
   "exitCode": 2,
   "stderr": [
