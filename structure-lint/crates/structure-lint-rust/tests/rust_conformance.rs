@@ -2753,7 +2753,7 @@ pub struct Holder {
 }
 
 #[test]
-fn round6_restricted_visibility_nonterminal_value_shadow_and_external_value_reexport() {
+fn restricted_visibility_nonterminal_value_shadow_and_opaque_external_rule() {
     // 1. `pub(self) use` and `pub(super) struct` must not shadow outer modules outside their scope.
     let vis_cases = [
         (
@@ -2765,11 +2765,6 @@ fn round6_restricted_visibility_nonterminal_value_shadow_and_external_value_reex
             "pub-super-struct",
             "pub mod inner { pub(super) struct item; }\n",
             "use crate::b::inner::*;",
-        ),
-        (
-            "external-value-reexport",
-            "pub use core::mem::drop as item;\n",
-            "use crate::b::*;",
         ),
     ];
     for (label, b_src, glob_use) in vis_cases {
@@ -2820,61 +2815,66 @@ fn round6_restricted_visibility_nonterminal_value_shadow_and_external_value_reex
         );
     }
 
-    // 2. Positive control: `pub(super) struct item;` IS visible to a sibling inside `b` and shadows
-    //    `use crate::a::item;` (so `item::only_on_inner()` does NOT fail as missing in `a::item`).
-    let vis_pos = tempdir().unwrap();
-    write_files(
-        vis_pos.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r6-vis-pos\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub mod leaf;\n"),
-            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-            (
-                "src/b.rs",
-                "pub mod inner { pub(super) struct item; impl item { pub fn only_on_inner() {} } }\npub mod sibling;\n",
-            ),
-            (
-                "src/b/sibling.rs",
-                "pub fn call() { use crate::a::item; { use super::inner::*; item::only_on_inner(); } }\n",
-            ),
-        ],
-    );
-    let (_m_vp, out_vp) = run_rust(vis_pos.path(), &Config::default()).unwrap();
-    assert!(
-        out_vp.report.complete,
-        "pub(super) struct item must be visible to b::sibling and shadow outer a::item"
-    );
-
-    // 2b. External module re-export fallback: `pub use core::marker as item;` + `item::PhantomData`
-    //     completes cleanly even when outer `use crate::a::item;` does not have `PhantomData`.
-    let ext_mod_fb = tempdir().unwrap();
-    write_files(
-        ext_mod_fb.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r6-ext-fb\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub fn g() {}\n"),
-            ("src/b.rs", "pub use core::marker as item;\n"),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::a::item; { use crate::b::*; let _: item::PhantomData<u8> = item::PhantomData; } }\n",
-            ),
-        ],
-    );
-    let (_m_ef, out_ef) = run_rust(ext_mod_fb.path(), &Config::default()).unwrap();
-    assert!(
-        out_ef.report.complete,
-        "external module re-export fallback must not fail closed when outer internal module lacks symbol"
-    );
+    // 2. Positive controls: `pub(super) struct` and `pub(self) use` ARE visible inside their scope
+    //    and shadow outer `a::item` (even alongside a private glob `use crate::x::*;`).
+    for (label, b_src, sib_src) in [
+        (
+            "pub-super-in-scope",
+            "pub mod inner { pub(super) struct item; impl item { pub fn only_on_inner() {} } }\npub mod sibling;\n",
+            "pub fn call() { use crate::a::item; { use super::inner::*; item::only_on_inner(); } }\n",
+        ),
+        (
+            "pub-self-in-scope",
+            "use crate::x::*;\npub(self) use crate::v::PublicType as item;\npub mod sibling;\n",
+            "pub fn call() { use crate::a::item; { use super::*; item::only_on_inner(); } }\n",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"vis-pos\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub mod a;\npub mod b;\npub mod v;\npub mod x;\n",
+                ),
+                ("src/a.rs", "pub mod item;\n"),
+                ("src/a/item.rs", "pub mod leaf;\n"),
+                ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+                (
+                    "src/v.rs",
+                    "pub struct PublicType;\nimpl PublicType { pub fn only_on_inner() {} }\n",
+                ),
+                ("src/x.rs", "pub mod item;\n"),
+                ("src/x/item.rs", "pub fn only_on_inner() {}\n"),
+                ("src/b.rs", b_src),
+                ("src/b/sibling.rs", sib_src),
+            ],
+        );
+        let (m, out) = run_rust(dir.path(), &Config::default()).unwrap();
+        assert!(out.report.complete, "{label} must complete cleanly");
+        let sib_id = m
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/b/sibling.rs")
+            .unwrap()
+            .id;
+        let x_item_id = m
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/x/item.rs")
+            .unwrap()
+            .id;
+        assert!(
+            !m.edges
+                .iter()
+                .any(|e| e.from_file == sib_id && e.to_file == x_item_id),
+            "{label} must not emit false edge to x/item.rs"
+        );
+    }
 
     // 3. Same-named local function `pub fn m() {}` must not hide glob external module alias `m::Copy`.
     let fn_ext = tempdir().unwrap();
@@ -2925,662 +2925,12 @@ pub struct Holder {
         wide_fe.is_empty(),
         "local value fn m() must not hide glob external module alias m::Copy: {wide_fe:?}"
     );
-}
 
-#[test]
-fn round7_pub_self_in_scope_std_unix_shadow_and_drop_typo_fail_closed() {
-    // 1. `pub(self) use` IS visible to a child module via `use super::*;` and shadows outer `a::item`.
-    let pub_self_child = tempdir().unwrap();
-    write_files(
-        pub_self_child.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r7-self\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod v;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub fn g() {}\n"),
-            (
-                "src/v.rs",
-                "pub struct PublicType;\nimpl PublicType { pub fn only_on_inner() {} }\n",
-            ),
-            (
-                "src/b.rs",
-                "pub(self) use crate::v::PublicType as item;\npub mod sibling;\n",
-            ),
-            (
-                "src/b/sibling.rs",
-                "pub fn call() { use crate::a::item; { use super::*; item::only_on_inner(); } }\n",
-            ),
-        ],
-    );
-    let (_m_ps, out_ps) = run_rust(pub_self_child.path(), &Config::default()).unwrap();
-    assert!(
-        out_ps.report.complete,
-        "pub(self) use must be visible via `use super::*` inside child module"
-    );
-
-    // 2. `pub use std::os::unix as item;` shadows outer `a::item` without emitting a false edge to `a/item/fs.rs`.
-    let unix_shadow = tempdir().unwrap();
-    write_files(
-        unix_shadow.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r7-unix\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub mod fs;\n"),
-            (
-                "src/a/item/fs.rs",
-                "pub fn symlink(_: &str, _: &str) -> u8 { 0 }\n",
-            ),
-            ("src/b.rs", "pub use std::os::unix as item;\n"),
-            (
-                "src/caller.rs",
-                "pub fn call() -> std::io::Result<()> { use crate::a::item; { use crate::b::*; item::fs::symlink(\"from\", \"to\") } }\n",
-            ),
-        ],
-    );
-    let (m_us, out_us) = run_rust(unix_shadow.path(), &Config::default()).unwrap();
-    assert!(out_us.report.complete);
-    let caller_id = m_us
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/caller.rs")
-        .unwrap()
-        .id;
-    let fs_id = m_us
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/a/item/fs.rs")
-        .unwrap()
-        .id;
-    assert!(
-        !m_us
-            .edges
-            .iter()
-            .any(|e| e.from_file == caller_id && e.to_file == fs_id),
-        "std::os::unix alias must shadow outer a::item without creating a false edge to a/item/fs.rs"
-    );
-
-    // 3. `pub use core::mem::drop as item;` does NOT silence a broken first-party path `item::leaf::typo()`.
-    let drop_typo = tempdir().unwrap();
-    write_files(
-        drop_typo.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r7-typo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub mod leaf;\n"),
-            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-            ("src/b.rs", "pub use core::mem::drop as item;\n"),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::typo(); } }\n",
-            ),
-        ],
-    );
-    let (_m_dt, out_dt) = run_rust(drop_typo.path(), &Config::default()).unwrap();
-    assert_eq!(out_dt.exit_code, EXIT_ERROR);
-    assert!(
-        !out_dt.report.complete,
-        "broken first-party path item::leaf::typo() must fail closed even with external value alias drop"
-    );
-}
-
-#[test]
-fn round8_explicit_type_beats_private_glob_and_arch_macro_does_not_shadow() {
-    // 1. Explicit `pub(self) use crate::v::PublicType as item;` beats `use crate::x::*;` (which has `pub mod item`).
-    let priv_glob = tempdir().unwrap();
-    write_files(
-        priv_glob.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r8-priv-glob\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod b;\npub mod v;\npub mod x;\n"),
-            (
-                "src/v.rs",
-                "pub struct PublicType;\nimpl PublicType { pub fn only_on_inner() {} }\n",
-            ),
-            ("src/x.rs", "pub mod item;\n"),
-            ("src/x/item.rs", "pub fn only_on_inner() {}\n"),
-            (
-                "src/b.rs",
-                "use crate::x::*;\npub(self) use crate::v::PublicType as item;\npub mod sibling;\n",
-            ),
-            (
-                "src/b/sibling.rs",
-                "pub fn call() { use super::*; item::only_on_inner(); }\n",
-            ),
-        ],
-    );
-    let (m_pg, out_pg) = run_rust(priv_glob.path(), &Config::default()).unwrap();
-    assert!(out_pg.report.complete);
-    let sib_id = m_pg
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/b/sibling.rs")
-        .unwrap()
-        .id;
-    let x_item_id = m_pg
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/x/item.rs")
-        .unwrap()
-        .id;
-    assert!(
-        !m_pg
-            .edges
-            .iter()
-            .any(|e| e.from_file == sib_id && e.to_file == x_item_id),
-        "explicit pub(self) type import in b must beat private glob `use crate::x::*`"
-    );
-
-    // 2. `pub use std::arch::is_x86_feature_detected as item;` is a macro, NOT a module/type:
-    //    it preserves `caller -> a/item/leaf.rs` AND fails closed on `item::leaf::typo()`.
-    let arch_ok = tempdir().unwrap();
-    write_files(
-        arch_ok.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r8-arch-ok\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub mod leaf;\n"),
-            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-            (
-                "src/b.rs",
-                "pub use std::arch::is_x86_feature_detected as item;\n",
-            ),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::g(); } }\n",
-            ),
-        ],
-    );
-    let (m_ao, out_ao) = run_rust(arch_ok.path(), &Config::default()).unwrap();
-    assert!(out_ao.report.complete);
-    let cid = m_ao
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/caller.rs")
-        .unwrap()
-        .id;
-    let lid = m_ao
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/a/item/leaf.rs")
-        .unwrap()
-        .id;
-    assert!(
-        m_ao.edges
-            .iter()
-            .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
-        "std::arch macro alias must not shadow outer module a::item"
-    );
-
-    let arch_typo = tempdir().unwrap();
-    write_files(
-        arch_typo.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r8-arch-typo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub mod leaf;\n"),
-            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-            (
-                "src/b.rs",
-                "pub use std::arch::is_x86_feature_detected as item;\n",
-            ),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::typo(); } }\n",
-            ),
-        ],
-    );
-    let (_m_at, out_at) = run_rust(arch_typo.path(), &Config::default()).unwrap();
-    assert_eq!(out_at.exit_code, EXIT_ERROR);
-    assert!(
-        !out_at.report.complete,
-        "item::leaf::typo() must fail closed with std::arch macro alias"
-    );
-}
-
-#[test]
-fn round9_and_10_external_aliases_std_env_consts_variant_and_glob_order() {
-    // 1. `pub use syn::parse as item;` (unknown third-party external) shadows outer `a::item`:
-    //    succeeds when `a::item` lacks `discouraged`, and emits no false edge when it has it.
-    for with_local_discouraged in [false, true] {
-        let dir = tempdir().unwrap();
-        let mut files = vec![
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r9-syn\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsyn = \"=2.0.119\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            (
-                "src/a/item.rs",
-                if with_local_discouraged {
-                    "pub mod discouraged;\n"
-                } else {
-                    "pub fn g() {}\n"
-                },
-            ),
-            ("src/b.rs", "pub use syn::parse as item;\n"),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::a::item; { use crate::b::*; fn needs<T: item::discouraged::Speculative>() {} } }\n",
-            ),
-        ];
-        if with_local_discouraged {
-            files.push(("src/a/item/discouraged.rs", "pub trait Speculative {}\n"));
-        }
-        write_files(dir.path(), &files);
-        let (m, out) = run_rust(dir.path(), &Config::default()).unwrap();
-        assert!(
-            out.report.complete,
-            "syn::parse alias must complete cleanly (with_local={with_local_discouraged})"
-        );
-        if with_local_discouraged {
-            let cid = m
-                .files
-                .iter()
-                .find(|f| f.rel_path == "src/caller.rs")
-                .unwrap()
-                .id;
-            let did = m
-                .files
-                .iter()
-                .find(|f| f.rel_path == "src/a/item/discouraged.rs")
-                .unwrap()
-                .id;
-            assert!(
-                !m.edges
-                    .iter()
-                    .any(|e| e.from_file == cid && e.to_file == did),
-                "syn::parse alias must not emit a false runtime edge to a/item/discouraged.rs"
-            );
-        }
-    }
-
-    // 2. `pub use core::option::Option::Some as item;` occupies the type namespace in Rust,
-    //    so it must NOT emit a false runtime edge to outer `a/item/leaf.rs`.
-    let variant_dir = tempdir().unwrap();
-    write_files(
-        variant_dir.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r9-variant\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub mod leaf;\n"),
-            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-            ("src/b.rs", "pub use core::option::Option::Some as item;\n"),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::g(); } }\n",
-            ),
-        ],
-    );
-    let (m_v, out_v) = run_rust(variant_dir.path(), &Config::default()).unwrap();
-    assert!(out_v.report.complete);
-    let cid = m_v
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/caller.rs")
-        .unwrap()
-        .id;
-    let lid = m_v
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/a/item/leaf.rs")
-        .unwrap()
-        .id;
-    assert!(
-        !m_v.edges
-            .iter()
-            .any(|e| e.from_file == cid && e.to_file == lid),
-        "core::option::Option::Some variant alias occupies type namespace and must not emit edge to a/item/leaf.rs"
-    );
-
-    // 3. `pub use std::env::consts as item;` is a real stdlib module and must shadow outer `a::item`.
-    let env_consts = tempdir().unwrap();
-    write_files(
-        env_consts.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r10-env-consts\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", ""),
-            ("src/b.rs", "pub use std::env::consts as item;\n"),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::a::item; { use crate::b::*; let _ = item::OS; } }\n",
-            ),
-        ],
-    );
-    let (_m_ec, out_ec) = run_rust(env_consts.path(), &Config::default()).unwrap();
-    assert!(
-        out_ec.report.complete,
-        "std::env::consts alias must shadow outer a::item without exiting 2"
-    );
-
-    // 4. Sibling globs in the same lexical scope: unknown external `syn::parse_str` must NOT erase
-    //    definite local `a::item` in EITHER import order.
+    // 4. Uniform opaque-external rule:
+    //    (a) Explicit external aliases beat same-block globs (`std::io`, `std::os::linux::raw::mode_t`, `syn::parse`).
     for caller_src in [
-        "pub fn call() { use crate::b::*; use crate::a::*; item::leaf::g(); }\n",
-        "pub fn call() { use crate::a::*; use crate::b::*; item::leaf::g(); }\n",
-    ] {
-        let order_dir = tempdir().unwrap();
-        write_files(
-            order_dir.path(),
-            &[
-                (
-                    "Cargo.toml",
-                    "[package]\nname = \"r10-glob-order\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsyn = \"=2.0.119\"\n",
-                ),
-                ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-                ("src/a.rs", "pub mod item;\n"),
-                ("src/a/item.rs", "pub mod leaf;\n"),
-                ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-                ("src/b.rs", "pub use syn::parse_str as item;\n"),
-                ("src/caller.rs", caller_src),
-            ],
-        );
-        let (m_ord, out_ord) = run_rust(order_dir.path(), &Config::default()).unwrap();
-        assert!(out_ord.report.complete);
-        let c_id = m_ord
-            .files
-            .iter()
-            .find(|f| f.rel_path == "src/caller.rs")
-            .unwrap()
-            .id;
-        let l_id = m_ord
-            .files
-            .iter()
-            .find(|f| f.rel_path == "src/a/item/leaf.rs")
-            .unwrap()
-            .id;
-        assert!(
-            m_ord
-                .edges
-                .iter()
-                .any(|e| e.from_file == c_id && e.to_file == l_id && e.kind == EdgeKind::Runtime),
-            "unknown external glob must not hide definite local glob in either import order: {caller_src}"
-        );
-    }
-}
-
-#[test]
-fn round11_explicit_std_beats_glob_offset_of_unix_epoch_and_reexport_glob() {
-    // 1. Explicit `use std::io as item;` in the same block beats `use crate::a::*;`.
-    let explicit_std = tempdir().unwrap();
-    write_files(
-        explicit_std.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r11-std-io\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub mod leaf;\n"),
-            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::a::*; use std::io as item; let _ = item::stdout(); }\n",
-            ),
-        ],
-    );
-    let (_m_io, out_io) = run_rust(explicit_std.path(), &Config::default()).unwrap();
-    assert!(
-        out_io.report.complete,
-        "explicit `use std::io as item;` must beat `use crate::a::*;`"
-    );
-
-    // 2. `core::mem::offset_of` and `std::time::UNIX_EPOCH` preserve `caller -> a/item/leaf.rs`
-    //    and fail closed on `item::leaf::typo()`.
-    for (label, b_src) in [
-        ("offset_of", "pub use core::mem::offset_of as item;\n"),
-        ("unix_epoch", "pub use std::time::UNIX_EPOCH as item;\n"),
-    ] {
-        let ok_dir = tempdir().unwrap();
-        write_files(
-            ok_dir.path(),
-            &[
-                (
-                    "Cargo.toml",
-                    "[package]\nname = \"r11-ok\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-                ),
-                ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-                ("src/a.rs", "pub mod item;\n"),
-                ("src/a/item.rs", "pub mod leaf;\n"),
-                ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-                ("src/b.rs", b_src),
-                (
-                    "src/caller.rs",
-                    "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::g(); } }\n",
-                ),
-            ],
-        );
-        let (m_ok, out_ok) = run_rust(ok_dir.path(), &Config::default()).unwrap();
-        assert!(out_ok.report.complete, "{label} valid call must complete");
-        let cid = m_ok
-            .files
-            .iter()
-            .find(|f| f.rel_path == "src/caller.rs")
-            .unwrap()
-            .id;
-        let lid = m_ok
-            .files
-            .iter()
-            .find(|f| f.rel_path == "src/a/item/leaf.rs")
-            .unwrap()
-            .id;
-        assert!(
-            m_ok.edges
-                .iter()
-                .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
-            "{label} must preserve runtime edge to a/item/leaf.rs"
-        );
-
-        let typo_dir = tempdir().unwrap();
-        write_files(
-            typo_dir.path(),
-            &[
-                (
-                    "Cargo.toml",
-                    "[package]\nname = \"r11-typo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-                ),
-                ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-                ("src/a.rs", "pub mod item;\n"),
-                ("src/a/item.rs", "pub mod leaf;\n"),
-                ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-                ("src/b.rs", b_src),
-                (
-                    "src/caller.rs",
-                    "pub fn call() { use crate::a::item; { use crate::b::*; item::leaf::typo(); } }\n",
-                ),
-            ],
-        );
-        let (_m_t, out_t) = run_rust(typo_dir.path(), &Config::default()).unwrap();
-        assert_eq!(out_t.exit_code, EXIT_ERROR);
-        assert!(
-            !out_t.report.complete,
-            "{label} must fail closed on item::leaf::typo()"
-        );
-    }
-
-    // 3. Re-export glob alongside unknown external (`b.rs`: `pub use syn::parse_str as item; pub use crate::a::*;`)
-    //    must still reach `a::item` and emit `caller.rs -> a/item/leaf.rs`.
-    let reexp_glob = tempdir().unwrap();
-    write_files(
-        reexp_glob.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r11-reexp\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsyn = \"=2.0.119\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub mod leaf;\n"),
-            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-            (
-                "src/b.rs",
-                "pub use syn::parse_str as item;\npub use crate::a::*;\n",
-            ),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::b::*; item::leaf::g(); }\n",
-            ),
-        ],
-    );
-    let (m_rg, out_rg) = run_rust(reexp_glob.path(), &Config::default()).unwrap();
-    assert!(out_rg.report.complete);
-    let cid = m_rg
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/caller.rs")
-        .unwrap()
-        .id;
-    let lid = m_rg
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/a/item/leaf.rs")
-        .unwrap()
-        .id;
-    assert!(
-        m_rg.edges
-            .iter()
-            .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
-        "unknown external re-export in b must still follow b's visible glob exports to a::item"
-    );
-}
-
-#[test]
-fn round12_std_io_pipe_value_import_and_std_string_reexport_over_glob() {
-    // 1. Explicit `use std::io::pipe as item;` in the same block as `use crate::a::*;` is a value
-    //    function: it must preserve `caller -> a/item/leaf.rs` and fail closed on `item::leaf::typo()`.
-    let pipe_ok = tempdir().unwrap();
-    write_files(
-        pipe_ok.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r12-pipe-ok\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub mod leaf;\n"),
-            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::a::*; use std::io::pipe as item; item::leaf::g(); }\n",
-            ),
-        ],
-    );
-    let (m_po, out_po) = run_rust(pipe_ok.path(), &Config::default()).unwrap();
-    assert!(out_po.report.complete);
-    let cid = m_po
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/caller.rs")
-        .unwrap()
-        .id;
-    let lid = m_po
-        .files
-        .iter()
-        .find(|f| f.rel_path == "src/a/item/leaf.rs")
-        .unwrap()
-        .id;
-    assert!(
-        m_po.edges
-            .iter()
-            .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
-        "std::io::pipe value import must not hide local glob a::item"
-    );
-
-    let pipe_typo = tempdir().unwrap();
-    write_files(
-        pipe_typo.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r12-pipe-typo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub mod leaf;\n"),
-            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::a::*; use std::io::pipe as item; item::leaf::typo(); }\n",
-            ),
-        ],
-    );
-    let (_m_pt, out_pt) = run_rust(pipe_typo.path(), &Config::default()).unwrap();
-    assert_eq!(out_pt.exit_code, EXIT_ERROR);
-    assert!(
-        !out_pt.report.complete,
-        "item::leaf::typo() must fail closed alongside `use std::io::pipe as item;`"
-    );
-
-    // 2. `pub use std::string::String as item; pub use crate::a::*;` in `b.rs` must select
-    //    `String` (not look past it into `a::*` and reject `item::new()`).
-    let str_reexp = tempdir().unwrap();
-    write_files(
-        str_reexp.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r12-str\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", "pub mod leaf;\n"),
-            ("src/a/item/leaf.rs", "pub fn g() {}\n"),
-            (
-                "src/b.rs",
-                "pub use std::string::String as item;\npub use crate::a::*;\n",
-            ),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::b::*; let _ = item::new(); }\n",
-            ),
-        ],
-    );
-    let (_m_sr, out_sr) = run_rust(str_reexp.path(), &Config::default()).unwrap();
-    assert!(
-        out_sr.report.complete,
-        "explicit `pub use std::string::String as item;` must win over `pub use crate::a::*;`"
-    );
-}
-
-#[test]
-fn round13_opaque_explicit_import_and_linux_raw_mode_t_beat_same_block_glob() {
-    // 1. Explicit opaque third-party imports (`syn::punctuated::Punctuated`, `syn::parse`)
-    //    must beat a same-block glob `use crate::a::*;`.
-    for caller_src in [
-        "pub fn call() { use crate::a::*; use syn::punctuated::Punctuated as item; let _ = item::<syn::Ident, syn::Token![,]>::new(); }\n",
+        "pub fn call() { use crate::a::*; use std::io as item; let _ = item::stdout(); }\n",
+        "pub fn call() { use crate::a::*; use std::os::linux::raw::mode_t as item; let _ = item::MAX; }\n",
         "pub fn call() { use crate::a::*; use syn::parse as item; fn needs<T: item::discouraged::Speculative>() {} }\n",
     ] {
         let dir = tempdir().unwrap();
@@ -3589,7 +2939,7 @@ fn round13_opaque_explicit_import_and_linux_raw_mode_t_beat_same_block_glob() {
             &[
                 (
                     "Cargo.toml",
-                    "[package]\nname = \"r13-syn\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsyn = \"=2.0.119\"\n",
+                    "[package]\nname = \"ext-explicit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsyn = \"=2.0.119\"\n",
                 ),
                 ("src/lib.rs", "pub mod a;\npub mod caller;\n"),
                 ("src/a.rs", "pub mod item;\n"),
@@ -3600,31 +2950,112 @@ fn round13_opaque_explicit_import_and_linux_raw_mode_t_beat_same_block_glob() {
         let (_m, out) = run_rust(dir.path(), &Config::default()).unwrap();
         assert!(
             out.report.complete,
-            "explicit opaque import must beat same-block glob: {caller_src}"
+            "explicit external alias must act as opaque external boundary: {caller_src}"
         );
     }
 
-    // 2. `use std::os::linux::raw::mode_t as item;` is a type and must beat `use crate::a::*;`.
-    let raw_dir = tempdir().unwrap();
-    write_files(
-        raw_dir.path(),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"r13-linux-raw\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", "pub mod a;\npub mod caller;\n"),
-            ("src/a.rs", "pub mod item;\n"),
-            ("src/a/item.rs", ""),
-            (
-                "src/caller.rs",
-                "pub fn call() { use crate::a::*; use std::os::linux::raw::mode_t as item; let _ = item::MAX; }\n",
-            ),
-        ],
-    );
-    let (_m_raw, out_raw) = run_rust(raw_dir.path(), &Config::default()).unwrap();
-    assert!(
-        out_raw.report.complete,
-        "std::os::linux::raw::mode_t must beat same-block glob a::*"
-    );
+    //    (b) Inner glob external alias shadows outer scope without false first-party edges.
+    for (b_src, caller_src) in [
+        (
+            "pub use std::os::unix as item;\n",
+            "pub fn call() -> std::io::Result<()> { use crate::a::item; { use crate::b::*; item::fs::symlink(\"a\", \"b\") } }\n",
+        ),
+        (
+            "pub use std::env::consts as item;\n",
+            "pub fn call() { use crate::a::item; { use crate::b::*; let _ = item::OS; } }\n",
+        ),
+        (
+            "pub use syn::parse as item;\n",
+            "pub fn call() { use crate::a::item; { use crate::b::*; fn needs<T: item::discouraged::Speculative>() {} } }\n",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"ext-outer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsyn = \"=2.0.119\"\n",
+                ),
+                ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+                ("src/a.rs", "pub mod item;\n"),
+                ("src/a/item.rs", "pub mod fs;\npub mod discouraged;\n"),
+                (
+                    "src/a/item/fs.rs",
+                    "pub fn symlink(_: &str, _: &str) -> u8 { 0 }\n",
+                ),
+                ("src/a/item/discouraged.rs", "pub trait Speculative {}\n"),
+                ("src/b.rs", b_src),
+                ("src/caller.rs", caller_src),
+            ],
+        );
+        let (m, out) = run_rust(dir.path(), &Config::default()).unwrap();
+        assert!(out.report.complete);
+        let cid = m
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/caller.rs")
+            .unwrap()
+            .id;
+        assert!(
+            !m.edges.iter().any(|e| e.from_file == cid
+                && (m.files[e.to_file.0 as usize].rel_path == "src/a/item/fs.rs"
+                    || m.files[e.to_file.0 as usize].rel_path == "src/a/item/discouraged.rs")),
+            "inner glob external alias must shadow outer scope without false first-party edges: {b_src}"
+        );
+    }
+
+    //    (c) Sibling and re-exported globs in the same lexical scope prefer definite internal bindings
+    //        over opaque external globs in any import order.
+    for (b_src, caller_src) in [
+        (
+            "pub use syn::parse_str as item;\n",
+            "pub fn call() { use crate::b::*; use crate::a::*; item::leaf::g(); }\n",
+        ),
+        (
+            "pub use syn::parse_str as item;\n",
+            "pub fn call() { use crate::a::*; use crate::b::*; item::leaf::g(); }\n",
+        ),
+        (
+            "pub use syn::parse_str as item;\npub use crate::a::*;\n",
+            "pub fn call() { use crate::b::*; item::leaf::g(); }\n",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"ext-sib-glob\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsyn = \"=2.0.119\"\n",
+                ),
+                ("src/lib.rs", "pub mod a;\npub mod b;\npub mod caller;\n"),
+                ("src/a.rs", "pub mod item;\n"),
+                ("src/a/item.rs", "pub mod leaf;\n"),
+                ("src/a/item/leaf.rs", "pub fn g() {}\n"),
+                ("src/b.rs", b_src),
+                ("src/caller.rs", caller_src),
+            ],
+        );
+        let (m, out) = run_rust(dir.path(), &Config::default()).unwrap();
+        assert!(out.report.complete);
+        let cid = m
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/caller.rs")
+            .unwrap()
+            .id;
+        let lid = m
+            .files
+            .iter()
+            .find(|f| f.rel_path == "src/a/item/leaf.rs")
+            .unwrap()
+            .id;
+        assert!(
+            m.edges
+                .iter()
+                .any(|e| e.from_file == cid && e.to_file == lid && e.kind == EdgeKind::Runtime),
+            "sibling/re-exported globs must prefer definite internal bindings over opaque externals: {caller_src}"
+        );
+    }
 }

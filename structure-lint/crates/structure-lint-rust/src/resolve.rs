@@ -646,6 +646,12 @@ fn lookup_block_scope_chain(
     None
 }
 
+/// Block-scope resolution follows one uniform zero-`rustc` rule for external bindings:
+/// explicit external aliases act as opaque external boundaries, while sibling/re-exported
+/// globs prefer definite internal bindings over opaque external globs (falling back to
+/// the opaque external boundary only when no definite internal binding exists in scope).
+/// Disambiguating the type-vs-value namespace of external crate or `std` items without
+/// loading sysroots or external `.rlib`s is an explicit non-goal.
 fn lookup_single_overlay(
     target: &LoadedTarget,
     scopes: &[ModuleScope],
@@ -656,18 +662,12 @@ fn lookup_single_overlay(
     if let Some(&aliased) = ov.mod_aliases.get(first) {
         return Some(RootModLookup::Found(aliased));
     }
-    if overlay_has_internal_type_sym(scopes, ov, first) {
-        return Some(RootModLookup::NotInternalMod);
-    }
-    if matches!(
-        overlay_external_namespace(ov, first),
-        Some(ExternalNamespace::Type | ExternalNamespace::Unknown)
-    ) {
+    if overlay_has_internal_type_sym(scopes, ov, first) || ov.external_bindings.contains(first) {
         return Some(RootModLookup::NotInternalMod);
     }
     match lookup_overlay_glob_type_ns(target, scopes, origin_mod, &ov.glob_sources, first) {
         GlobLookupResult::Definite(hit) => Some(hit),
-        GlobLookupResult::UnknownExternal => Some(RootModLookup::NotInternalMod),
+        GlobLookupResult::OpaqueExternal => Some(RootModLookup::NotInternalMod),
         GlobLookupResult::None => None,
     }
 }
@@ -679,16 +679,9 @@ fn overlay_has_internal_type_sym(scopes: &[ModuleScope], ov: &LocalOverlay, name
     scopes[*def_mod].local_type_defs.contains_key(def_name)
 }
 
-fn overlay_external_namespace(ov: &LocalOverlay, name: &str) -> Option<ExternalNamespace> {
-    if !ov.external_bindings.contains(name) {
-        return None;
-    }
-    Some(external_binding_namespace(&ov.external_sym_targets, name))
-}
-
 enum GlobLookupResult {
     Definite(RootModLookup),
-    UnknownExternal,
+    OpaqueExternal,
     None,
 }
 
@@ -701,7 +694,7 @@ fn lookup_overlay_glob_type_ns(
 ) -> GlobLookupResult {
     let mut visited: FxHashSet<(usize, Option<usize>)> = FxHashSet::default();
     let mut queue: VecDeque<(usize, Option<usize>)> = sources.iter().map(|&m| (m, None)).collect();
-    let mut saw_unknown_external = false;
+    let mut saw_opaque_external = false;
     while let Some((m, via_mod)) = queue.pop_front() {
         if !visited.insert((m, via_mod)) {
             continue;
@@ -710,13 +703,13 @@ fn lookup_overlay_glob_type_ns(
         if let GlobLookupResult::Definite(hit) = direct {
             return GlobLookupResult::Definite(hit);
         }
-        if matches!(direct, GlobLookupResult::UnknownExternal) {
-            saw_unknown_external = true;
+        if matches!(direct, GlobLookupResult::OpaqueExternal) {
+            saw_opaque_external = true;
         }
         push_visible_globs(target, scopes, origin_mod, m, via_mod, &mut queue);
     }
-    if saw_unknown_external {
-        return GlobLookupResult::UnknownExternal;
+    if saw_opaque_external {
+        return GlobLookupResult::OpaqueExternal;
     }
     GlobLookupResult::None
 }
@@ -780,14 +773,10 @@ fn module_exports_type_to(
             .pub_external_reexport_vis
             .get(name)
             .is_some_and(|&scope_mod| item_visible_from(target, origin_mod, via_mod, scope_mod));
-    if !has_visible_ext {
-        return GlobLookupResult::None;
+    if has_visible_ext {
+        return GlobLookupResult::OpaqueExternal;
     }
-    match external_binding_namespace(&scopes[m].external_sym_targets, name) {
-        ExternalNamespace::Type => GlobLookupResult::Definite(RootModLookup::NotInternalMod),
-        ExternalNamespace::Unknown => GlobLookupResult::UnknownExternal,
-        ExternalNamespace::NonType => GlobLookupResult::None,
-    }
+    GlobLookupResult::None
 }
 
 fn push_visible_globs(
@@ -810,545 +799,6 @@ fn push_visible_globs(
             queue.push_back((src, Some(m)));
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExternalNamespace {
-    Type,
-    NonType,
-    Unknown,
-}
-
-fn external_binding_namespace(
-    targets: &FxHashMap<String, Vec<String>>,
-    name: &str,
-) -> ExternalNamespace {
-    let Some(segs) = targets.get(name) else {
-        return ExternalNamespace::Unknown;
-    };
-    classify_external_namespace(segs)
-}
-
-fn classify_external_namespace(target_segs: &[String]) -> ExternalNamespace {
-    let Some(last) = target_segs.last() else {
-        return ExternalNamespace::Unknown;
-    };
-    if target_segs.len() == 1 {
-        return ExternalNamespace::Type;
-    }
-    if !matches!(target_segs[0].as_str(), "std" | "core" | "alloc") {
-        return ExternalNamespace::Unknown;
-    }
-    let rest = &target_segs[1..];
-    if is_known_std_type_or_mod_path(rest) || is_std_camel_case(last) {
-        return ExternalNamespace::Type;
-    }
-    if is_upper_const_name(last) || is_known_std_non_type_path(rest) {
-        return ExternalNamespace::NonType;
-    }
-    ExternalNamespace::Unknown
-}
-
-fn is_std_camel_case(ident: &str) -> bool {
-    let mut chars = ident.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_uppercase() && chars.any(|c| c.is_ascii_lowercase())
-}
-
-fn is_upper_const_name(ident: &str) -> bool {
-    let mut has_upper = false;
-    for ch in ident.chars() {
-        if ch.is_ascii_uppercase() {
-            has_upper = true;
-            continue;
-        }
-        if !ch.is_ascii_digit() && ch != '_' {
-            return false;
-        }
-    }
-    has_upper
-}
-
-fn is_known_std_type_or_mod_path(rest: &[String]) -> bool {
-    let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
-    match refs.as_slice() {
-        [top] => is_std_top_module(top),
-        ["primitive", sub] => is_rust_primitive_type(sub),
-        ["env", "consts"] | ["f16" | "f32" | "f64" | "f128", "consts"] => true,
-        ["ffi", leaf] => matches!(*leaf, "c_str" | "os_str") || is_std_c_type(leaf),
-        ["io", "prelude"] | ["os", "fd", "raw"] | ["os", "macos", "fs"] | ["os", "uefi", "env"] => {
-            true
-        }
-        ["os", "hermit", "io"] | ["os", "xous", "ffi" | "services"] => true,
-        ["os", sub] => is_std_os_module(sub),
-        ["os", "raw", leaf] => is_std_c_type(leaf),
-        ["os", os_mod, "raw", _] => is_std_os_module(os_mod),
-        ["os", "unix", sub] => matches!(
-            *sub,
-            "ffi" | "fs" | "io" | "net" | "prelude" | "process" | "raw" | "thread"
-        ),
-        ["os", "linux", sub] => matches!(*sub, "fs" | "net" | "process" | "raw"),
-        ["os", "windows", sub] => {
-            matches!(*sub, "ffi" | "fs" | "io" | "prelude" | "process" | "raw")
-        }
-        ["os", "wasi", sub] => matches!(*sub, "ffi" | "fs" | "io" | "net" | "prelude"),
-        ["os", "darwin" | "android" | "illumos" | "solaris", sub] => {
-            matches!(*sub, "fs" | "net" | "raw")
-        }
-        ["os", "freebsd" | "netbsd" | "openbsd" | "dragonfly", "raw"] => true,
-        ["collections", sub] => matches!(
-            *sub,
-            "binary_heap"
-                | "btree_map"
-                | "btree_set"
-                | "hash_map"
-                | "hash_set"
-                | "linked_list"
-                | "vec_deque"
-        ),
-        ["sync", sub] => matches!(*sub, "atomic" | "mpmc" | "mpsc" | "nonpoison" | "poison"),
-        ["prelude", sub] => matches!(
-            *sub,
-            "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024" | "v1"
-        ),
-        ["simd", sub] => matches!(*sub, "cmp" | "num" | "prelude" | "ptr"),
-        ["arch", sub] => is_std_arch_module(sub),
-        _ => false,
-    }
-}
-
-fn is_known_std_non_type_path(rest: &[String]) -> bool {
-    let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
-    match refs.as_slice() {
-        [mac] => is_known_std_top_macro(mac),
-        ["arch", item] => is_known_std_arch_macro(item),
-        ["mem", item] => is_known_std_mem_fn(item),
-        ["ptr", item] => is_known_std_ptr_fn(item),
-        ["hint", item] => matches!(
-            *item,
-            "assert_unchecked" | "black_box" | "spin_loop" | "unreachable_unchecked"
-        ),
-        ["cmp", item] => matches!(
-            *item,
-            "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key"
-        ),
-        ["convert", "identity"] | ["pin", "pin"] | ["task", "ready"] => true,
-        [
-            "fmt",
-            "format" | "format_args" | "from_fn" | "write" | "writeln",
-        ] => true,
-        ["any", "type_name" | "type_name_of_val"] => true,
-        ["array", "from_fn" | "from_mut" | "from_ref"] => true,
-        [
-            "char",
-            "decode_utf16" | "from_digit" | "from_u32" | "from_u32_unchecked",
-        ] => true,
-        ["future", "pending" | "poll_fn" | "ready"] => true,
-        ["iter", item] => matches!(
-            *item,
-            "empty"
-                | "from_fn"
-                | "once"
-                | "once_with"
-                | "repeat"
-                | "repeat_n"
-                | "repeat_with"
-                | "successors"
-                | "zip"
-        ),
-        ["fs", item] => is_known_std_fs_fn(item),
-        ["env", item] => is_known_std_env_fn(item),
-        ["thread", item] => matches!(
-            *item,
-            "available_parallelism"
-                | "current"
-                | "panicking"
-                | "park"
-                | "park_timeout"
-                | "scope"
-                | "sleep"
-                | "spawn"
-                | "yield_now"
-        ),
-        ["process", "abort" | "exit" | "id"] => true,
-        [
-            "panic",
-            "catch_unwind" | "panic_any" | "resume_unwind" | "set_hook" | "take_hook",
-        ] => true,
-        [
-            "io",
-            "copy" | "empty" | "pipe" | "read_to_string" | "repeat" | "sink" | "stderr" | "stdin"
-            | "stdout",
-        ] => true,
-        [
-            "str",
-            "from_utf8" | "from_utf8_mut" | "from_utf8_unchecked" | "from_utf8_unchecked_mut",
-        ] => true,
-        [
-            "slice",
-            "from_mut" | "from_raw_parts" | "from_raw_parts_mut" | "from_ref",
-        ] => true,
-        ["sync", "atomic", "compiler_fence" | "fence"] => true,
-        ["sync", "mpsc", "channel" | "sync_channel"] => true,
-        [
-            "os",
-            "unix",
-            "fs",
-            "chown" | "chroot" | "lchown" | "symlink",
-        ] => true,
-        ["os", "windows", "fs", "symlink_dir" | "symlink_file"] => true,
-        ["path", "absolute" | "is_separator"] => true,
-        _ => false,
-    }
-}
-
-fn is_known_std_top_macro(name: &str) -> bool {
-    matches!(
-        name,
-        "assert"
-            | "assert_eq"
-            | "assert_ne"
-            | "cfg"
-            | "column"
-            | "compile_error"
-            | "concat"
-            | "dbg"
-            | "debug_assert"
-            | "debug_assert_eq"
-            | "debug_assert_ne"
-            | "eprint"
-            | "eprintln"
-            | "file"
-            | "format"
-            | "format_args"
-            | "include"
-            | "include_bytes"
-            | "include_str"
-            | "is_x86_feature_detected"
-            | "line"
-            | "matches"
-            | "module_path"
-            | "option_env"
-            | "print"
-            | "println"
-            | "stringify"
-            | "thread_local"
-            | "todo"
-            | "unimplemented"
-            | "unreachable"
-            | "write"
-            | "writeln"
-    )
-}
-
-fn is_known_std_arch_macro(name: &str) -> bool {
-    matches!(name, "asm" | "global_asm" | "naked_asm")
-        || (name.starts_with("is_") && name.ends_with("_feature_detected"))
-}
-
-fn is_known_std_mem_fn(name: &str) -> bool {
-    matches!(
-        name,
-        "align_of"
-            | "align_of_val"
-            | "discriminant"
-            | "drop"
-            | "forget"
-            | "needs_drop"
-            | "offset_of"
-            | "replace"
-            | "size_of"
-            | "size_of_val"
-            | "swap"
-            | "take"
-            | "transmute"
-            | "transmute_copy"
-            | "variant_count"
-            | "zeroed"
-    )
-}
-
-fn is_known_std_ptr_fn(name: &str) -> bool {
-    matches!(
-        name,
-        "addr_of"
-            | "addr_of_mut"
-            | "copy"
-            | "copy_nonoverlapping"
-            | "dangling"
-            | "dangling_mut"
-            | "drop_in_place"
-            | "eq"
-            | "fn_addr_eq"
-            | "from_mut"
-            | "from_ref"
-            | "null"
-            | "null_mut"
-            | "read"
-            | "read_unaligned"
-            | "read_volatile"
-            | "replace"
-            | "slice_from_raw_parts"
-            | "slice_from_raw_parts_mut"
-            | "swap"
-            | "swap_nonoverlapping"
-            | "with_exposed_provenance"
-            | "with_exposed_provenance_mut"
-            | "without_provenance"
-            | "without_provenance_mut"
-            | "write"
-            | "write_bytes"
-            | "write_unaligned"
-            | "write_volatile"
-    )
-}
-
-fn is_known_std_fs_fn(name: &str) -> bool {
-    matches!(
-        name,
-        "canonicalize"
-            | "copy"
-            | "create_dir"
-            | "create_dir_all"
-            | "exists"
-            | "hard_link"
-            | "metadata"
-            | "read"
-            | "read_dir"
-            | "read_link"
-            | "read_to_string"
-            | "remove_dir"
-            | "remove_dir_all"
-            | "remove_file"
-            | "rename"
-            | "set_permissions"
-            | "soft_link"
-            | "symlink_metadata"
-            | "write"
-    )
-}
-
-fn is_known_std_env_fn(name: &str) -> bool {
-    matches!(
-        name,
-        "args"
-            | "args_os"
-            | "current_dir"
-            | "current_exe"
-            | "join_paths"
-            | "remove_var"
-            | "set_current_dir"
-            | "set_var"
-            | "split_paths"
-            | "temp_dir"
-            | "var"
-            | "var_os"
-            | "vars"
-            | "vars_os"
-    )
-}
-
-fn is_rust_primitive_type(name: &str) -> bool {
-    matches!(
-        name,
-        "bool"
-            | "char"
-            | "str"
-            | "f16"
-            | "f32"
-            | "f64"
-            | "f128"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-    )
-}
-
-fn is_std_c_type(name: &str) -> bool {
-    matches!(
-        name,
-        "c_char"
-            | "c_double"
-            | "c_float"
-            | "c_int"
-            | "c_long"
-            | "c_longlong"
-            | "c_ptrdiff_t"
-            | "c_schar"
-            | "c_short"
-            | "c_size_t"
-            | "c_ssize_t"
-            | "c_uchar"
-            | "c_uint"
-            | "c_ulong"
-            | "c_ulonglong"
-            | "c_ushort"
-            | "c_void"
-    )
-}
-
-fn is_std_top_module(name: &str) -> bool {
-    matches!(
-        name,
-        "alloc"
-            | "any"
-            | "arch"
-            | "array"
-            | "ascii"
-            | "async_iter"
-            | "backtrace"
-            | "borrow"
-            | "boxed"
-            | "bstr"
-            | "cell"
-            | "char"
-            | "clone"
-            | "cmp"
-            | "collections"
-            | "convert"
-            | "default"
-            | "env"
-            | "error"
-            | "f16"
-            | "f32"
-            | "f64"
-            | "f128"
-            | "ffi"
-            | "fmt"
-            | "fs"
-            | "future"
-            | "hash"
-            | "hint"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "intrinsics"
-            | "io"
-            | "isize"
-            | "iter"
-            | "marker"
-            | "mem"
-            | "net"
-            | "num"
-            | "ops"
-            | "option"
-            | "os"
-            | "panic"
-            | "pat"
-            | "path"
-            | "pin"
-            | "prelude"
-            | "primitive"
-            | "process"
-            | "ptr"
-            | "random"
-            | "range"
-            | "rc"
-            | "result"
-            | "simd"
-            | "slice"
-            | "str"
-            | "string"
-            | "sync"
-            | "task"
-            | "thread"
-            | "time"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "vec"
-    )
-}
-
-fn is_std_os_module(name: &str) -> bool {
-    matches!(
-        name,
-        "android"
-            | "cygwin"
-            | "darwin"
-            | "dragonfly"
-            | "emscripten"
-            | "espidf"
-            | "fd"
-            | "fortanix_sgx"
-            | "freebsd"
-            | "fuchsia"
-            | "haiku"
-            | "hermit"
-            | "horizon"
-            | "hurd"
-            | "illumos"
-            | "ios"
-            | "l4re"
-            | "linux"
-            | "macos"
-            | "netbsd"
-            | "nto"
-            | "nuttx"
-            | "openbsd"
-            | "raw"
-            | "redox"
-            | "rtems"
-            | "solaris"
-            | "solid"
-            | "trusty"
-            | "uefi"
-            | "unix"
-            | "vita"
-            | "vxworks"
-            | "wasi"
-            | "windows"
-            | "xous"
-    )
-}
-
-fn is_std_arch_module(name: &str) -> bool {
-    matches!(
-        name,
-        "aarch64"
-            | "arm"
-            | "arm64ec"
-            | "avr"
-            | "bpf"
-            | "csky"
-            | "hexagon"
-            | "loongarch32"
-            | "loongarch64"
-            | "m68k"
-            | "mips"
-            | "mips32r6"
-            | "mips64"
-            | "mips64r6"
-            | "msp430"
-            | "nvptx64"
-            | "powerpc"
-            | "powerpc64"
-            | "riscv32"
-            | "riscv64"
-            | "s390x"
-            | "sparc"
-            | "sparc64"
-            | "wasm32"
-            | "wasm64"
-            | "x86"
-            | "x86_64"
-    )
 }
 
 fn item_visible_from(
