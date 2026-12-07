@@ -31,7 +31,7 @@ const PLAYWRIGHT_SUMMARY_LINE_PATTERN =
   /^\s+(\d+)\s+(passed|failed|flaky|skipped|did not run|interrupted)(?:\s+\(([\d.]+)(ms|s|m|h)\))?$/
 
 const CARGO_RUNNING_PATTERN =
-  /^\s*Running\s+(?:unittests\s+)?([^\s(]+\.rs)\s+\([^)]*[/\\][^)]+\)\s*$/
+  /^\s*Running\s+(?:unittests\s+)?([^\s(]+)\s+\([^)]*[/\\]deps[/\\][^)]+\)\s*$/
 const CARGO_DOCTEST_PATTERN = /^\s{3}Doc-tests\s+([A-Za-z_][A-Za-z0-9_-]*)\s*$/
 const CARGO_RESULT_PATTERN =
   /^test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;\s+\d+\s+measured;\s+\d+\s+filtered out;\s+finished in\s+([\d.]+)s$/
@@ -90,15 +90,16 @@ interface FileDurationEntry {
  * `(stream, taskPrefix)`, keys file timing by `(stream, taskPrefix, fullPath)`, and omits
  * `slowest` if tracked files exceed 2,000.
  */
-interface CargoTaskQueue {
+interface CargoSplitQueue {
   readonly targets: string[]
   readonly results: { readonly stream: LogStreamName; readonly durationMs: number }[]
 }
 
 export function createTestTelemetryCollector(): TestTelemetryCollector {
   const scopes = new Map<string, ScopeState>()
-  const cargoQueues = new Map<string, CargoTaskQueue>()
-  let queuedCargoEntries = 0
+  const cargoCombinedTargets = new Map<string, string>()
+  const cargoSplitQueues = new Map<string, CargoSplitQueue>()
+  let queuedCargoSplitEntries = 0
   const fileDurations = new Map<string, FileDurationEntry>()
   let slowestOmittedDueToCap = false
 
@@ -380,73 +381,96 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     return true
   }
 
-  function getOrCreateCargoQueue(taskPrefix: string): CargoTaskQueue | undefined {
-    const existing = cargoQueues.get(taskPrefix)
+  function getOrCreateCargoSplitQueue(taskPrefix: string): CargoSplitQueue | undefined {
+    const existing = cargoSplitQueues.get(taskPrefix)
     if (existing !== undefined) return existing
-    if (cargoQueues.size >= MAX_TRACKED_SCOPES) {
+    if (cargoSplitQueues.size >= MAX_TRACKED_SCOPES) {
       hasUnreconciledRunner = true
       slowestOmittedDueToCap = true
       return undefined
     }
-    const created: CargoTaskQueue = { targets: [], results: [] }
-    cargoQueues.set(taskPrefix, created)
+    const created: CargoSplitQueue = { targets: [], results: [] }
+    cargoSplitQueues.set(taskPrefix, created)
     return created
   }
 
-  function pruneCargoQueue(taskPrefix: string, queue: CargoTaskQueue): void {
-    if (queue.targets.length === 0 && queue.results.length === 0) {
-      cargoQueues.delete(taskPrefix)
-    }
-  }
-
-  function pushCargoTarget(taskPrefix: string, target: string): void {
-    const queue = getOrCreateCargoQueue(taskPrefix)
-    if (queue === undefined) return
-    const pendingResult = queue.results.shift()
-    if (pendingResult !== undefined) {
-      queuedCargoEntries -= 1
-      recordFileDuration(pendingResult.stream, taskPrefix, target, pendingResult.durationMs, true)
-      pruneCargoQueue(taskPrefix, queue)
+  function recordCargoTarget(stream: LogStreamName, taskPrefix: string, target: string): void {
+    if (stream === 'combined') {
+      if (
+        !cargoCombinedTargets.has(taskPrefix) &&
+        cargoCombinedTargets.size >= MAX_TRACKED_SCOPES
+      ) {
+        hasUnreconciledRunner = true
+        slowestOmittedDueToCap = true
+        return
+      }
+      // Chronological log: a new heading ends any prior unmatched (e.g. harness = false) target.
+      cargoCombinedTargets.set(taskPrefix, target)
       return
     }
-    if (queuedCargoEntries >= MAX_TRACKED_SCOPES) {
+    const queue = getOrCreateCargoSplitQueue(taskPrefix)
+    if (queue === undefined) return
+    if (queuedCargoSplitEntries >= MAX_TRACKED_SCOPES) {
       hasUnreconciledRunner = true
       slowestOmittedDueToCap = true
       return
     }
     queue.targets.push(target)
-    queuedCargoEntries += 1
+    queuedCargoSplitEntries += 1
   }
 
-  function pushCargoResult(stream: LogStreamName, taskPrefix: string, durationMs: number): void {
-    const queue = getOrCreateCargoQueue(taskPrefix)
-    if (queue === undefined) return
-    const pendingTarget = queue.targets.shift()
-    if (pendingTarget !== undefined) {
-      queuedCargoEntries -= 1
-      recordFileDuration(stream, taskPrefix, pendingTarget, durationMs, true)
-      pruneCargoQueue(taskPrefix, queue)
+  function recordCargoResult(stream: LogStreamName, taskPrefix: string, durationMs: number): void {
+    if (stream === 'combined') {
+      const target = cargoCombinedTargets.get(taskPrefix)
+      if (target !== undefined) {
+        recordFileDuration(stream, taskPrefix, target, durationMs, true)
+        cargoCombinedTargets.delete(taskPrefix)
+      }
       return
     }
-    if (queuedCargoEntries >= MAX_TRACKED_SCOPES) {
+    const queue = getOrCreateCargoSplitQueue(taskPrefix)
+    if (queue === undefined) return
+    if (queuedCargoSplitEntries >= MAX_TRACKED_SCOPES) {
       hasUnreconciledRunner = true
       slowestOmittedDueToCap = true
       return
     }
     queue.results.push({ stream, durationMs })
-    queuedCargoEntries += 1
+    queuedCargoSplitEntries += 1
+  }
+
+  function pairCargoSplitQueue(taskPrefix: string, queue: CargoSplitQueue): void {
+    // On split stdout/stderr pipes, only pair timings when heading and result counts match 1:1;
+    // otherwise a harness = false target makes pairing ambiguous and timings are omitted.
+    if (queue.targets.length !== queue.results.length) return
+    for (let i = 0; i < queue.targets.length; i += 1) {
+      const target = queue.targets[i]
+      const result = queue.results[i]
+      if (target !== undefined && result !== undefined) {
+        recordFileDuration(result.stream, taskPrefix, target, result.durationMs, true)
+      }
+    }
+  }
+
+  function finalizeCargoSplitQueues(): void {
+    for (const [taskPrefix, queue] of cargoSplitQueues) {
+      pairCargoSplitQueue(taskPrefix, queue)
+    }
+    cargoSplitQueues.clear()
+    queuedCargoSplitEntries = 0
+    cargoCombinedTargets.clear()
   }
 
   function handleCargoLine(line: CleanedLogLine): boolean {
     const { stream, matchLine, taskPrefix } = line
     const running = CARGO_RUNNING_PATTERN.exec(matchLine)
     if (running?.[1] !== undefined) {
-      pushCargoTarget(taskPrefix, running[1])
+      recordCargoTarget(stream, taskPrefix, running[1])
       return true
     }
     const docTest = CARGO_DOCTEST_PATTERN.exec(matchLine)
     if (docTest?.[1] !== undefined) {
-      pushCargoTarget(taskPrefix, `doc-tests:${docTest[1]}`)
+      recordCargoTarget(stream, taskPrefix, `doc-tests:${docTest[1]}`)
       return true
     }
     const result = CARGO_RESULT_PATTERN.exec(matchLine)
@@ -461,7 +485,7 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
     skipped = addCount(skipped, cIgnored)
     reconciledTotal += cPass + cFail + cIgnored
     if (ms !== undefined) {
-      pushCargoResult(stream, taskPrefix, ms)
+      recordCargoResult(stream, taskPrefix, ms)
     }
     return true
   }
@@ -536,8 +560,7 @@ export function createTestTelemetryCollector(): TestTelemetryCollector {
         commitGoVerbose(scope, false)
       }
       scopes.clear()
-      cargoQueues.clear()
-      queuedCargoEntries = 0
+      finalizeCargoSplitQueues()
       const slowest = slowestOmittedDueToCap ? undefined : selectTopSlowest(fileDurations)
       const hasCounts = sawAnySummary
       const hasSlowest = slowest !== undefined && slowest.length > 0

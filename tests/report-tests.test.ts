@@ -426,6 +426,48 @@ describe('test runner telemetry extraction', () => {
       ])
     }
 
+    // Chronological Cargo log with harness = false target and non-.rs test path keeps every target aligned.
+    const cargoCustomChronological = scanTests(
+      [
+        '     Running tests/a_custom.rs (target/debug/deps/a_custom-111)',
+        '     Running tests/y_non_rs.rust (target/debug/deps/y_non_rs-222)',
+        'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s',
+        '     Running tests/z_standard.rs (target/debug/deps/z_standard-333)',
+        'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s',
+        '   Doc-tests demo',
+        'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s',
+      ].join('\n'),
+    ).telemetry
+    expect(cargoCustomChronological.derivedInputsCount).toBe(3)
+    expect(cargoCustomChronological.tests?.slowest).toEqual([
+      { path: 'tests/z_standard.rs', durationMs: 340 },
+      { path: 'tests/y_non_rs.rust', durationMs: 220 },
+      { path: 'doc-tests:demo', durationMs: 0 },
+    ])
+
+    // Split stdout/stderr Cargo run with a harness = false target omits ambiguous timings instead of shifting them.
+    const splitAmbiguousCollector = createTestTelemetryCollector()
+    const splitAmbiguousScanner = createLogScanner({ subscribers: [splitAmbiguousCollector] })
+    splitAmbiguousScanner.pushChunk(
+      'stderr',
+      [
+        '     Running tests/a_custom.rs (target/debug/deps/a_custom-111)',
+        '     Running tests/z_standard.rs (target/debug/deps/z_standard-333)',
+      ].join('\n') + '\n',
+    )
+    splitAmbiguousScanner.pushChunk(
+      'stdout',
+      'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s\n',
+    )
+    splitAmbiguousScanner.endStream('stderr')
+    splitAmbiguousScanner.endStream('stdout')
+    const splitAmbiguousScan = splitAmbiguousScanner.finalize()
+    const splitAmbiguous = splitAmbiguousCollector.finalize(
+      splitAmbiguousScan.scanIncompleteReason !== undefined,
+    )
+    expect(splitAmbiguous.derivedInputsCount).toBe(1)
+    expect(splitAmbiguous.tests?.slowest).toBeUndefined()
+
     // Preserving Turbo indentation for telemetry keeps indented prefixed warnings recognized.
     const turboWarn = scanTests(
       [
