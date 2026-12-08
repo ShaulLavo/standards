@@ -1,3 +1,4 @@
+use crate::magic_numbers::{GoMagicNumberFacts, extract_go_magic_numbers};
 use crate::modfile::{decode_go_string_bytes, decode_go_string_literal};
 use crate::string_domains::{GoStringDomainFacts, extract_string_domains};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -123,6 +124,7 @@ pub struct GoFileFacts {
     pub var_writes: Vec<GoVarWrite>,
     pub type_edges: Vec<GoTypeEdge>,
     pub string_domains: GoStringDomainFacts,
+    pub magic_numbers: GoMagicNumberFacts,
 }
 
 type LocalTypeMap = FxHashMap<String, (Option<String>, String)>;
@@ -292,6 +294,7 @@ pub fn extract_go_file(
     }
 
     facts.string_domains = extract_string_domains(root, src, rel_path);
+    facts.magic_numbers = extract_go_magic_numbers(root, src);
 
     Ok(facts)
 }

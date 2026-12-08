@@ -31,6 +31,7 @@ pub fn run_go_rules(ws: &LoadedGoWorkspace, config: &Config) -> Vec<Finding> {
     run_wide_injection(ws, &index, config, &mut findings);
     run_duplicate_type(ws, config, &mut findings);
     run_scattered_string_domain(ws, &mut findings);
+    run_magic_numeric_branch(ws, &mut findings);
     findings
 }
 
@@ -818,6 +819,47 @@ fn emit_package_string_domains(
             at: format!("{first_file}:{first_line}"),
             notes,
             body: Vec::new(),
+        });
+    }
+}
+
+fn run_magic_numeric_branch(ws: &LoadedGoWorkspace, out: &mut Vec<Finding>) {
+    const MAX_NOTES: usize = 8;
+    for file in &ws.files {
+        let sites = &file.facts.magic_numbers.branch_sites;
+        if sites.is_empty() {
+            continue;
+        }
+        let total = u32::try_from(sites.len()).expect("site count fits in u32");
+        let first_line = sites.values().map(|s| s.line).min().unwrap_or(1);
+        let mut sorted: Vec<(u32, &str, &str)> = sites
+            .values()
+            .map(|s| (s.line, s.context, s.raw.as_str()))
+            .collect();
+        sorted.sort_by_key(|(l, _, _)| *l);
+        let notes: Vec<String> = sorted
+            .iter()
+            .take(MAX_NOTES)
+            .map(|(line, ctx, raw)| format!("{}:{line}: raw literal {raw} in {ctx}", file.rel_path))
+            .collect();
+        let mut body = Vec::new();
+        if sorted.len() > MAX_NOTES {
+            body.push(format!("and {} more sites", sorted.len() - MAX_NOTES));
+        }
+        out.push(Finding {
+            rule: "magic-numeric-branch".to_string(),
+            language: Language::Go,
+            key: scoped_key(Language::Go, "", file.rel_path.clone()),
+            measure: total,
+            unit: "sites".to_string(),
+            title: format!(
+                "`{}` branches on raw integer literals ({})",
+                file.rel_path,
+                plural(sites.len(), "site", "sites")
+            ),
+            at: format!("{}:{first_line}", file.rel_path),
+            notes,
+            body,
         });
     }
 }

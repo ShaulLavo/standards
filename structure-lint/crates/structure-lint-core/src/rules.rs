@@ -216,6 +216,22 @@ pub const RULES: &[RuleSpec] = &[
         fix: "Define the domain values once in a typed constant object or enum (TypeScript `as const` object or `enum`; Go typed `const` / `iota` enum) in the owning package and reference those constants instead of raw string literals.",
     },
     RuleSpec {
+        id: "magic-atomic-literal",
+        unit: "sites",
+        languages: TS_ONLY,
+        options: &[],
+        summary: "A raw integer or BigInt literal is used as a state, sentinel, bitmask, non-zero slot index, or return-value equality check in an Atomics operation.",
+        fix: "Define SharedArrayBuffer states, sentinels, bitmasks, and word offsets once in an `as const` object or named `const` and reference that symbol in Atomics calls and comparisons.",
+    },
+    RuleSpec {
+        id: "magic-numeric-branch",
+        unit: "sites",
+        languages: TS_GO,
+        options: &[],
+        summary: "A switch, if/else-if chain, or logical equality chain branches on three or more distinct raw integer or BigInt literals for the same target.",
+        fix: "Define discrete numeric states, opcodes, errnos, and protocol codes once in named constants or enums (TypeScript `as const` object or `enum`; Go typed `const` / `iota`) and branch on those symbols instead of raw numbers.",
+    },
+    RuleSpec {
         id: "wide-directory",
         unit: "entries",
         languages: ALL_LANGS,

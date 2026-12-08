@@ -1,3 +1,4 @@
+use crate::magic_numbers::TsMagicNumberFacts;
 use crate::string_domains::TsStringDomainFacts;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::PathBuf;
@@ -277,4 +278,5 @@ pub struct FileFacts {
     /// Wrapped component alias (e.g. `export default memo(MyComp)` -> `"MyComp"`).
     pub component_wrappers: FxHashMap<String, String>,
     pub string_domains: TsStringDomainFacts,
+    pub magic_numbers: TsMagicNumberFacts,
 }

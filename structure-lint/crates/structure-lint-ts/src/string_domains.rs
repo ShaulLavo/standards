@@ -20,8 +20,7 @@ pub struct TsStringDomainFacts {
     pub cluster_evidenced: FxHashSet<String>,
 }
 
-pub fn extract_string_domains(program: &mut Program<'_>, lines: &LineIndex) -> TsStringDomainFacts {
-    StripOptimizerMetadata.visit_program(program);
+pub fn extract_string_domains(program: &Program<'_>, lines: &LineIndex) -> TsStringDomainFacts {
     let mut visitor = DomainVisitor {
         lines,
         facts: TsStringDomainFacts::default(),
@@ -34,7 +33,7 @@ pub fn extract_string_domains(program: &mut Program<'_>, lines: &LineIndex) -> T
 
 /// Clears comment-derived and optimizer-only metadata (`pure`, `pife`) so `ContentEq` compares
 /// pure AST structure without splitting identical targets on `/*#__PURE__*/` or `/*@__NO_SIDE_EFFECTS__*/`.
-struct StripOptimizerMetadata;
+pub(crate) struct StripOptimizerMetadata;
 
 impl<'a> VisitMut<'a> for StripOptimizerMetadata {
     fn visit_call_expression(&mut self, it: &mut CallExpression<'a>) {
@@ -203,12 +202,12 @@ impl DomainVisitor<'_> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct TargetBucket<'a> {
+pub(crate) struct TargetBucket<'a> {
     kind: Discriminant<Expression<'a>>,
     hint: Option<&'a str>,
 }
 
-fn target_bucket<'a>(expr: &Expression<'a>) -> TargetBucket<'a> {
+pub(crate) fn target_bucket<'a>(expr: &Expression<'a>) -> TargetBucket<'a> {
     let hint = match expr {
         Expression::Identifier(id) => Some(id.name.as_str()),
         Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
@@ -221,11 +220,11 @@ fn target_bucket<'a>(expr: &Expression<'a>) -> TargetBucket<'a> {
     }
 }
 
-fn span_key(span: oxc_span::Span) -> (u32, u32) {
+pub(crate) fn span_key(span: oxc_span::Span) -> (u32, u32) {
     (span.start, span.end)
 }
 
-fn is_eq_op(op: BinaryOperator) -> bool {
+pub(crate) fn is_eq_op(op: BinaryOperator) -> bool {
     matches!(
         op,
         BinaryOperator::StrictEquality
@@ -235,7 +234,7 @@ fn is_eq_op(op: BinaryOperator) -> bool {
     )
 }
 
-fn matches_chain_cmp(chain_op: LogicalOperator, op: BinaryOperator) -> bool {
+pub(crate) fn matches_chain_cmp(chain_op: LogicalOperator, op: BinaryOperator) -> bool {
     match chain_op {
         LogicalOperator::Or => {
             matches!(
@@ -251,7 +250,7 @@ fn matches_chain_cmp(chain_op: LogicalOperator, op: BinaryOperator) -> bool {
     }
 }
 
-fn unwrap_parens<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
+pub(crate) fn unwrap_parens<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
     while let Expression::ParenthesizedExpression(paren) = expr {
         expr = &paren.expression;
     }

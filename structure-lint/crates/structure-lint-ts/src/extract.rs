@@ -4,11 +4,12 @@ use crate::extract_body::{
     unwrap_component_expr, wrapped_component_ident,
 };
 use crate::facts::*;
+use crate::magic_numbers::extract_magic_numbers;
 use crate::sfc::{extract_sfc_script, is_sfc_path};
-use crate::string_domains::extract_string_domains;
+use crate::string_domains::{StripOptimizerMetadata, extract_string_domains};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
-use oxc_ast_visit::Visit;
+use oxc_ast_visit::{Visit, VisitMut};
 use oxc_parser::Parser;
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
@@ -101,6 +102,7 @@ pub fn extract_file(
         )));
     }
 
+    StripOptimizerMetadata.visit_program(&mut parsed.program);
     let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
     let lines = LineIndex::new(&source_text);
     let is_jsx = source_type.is_jsx();
@@ -140,6 +142,7 @@ pub fn extract_file(
         fn_return_types: FxHashMap::default(),
         component_wrappers: FxHashMap::default(),
         string_domains: Default::default(),
+        magic_numbers: Default::default(),
     };
 
     let literal_spans = collect_literal_spans(&parsed.program);
@@ -152,7 +155,8 @@ pub fn extract_file(
         &mut facts,
     );
     analyze_file_body(&parsed.program, &source_text, &lines, &semantic, &mut facts);
-    facts.string_domains = extract_string_domains(&mut parsed.program, &lines);
+    facts.string_domains = extract_string_domains(&parsed.program, &lines);
+    facts.magic_numbers = extract_magic_numbers(&parsed.program, &source_text, &lines, &semantic);
     if !facts.is_module {
         facts.type_shapes.clear();
     }

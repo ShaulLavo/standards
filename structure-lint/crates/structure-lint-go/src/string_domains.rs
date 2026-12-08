@@ -240,7 +240,7 @@ fn is_string_literal(node: Node<'_>) -> bool {
     )
 }
 
-fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
+pub(crate) fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
     while node.kind() == "parenthesized_expression" {
         let mut cursor = node.walk();
         let inner = node
@@ -254,14 +254,14 @@ fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
-fn binary_op<'a>(bin: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
+pub(crate) fn binary_op<'a>(bin: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
     bin.child_by_field_name("operator")?.utf8_text(src).ok()
 }
 
 /// Normalizes a target expression by stripping outer parentheses and emitting non-extra AST tokens
 /// in order, preserving nested grouping parentheses and verbatim literal contents (e.g.,
 /// `m[(i+j)*k]` stays distinct from `m[i+j*k]`, and `m["a b"]` stays distinct from `m["a  b"]`).
-fn normalize_target(node: Node<'_>, src: &[u8]) -> Option<String> {
+pub(crate) fn normalize_target(node: Node<'_>, src: &[u8]) -> Option<String> {
     let root = unwrap_parens(node);
     let mut tokens: Vec<&str> = Vec::new();
     let mut stack: Vec<Node<'_>> = vec![root];

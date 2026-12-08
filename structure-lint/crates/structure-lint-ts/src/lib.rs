@@ -2,6 +2,7 @@ pub mod analyze;
 pub mod extract;
 pub mod extract_body;
 pub mod facts;
+pub mod magic_numbers;
 pub mod projects;
 pub mod sfc;
 pub mod string_domains;
