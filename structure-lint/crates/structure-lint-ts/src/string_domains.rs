@@ -103,18 +103,13 @@ impl<'a> Visit<'a> for BranchVisitor<'_> {
         let mut num_lits: Vec<ExtractedNum> = Vec::new();
         for case in &sw.cases {
             if let Some(test) = &case.test {
-                if !skip_str_cases && let Some((val, start)) = decode_eligible_string(test) {
-                    str_distinct.insert(val.clone());
-                    self.string_facts.discriminators.push(TsStringDisc {
-                        value: val,
-                        line: self.lines.line_of(start),
-                    });
-                } else if let Some(num) = extract_numeric_lit(test, self.source, self.lines) {
-                    num_distinct.insert(num.key.clone());
-                    num_lits.push(num);
-                } else {
-                    self.visit_expression(test);
-                }
+                self.classify_switch_case_test(
+                    test,
+                    skip_str_cases,
+                    &mut str_distinct,
+                    &mut num_distinct,
+                    &mut num_lits,
+                );
             }
             for stmt in &case.consequent {
                 self.visit_statement(stmt);
@@ -176,6 +171,30 @@ impl<'a> Visit<'a> for BranchVisitor<'_> {
 }
 
 impl BranchVisitor<'_> {
+    fn classify_switch_case_test<'a>(
+        &mut self,
+        test: &Expression<'a>,
+        skip_str_cases: bool,
+        str_distinct: &mut BTreeSet<String>,
+        num_distinct: &mut BTreeSet<TsNumKey>,
+        num_lits: &mut Vec<ExtractedNum>,
+    ) {
+        if !skip_str_cases && let Some((val, start)) = decode_eligible_string(test) {
+            str_distinct.insert(val.clone());
+            self.string_facts.discriminators.push(TsStringDisc {
+                value: val,
+                line: self.lines.line_of(start),
+            });
+            return;
+        }
+        if let Some(num) = extract_numeric_lit(test, self.source, self.lines) {
+            num_distinct.insert(num.key.clone());
+            num_lits.push(num);
+            return;
+        }
+        self.visit_expression(test);
+    }
+
     fn collect_logical_chain<'b, 'a>(
         &mut self,
         root: &'b LogicalExpression<'a>,

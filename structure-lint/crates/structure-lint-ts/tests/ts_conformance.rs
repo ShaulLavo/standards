@@ -2912,6 +2912,21 @@ export { realStore as "*" };
 "#,
             ),
             (
+                "src/cjs_core.cts",
+                r#"export const store = Atomics.store;
+module.exports = { store(_a: Int32Array, _i: number, _v: number) {} };
+"#,
+            ),
+            (
+                "src/cjs_consumer.cts",
+                r#"import legacy = require("./cjs_core.cjs");
+
+export function callCjs(a: Int32Array) {
+  legacy.store(a, 0, 1);
+}
+"#,
+            ),
+            (
                 "src/barrel.ts",
                 r#"export { atomicsStore, atomicsLoad, atomicsCas, atomicsAdd, atomicsWaitAsync } from "./core";
 export type { atomicsStore as TypeReexportStore } from "./core";

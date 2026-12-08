@@ -304,7 +304,7 @@ fn record_ts_import_equals(
         bindings: vec![ImportedBinding {
             local: local.clone(),
             imported: "*".to_string(),
-            is_namespace: true,
+            kind: BindingKind::CommonJsRequire,
             is_type_only: imp_eq.import_kind.is_type(),
             used_as_value: is_val,
             used_in_decorator_metadata: metadata_used.contains(&local),
@@ -366,7 +366,7 @@ fn record_import(
                     used_in_decorator_metadata: metadata_used.contains(&local),
                     local,
                     imported,
-                    is_namespace: false,
+                    kind: BindingKind::Named,
                     is_type_only: type_only,
                 });
             }
@@ -377,7 +377,7 @@ fn record_import(
                     used_in_decorator_metadata: metadata_used.contains(&local),
                     local,
                     imported: "default".to_string(),
-                    is_namespace: false,
+                    kind: BindingKind::Named,
                     is_type_only: imp.import_kind.is_type(),
                 });
             }
@@ -388,7 +388,7 @@ fn record_import(
                     used_in_decorator_metadata: metadata_used.contains(&local),
                     local,
                     imported: "*".to_string(),
-                    is_namespace: true,
+                    kind: BindingKind::Namespace,
                     is_type_only: imp.import_kind.is_type(),
                 });
             }
@@ -430,7 +430,7 @@ fn record_export_from(exp: &ExportFromDeclaration<'_>, lines: &LineIndex, facts:
         bindings.push(ImportedBinding {
             local: s.exported.name().to_string(),
             imported: s.local.name().to_string(),
-            is_namespace: false,
+            kind: BindingKind::Named,
             is_type_only: type_only,
             used_as_value: !type_only,
             used_in_decorator_metadata: false,
@@ -458,7 +458,7 @@ fn record_export_all(exp: &ExportAllDeclaration<'_>, lines: &LineIndex, facts: &
             vec![ImportedBinding {
                 local: exported.name().to_string(),
                 imported: "*".to_string(),
-                is_namespace: true,
+                kind: BindingKind::Namespace,
                 is_type_only: type_only,
                 used_as_value: !type_only,
                 used_in_decorator_metadata: false,
