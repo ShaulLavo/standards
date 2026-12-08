@@ -562,6 +562,114 @@ func IsOpen(state string) bool {
 	if !bytes.Equal(afterCorrupt, shrunkBytes) {
 		t.Fatalf("corrupt cache run mutated baseline")
 	}
+
+	// 6. Go magic-numeric-branch threshold crossing, over-allowance growth, partial shrink, and threshold drop.
+	t.Setenv("XDG_CACHE_HOME", cache)
+	verifyGoMagicNumericBranch(t)
+}
+
+func renderNumericSwitchGo(count int) string {
+	var b strings.Builder
+	b.WriteString("package state\n\nfunc Label(code int) string {\n\tswitch code {\n")
+	for i := range count {
+		b.WriteString("\tcase ")
+		b.WriteString(string(rune('0' + i)))
+		b.WriteString(":\n\t\treturn \"s")
+		b.WriteString(string(rune('0' + i)))
+		b.WriteString("\"\n")
+	}
+	b.WriteString("\tdefault:\n\t\treturn \"other\"\n\t}\n}\n")
+	return b.String()
+}
+
+func verifyGoMagicNumericBranch(t *testing.T) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+
+	// Threshold crossing (2 -> 3 unlisted) and over-allowance growth (3 -> 4).
+	growthDir := t.TempDir()
+	writeTestFiles(t, growthDir, map[string]string{
+		"go.mod":   "module example.com/state\n\ngo 1.26.0\n",
+		"state.go": renderNumericSwitchGo(2),
+	})
+	if code := run([]string{"structure", "--cwd", growthDir}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
+		t.Fatalf("expected 2-case Go switch pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	writeTestFiles(t, growthDir, map[string]string{"state.go": renderNumericSwitchGo(3)})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", growthDir}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitFindings || !strings.Contains(stdout.String(), "magic-numeric-branch [go] state.go: measures 3 and has no baseline entry") {
+		t.Fatalf("expected 2 -> 3 unbaselined finding, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	writeTestFiles(t, growthDir, map[string]string{
+		".baselines/structure-go.json": "{\n  \"entries\": [\n    {\n      \"key\": \"magic-numeric-branch [go] state.go\",\n      \"allowance\": 3,\n      \"reason\": \"replace numeric switch literals with named consts\"\n    }\n  ]\n}\n",
+	})
+	initTestGitRepo(t, growthDir)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", growthDir}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
+		t.Fatalf("expected baselined 3-case switch pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	writeTestFiles(t, growthDir, map[string]string{"state.go": renderNumericSwitchGo(4)})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", growthDir}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitFindings || !strings.Contains(stdout.String(), "magic-numeric-branch [go] state.go: measures 4, above its allowance of 3") {
+		t.Fatalf("expected 3 -> 4 growth failure, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Partial shrink (4 -> 3) and threshold drop (3 -> absent).
+	shrinkDir := t.TempDir()
+	shrinkBaseline := filepath.Join(shrinkDir, ".baselines", "structure-go.json")
+	writeTestFiles(t, shrinkDir, map[string]string{
+		"go.mod":                       "module example.com/state\n\ngo 1.26.0\n",
+		"state.go":                     renderNumericSwitchGo(4),
+		".baselines/structure-go.json": "{\n  \"entries\": [\n    {\n      \"key\": \"magic-numeric-branch [go] state.go\",\n      \"allowance\": 4,\n      \"reason\": \"replace numeric switch literals with named consts\"\n    }\n  ]\n}\n",
+	})
+	initTestGitRepo(t, shrinkDir)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", shrinkDir}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
+		t.Fatalf("expected baselined 4-case switch pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	writeTestFiles(t, shrinkDir, map[string]string{"state.go": renderNumericSwitchGo(3)})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", shrinkDir, "--shrink"}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
+		t.Fatalf("expected 4 -> 3 --shrink pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	partialBytes, err := os.ReadFile(shrinkBaseline) // #nosec G304 -- Test-owned baseline path.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(partialBytes), `"allowance": 3`) {
+		t.Fatalf("expected shrunk allowance 3, got:\n%s", string(partialBytes))
+	}
+
+	writeTestFiles(t, shrinkDir, map[string]string{"state.go": renderNumericSwitchGo(2)})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", shrinkDir, "--shrink"}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
+		t.Fatalf("expected 3 -> absent --shrink pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	clearedBytes, err := os.ReadFile(shrinkBaseline) // #nosec G304 -- Test-owned baseline path.
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Entries []struct {
+			Key string `json:"key"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(clearedBytes, &parsed); err != nil {
+		t.Fatalf("unmarshal cleared baseline: %v", err)
+	}
+	if len(parsed.Entries) != 0 {
+		t.Fatalf("expected empty entries after dropping below threshold, got:\n%s", string(clearedBytes))
+	}
 }
 
 func writeTestFiles(t *testing.T, root string, files map[string]string) {

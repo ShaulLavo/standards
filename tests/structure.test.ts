@@ -87,7 +87,7 @@ test(
     const result = runStructure(dir)
     expect(result).toMatchObject({ exitCode: 0 })
     expect(result.stdout).toContain(
-      'standards structure: structure-lint 0.1.3 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.4 checked 2 files, no findings.',
     )
     expect(existsSync(join(cache, 'standards'))).toBe(true)
   },
@@ -107,7 +107,7 @@ test(
     })
     const result = runStructure(dir)
     expect(result).toMatchObject({ exitCode: 0 })
-    expect(result.stdout).toContain('structure-lint 0.1.3 checked 1 file, no findings.')
+    expect(result.stdout).toContain('structure-lint 0.1.4 checked 1 file, no findings.')
   },
   DOWNLOAD_CAP_MS,
 )
@@ -166,7 +166,7 @@ test(
     expect(allowed.exitCode).toBe(0)
     expect(allowed.stdout).toContain('1 allowed by .baselines/structure.json')
     expect(allowed.stdout).toContain(
-      'standards structure: structure-lint 0.1.3 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.4 checked 2 files, no findings.',
     )
 
     // Pure line shift inside the cycle keeps the same key and edge measure -> still passes.
@@ -308,6 +308,138 @@ test(
     const updatedBaseline = readFileSync(join(dir, '.baselines/structure.json'), 'utf8')
     expect(updatedBaseline).toContain('"key": "scattered-string-domain .::open"')
     expect(updatedBaseline).toContain('"allowance": 2')
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+function renderNumericSwitchTs(count: number): string {
+  const cases = Array.from({ length: count }, (_, idx) => `    case ${idx}: return 's${idx}'`)
+  return ['export function label(code: number): string {', '  switch (code) {']
+    .concat(cases, ["    default: return 'other'", '  }', '}', ''])
+    .join('\n')
+}
+
+function renderAtomicsSitesTs(count: number): string {
+  const ops = Array.from({ length: count }, (_, idx) => `  Atomics.store(buf, 0, ${idx + 1})`)
+  return ['export function signal(buf: Int32Array): void {'].concat(ops, ['}', '']).join('\n')
+}
+
+test(
+  'magic-atomic-literal and magic-numeric-branch enforce threshold crossing, over-allowance growth, partial shrink, and threshold drop',
+  () => {
+    const growthDir = join(scratch, 'magic-numbers-growth')
+    writeFiles(growthDir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/state.ts': renderNumericSwitchTs(2),
+      'src/atomics.ts': renderAtomicsSitesTs(0),
+    })
+    expect(runStructure(growthDir).exitCode).toBe(0)
+
+    // Crossing the 3-literal numeric branch threshold (2 -> 3) and adding raw Atomics literals fails unbaselined.
+    writeFiles(growthDir, {
+      'src/state.ts': renderNumericSwitchTs(3),
+      'src/atomics.ts': renderAtomicsSitesTs(2),
+    })
+    const unbaselined = runStructure(growthDir)
+    expect(unbaselined.exitCode).toBe(1)
+    expect(unbaselined.stdout).toContain(
+      'magic-numeric-branch src/state.ts: measures 3 and has no baseline entry',
+    )
+    expect(unbaselined.stdout).toContain(
+      'magic-atomic-literal src/atomics.ts: measures 2 and has no baseline entry',
+    )
+
+    writeFiles(growthDir, {
+      '.baselines/structure.json': `${JSON.stringify(
+        {
+          entries: [
+            {
+              key: 'magic-atomic-literal src/atomics.ts',
+              allowance: 2,
+              reason: 'replace raw Atomics literals with named state constants',
+            },
+            {
+              key: 'magic-numeric-branch src/state.ts',
+              allowance: 3,
+              reason: 'replace numeric switch literals with named state constants',
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+    })
+    initGitRepo(growthDir)
+    expect(runStructure(growthDir).exitCode).toBe(0)
+
+    // Growing above allowance (3 -> 4 for branch, 2 -> 3 for Atomics) fails.
+    writeFiles(growthDir, {
+      'src/state.ts': renderNumericSwitchTs(4),
+      'src/atomics.ts': renderAtomicsSitesTs(3),
+    })
+    const grown = runStructure(growthDir)
+    expect(grown.exitCode).toBe(1)
+    expect(grown.stdout).toContain(
+      'magic-numeric-branch src/state.ts: measures 4, above its allowance of 3',
+    )
+    expect(grown.stdout).toContain(
+      'magic-atomic-literal src/atomics.ts: measures 3, above its allowance of 2',
+    )
+
+    // Partial shrink (4 -> 3, 3 -> 2) and threshold drop (3 -> absent, 2 -> absent) ratchet cleanly.
+    const shrinkDir = join(scratch, 'magic-numbers-shrink')
+    writeFiles(shrinkDir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/state.ts': renderNumericSwitchTs(4),
+      'src/atomics.ts': renderAtomicsSitesTs(3),
+      '.baselines/structure.json': `${JSON.stringify(
+        {
+          entries: [
+            {
+              key: 'magic-atomic-literal src/atomics.ts',
+              allowance: 3,
+              reason: 'replace raw Atomics literals with named state constants',
+            },
+            {
+              key: 'magic-numeric-branch src/state.ts',
+              allowance: 4,
+              reason: 'replace numeric switch literals with named state constants',
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+    })
+    initGitRepo(shrinkDir)
+    expect(runStructure(shrinkDir).exitCode).toBe(0)
+
+    writeFiles(shrinkDir, {
+      'src/state.ts': renderNumericSwitchTs(3),
+      'src/atomics.ts': renderAtomicsSitesTs(2),
+    })
+    expect(runStructure(shrinkDir, ['--shrink']).exitCode).toBe(0)
+    const partial = JSON.parse(readFileSync(join(shrinkDir, '.baselines/structure.json'), 'utf8'))
+    expect(partial.entries).toEqual([
+      {
+        key: 'magic-atomic-literal src/atomics.ts',
+        allowance: 2,
+        reason: 'replace raw Atomics literals with named state constants',
+      },
+      {
+        key: 'magic-numeric-branch src/state.ts',
+        allowance: 3,
+        reason: 'replace numeric switch literals with named state constants',
+      },
+    ])
+
+    writeFiles(shrinkDir, {
+      'src/state.ts': renderNumericSwitchTs(2),
+      'src/atomics.ts': renderAtomicsSitesTs(0),
+    })
+    expect(runStructure(shrinkDir, ['--shrink']).exitCode).toBe(0)
+    const cleared = JSON.parse(readFileSync(join(shrinkDir, '.baselines/structure.json'), 'utf8'))
+    expect(cleared.entries).toEqual([])
   },
   DOWNLOAD_CAP_MS,
 )
@@ -511,7 +643,7 @@ test('blank finding key fails closed before judgeBaseline --shrink and leaves ba
 test(
   'structurePreflight reports pinned readiness offline and --managed enforces scope-only structure-lint.toml',
   () => {
-    expect(structurePreflight(scratch)).toContain('structure-lint 0.1.3')
+    expect(structurePreflight(scratch)).toContain('structure-lint 0.1.4')
     expect(structurePreflight(scratch)).toContain('managed mode, default rules')
 
     const emptyKeyDir = join(scratch, 'empty-toml-key')

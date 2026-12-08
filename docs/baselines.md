@@ -2,13 +2,13 @@
 
 `standards dupes`, `standards structure`, and `checkgate structure` run in zero mode by default: any finding fails. A repository with existing debt records it in a baseline file, and the gate then fails on anything the file doesn't allow.
 
-| Gate                  | Baseline file                        | Key                                                                                   | Measure                                                           |
-| --------------------- | ------------------------------------ | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `dupes`               | `.baselines/dupes.json`              | jscpd's clone fingerprint (`jscpdCloneHash/v1`)                                       | clone pairs sharing that fingerprint                              |
-| `standards structure` | `<dir>/.baselines/structure.json`    | the rule and structure-lint's own TS key, such as `scattered-string-domain .::open`   | the rule's measured value, such as comparison sites or line count |
-| `checkgate structure` | `<dir>/.baselines/structure-go.json` | the rule and structure-lint's own Go key, such as `scattered-string-domain [go] p::k` | the rule's measured value, such as comparison sites or line count |
+| Gate                  | Baseline file                        | Key                                                                                                                                                            | Measure                                                           |
+| --------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `dupes`               | `.baselines/dupes.json`              | jscpd's clone fingerprint (`jscpdCloneHash/v1`)                                                                                                                | clone pairs sharing that fingerprint                              |
+| `standards structure` | `<dir>/.baselines/structure.json`    | the rule and structure-lint's own TS key, such as `scattered-string-domain .::open`, `magic-atomic-literal src/ipc.ts`, or `magic-numeric-branch src/state.ts` | the rule's measured value, such as comparison sites or line count |
+| `checkgate structure` | `<dir>/.baselines/structure-go.json` | the rule and structure-lint's own Go key, such as `scattered-string-domain [go] p::k` or `magic-numeric-branch [go] state.go`                                  | the rule's measured value, such as comparison sites or line count |
 
-Keys depend on content, not position, so moving code without changing it keeps its key and measure.
+Keys depend on content or relative file path, not line numbers, so shifting lines inside a file keeps its key and measure. For per-file site rules (`magic-atomic-literal` and `magic-numeric-branch`), the measure is the net count of flagged sites in that file: lowering the count ratchets under `--shrink` (and dropping a numeric branch cluster below its 3-literal threshold removes the entry), while renaming the file changes its key and 1-for-1 intra-file literal swaps keep the same net count.
 
 ## The file
 
