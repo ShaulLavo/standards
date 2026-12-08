@@ -635,18 +635,39 @@ func verifyGoMagicNumericBranch(t *testing.T) {
 		t.Fatalf("expected baselined 4-case switch pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
+	type baselineEntry struct {
+		Key       string `json:"key"`
+		Allowance int    `json:"allowance"`
+		Reason    string `json:"reason"`
+	}
+	type baselineDoc struct {
+		Entries []baselineEntry `json:"entries"`
+	}
+	readBaseline := func(path string) baselineDoc {
+		t.Helper()
+		raw, err := os.ReadFile(path) // #nosec G304 -- Test-owned baseline path.
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc baselineDoc
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal baseline %s: %v", path, err)
+		}
+		if doc.Entries == nil {
+			t.Fatalf("expected explicit JSON array for entries, got:\n%s", string(raw))
+		}
+		return doc
+	}
+
 	writeTestFiles(t, shrinkDir, map[string]string{"state.go": renderNumericSwitchGo(3)})
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"structure", "--cwd", shrinkDir, "--shrink"}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
 		t.Fatalf("expected 4 -> 3 --shrink pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
-	partialBytes, err := os.ReadFile(shrinkBaseline) // #nosec G304 -- Test-owned baseline path.
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(partialBytes), `"allowance": 3`) {
-		t.Fatalf("expected shrunk allowance 3, got:\n%s", string(partialBytes))
+	partial := readBaseline(shrinkBaseline)
+	if len(partial.Entries) != 1 || partial.Entries[0].Key != "magic-numeric-branch [go] state.go" || partial.Entries[0].Allowance != 3 {
+		t.Fatalf("expected single entry with allowance 3, got: %+v", partial.Entries)
 	}
 
 	writeTestFiles(t, shrinkDir, map[string]string{"state.go": renderNumericSwitchGo(2)})
@@ -655,20 +676,9 @@ func verifyGoMagicNumericBranch(t *testing.T) {
 	if code := run([]string{"structure", "--cwd", shrinkDir, "--shrink"}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
 		t.Fatalf("expected 3 -> absent --shrink pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
-	clearedBytes, err := os.ReadFile(shrinkBaseline) // #nosec G304 -- Test-owned baseline path.
-	if err != nil {
-		t.Fatal(err)
-	}
-	var parsed struct {
-		Entries []struct {
-			Key string `json:"key"`
-		} `json:"entries"`
-	}
-	if err := json.Unmarshal(clearedBytes, &parsed); err != nil {
-		t.Fatalf("unmarshal cleared baseline: %v", err)
-	}
-	if len(parsed.Entries) != 0 {
-		t.Fatalf("expected empty entries after dropping below threshold, got:\n%s", string(clearedBytes))
+	cleared := readBaseline(shrinkBaseline)
+	if len(cleared.Entries) != 0 {
+		t.Fatalf("expected empty entries array after dropping below threshold, got: %+v", cleared.Entries)
 	}
 }
 
