@@ -40,6 +40,7 @@ pub struct ImportedBinding {
     pub local: String,
     /// `"default"`, `"*"`, or the exported identifier name.
     pub imported: String,
+    pub is_namespace: bool,
     pub is_type_only: bool,
     pub used_as_value: bool,
     pub used_in_decorator_metadata: bool,

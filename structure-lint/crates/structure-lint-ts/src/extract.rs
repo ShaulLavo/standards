@@ -4,9 +4,9 @@ use crate::extract_body::{
     unwrap_component_expr, wrapped_component_ident,
 };
 use crate::facts::*;
-use crate::magic_numbers::extract_magic_numbers;
+use crate::magic_numbers::extract_atomics_facts;
 use crate::sfc::{extract_sfc_script, is_sfc_path};
-use crate::string_domains::{StripOptimizerMetadata, extract_string_domains};
+use crate::string_domains::{StripOptimizerMetadata, extract_domain_branches};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, VisitMut};
@@ -155,8 +155,16 @@ pub fn extract_file(
         &mut facts,
     );
     analyze_file_body(&parsed.program, &source_text, &lines, &semantic, &mut facts);
-    facts.string_domains = extract_string_domains(&parsed.program, &lines);
-    facts.magic_numbers = extract_magic_numbers(&parsed.program, &source_text, &lines, &semantic);
+    let (string_domains, branch_sites) =
+        extract_domain_branches(&parsed.program, &source_text, &lines);
+    facts.string_domains = string_domains;
+    facts.magic_numbers = extract_atomics_facts(
+        &parsed.program,
+        &source_text,
+        &lines,
+        &semantic,
+        branch_sites,
+    );
     if !facts.is_module {
         facts.type_shapes.clear();
     }
@@ -296,6 +304,7 @@ fn record_ts_import_equals(
         bindings: vec![ImportedBinding {
             local: local.clone(),
             imported: "*".to_string(),
+            is_namespace: true,
             is_type_only: imp_eq.import_kind.is_type(),
             used_as_value: is_val,
             used_in_decorator_metadata: metadata_used.contains(&local),
@@ -357,6 +366,7 @@ fn record_import(
                     used_in_decorator_metadata: metadata_used.contains(&local),
                     local,
                     imported,
+                    is_namespace: false,
                     is_type_only: type_only,
                 });
             }
@@ -367,6 +377,7 @@ fn record_import(
                     used_in_decorator_metadata: metadata_used.contains(&local),
                     local,
                     imported: "default".to_string(),
+                    is_namespace: false,
                     is_type_only: imp.import_kind.is_type(),
                 });
             }
@@ -377,6 +388,7 @@ fn record_import(
                     used_in_decorator_metadata: metadata_used.contains(&local),
                     local,
                     imported: "*".to_string(),
+                    is_namespace: true,
                     is_type_only: imp.import_kind.is_type(),
                 });
             }
@@ -418,6 +430,7 @@ fn record_export_from(exp: &ExportFromDeclaration<'_>, lines: &LineIndex, facts:
         bindings.push(ImportedBinding {
             local: s.exported.name().to_string(),
             imported: s.local.name().to_string(),
+            is_namespace: false,
             is_type_only: type_only,
             used_as_value: !type_only,
             used_in_decorator_metadata: false,
@@ -445,6 +458,7 @@ fn record_export_all(exp: &ExportAllDeclaration<'_>, lines: &LineIndex, facts: &
             vec![ImportedBinding {
                 local: exported.name().to_string(),
                 imported: "*".to_string(),
+                is_namespace: true,
                 is_type_only: type_only,
                 used_as_value: !type_only,
                 used_in_decorator_metadata: false,
@@ -666,6 +680,33 @@ fn record_local_decl(name: &str, kind: DeclKind, line: u32, exported: bool, fact
     }
 }
 
+fn record_destructured_exports(pat: &BindingPattern<'_>, line: u32, facts: &mut FileFacts) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => {
+            record_local_decl(id.name.as_str(), DeclKind::Variable, line, true, facts);
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                record_destructured_exports(&prop.value, line, facts);
+            }
+            if let Some(rest) = &obj.rest {
+                record_destructured_exports(&rest.argument, line, facts);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in arr.elements.iter().flatten() {
+                record_destructured_exports(el, line, facts);
+            }
+            if let Some(rest) = &arr.rest {
+                record_destructured_exports(&rest.argument, line, facts);
+            }
+        }
+        BindingPattern::AssignmentPattern(assign) => {
+            record_destructured_exports(&assign.left, line, facts);
+        }
+    }
+}
+
 fn record_declaration(
     decl: &Declaration<'_>,
     source: &str,
@@ -695,14 +736,17 @@ fn record_declaration(
         }
         Declaration::VariableDeclaration(var_decl) => {
             for d in &var_decl.declarations {
-                let BindingPattern::BindingIdentifier(id) = &d.id else {
-                    continue;
-                };
-                let name = id.name.to_string();
                 let line = lines.line_of(d.span.start);
-                record_local_decl(&name, DeclKind::Variable, line, is_exported, facts);
-                if let Some(init) = &d.init {
-                    record_var_initializer(&name, line, init, source, lines, semantic, facts);
+                if let BindingPattern::BindingIdentifier(id) = &d.id {
+                    let name = id.name.to_string();
+                    record_local_decl(&name, DeclKind::Variable, line, is_exported, facts);
+                    if let Some(init) = &d.init {
+                        record_var_initializer(&name, line, init, source, lines, semantic, facts);
+                    }
+                    continue;
+                }
+                if is_exported {
+                    record_destructured_exports(&d.id, line, facts);
                 }
             }
         }
@@ -1729,7 +1773,7 @@ fn line_has_code_outside_comments(
     pos < end && !source[pos..end].trim().is_empty()
 }
 
-pub fn unwrap_ts_expr<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+pub fn unwrap_ts_expr<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
     loop {
         match expr {
             Expression::ParenthesizedExpression(p) => expr = &p.expression,

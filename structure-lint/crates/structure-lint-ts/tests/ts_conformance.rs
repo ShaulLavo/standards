@@ -2898,9 +2898,17 @@ export const { load: atomicsLoad, compareExchange: atomicsCas, add: atomicsAdd }
 export const atomicsWaitAsync = (Atomics as unknown as {
   waitAsync(a: Int32Array, i: number, v: number, t?: number): unknown;
 }).waitAsync;
+const fake = { store(_a: Int32Array, _i: number, _v: number) {} };
+export { fake as "*" };
 const secretStore = Atomics.store;
 export type { secretStore as TypeOnlyStore };
 export default secretStore;
+"#,
+            ),
+            (
+                "src/star_named.ts",
+                r#"const realStore = Atomics.store;
+export { realStore as "*" };
 "#,
             ),
             (
@@ -2962,9 +2970,16 @@ export type { atomicsStore as TypeReexportStore } from "./core";
                 "src/aliases.ts",
                 r#"import { atomicsStore, atomicsLoad, atomicsCas, atomicsAdd, atomicsWaitAsync } from "./barrel";
 import * as intr from "./barrel";
+import { "*" as starNamedStore } from "./star_named";
 
 const localStore = Atomics.store;
 const chainedStore = localStore;
+
+declare const sharedBuf: Int32Array;
+export enum RuntimeStatus {
+  Start = Atomics.store(sharedBuf, 0, 1), // +1
+  Ready = Atomics.load(sharedBuf, 1), // +1
+}
 
 export function aliasCases(a: Int32Array) {
   atomicsStore(a, 0, 1); // +1
@@ -2975,6 +2990,7 @@ export function aliasCases(a: Int32Array) {
   chainedStore(a, 0, 1); // +1
   const fnLocal = Atomics.store;
   fnLocal(a, 0, 1); // +1
+  starNamedStore(a, 0, 1); // +1 (explicit "*" named export of Atomics.store)
   // Excluded: add value 1 at index 0
   atomicsAdd(a, 0, 1);
 }
@@ -2982,9 +2998,10 @@ export function aliasCases(a: Int32Array) {
             ),
             (
                 "src/clean_exclusions.ts",
-                r#"import defaultStore from "./core";
+                r#"import defaultStore, { "*" as customFake, TypeOnlyStore } from "./core";
 import { atomicsStore as starStore } from "./star_barrel";
-import { atomicsStore } from "./barrel";
+import { atomicsStore, TypeReexportStore } from "./barrel";
+import type { atomicsStore as typeImportedStore } from "./barrel";
 import { loopFn } from "./cycle_a";
 
 export function shadowedAndDeferred(
@@ -2993,6 +3010,12 @@ export function shadowedAndDeferred(
 ) {
   // Shadowed parameter must NOT match imported atomicsStore
   atomicsStore(a, 0, 1);
+  // Explicit "*" named export pointing to unrelated object must NOT be treated as namespace import
+  customFake.store(a, 0, 1);
+  // Type-only local export, type-only re-export, and import type must NOT resolve at runtime
+  (TypeOnlyStore as unknown as (x: Int32Array, i: number, v: number) => void)(a, 0, 1);
+  (TypeReexportStore as unknown as (x: Int32Array, i: number, v: number) => void)(a, 0, 1);
+  (typeImportedStore as unknown as (x: Int32Array, i: number, v: number) => void)(a, 0, 1);
   // Deferred export default / export * / cyclic re-export
   defaultStore(a, 0, 1);
   starStore(a, 0, 1);
@@ -3030,7 +3053,7 @@ export function cleanNamed(a: Int32Array) {
     assert_eq!(
         got,
         vec![
-            ("src/aliases.ts".to_string(), 9),
+            ("src/aliases.ts".to_string(), 12),
             ("src/direct.ts".to_string(), 17),
         ]
     );
@@ -3114,9 +3137,9 @@ export function belowThreshold(x: number, y: number, z: number, ratio: number): 
     default:
       break;
   }
-  // Equivalent canonical forms count as 1 distinct value each (0, -0, 0x0; 0x10, 16, 1.6e1)
-  const sameZero = x === 0 || x === -0 || x === 0x0;
-  const sameHex = x === 0x10 || x === 16 || x === 1.6e1;
+  // Equivalent canonical forms + 1 distinct value = 2 distinct values (would hit 3 if broken)
+  const sameZero = x === 0 || x === -0 || x === 1;
+  const sameHex = x === 0x10 || x === 16 || x === 17;
   // Non-integer floats are excluded
   const floats = ratio === 0.25 || ratio === 0.5 || ratio === 0.75;
   // Distinct targets do not cluster

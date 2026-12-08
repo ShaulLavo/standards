@@ -1,16 +1,13 @@
-use crate::extract::LineIndex;
-use crate::string_domains::{
-    TargetBucket, is_eq_op, matches_chain_cmp, span_key, target_bucket, unwrap_parens,
-};
+use crate::extract::{LineIndex, unwrap_ts_expr};
+use crate::string_domains::{is_eq_op, span_key};
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Semantic, SymbolId};
-use oxc_span::{ContentEq, GetSpan};
-use oxc_syntax::operator::{LogicalOperator, UnaryOperator};
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::{BTreeMap, BTreeSet};
+use oxc_span::GetSpan;
+use oxc_syntax::operator::UnaryOperator;
+use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 
-const MIN_BRANCH_DISTINCT_LITERALS: usize = 3;
 const ATOMICS_INDEX_ARG: usize = 1;
 const ATOMICS_CANDIDATE_VALUE_ARGS: &[usize] = &[2, 3];
 const ATOMICS_VALUE_ARG_2: &[usize] = &[2];
@@ -127,88 +124,71 @@ pub struct NumericBranchSite {
 #[derive(Debug, Clone, Default)]
 pub struct TsMagicNumberFacts {
     pub root_aliases: FxHashMap<String, LocalAtomicsAlias>,
-    /// Root-scope `const` aliases declared directly with `export const ...` (including destructuring).
-    pub exported_const_aliases: FxHashSet<String>,
     pub atomic_candidates: Vec<AtomicsCandidateSite>,
     pub branch_sites: BTreeMap<(u32, u32), NumericBranchSite>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum TsNumKey {
+pub(crate) enum TsNumKey {
     Number(u64),
     BigInt { neg: bool, digits: String },
 }
 
 #[derive(Debug, Clone)]
-struct ExtractedNum {
-    key: TsNumKey,
-    span: (u32, u32),
-    line: u32,
-    raw: String,
-    is_zero: bool,
+pub(crate) struct ExtractedNum {
+    pub(crate) key: TsNumKey,
+    pub(crate) span: (u32, u32),
+    pub(crate) line: u32,
+    pub(crate) raw: String,
+    pub(crate) is_zero: bool,
 }
 
-/// Extracts candidate `magic-atomic-literal` sites, root-scope `Atomics` alias facts, and
-/// `magic-numeric-branch` sites. Caller must run `StripOptimizerMetadata` on `program` first.
-pub fn extract_magic_numbers(
+/// Extracts `magic-atomic-literal` alias facts and candidate sites (including runtime `enum`
+/// member initializers) and packages them with the shared branch walker's `branch_sites`.
+pub fn extract_atomics_facts(
     program: &Program<'_>,
     source: &str,
     lines: &LineIndex,
     semantic: &Semantic<'_>,
+    branch_sites: BTreeMap<(u32, u32), NumericBranchSite>,
 ) -> TsMagicNumberFacts {
     let mut alias_collector = ConstAliasCollector {
         semantic,
-        in_export_decl: false,
         by_symbol: FxHashMap::default(),
         root_aliases: FxHashMap::default(),
-        exported_const_aliases: FxHashSet::default(),
     };
     alias_collector.visit_program(program);
 
-    let mut visitor = MagicNumberVisitor {
+    let mut visitor = AtomicsVisitor {
         source,
         lines,
         semantic,
         const_aliases: alias_collector.by_symbol,
-        facts: TsMagicNumberFacts {
-            root_aliases: alias_collector.root_aliases,
-            exported_const_aliases: alias_collector.exported_const_aliases,
-            atomic_candidates: Vec::new(),
-            branch_sites: BTreeMap::new(),
-        },
-        visited_logicals: FxHashSet::default(),
-        visited_ifs: FxHashSet::default(),
+        atomic_candidates: Vec::new(),
     };
     visitor.visit_program(program);
-    visitor.facts
+
+    TsMagicNumberFacts {
+        root_aliases: alias_collector.root_aliases,
+        atomic_candidates: visitor.atomic_candidates,
+        branch_sites,
+    }
 }
 
 struct ConstAliasCollector<'a, 's> {
     semantic: &'s Semantic<'a>,
-    in_export_decl: bool,
     by_symbol: FxHashMap<SymbolId, LocalAtomicsAlias>,
     root_aliases: FxHashMap<String, LocalAtomicsAlias>,
-    exported_const_aliases: FxHashSet<String>,
 }
 
 impl<'a> Visit<'a> for ConstAliasCollector<'a, '_> {
-    fn visit_export_declaration(&mut self, exp: &ExportDeclaration<'a>) {
-        let prev = self.in_export_decl;
-        self.in_export_decl = true;
-        walk::walk_export_declaration(self, exp);
-        self.in_export_decl = prev;
-    }
-
     fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
         if decl.kind == VariableDeclarationKind::Const {
             for declarator in &decl.declarations {
                 self.record_const_declarator(declarator);
             }
         }
-        let prev = self.in_export_decl;
-        self.in_export_decl = false;
         walk::walk_variable_declaration(self, decl);
-        self.in_export_decl = prev;
     }
 }
 
@@ -252,11 +232,8 @@ impl<'a> ConstAliasCollector<'a, '_> {
         };
         let scoping = self.semantic.scoping();
         if scoping.symbol_scope_id(sym_id) == scoping.root_scope_id() {
-            let name = ident.name.to_string();
-            if self.in_export_decl {
-                self.exported_const_aliases.insert(name.clone());
-            }
-            self.root_aliases.insert(name, alias.clone());
+            self.root_aliases
+                .insert(ident.name.to_string(), alias.clone());
         }
         self.by_symbol.insert(sym_id, alias);
     }
@@ -296,25 +273,29 @@ impl<'a> ConstAliasCollector<'a, '_> {
     }
 }
 
-struct MagicNumberVisitor<'a, 's> {
+struct AtomicsVisitor<'a, 's> {
     source: &'a str,
     lines: &'a LineIndex,
     semantic: &'s Semantic<'a>,
     const_aliases: FxHashMap<SymbolId, LocalAtomicsAlias>,
-    facts: TsMagicNumberFacts,
-    visited_logicals: FxHashSet<(u32, u32)>,
-    visited_ifs: FxHashSet<(u32, u32)>,
+    atomic_candidates: Vec<AtomicsCandidateSite>,
 }
 
-impl<'a> Visit<'a> for MagicNumberVisitor<'a, '_> {
+impl<'a> Visit<'a> for AtomicsVisitor<'a, '_> {
     fn visit_import_declaration(&mut self, _it: &ImportDeclaration<'a>) {}
     fn visit_export_named_declaration(&mut self, _it: &ExportNamedDeclaration<'a>) {}
     fn visit_export_from_declaration(&mut self, _it: &ExportFromDeclaration<'a>) {}
     fn visit_export_all_declaration(&mut self, _it: &ExportAllDeclaration<'a>) {}
     fn visit_ts_type_alias_declaration(&mut self, _it: &TSTypeAliasDeclaration<'a>) {}
     fn visit_ts_interface_declaration(&mut self, _it: &TSInterfaceDeclaration<'a>) {}
-    fn visit_ts_enum_declaration(&mut self, _it: &TSEnumDeclaration<'a>) {}
     fn visit_ts_type_annotation(&mut self, _it: &TSTypeAnnotation<'a>) {}
+
+    fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+        if it.declare {
+            return;
+        }
+        walk::walk_ts_enum_declaration(self, it);
+    }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Some(callee) = self.resolve_atomics_callee(call) {
@@ -329,61 +310,9 @@ impl<'a> Visit<'a> for MagicNumberVisitor<'a, '_> {
         }
         walk::walk_binary_expression(self, bin);
     }
-
-    fn visit_switch_statement(&mut self, sw: &SwitchStatement<'a>) {
-        self.visit_expression(&sw.discriminant);
-        let mut distinct: BTreeSet<TsNumKey> = BTreeSet::new();
-        let mut lits: Vec<ExtractedNum> = Vec::new();
-        for case in &sw.cases {
-            if let Some(test) = &case.test {
-                if let Some(num) = extract_numeric_lit(test, self.source, self.lines) {
-                    distinct.insert(num.key.clone());
-                    lits.push(num);
-                } else {
-                    self.visit_expression(test);
-                }
-            }
-            for stmt in &case.consequent {
-                self.visit_statement(stmt);
-            }
-        }
-        if distinct.len() >= MIN_BRANCH_DISTINCT_LITERALS {
-            self.record_branch_sites(&lits, "switch");
-        }
-    }
-
-    fn visit_if_statement(&mut self, stmt: &IfStatement<'a>) {
-        if self.visited_ifs.insert(span_key(stmt.span)) {
-            let mut candidates: Vec<(&Expression<'a>, ExtractedNum)> = Vec::new();
-            let mut cur = Some(stmt);
-            while let Some(if_stmt) = cur {
-                self.visited_ifs.insert(span_key(if_stmt.span));
-                if let Some(pair) = extract_direct_num_eq(&if_stmt.test, self.source, self.lines) {
-                    candidates.push(pair);
-                }
-                cur = match &if_stmt.alternate {
-                    Some(Statement::IfStatement(next)) => Some(next.as_ref()),
-                    _ => None,
-                };
-            }
-            self.record_target_clusters(&candidates, "if-else");
-        }
-        walk::walk_if_statement(self, stmt);
-    }
-
-    fn visit_logical_expression(&mut self, expr: &LogicalExpression<'a>) {
-        if matches!(expr.operator, LogicalOperator::Or | LogicalOperator::And)
-            && self.visited_logicals.insert(span_key(expr.span))
-        {
-            let mut candidates: Vec<(&Expression<'a>, ExtractedNum)> = Vec::new();
-            self.collect_logical_chain(expr, expr.operator, &mut candidates);
-            self.record_target_clusters(&candidates, "logical");
-        }
-        walk::walk_logical_expression(self, expr);
-    }
 }
 
-impl<'a> MagicNumberVisitor<'a, '_> {
+impl<'a> AtomicsVisitor<'a, '_> {
     fn resolve_atomics_callee(&self, call: &CallExpression<'a>) -> Option<AtomicsCalleeRef> {
         let callee = unwrap_ts_expr(&call.callee);
         if let Some(method) = direct_atomics_member(callee, self.semantic) {
@@ -432,7 +361,7 @@ impl<'a> MagicNumberVisitor<'a, '_> {
             collect_numeric_leaves(expr, self.source, self.lines, &mut leaves);
             for leaf in leaves {
                 if !leaf.is_zero {
-                    self.facts.atomic_candidates.push(AtomicsCandidateSite {
+                    self.atomic_candidates.push(AtomicsCandidateSite {
                         callee: callee.clone(),
                         kind: AtomicsSiteKind::SlotIndex,
                         span: leaf.span,
@@ -459,7 +388,7 @@ impl<'a> MagicNumberVisitor<'a, '_> {
             let mut leaves = Vec::new();
             collect_numeric_leaves(expr, self.source, self.lines, &mut leaves);
             for leaf in leaves {
-                self.facts.atomic_candidates.push(AtomicsCandidateSite {
+                self.atomic_candidates.push(AtomicsCandidateSite {
                     callee: callee.clone(),
                     kind: AtomicsSiteKind::ValueArg(arg_index),
                     span: leaf.span,
@@ -474,7 +403,7 @@ impl<'a> MagicNumberVisitor<'a, '_> {
         if let Some(callee) = self.resolve_call_operand(&bin.left)
             && let Some(num) = extract_numeric_lit(&bin.right, self.source, self.lines)
         {
-            self.facts.atomic_candidates.push(AtomicsCandidateSite {
+            self.atomic_candidates.push(AtomicsCandidateSite {
                 callee,
                 kind: AtomicsSiteKind::ReturnCompare,
                 span: num.span,
@@ -486,7 +415,7 @@ impl<'a> MagicNumberVisitor<'a, '_> {
         if let Some(callee) = self.resolve_call_operand(&bin.right)
             && let Some(num) = extract_numeric_lit(&bin.left, self.source, self.lines)
         {
-            self.facts.atomic_candidates.push(AtomicsCandidateSite {
+            self.atomic_candidates.push(AtomicsCandidateSite {
                 callee,
                 kind: AtomicsSiteKind::ReturnCompare,
                 span: num.span,
@@ -508,74 +437,6 @@ impl<'a> MagicNumberVisitor<'a, '_> {
         }
         Some(callee)
     }
-
-    fn collect_logical_chain<'b>(
-        &mut self,
-        root: &'b LogicalExpression<'a>,
-        chain_op: LogicalOperator,
-        candidates: &mut Vec<(&'b Expression<'a>, ExtractedNum)>,
-    ) {
-        let mut stack: Vec<&'b Expression<'a>> = vec![&root.right, &root.left];
-        while let Some(expr) = stack.pop() {
-            let inner = unwrap_parens(expr);
-            match inner {
-                Expression::LogicalExpression(log) if log.operator == chain_op => {
-                    self.visited_logicals.insert(span_key(log.span));
-                    stack.push(&log.right);
-                    stack.push(&log.left);
-                }
-                Expression::BinaryExpression(bin) if matches_chain_cmp(chain_op, bin.operator) => {
-                    if let Some(pair) = extract_num_cmp(bin, self.source, self.lines) {
-                        candidates.push(pair);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn record_target_clusters<'b>(
-        &mut self,
-        candidates: &[(&'b Expression<'a>, ExtractedNum)],
-        context: &'static str,
-    ) {
-        if candidates.len() < MIN_BRANCH_DISTINCT_LITERALS {
-            return;
-        }
-        type Group<'b, 'a> = (&'b Expression<'a>, BTreeSet<TsNumKey>, Vec<ExtractedNum>);
-        let mut buckets: FxHashMap<TargetBucket<'a>, Vec<Group<'b, 'a>>> = FxHashMap::default();
-        for (target, num) in candidates {
-            let expr = unwrap_parens(target);
-            let group = buckets.entry(target_bucket(expr)).or_default();
-            if let Some((_, keys, lits)) = group.iter_mut().find(|(rep, _, _)| rep.content_eq(expr))
-            {
-                keys.insert(num.key.clone());
-                lits.push(num.clone());
-                continue;
-            }
-            let mut keys = BTreeSet::new();
-            keys.insert(num.key.clone());
-            group.push((expr, keys, vec![num.clone()]));
-        }
-        for (_, keys, lits) in buckets.into_values().flatten() {
-            if keys.len() >= MIN_BRANCH_DISTINCT_LITERALS {
-                self.record_branch_sites(&lits, context);
-            }
-        }
-    }
-
-    fn record_branch_sites(&mut self, lits: &[ExtractedNum], context: &'static str) {
-        for lit in lits {
-            self.facts
-                .branch_sites
-                .entry(lit.span)
-                .or_insert_with(|| NumericBranchSite {
-                    line: lit.line,
-                    raw: lit.raw.clone(),
-                    context,
-                });
-        }
-    }
 }
 
 fn alias_to_callee_ref(alias: &LocalAtomicsAlias) -> AtomicsCalleeRef {
@@ -587,18 +448,6 @@ fn alias_to_callee_ref(alias: &LocalAtomicsAlias) -> AtomicsCalleeRef {
                 local_ns: local_ns.clone(),
                 member: member.clone(),
             }
-        }
-    }
-}
-
-fn unwrap_ts_expr<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    loop {
-        match expr {
-            Expression::ParenthesizedExpression(p) => expr = &p.expression,
-            Expression::TSAsExpression(a) => expr = &a.expression,
-            Expression::TSSatisfiesExpression(s) => expr = &s.expression,
-            Expression::TSNonNullExpression(n) => expr = &n.expression,
-            _ => return expr,
         }
     }
 }
@@ -655,7 +504,7 @@ fn collect_numeric_leaves(
     }
 }
 
-fn extract_numeric_lit(
+pub(crate) fn extract_numeric_lit(
     expr: &Expression<'_>,
     source: &str,
     lines: &LineIndex,
@@ -706,32 +555,4 @@ fn extract_numeric_lit(
         raw,
         is_zero,
     })
-}
-
-fn extract_direct_num_eq<'b, 'a>(
-    cond: &'b Expression<'a>,
-    source: &str,
-    lines: &LineIndex,
-) -> Option<(&'b Expression<'a>, ExtractedNum)> {
-    let Expression::BinaryExpression(bin) = unwrap_parens(cond) else {
-        return None;
-    };
-    if !is_eq_op(bin.operator) {
-        return None;
-    }
-    extract_num_cmp(bin, source, lines)
-}
-
-fn extract_num_cmp<'b, 'a>(
-    bin: &'b BinaryExpression<'a>,
-    source: &str,
-    lines: &LineIndex,
-) -> Option<(&'b Expression<'a>, ExtractedNum)> {
-    let left_num = extract_numeric_lit(&bin.left, source, lines);
-    let right_num = extract_numeric_lit(&bin.right, source, lines);
-    match (left_num, right_num) {
-        (None, Some(num)) => Some((&bin.left, num)),
-        (Some(num), None) => Some((&bin.right, num)),
-        _ => None,
-    }
 }

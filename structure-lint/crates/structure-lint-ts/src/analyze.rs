@@ -565,6 +565,7 @@ enum TypeBinding {
 struct BindingEdge {
     target_file: usize,
     imported_name: String,
+    is_namespace: bool,
     is_type_only: bool,
 }
 
@@ -695,7 +696,7 @@ impl<'a> SymbolIndex<'a> {
             };
         }
         let edge = self.import_map[file_idx].get(local_name)?;
-        if edge.is_type_only || edge.imported_name == "*" || edge.imported_name == "default" {
+        if edge.is_type_only || edge.is_namespace || edge.imported_name == "default" {
             return None;
         }
         self.resolve_atomics_named_export(edge.target_file, &edge.imported_name, visited)
@@ -709,7 +710,7 @@ impl<'a> SymbolIndex<'a> {
         visited: &mut FxHashSet<(usize, bool, String)>,
     ) -> Option<AtomicsMethod> {
         let edge = self.import_map[file_idx].get(local_ns)?;
-        if edge.is_type_only || edge.imported_name != "*" {
+        if edge.is_type_only || !edge.is_namespace {
             return None;
         }
         self.resolve_atomics_named_export(edge.target_file, member, visited)
@@ -731,14 +732,11 @@ impl<'a> SymbolIndex<'a> {
         if f.type_only_local_exports.contains(export_name) {
             return None;
         }
-        if f.magic_numbers.exported_const_aliases.contains(export_name) {
-            return self.resolve_atomics_local(file_idx, export_name, visited);
-        }
         if let Some(local) = f.local_exports.get(export_name) {
             return self.resolve_atomics_local(file_idx, local, visited);
         }
         let edge = self.reexport_map[file_idx].get(export_name)?;
-        if edge.is_type_only || edge.imported_name == "*" || edge.imported_name == "default" {
+        if edge.is_type_only || edge.is_namespace || edge.imported_name == "default" {
             return None;
         }
         self.resolve_atomics_named_export(edge.target_file, &edge.imported_name, visited)
@@ -1027,6 +1025,7 @@ fn record_resolved_import(
         let edge = BindingEdge {
             target_file,
             imported_name: b.imported.clone(),
+            is_namespace: b.is_namespace,
             is_type_only: imp.is_type_only || b.is_type_only,
         };
         if imp.is_reexport {

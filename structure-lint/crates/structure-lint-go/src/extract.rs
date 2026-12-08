@@ -1,6 +1,6 @@
-use crate::magic_numbers::{GoMagicNumberFacts, extract_go_magic_numbers};
+use crate::magic_numbers::GoMagicNumberFacts;
 use crate::modfile::{decode_go_string_bytes, decode_go_string_literal};
-use crate::string_domains::{GoStringDomainFacts, extract_string_domains};
+use crate::string_domains::{GoStringDomainFacts, extract_go_branches};
 use rustc_hash::{FxHashMap, FxHashSet};
 use structure_lint_core::engine::CollectMode;
 use tree_sitter::{Node, Parser};
@@ -293,8 +293,9 @@ pub fn extract_go_file(
         }
     }
 
-    facts.string_domains = extract_string_domains(root, src, rel_path);
-    facts.magic_numbers = extract_go_magic_numbers(root, src);
+    let (string_domains, magic_numbers) = extract_go_branches(root, src, rel_path);
+    facts.string_domains = string_domains;
+    facts.magic_numbers = magic_numbers;
 
     Ok(facts)
 }
