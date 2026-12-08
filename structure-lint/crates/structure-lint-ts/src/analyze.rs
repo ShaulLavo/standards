@@ -1,5 +1,6 @@
 use crate::extract::extract_file;
 use crate::facts::*;
+use crate::magic_numbers::{AtomicsCalleeRef, AtomicsMethod, AtomicsSiteKind, LocalAtomicsAlias};
 use crate::projects::{ProjectPlan, accept_project_file};
 use crate::sfc::is_admittable_ts_file;
 use crate::workspace::{Workspace, WorkspaceResolve};
@@ -162,6 +163,8 @@ pub fn collect_ts(
     lang_findings.extend(rule_wide_components(&facts, config));
     lang_findings.extend(rule_duplicate_types(&facts, config));
     lang_findings.extend(rule_scattered_string_domains(&facts));
+    lang_findings.extend(rule_magic_atomic_literals(&facts, &sym_index));
+    lang_findings.extend(rule_magic_numeric_branches(&facts));
 
     model.language_findings.extend(lang_findings);
     Ok(())
@@ -558,12 +561,20 @@ enum TypeBinding {
     Unbound,
 }
 
+#[derive(Debug, Clone)]
+struct BindingEdge {
+    target_file: usize,
+    imported_name: String,
+    kind: BindingKind,
+    is_type_only: bool,
+}
+
 struct SymbolIndex<'a> {
     facts: &'a [FileFacts],
-    /// file_idx -> local_ident -> (target_file_idx, imported_name)
-    import_map: Vec<FxHashMap<String, (usize, String)>>,
-    /// file_idx -> exported_name -> (target_file_idx, imported_name)
-    reexport_map: Vec<FxHashMap<String, (usize, String)>>,
+    /// file_idx -> local_ident -> resolved import binding edge
+    import_map: Vec<FxHashMap<String, BindingEdge>>,
+    /// file_idx -> exported_name -> resolved named re-export binding edge
+    reexport_map: Vec<FxHashMap<String, BindingEdge>>,
     /// file_idx -> list of `export * from` target file indices
     export_all_map: Vec<Vec<usize>>,
     /// file_idx -> local import names whose source did not resolve to an internal file
@@ -620,27 +631,115 @@ impl<'a> SymbolIndex<'a> {
         if self.facts[file_idx].local_decls.contains_key(local_name) {
             return Some((file_idx, local_name.to_string()));
         }
-        let (target_file, imported_name) = self.import_map[file_idx].get(local_name)?;
-        if imported_name == "*" {
-            return Some((*target_file, "*".to_string()));
+        let edge = self.import_map[file_idx].get(local_name)?;
+        if edge.imported_name == "*" {
+            return Some((edge.target_file, "*".to_string()));
         }
-        self.resolve_export(*target_file, imported_name)
+        self.resolve_export(edge.target_file, &edge.imported_name)
     }
 
     fn resolve_local_type(&self, file_idx: usize, local_name: &str) -> TypeBinding {
         if self.facts[file_idx].local_type_decls.contains(local_name) {
             return TypeBinding::Internal(file_idx, local_name.to_string());
         }
-        if let Some((target_file, imported_name)) = self.import_map[file_idx].get(local_name) {
-            if imported_name == "*" {
+        if let Some(edge) = self.import_map[file_idx].get(local_name) {
+            if edge.imported_name == "*" {
                 return TypeBinding::Unbound;
             }
-            return self.resolve_export_type(*target_file, imported_name);
+            return self.resolve_export_type(edge.target_file, &edge.imported_name);
         }
         if self.external_import_locals[file_idx].contains(local_name) {
             return TypeBinding::ExternalOrUnavailable;
         }
         TypeBinding::Unbound
+    }
+
+    fn resolve_atomics_callee(
+        &self,
+        file_idx: usize,
+        callee: &AtomicsCalleeRef,
+    ) -> Option<AtomicsMethod> {
+        let mut visited: FxHashSet<(usize, bool, String)> = FxHashSet::default();
+        match callee {
+            AtomicsCalleeRef::Direct(method) => Some(*method),
+            AtomicsCalleeRef::RootIdent(name) => {
+                self.resolve_atomics_local(file_idx, name, &mut visited)
+            }
+            AtomicsCalleeRef::NamespaceMember { local_ns, member } => {
+                self.resolve_atomics_namespace_member(file_idx, local_ns, member, &mut visited)
+            }
+        }
+    }
+
+    fn resolve_atomics_local(
+        &self,
+        file_idx: usize,
+        local_name: &str,
+        visited: &mut FxHashSet<(usize, bool, String)>,
+    ) -> Option<AtomicsMethod> {
+        if !visited.insert((file_idx, false, local_name.to_string())) {
+            return None;
+        }
+        if let Some(alias) = self.facts[file_idx]
+            .magic_numbers
+            .root_aliases
+            .get(local_name)
+        {
+            return match alias {
+                LocalAtomicsAlias::Direct(method) => Some(*method),
+                LocalAtomicsAlias::RootIdent(rhs) => {
+                    self.resolve_atomics_local(file_idx, rhs, visited)
+                }
+                LocalAtomicsAlias::NamespaceMember { local_ns, member } => {
+                    self.resolve_atomics_namespace_member(file_idx, local_ns, member, visited)
+                }
+            };
+        }
+        let edge = self.import_map[file_idx].get(local_name)?;
+        if edge.is_type_only || edge.kind != BindingKind::Named || edge.imported_name == "default" {
+            return None;
+        }
+        self.resolve_atomics_named_export(edge.target_file, &edge.imported_name, visited)
+    }
+
+    fn resolve_atomics_namespace_member(
+        &self,
+        file_idx: usize,
+        local_ns: &str,
+        member: &str,
+        visited: &mut FxHashSet<(usize, bool, String)>,
+    ) -> Option<AtomicsMethod> {
+        let edge = self.import_map[file_idx].get(local_ns)?;
+        if edge.is_type_only || edge.kind != BindingKind::Namespace {
+            return None;
+        }
+        self.resolve_atomics_named_export(edge.target_file, member, visited)
+    }
+
+    fn resolve_atomics_named_export(
+        &self,
+        file_idx: usize,
+        export_name: &str,
+        visited: &mut FxHashSet<(usize, bool, String)>,
+    ) -> Option<AtomicsMethod> {
+        if export_name == "default" {
+            return None;
+        }
+        if !visited.insert((file_idx, true, export_name.to_string())) {
+            return None;
+        }
+        let f = &self.facts[file_idx];
+        if f.type_only_local_exports.contains(export_name) {
+            return None;
+        }
+        if let Some(local) = f.local_exports.get(export_name) {
+            return self.resolve_atomics_local(file_idx, local, visited);
+        }
+        let edge = self.reexport_map[file_idx].get(export_name)?;
+        if edge.is_type_only || edge.kind != BindingKind::Named || edge.imported_name == "default" {
+            return None;
+        }
+        self.resolve_atomics_named_export(edge.target_file, &edge.imported_name, visited)
     }
 
     fn resolve_export(&self, file_idx: usize, export_name: &str) -> Option<(usize, String)> {
@@ -671,8 +770,8 @@ impl<'a> SymbolIndex<'a> {
         if let Some(local) = f.local_exports.get(export_name) {
             return self.resolve_exported_local(file_idx, local, visited);
         }
-        if let Some((tf, tn)) = self.reexport_map[file_idx].get(export_name) {
-            return self.resolve_export_inner(*tf, tn, visited);
+        if let Some(edge) = self.reexport_map[file_idx].get(export_name) {
+            return self.resolve_export_inner(edge.target_file, &edge.imported_name, visited);
         }
         if export_name == "default" {
             return None;
@@ -711,8 +810,8 @@ impl<'a> SymbolIndex<'a> {
         if self.facts[file_idx].local_decls.contains_key(local) {
             return Some((file_idx, local.to_string()));
         }
-        let (tf, tn) = self.import_map[file_idx].get(local)?;
-        self.resolve_export_inner(*tf, tn, visited)
+        let edge = self.import_map[file_idx].get(local)?;
+        self.resolve_export_inner(edge.target_file, &edge.imported_name, visited)
     }
 
     fn resolve_export_type_inner(
@@ -733,11 +832,11 @@ impl<'a> SymbolIndex<'a> {
         if let Some(local) = f.local_exports.get(export_name) {
             return self.resolve_exported_local_type(file_idx, local, visited);
         }
-        if let Some((tf, tn)) = self.reexport_map[file_idx].get(export_name) {
-            if tn == "*" {
+        if let Some(edge) = self.reexport_map[file_idx].get(export_name) {
+            if edge.imported_name == "*" {
                 return TypeBinding::Unbound;
             }
-            return self.resolve_export_type_inner(*tf, tn, visited);
+            return self.resolve_export_type_inner(edge.target_file, &edge.imported_name, visited);
         }
         if self.external_reexport_names[file_idx].contains(export_name) {
             return TypeBinding::ExternalOrUnavailable;
@@ -773,11 +872,11 @@ impl<'a> SymbolIndex<'a> {
         if self.facts[file_idx].local_type_decls.contains(local) {
             return TypeBinding::Internal(file_idx, local.to_string());
         }
-        if let Some((tf, tn)) = self.import_map[file_idx].get(local) {
-            if tn == "*" {
+        if let Some(edge) = self.import_map[file_idx].get(local) {
+            if edge.imported_name == "*" {
                 return TypeBinding::Unbound;
             }
-            return self.resolve_export_type_inner(*tf, tn, visited);
+            return self.resolve_export_type_inner(edge.target_file, &edge.imported_name, visited);
         }
         if self.external_import_locals[file_idx].contains(local) {
             return TypeBinding::ExternalOrUnavailable;
@@ -914,8 +1013,8 @@ fn collect_class_contract_members(cls: &ClassDeclInfo, out: &mut FxHashSet<Strin
 fn record_resolved_import(
     imp: &crate::facts::ImportSpec,
     target_file: usize,
-    import_map: &mut FxHashMap<String, (usize, String)>,
-    reexport_map: &mut FxHashMap<String, (usize, String)>,
+    import_map: &mut FxHashMap<String, BindingEdge>,
+    reexport_map: &mut FxHashMap<String, BindingEdge>,
     export_all: &mut Vec<usize>,
 ) {
     if imp.is_export_all {
@@ -923,10 +1022,16 @@ fn record_resolved_import(
         return;
     }
     for b in &imp.bindings {
+        let edge = BindingEdge {
+            target_file,
+            imported_name: b.imported.clone(),
+            kind: b.kind,
+            is_type_only: imp.is_type_only || b.is_type_only,
+        };
         if imp.is_reexport {
-            reexport_map.insert(b.local.clone(), (target_file, b.imported.clone()));
+            reexport_map.insert(b.local.clone(), edge);
         } else {
-            import_map.insert(b.local.clone(), (target_file, b.imported.clone()));
+            import_map.insert(b.local.clone(), edge);
         }
     }
 }
@@ -1847,6 +1952,117 @@ fn rule_scattered_string_domains(facts: &[FileFacts]) -> Vec<Finding> {
                 body,
             });
         }
+    }
+    out
+}
+
+fn rule_magic_atomic_literals(facts: &[FileFacts], sym_index: &SymbolIndex<'_>) -> Vec<Finding> {
+    const MAX_NOTES: usize = 8;
+    let mut out = Vec::new();
+    for (file_idx, file) in facts.iter().enumerate() {
+        let mut by_span: BTreeMap<(u32, u32), (u32, String)> = BTreeMap::new();
+        for cand in &file.magic_numbers.atomic_candidates {
+            let Some(method) = sym_index.resolve_atomics_callee(file_idx, &cand.callee) else {
+                continue;
+            };
+            let eligible = match cand.kind {
+                AtomicsSiteKind::SlotIndex => true,
+                AtomicsSiteKind::ValueArg(arg_idx) => {
+                    method.value_arg_positions().contains(&arg_idx)
+                }
+                AtomicsSiteKind::ReturnCompare => method.is_return_cmp_eligible(),
+            };
+            if !eligible {
+                continue;
+            }
+            let detail = match cand.kind {
+                AtomicsSiteKind::SlotIndex => {
+                    format!("Atomics.{} index {}", method.as_str(), cand.raw)
+                }
+                AtomicsSiteKind::ValueArg(_) => {
+                    format!("Atomics.{} value {}", method.as_str(), cand.raw)
+                }
+                AtomicsSiteKind::ReturnCompare => {
+                    format!("Atomics.{} compared to {}", method.as_str(), cand.raw)
+                }
+            };
+            by_span.entry(cand.span).or_insert((cand.line, detail));
+        }
+        if by_span.is_empty() {
+            continue;
+        }
+        let total = u32::try_from(by_span.len()).expect("site count fits in u32");
+        let first_line = by_span.values().map(|(l, _)| *l).min().unwrap_or(1);
+        let mut sorted: Vec<(u32, &str)> =
+            by_span.values().map(|(l, d)| (*l, d.as_str())).collect();
+        sorted.sort_by_key(|(l, _)| *l);
+        let notes: Vec<String> = sorted
+            .iter()
+            .take(MAX_NOTES)
+            .map(|(line, detail)| format!("{}:{line}: raw literal in {detail}", file.rel_path))
+            .collect();
+        let mut body = Vec::new();
+        if sorted.len() > MAX_NOTES {
+            body.push(format!("and {} more sites", sorted.len() - MAX_NOTES));
+        }
+        out.push(Finding {
+            rule: "magic-atomic-literal".to_string(),
+            language: Language::Ts,
+            key: scoped_key(Language::Ts, "", file.rel_path.clone()),
+            measure: total,
+            unit: "sites".to_string(),
+            title: format!(
+                "`{}` uses raw numeric literals in Atomics operations ({})",
+                file.rel_path,
+                plural(by_span.len(), "site", "sites")
+            ),
+            at: format!("{}:{first_line}", file.rel_path),
+            notes,
+            body,
+        });
+    }
+    out
+}
+
+fn rule_magic_numeric_branches(facts: &[FileFacts]) -> Vec<Finding> {
+    const MAX_NOTES: usize = 8;
+    let mut out = Vec::new();
+    for file in facts {
+        let sites = &file.magic_numbers.branch_sites;
+        if sites.is_empty() {
+            continue;
+        }
+        let total = u32::try_from(sites.len()).expect("site count fits in u32");
+        let first_line = sites.values().map(|s| s.line).min().unwrap_or(1);
+        let mut sorted: Vec<(u32, &str, &str)> = sites
+            .values()
+            .map(|s| (s.line, s.context, s.raw.as_str()))
+            .collect();
+        sorted.sort_by_key(|(l, _, _)| *l);
+        let notes: Vec<String> = sorted
+            .iter()
+            .take(MAX_NOTES)
+            .map(|(line, ctx, raw)| format!("{}:{line}: raw literal {raw} in {ctx}", file.rel_path))
+            .collect();
+        let mut body = Vec::new();
+        if sorted.len() > MAX_NOTES {
+            body.push(format!("and {} more sites", sorted.len() - MAX_NOTES));
+        }
+        out.push(Finding {
+            rule: "magic-numeric-branch".to_string(),
+            language: Language::Ts,
+            key: scoped_key(Language::Ts, "", file.rel_path.clone()),
+            measure: total,
+            unit: "sites".to_string(),
+            title: format!(
+                "`{}` branches on raw numeric literals ({})",
+                file.rel_path,
+                plural(sites.len(), "site", "sites")
+            ),
+            at: format!("{}:{first_line}", file.rel_path),
+            notes,
+            body,
+        });
     }
     out
 }

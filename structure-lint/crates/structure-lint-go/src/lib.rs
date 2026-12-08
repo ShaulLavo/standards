@@ -1,6 +1,7 @@
 pub mod buildtags;
 pub mod extract;
 pub mod loader;
+pub mod magic_numbers;
 pub mod modfile;
 pub mod rules;
 pub mod string_domains;

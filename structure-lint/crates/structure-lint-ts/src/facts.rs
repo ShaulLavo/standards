@@ -1,3 +1,4 @@
+use crate::magic_numbers::TsMagicNumberFacts;
 use crate::string_domains::TsStringDomainFacts;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::PathBuf;
@@ -34,11 +35,19 @@ impl DeclKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingKind {
+    Named,
+    Namespace,
+    CommonJsRequire,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportedBinding {
     pub local: String,
     /// `"default"`, `"*"`, or the exported identifier name.
     pub imported: String,
+    pub kind: BindingKind,
     pub is_type_only: bool,
     pub used_as_value: bool,
     pub used_in_decorator_metadata: bool,
@@ -277,4 +286,5 @@ pub struct FileFacts {
     /// Wrapped component alias (e.g. `export default memo(MyComp)` -> `"MyComp"`).
     pub component_wrappers: FxHashMap<String, String>,
     pub string_domains: TsStringDomainFacts,
+    pub magic_numbers: TsMagicNumberFacts,
 }

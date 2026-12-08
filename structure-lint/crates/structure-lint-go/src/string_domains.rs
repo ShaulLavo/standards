@@ -1,8 +1,15 @@
+use crate::magic_numbers::{
+    ExtractedGoInt, GoMagicNumberFacts, GoNumericBranchSite, extract_int_literal,
+};
 use crate::modfile::decode_go_string_literal;
+use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 use structure_lint_core::rules::is_domain_ident_token;
 use tree_sitter::Node;
+
+const MIN_STRING_CLUSTER_VALUES: usize = 2;
+const MIN_NUMERIC_BRANCH_LITERALS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoStringDisc {
@@ -16,27 +23,40 @@ pub struct GoStringDomainFacts {
     pub cluster_evidenced: FxHashSet<String>,
 }
 
-pub fn extract_string_domains(root: Node<'_>, src: &[u8], rel_path: &str) -> GoStringDomainFacts {
-    let mut ctx = Extractor {
+/// Runs one shared branch traversal over a Go syntax tree to extract both
+/// `scattered-string-domain` facts and `magic-numeric-branch` sites.
+pub fn extract_go_branches(
+    root: Node<'_>,
+    src: &[u8],
+    rel_path: &str,
+) -> (GoStringDomainFacts, GoMagicNumberFacts) {
+    let mut ctx = BranchExtractor {
         src,
         rel_path,
-        facts: GoStringDomainFacts::default(),
+        string_facts: GoStringDomainFacts::default(),
+        magic_facts: GoMagicNumberFacts::default(),
         visited_bools: FxHashSet::default(),
         visited_ifs: FxHashSet::default(),
     };
     ctx.walk(root);
-    ctx.facts
+    (ctx.string_facts, ctx.magic_facts)
 }
 
-struct Extractor<'a> {
+enum GoBranchCmp<'tree> {
+    String(Node<'tree>, String),
+    Numeric(Node<'tree>, ExtractedGoInt),
+}
+
+struct BranchExtractor<'a> {
     src: &'a [u8],
     rel_path: &'a str,
-    facts: GoStringDomainFacts,
+    string_facts: GoStringDomainFacts,
+    magic_facts: GoMagicNumberFacts,
     visited_bools: FxHashSet<usize>,
     visited_ifs: FxHashSet<usize>,
 }
 
-impl<'a> Extractor<'a> {
+impl<'a> BranchExtractor<'a> {
     fn walk(&mut self, root: Node<'_>) {
         let mut stack: Vec<Node<'_>> = vec![root];
         while let Some(node) = stack.pop() {
@@ -62,7 +82,9 @@ impl<'a> Extractor<'a> {
         if sw.child_by_field_name("value").is_none() {
             return;
         }
-        let mut distinct: BTreeSet<String> = BTreeSet::new();
+        let mut str_distinct: BTreeSet<String> = BTreeSet::new();
+        let mut num_distinct: BTreeSet<BigInt> = BTreeSet::new();
+        let mut num_lits: Vec<ExtractedGoInt> = Vec::new();
         let mut cursor = sw.walk();
         for child in sw.named_children(&mut cursor) {
             if child.kind() != "expression_case" {
@@ -71,23 +93,41 @@ impl<'a> Extractor<'a> {
             let Some(expr_list) = child.child_by_field_name("value") else {
                 continue;
             };
-            self.collect_case_literals(expr_list, &mut distinct);
+            self.collect_case_literals(
+                expr_list,
+                &mut str_distinct,
+                &mut num_distinct,
+                &mut num_lits,
+            );
         }
-        if distinct.len() >= 2 {
-            self.facts.cluster_evidenced.extend(distinct);
+        if str_distinct.len() >= MIN_STRING_CLUSTER_VALUES {
+            self.string_facts.cluster_evidenced.extend(str_distinct);
+        }
+        if num_distinct.len() >= MIN_NUMERIC_BRANCH_LITERALS {
+            self.record_numeric_sites(&num_lits, "switch");
         }
     }
 
-    fn collect_case_literals(&mut self, expr_list: Node<'_>, distinct: &mut BTreeSet<String>) {
+    fn collect_case_literals(
+        &mut self,
+        expr_list: Node<'_>,
+        str_distinct: &mut BTreeSet<String>,
+        num_distinct: &mut BTreeSet<BigInt>,
+        num_lits: &mut Vec<ExtractedGoInt>,
+    ) {
         let mut cursor = expr_list.walk();
         for expr in expr_list.named_children(&mut cursor) {
-            let Some((val, line)) = self.decode_eligible_string(expr) else {
+            if let Some((val, line)) = self.decode_eligible_string(expr) {
+                str_distinct.insert(val.clone());
+                self.string_facts
+                    .discriminators
+                    .push(GoStringDisc { value: val, line });
                 continue;
-            };
-            distinct.insert(val.clone());
-            self.facts
-                .discriminators
-                .push(GoStringDisc { value: val, line });
+            }
+            if let Some(num) = extract_int_literal(expr, self.src) {
+                num_distinct.insert(num.value.clone());
+                num_lits.push(num);
+            }
         }
     }
 
@@ -95,24 +135,31 @@ impl<'a> Extractor<'a> {
         if !self.visited_ifs.insert(start.id()) {
             return;
         }
-        let mut segment: Vec<(Node<'_>, String)> = Vec::new();
+        let mut str_seg: Vec<(Node<'_>, String)> = Vec::new();
+        let mut num_seg: Vec<(Node<'_>, ExtractedGoInt)> = Vec::new();
         let mut cur = Some(start);
         while let Some(if_node) = cur {
             self.visited_ifs.insert(if_node.id());
-            if !segment.is_empty() && if_node.child_by_field_name("initializer").is_some() {
-                self.record_target_clusters(&segment);
-                segment.clear();
+            // Split on ANY initializer (`else if x := f(); ...` or `else if state = next; ...`).
+            if (!str_seg.is_empty() || !num_seg.is_empty())
+                && if_node.child_by_field_name("initializer").is_some()
+            {
+                self.record_string_clusters(&str_seg);
+                self.record_numeric_clusters(&num_seg, "if-else");
+                str_seg.clear();
+                num_seg.clear();
             }
             if let Some(cond) = if_node.child_by_field_name("condition")
-                && let Some(pair) = self.extract_eq_cmp_target(cond)
+                && let Some(cmp) = self.extract_eq_cmp(cond)
             {
-                segment.push(pair);
+                push_go_cmp(cmp, &mut str_seg, &mut num_seg);
             }
             cur = if_node
                 .child_by_field_name("alternative")
                 .filter(|alt| alt.kind() == "if_statement");
         }
-        self.record_target_clusters(&segment);
+        self.record_string_clusters(&str_seg);
+        self.record_numeric_clusters(&num_seg, "if-else");
     }
 
     fn inspect_binary(&mut self, bin: Node<'_>) {
@@ -121,16 +168,18 @@ impl<'a> Extractor<'a> {
         };
         if op == "==" || op == "!=" {
             if let Some((_, val, line)) = self.extract_str_cmp_nodes(bin) {
-                self.facts
+                self.string_facts
                     .discriminators
                     .push(GoStringDisc { value: val, line });
             }
             return;
         }
         if (op == "||" || op == "&&") && self.visited_bools.insert(bin.id()) {
-            let mut candidates: Vec<(Node<'_>, String)> = Vec::new();
-            self.collect_bool_chain(bin, op, &mut candidates);
-            self.record_target_clusters(&candidates);
+            let mut str_cands: Vec<(Node<'_>, String)> = Vec::new();
+            let mut num_cands: Vec<(Node<'_>, ExtractedGoInt)> = Vec::new();
+            self.collect_bool_chain(bin, op, &mut str_cands, &mut num_cands);
+            self.record_string_clusters(&str_cands);
+            self.record_numeric_clusters(&num_cands, "logical");
         }
     }
 
@@ -138,7 +187,8 @@ impl<'a> Extractor<'a> {
         &mut self,
         root: Node<'tree>,
         chain_op: &str,
-        candidates: &mut Vec<(Node<'tree>, String)>,
+        str_cands: &mut Vec<(Node<'tree>, String)>,
+        num_cands: &mut Vec<(Node<'tree>, ExtractedGoInt)>,
     ) {
         let want_cmp = if chain_op == "||" { "==" } else { "!=" };
         let mut stack: Vec<Node<'tree>> = vec![root];
@@ -161,14 +211,14 @@ impl<'a> Extractor<'a> {
                 continue;
             }
             if op == want_cmp
-                && let Some((target, val, _)) = self.extract_str_cmp_nodes(inner)
+                && let Some(cmp) = self.extract_bin_cmp(inner)
             {
-                candidates.push((target, val));
+                push_go_cmp(cmp, str_cands, num_cands);
             }
         }
     }
 
-    fn extract_eq_cmp_target<'tree>(&self, cond: Node<'tree>) -> Option<(Node<'tree>, String)> {
+    fn extract_eq_cmp<'tree>(&self, cond: Node<'tree>) -> Option<GoBranchCmp<'tree>> {
         let inner = unwrap_parens(cond);
         if inner.kind() != "binary_expression" {
             return None;
@@ -177,27 +227,64 @@ impl<'a> Extractor<'a> {
         if op != "==" && op != "!=" {
             return None;
         }
-        let (target, val, _) = self.extract_str_cmp_nodes(inner)?;
-        Some((target, val))
+        self.extract_bin_cmp(inner)
     }
 
-    fn record_target_clusters(&mut self, candidates: &[(Node<'_>, String)]) {
-        if candidates.len() < 2 {
+    fn extract_bin_cmp<'tree>(&self, bin: Node<'tree>) -> Option<GoBranchCmp<'tree>> {
+        if let Some((target, val, _)) = self.extract_str_cmp_nodes(bin) {
+            return Some(GoBranchCmp::String(target, val));
+        }
+        let left = bin.child_by_field_name("left")?;
+        let right = bin.child_by_field_name("right")?;
+        let left_int = extract_int_literal(left, self.src);
+        let right_int = extract_int_literal(right, self.src);
+        match (left_int, right_int) {
+            (None, Some(num)) => Some(GoBranchCmp::Numeric(left, num)),
+            (Some(num), None) => Some(GoBranchCmp::Numeric(right, num)),
+            _ => None,
+        }
+    }
+
+    fn record_string_clusters(&mut self, candidates: &[(Node<'_>, String)]) {
+        if candidates.len() < MIN_STRING_CLUSTER_VALUES {
             return;
         }
-        let mut by_target: FxHashMap<String, BTreeSet<&str>> = FxHashMap::default();
-        for (target_node, val) in candidates {
-            let Some(key) = normalize_target(*target_node, self.src) else {
-                continue;
-            };
-            by_target.entry(key).or_default().insert(val.as_str());
-        }
-        for vals in by_target.into_values() {
-            if vals.len() >= 2 {
-                self.facts
+        for items in group_by_target(candidates, self.src) {
+            let distinct: BTreeSet<&str> = items.iter().map(|s| s.as_str()).collect();
+            if distinct.len() >= MIN_STRING_CLUSTER_VALUES {
+                self.string_facts
                     .cluster_evidenced
-                    .extend(vals.into_iter().map(str::to_string));
+                    .extend(distinct.into_iter().map(str::to_string));
             }
+        }
+    }
+
+    fn record_numeric_clusters(
+        &mut self,
+        candidates: &[(Node<'_>, ExtractedGoInt)],
+        context: &'static str,
+    ) {
+        if candidates.len() < MIN_NUMERIC_BRANCH_LITERALS {
+            return;
+        }
+        for items in group_by_target(candidates, self.src) {
+            let distinct: BTreeSet<&BigInt> = items.iter().map(|n| &n.value).collect();
+            if distinct.len() >= MIN_NUMERIC_BRANCH_LITERALS {
+                self.record_numeric_sites(&items, context);
+            }
+        }
+    }
+
+    fn record_numeric_sites(&mut self, lits: &[ExtractedGoInt], context: &'static str) {
+        for lit in lits {
+            self.magic_facts
+                .branch_sites
+                .entry(lit.span)
+                .or_insert_with(|| GoNumericBranchSite {
+                    line: lit.line,
+                    raw: lit.raw.clone(),
+                    context,
+                });
         }
     }
 
@@ -233,6 +320,28 @@ impl<'a> Extractor<'a> {
     }
 }
 
+fn push_go_cmp<'tree>(
+    cmp: GoBranchCmp<'tree>,
+    str_out: &mut Vec<(Node<'tree>, String)>,
+    num_out: &mut Vec<(Node<'tree>, ExtractedGoInt)>,
+) {
+    match cmp {
+        GoBranchCmp::String(target, val) => str_out.push((target, val)),
+        GoBranchCmp::Numeric(target, num) => num_out.push((target, num)),
+    }
+}
+
+fn group_by_target<T: Clone>(candidates: &[(Node<'_>, T)], src: &[u8]) -> Vec<Vec<T>> {
+    let mut by_target: FxHashMap<String, Vec<T>> = FxHashMap::default();
+    for (target_node, item) in candidates {
+        let Some(key) = normalize_target(*target_node, src) else {
+            continue;
+        };
+        by_target.entry(key).or_default().push(item.clone());
+    }
+    by_target.into_values().collect()
+}
+
 fn is_string_literal(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
@@ -240,7 +349,7 @@ fn is_string_literal(node: Node<'_>) -> bool {
     )
 }
 
-fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
+pub(crate) fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
     while node.kind() == "parenthesized_expression" {
         let mut cursor = node.walk();
         let inner = node

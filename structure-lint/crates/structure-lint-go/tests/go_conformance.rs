@@ -2130,3 +2130,180 @@ func Parse(s string) int {
         ]
     );
 }
+
+#[test]
+fn magic_numeric_branch_catches_switches_chains_and_skips_noise() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "go.mod",
+        "module example.com/num\n\ngo 1.26.0\n",
+    );
+
+    write_file(
+        dir.path(),
+        "proto/dispatch.go",
+        r#"package proto
+
+func Handle(state int, code int, enabled bool) int {
+	switch state {
+	case 0, 1:
+		return 10
+	case 2:
+		return 20
+	}
+	if code == -8 {
+		return 1
+	} else if !enabled {
+		return 2
+	} else if code == -64 {
+		return 3
+	} else if code == 0 {
+		return 4
+	}
+	if code == 010 || code == 9 || code == 10 {
+		return 5
+	}
+	if state != 10000000000000000000000000000000000000000 &&
+		state != 20000000000000000000000000000000000000000 &&
+		state != 30000000000000000000000000000000000000000 {
+		return 6
+	}
+	return 0
+}
+"#,
+    );
+
+    write_file(
+        dir.path(),
+        "proto/clean.go",
+        r#"package proto
+
+const (
+	StateA = 0
+	StateB = 1
+	StateC = 2
+)
+
+func nextVal() int { return 0 }
+
+func Clean(x int, r rune, f float64, h int) int {
+	// Tagless condition switch must be skipped
+	switch {
+	case h >= 4:
+		return 3
+	case h >= 2:
+		return 2
+	case h >= 1:
+		return 1
+	}
+	// Rune literals must be skipped
+	switch r {
+	case 'a':
+		return 1
+	case 'b':
+		return 2
+	case 'c':
+		return 3
+	}
+	// Float literals must be skipped
+	switch f {
+	case 1.5:
+		return 1
+	case 2.5:
+		return 2
+	case 3.5:
+		return 3
+	}
+	// Legacy octal 010 == 8 == 0o10 counts as 1 distinct value
+	if x == 010 || x == 8 || x == 0o10 {
+		return 1
+	}
+	// 2-value switch below threshold
+	switch x {
+	case 0:
+		return 1
+	case 1:
+		return 2
+	}
+	// Short-var initializer splits if/else-if chain
+	if x == 1 {
+		return 1
+	} else if x == 2 {
+		return 2
+	} else if x := nextVal(); x == 3 {
+		return 3
+	}
+	// Plain assignment initializer ALSO splits if/else-if chain
+	if x == 10 {
+		return 1
+	} else if x == 20 {
+		return 2
+	} else if x = nextVal(); x == 30 {
+		return 3
+	}
+	return 0
+}
+"#,
+    );
+
+    // Test files must be excluded
+    write_file(
+        dir.path(),
+        "proto/dispatch_test.go",
+        r#"package proto
+
+func helper(s int) int {
+	switch s {
+	case 0:
+		return 1
+	case 1:
+		return 2
+	case 2:
+		return 3
+	}
+	return 0
+}
+"#,
+    );
+
+    let model = scan_go(dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let outcome = evaluate(
+        &model,
+        &Config::default(),
+        &["magic-numeric-branch".to_string()],
+        &[Language::Go],
+    );
+    assert!(outcome.report.complete);
+    let got: Vec<(String, u32, String)> = outcome
+        .report
+        .findings
+        .iter()
+        .map(|f| {
+            assert_eq!(f.rule, "magic-numeric-branch");
+            assert_eq!(f.unit, "sites");
+            (f.key.clone(), f.measure, f.at.clone())
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![(
+            "[go] proto/dispatch.go".to_string(),
+            12,
+            "proto/dispatch.go:5".to_string()
+        )]
+    );
+
+    // Determinism check
+    let model2 = scan_go(dir.path(), &Config::default(), CollectMode::Full).unwrap();
+    let outcome2 = evaluate(
+        &model2,
+        &Config::default(),
+        &["magic-numeric-branch".to_string()],
+        &[Language::Go],
+    );
+    assert_eq!(
+        structure_lint_core::report::render_json(&outcome.report),
+        structure_lint_core::report::render_json(&outcome2.report)
+    );
+}

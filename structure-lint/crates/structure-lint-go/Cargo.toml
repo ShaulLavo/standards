@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+num-bigint.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 structure-lint-core = { path = "../structure-lint-core" }

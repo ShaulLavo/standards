@@ -23,6 +23,7 @@ globset = "0.4"
 ignore = "0.4"
 json-strip-comments = "3"
 indexmap = { version = "2", features = ["serde"] }
+num-bigint = { version = "0.5", default-features = false }
 oxc_allocator = "0.161.0"
 oxc_ast = "0.161.0"
 oxc_ast_visit = "0.161.0"

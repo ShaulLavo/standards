@@ -1,12 +1,16 @@
 use crate::extract::LineIndex;
+use crate::magic_numbers::{ExtractedNum, NumericBranchSite, TsNumKey, extract_numeric_lit};
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
 use oxc_span::ContentEq;
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::{Discriminant, discriminant};
 use structure_lint_core::rules::is_domain_ident_token;
+
+const MIN_STRING_CLUSTER_VALUES: usize = 2;
+const MIN_NUMERIC_BRANCH_LITERALS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TsStringDisc {
@@ -20,21 +24,28 @@ pub struct TsStringDomainFacts {
     pub cluster_evidenced: FxHashSet<String>,
 }
 
-pub fn extract_string_domains(program: &mut Program<'_>, lines: &LineIndex) -> TsStringDomainFacts {
-    StripOptimizerMetadata.visit_program(program);
-    let mut visitor = DomainVisitor {
+/// Runs one shared branch traversal over `program` to extract both `scattered-string-domain`
+/// facts and `magic-numeric-branch` sites. Caller must run `StripOptimizerMetadata` first.
+pub fn extract_domain_branches(
+    program: &Program<'_>,
+    source: &str,
+    lines: &LineIndex,
+) -> (TsStringDomainFacts, BTreeMap<(u32, u32), NumericBranchSite>) {
+    let mut visitor = BranchVisitor {
+        source,
         lines,
-        facts: TsStringDomainFacts::default(),
+        string_facts: TsStringDomainFacts::default(),
+        branch_sites: BTreeMap::new(),
         visited_logicals: FxHashSet::default(),
         visited_ifs: FxHashSet::default(),
     };
     visitor.visit_program(program);
-    visitor.facts
+    (visitor.string_facts, visitor.branch_sites)
 }
 
 /// Clears comment-derived and optimizer-only metadata (`pure`, `pife`) so `ContentEq` compares
 /// pure AST structure without splitting identical targets on `/*#__PURE__*/` or `/*@__NO_SIDE_EFFECTS__*/`.
-struct StripOptimizerMetadata;
+pub(crate) struct StripOptimizerMetadata;
 
 impl<'a> VisitMut<'a> for StripOptimizerMetadata {
     fn visit_call_expression(&mut self, it: &mut CallExpression<'a>) {
@@ -60,14 +71,21 @@ impl<'a> VisitMut<'a> for StripOptimizerMetadata {
     }
 }
 
-struct DomainVisitor<'a> {
+enum BranchCmp<'b, 'a> {
+    String(&'b Expression<'a>, String),
+    Numeric(&'b Expression<'a>, ExtractedNum),
+}
+
+struct BranchVisitor<'a> {
+    source: &'a str,
     lines: &'a LineIndex,
-    facts: TsStringDomainFacts,
+    string_facts: TsStringDomainFacts,
+    branch_sites: BTreeMap<(u32, u32), NumericBranchSite>,
     visited_logicals: FxHashSet<(u32, u32)>,
     visited_ifs: FxHashSet<(u32, u32)>,
 }
 
-impl<'a> Visit<'a> for DomainVisitor<'_> {
+impl<'a> Visit<'a> for BranchVisitor<'_> {
     fn visit_import_declaration(&mut self, _it: &ImportDeclaration<'a>) {}
     fn visit_export_named_declaration(&mut self, _it: &ExportNamedDeclaration<'a>) {}
     fn visit_export_from_declaration(&mut self, _it: &ExportFromDeclaration<'a>) {}
@@ -79,45 +97,49 @@ impl<'a> Visit<'a> for DomainVisitor<'_> {
 
     fn visit_switch_statement(&mut self, sw: &SwitchStatement<'a>) {
         self.visit_expression(&sw.discriminant);
-        let skip_case_tests = is_typeof_expr(&sw.discriminant);
-        let mut distinct: BTreeSet<String> = BTreeSet::new();
+        let skip_str_cases = is_typeof_expr(&sw.discriminant);
+        let mut str_distinct: BTreeSet<String> = BTreeSet::new();
+        let mut num_distinct: BTreeSet<TsNumKey> = BTreeSet::new();
+        let mut num_lits: Vec<ExtractedNum> = Vec::new();
         for case in &sw.cases {
-            if !skip_case_tests
-                && let Some(test) = &case.test
-                && let Some((val, start)) = decode_eligible_string(test)
-            {
-                distinct.insert(val.clone());
-                self.facts.discriminators.push(TsStringDisc {
-                    value: val,
-                    line: self.lines.line_of(start),
-                });
-            } else if let Some(test) = &case.test {
-                self.visit_expression(test);
+            if let Some(test) = &case.test {
+                self.classify_switch_case_test(
+                    test,
+                    skip_str_cases,
+                    &mut str_distinct,
+                    &mut num_distinct,
+                    &mut num_lits,
+                );
             }
             for stmt in &case.consequent {
                 self.visit_statement(stmt);
             }
         }
-        if distinct.len() >= 2 {
-            self.facts.cluster_evidenced.extend(distinct);
+        if str_distinct.len() >= MIN_STRING_CLUSTER_VALUES {
+            self.string_facts.cluster_evidenced.extend(str_distinct);
+        }
+        if num_distinct.len() >= MIN_NUMERIC_BRANCH_LITERALS {
+            self.record_numeric_sites(&num_lits, "switch");
         }
     }
 
     fn visit_if_statement(&mut self, stmt: &IfStatement<'a>) {
         if self.visited_ifs.insert(span_key(stmt.span)) {
-            let mut candidates: Vec<(&Expression<'a>, String)> = Vec::new();
+            let mut str_cands: Vec<(&Expression<'a>, String)> = Vec::new();
+            let mut num_cands: Vec<(&Expression<'a>, ExtractedNum)> = Vec::new();
             let mut cur = Some(stmt);
             while let Some(if_stmt) = cur {
                 self.visited_ifs.insert(span_key(if_stmt.span));
-                if let Some(pair) = extract_direct_eq_cmp(&if_stmt.test) {
-                    candidates.push(pair);
+                if let Some(cmp) = extract_direct_eq(&if_stmt.test, self.source, self.lines) {
+                    push_branch_cmp(cmp, &mut str_cands, &mut num_cands);
                 }
                 cur = match &if_stmt.alternate {
                     Some(Statement::IfStatement(next)) => Some(next.as_ref()),
                     _ => None,
                 };
             }
-            self.record_target_clusters(&candidates);
+            self.record_string_clusters(&str_cands);
+            self.record_numeric_clusters(&num_cands, "if-else");
         }
         walk::walk_if_statement(self, stmt);
     }
@@ -126,7 +148,7 @@ impl<'a> Visit<'a> for DomainVisitor<'_> {
         if is_eq_op(bin.operator)
             && let Some((_, val, start)) = extract_str_cmp(bin)
         {
-            self.facts.discriminators.push(TsStringDisc {
+            self.string_facts.discriminators.push(TsStringDisc {
                 value: val,
                 line: self.lines.line_of(start),
             });
@@ -138,20 +160,47 @@ impl<'a> Visit<'a> for DomainVisitor<'_> {
         if matches!(expr.operator, LogicalOperator::Or | LogicalOperator::And)
             && self.visited_logicals.insert(span_key(expr.span))
         {
-            let mut candidates: Vec<(&Expression<'a>, String)> = Vec::new();
-            self.collect_logical_chain(expr, expr.operator, &mut candidates);
-            self.record_target_clusters(&candidates);
+            let mut str_cands: Vec<(&Expression<'a>, String)> = Vec::new();
+            let mut num_cands: Vec<(&Expression<'a>, ExtractedNum)> = Vec::new();
+            self.collect_logical_chain(expr, expr.operator, &mut str_cands, &mut num_cands);
+            self.record_string_clusters(&str_cands);
+            self.record_numeric_clusters(&num_cands, "logical");
         }
         walk::walk_logical_expression(self, expr);
     }
 }
 
-impl DomainVisitor<'_> {
+impl BranchVisitor<'_> {
+    fn classify_switch_case_test<'a>(
+        &mut self,
+        test: &Expression<'a>,
+        skip_str_cases: bool,
+        str_distinct: &mut BTreeSet<String>,
+        num_distinct: &mut BTreeSet<TsNumKey>,
+        num_lits: &mut Vec<ExtractedNum>,
+    ) {
+        if !skip_str_cases && let Some((val, start)) = decode_eligible_string(test) {
+            str_distinct.insert(val.clone());
+            self.string_facts.discriminators.push(TsStringDisc {
+                value: val,
+                line: self.lines.line_of(start),
+            });
+            return;
+        }
+        if let Some(num) = extract_numeric_lit(test, self.source, self.lines) {
+            num_distinct.insert(num.key.clone());
+            num_lits.push(num);
+            return;
+        }
+        self.visit_expression(test);
+    }
+
     fn collect_logical_chain<'b, 'a>(
         &mut self,
         root: &'b LogicalExpression<'a>,
         chain_op: LogicalOperator,
-        candidates: &mut Vec<(&'b Expression<'a>, String)>,
+        str_cands: &mut Vec<(&'b Expression<'a>, String)>,
+        num_cands: &mut Vec<(&'b Expression<'a>, ExtractedNum)>,
     ) {
         let mut stack: Vec<&'b Expression<'a>> = vec![&root.right, &root.left];
         while let Some(expr) = stack.pop() {
@@ -163,8 +212,8 @@ impl DomainVisitor<'_> {
                     stack.push(&log.left);
                 }
                 Expression::BinaryExpression(bin) if matches_chain_cmp(chain_op, bin.operator) => {
-                    if let Some((target, val, _)) = extract_str_cmp(bin) {
-                        candidates.push((target, val));
+                    if let Some(cmp) = extract_bin_cmp(bin, self.source, self.lines) {
+                        push_branch_cmp(cmp, str_cands, num_cands);
                     }
                 }
                 _ => {}
@@ -172,34 +221,79 @@ impl DomainVisitor<'_> {
         }
     }
 
-    /// Groups candidates by Oxc's structural AST equality (`ContentEq`) after unwrapping outer
-    /// parentheses, ignoring formatting/comments while preserving parser semantics (generic types,
-    /// operator precedence, ASI, optional chaining, JSX text, and decoded literal values).
-    fn record_target_clusters<'b, 'a>(&mut self, candidates: &[(&'b Expression<'a>, String)]) {
-        if candidates.len() < 2 {
+    fn record_string_clusters<'b, 'a>(&mut self, candidates: &[(&'b Expression<'a>, String)]) {
+        if candidates.len() < MIN_STRING_CLUSTER_VALUES {
             return;
         }
-        let mut buckets: FxHashMap<TargetBucket<'a>, Vec<(&'b Expression<'a>, BTreeSet<&str>)>> =
-            FxHashMap::default();
-        for (target, val) in candidates {
-            let expr = unwrap_parens(target);
-            let group = buckets.entry(target_bucket(expr)).or_default();
-            if let Some((_, vals)) = group.iter_mut().find(|(rep, _)| rep.content_eq(expr)) {
-                vals.insert(val.as_str());
-                continue;
-            }
-            let mut vals = BTreeSet::new();
-            vals.insert(val.as_str());
-            group.push((expr, vals));
-        }
-        for (_, vals) in buckets.into_values().flatten() {
-            if vals.len() >= 2 {
-                self.facts
+        for items in group_by_target(candidates) {
+            let distinct: BTreeSet<&str> = items.iter().map(|s| s.as_str()).collect();
+            if distinct.len() >= MIN_STRING_CLUSTER_VALUES {
+                self.string_facts
                     .cluster_evidenced
-                    .extend(vals.into_iter().map(str::to_string));
+                    .extend(distinct.into_iter().map(str::to_string));
             }
         }
     }
+
+    fn record_numeric_clusters<'b, 'a>(
+        &mut self,
+        candidates: &[(&'b Expression<'a>, ExtractedNum)],
+        context: &'static str,
+    ) {
+        if candidates.len() < MIN_NUMERIC_BRANCH_LITERALS {
+            return;
+        }
+        for items in group_by_target(candidates) {
+            let distinct: BTreeSet<&TsNumKey> = items.iter().map(|n| &n.key).collect();
+            if distinct.len() >= MIN_NUMERIC_BRANCH_LITERALS {
+                self.record_numeric_sites(&items, context);
+            }
+        }
+    }
+
+    fn record_numeric_sites(&mut self, lits: &[ExtractedNum], context: &'static str) {
+        for lit in lits {
+            self.branch_sites
+                .entry(lit.span)
+                .or_insert_with(|| NumericBranchSite {
+                    line: lit.line,
+                    raw: lit.raw.clone(),
+                    context,
+                });
+        }
+    }
+}
+
+fn push_branch_cmp<'b, 'a>(
+    cmp: BranchCmp<'b, 'a>,
+    str_cands: &mut Vec<(&'b Expression<'a>, String)>,
+    num_cands: &mut Vec<(&'b Expression<'a>, ExtractedNum)>,
+) {
+    match cmp {
+        BranchCmp::String(target, val) => str_cands.push((target, val)),
+        BranchCmp::Numeric(target, num) => num_cands.push((target, num)),
+    }
+}
+
+/// Groups candidates by Oxc's structural AST equality (`ContentEq`) after unwrapping outer
+/// parentheses, ignoring formatting/comments while preserving parser semantics.
+fn group_by_target<'b, 'a, T: Clone>(candidates: &[(&'b Expression<'a>, T)]) -> Vec<Vec<T>> {
+    let mut buckets: FxHashMap<TargetBucket<'a>, Vec<(&'b Expression<'a>, Vec<T>)>> =
+        FxHashMap::default();
+    for (target, item) in candidates {
+        let expr = unwrap_parens(target);
+        let group = buckets.entry(target_bucket(expr)).or_default();
+        if let Some((_, items)) = group.iter_mut().find(|(rep, _)| rep.content_eq(expr)) {
+            items.push(item.clone());
+            continue;
+        }
+        group.push((expr, vec![item.clone()]));
+    }
+    buckets
+        .into_values()
+        .flatten()
+        .map(|(_, items)| items)
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -221,11 +315,11 @@ fn target_bucket<'a>(expr: &Expression<'a>) -> TargetBucket<'a> {
     }
 }
 
-fn span_key(span: oxc_span::Span) -> (u32, u32) {
+pub(crate) fn span_key(span: oxc_span::Span) -> (u32, u32) {
     (span.start, span.end)
 }
 
-fn is_eq_op(op: BinaryOperator) -> bool {
+pub(crate) fn is_eq_op(op: BinaryOperator) -> bool {
     matches!(
         op,
         BinaryOperator::StrictEquality
@@ -289,15 +383,35 @@ fn decode_eligible_string(expr: &Expression<'_>) -> Option<(String, u32)> {
     Some((decoded.to_string(), start))
 }
 
-fn extract_direct_eq_cmp<'b, 'a>(cond: &'b Expression<'a>) -> Option<(&'b Expression<'a>, String)> {
+fn extract_direct_eq<'b, 'a>(
+    cond: &'b Expression<'a>,
+    source: &str,
+    lines: &LineIndex,
+) -> Option<BranchCmp<'b, 'a>> {
     let Expression::BinaryExpression(bin) = unwrap_parens(cond) else {
         return None;
     };
     if !is_eq_op(bin.operator) {
         return None;
     }
-    let (target, val, _) = extract_str_cmp(bin)?;
-    Some((target, val))
+    extract_bin_cmp(bin, source, lines)
+}
+
+fn extract_bin_cmp<'b, 'a>(
+    bin: &'b BinaryExpression<'a>,
+    source: &str,
+    lines: &LineIndex,
+) -> Option<BranchCmp<'b, 'a>> {
+    if let Some((target, val, _)) = extract_str_cmp(bin) {
+        return Some(BranchCmp::String(target, val));
+    }
+    let left_num = extract_numeric_lit(&bin.left, source, lines);
+    let right_num = extract_numeric_lit(&bin.right, source, lines);
+    match (left_num, right_num) {
+        (None, Some(num)) => Some(BranchCmp::Numeric(&bin.left, num)),
+        (Some(num), None) => Some(BranchCmp::Numeric(&bin.right, num)),
+        _ => None,
+    }
 }
 
 fn extract_str_cmp<'b, 'a>(

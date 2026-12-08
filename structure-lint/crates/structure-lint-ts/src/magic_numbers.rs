@@ -1,0 +1,558 @@
+use crate::extract::{LineIndex, unwrap_ts_expr};
+use crate::string_domains::{is_eq_op, span_key};
+use oxc_ast::ast::*;
+use oxc_ast_visit::{Visit, walk};
+use oxc_semantic::{Semantic, SymbolId};
+use oxc_span::GetSpan;
+use oxc_syntax::operator::UnaryOperator;
+use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
+
+const ATOMICS_INDEX_ARG: usize = 1;
+const ATOMICS_CANDIDATE_VALUE_ARGS: &[usize] = &[2, 3];
+const ATOMICS_VALUE_ARG_2: &[usize] = &[2];
+const ATOMICS_VALUE_ARGS_2_3: &[usize] = &[2, 3];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AtomicsMethod {
+    Load,
+    Store,
+    Exchange,
+    CompareExchange,
+    Wait,
+    WaitAsync,
+    And,
+    Or,
+    Xor,
+    Add,
+    Sub,
+    Notify,
+}
+
+impl AtomicsMethod {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "load" => Some(Self::Load),
+            "store" => Some(Self::Store),
+            "exchange" => Some(Self::Exchange),
+            "compareExchange" => Some(Self::CompareExchange),
+            "wait" => Some(Self::Wait),
+            "waitAsync" => Some(Self::WaitAsync),
+            "and" => Some(Self::And),
+            "or" => Some(Self::Or),
+            "xor" => Some(Self::Xor),
+            "add" => Some(Self::Add),
+            "sub" => Some(Self::Sub),
+            "notify" => Some(Self::Notify),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Load => "load",
+            Self::Store => "store",
+            Self::Exchange => "exchange",
+            Self::CompareExchange => "compareExchange",
+            Self::Wait => "wait",
+            Self::WaitAsync => "waitAsync",
+            Self::And => "and",
+            Self::Or => "or",
+            Self::Xor => "xor",
+            Self::Add => "add",
+            Self::Sub => "sub",
+            Self::Notify => "notify",
+        }
+    }
+
+    pub fn value_arg_positions(self) -> &'static [usize] {
+        match self {
+            Self::Store
+            | Self::Exchange
+            | Self::Wait
+            | Self::WaitAsync
+            | Self::And
+            | Self::Or
+            | Self::Xor => ATOMICS_VALUE_ARG_2,
+            Self::CompareExchange => ATOMICS_VALUE_ARGS_2_3,
+            Self::Load | Self::Add | Self::Sub | Self::Notify => &[],
+        }
+    }
+
+    pub fn is_return_cmp_eligible(self) -> bool {
+        matches!(self, Self::Load | Self::Exchange | Self::CompareExchange)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalAtomicsAlias {
+    Direct(AtomicsMethod),
+    RootIdent(String),
+    NamespaceMember { local_ns: String, member: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomicsCalleeRef {
+    Direct(AtomicsMethod),
+    RootIdent(String),
+    NamespaceMember { local_ns: String, member: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicsSiteKind {
+    ValueArg(usize),
+    SlotIndex,
+    ReturnCompare,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtomicsCandidateSite {
+    pub callee: AtomicsCalleeRef,
+    pub kind: AtomicsSiteKind,
+    pub span: (u32, u32),
+    pub line: u32,
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumericBranchSite {
+    pub line: u32,
+    pub raw: String,
+    pub context: &'static str,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TsMagicNumberFacts {
+    pub root_aliases: FxHashMap<String, LocalAtomicsAlias>,
+    pub atomic_candidates: Vec<AtomicsCandidateSite>,
+    pub branch_sites: BTreeMap<(u32, u32), NumericBranchSite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum TsNumKey {
+    Number(u64),
+    BigInt { neg: bool, digits: String },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExtractedNum {
+    pub(crate) key: TsNumKey,
+    pub(crate) span: (u32, u32),
+    pub(crate) line: u32,
+    pub(crate) raw: String,
+    pub(crate) is_zero: bool,
+}
+
+/// Extracts `magic-atomic-literal` alias facts and candidate sites (including runtime `enum`
+/// member initializers) and packages them with the shared branch walker's `branch_sites`.
+pub fn extract_atomics_facts(
+    program: &Program<'_>,
+    source: &str,
+    lines: &LineIndex,
+    semantic: &Semantic<'_>,
+    branch_sites: BTreeMap<(u32, u32), NumericBranchSite>,
+) -> TsMagicNumberFacts {
+    let mut alias_collector = ConstAliasCollector {
+        semantic,
+        by_symbol: FxHashMap::default(),
+        root_aliases: FxHashMap::default(),
+    };
+    alias_collector.visit_program(program);
+
+    let mut visitor = AtomicsVisitor {
+        source,
+        lines,
+        semantic,
+        const_aliases: alias_collector.by_symbol,
+        atomic_candidates: Vec::new(),
+    };
+    visitor.visit_program(program);
+
+    TsMagicNumberFacts {
+        root_aliases: alias_collector.root_aliases,
+        atomic_candidates: visitor.atomic_candidates,
+        branch_sites,
+    }
+}
+
+struct ConstAliasCollector<'a, 's> {
+    semantic: &'s Semantic<'a>,
+    by_symbol: FxHashMap<SymbolId, LocalAtomicsAlias>,
+    root_aliases: FxHashMap<String, LocalAtomicsAlias>,
+}
+
+impl<'a> Visit<'a> for ConstAliasCollector<'a, '_> {
+    fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
+        if decl.kind == VariableDeclarationKind::Const {
+            for declarator in &decl.declarations {
+                self.record_const_declarator(declarator);
+            }
+        }
+        walk::walk_variable_declaration(self, decl);
+    }
+}
+
+impl<'a> ConstAliasCollector<'a, '_> {
+    fn record_const_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        let Some(init) = &declarator.init else {
+            return;
+        };
+        match &declarator.id {
+            BindingPattern::BindingIdentifier(ident) => {
+                let Some(alias) = self.resolve_alias_expr(init) else {
+                    return;
+                };
+                self.insert_alias(ident, alias);
+            }
+            BindingPattern::ObjectPattern(obj) => {
+                if !is_unbound_atomics_expr(init, self.semantic) {
+                    return;
+                }
+                for prop in &obj.properties {
+                    let key_name = match &prop.key {
+                        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+                        PropertyKey::StringLiteral(lit) => lit.value.as_str(),
+                        _ => None,
+                    };
+                    let Some(method) = key_name.and_then(AtomicsMethod::from_name) else {
+                        continue;
+                    };
+                    if let BindingPattern::BindingIdentifier(ident) = &prop.value {
+                        self.insert_alias(ident, LocalAtomicsAlias::Direct(method));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn insert_alias(&mut self, ident: &BindingIdentifier<'a>, alias: LocalAtomicsAlias) {
+        let Some(sym_id) = ident.symbol_id.get() else {
+            return;
+        };
+        let scoping = self.semantic.scoping();
+        if scoping.symbol_scope_id(sym_id) == scoping.root_scope_id() {
+            self.root_aliases
+                .insert(ident.name.to_string(), alias.clone());
+        }
+        self.by_symbol.insert(sym_id, alias);
+    }
+
+    fn resolve_alias_expr(&self, expr: &Expression<'a>) -> Option<LocalAtomicsAlias> {
+        let inner = unwrap_ts_expr(expr);
+        if let Some(method) = direct_atomics_member(inner, self.semantic) {
+            return Some(LocalAtomicsAlias::Direct(method));
+        }
+        let scoping = self.semantic.scoping();
+        match inner {
+            Expression::Identifier(ident) => {
+                let sym_id = scoping.get_reference(ident.reference_id()).symbol_id()?;
+                if let Some(existing) = self.by_symbol.get(&sym_id) {
+                    return Some(existing.clone());
+                }
+                if scoping.symbol_scope_id(sym_id) == scoping.root_scope_id() {
+                    return Some(LocalAtomicsAlias::RootIdent(ident.name.to_string()));
+                }
+                None
+            }
+            Expression::StaticMemberExpression(member) => {
+                let Expression::Identifier(ns_ident) = unwrap_ts_expr(&member.object) else {
+                    return None;
+                };
+                let sym_id = scoping.get_reference(ns_ident.reference_id()).symbol_id()?;
+                if scoping.symbol_scope_id(sym_id) != scoping.root_scope_id() {
+                    return None;
+                }
+                Some(LocalAtomicsAlias::NamespaceMember {
+                    local_ns: ns_ident.name.to_string(),
+                    member: member.property.name.to_string(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+struct AtomicsVisitor<'a, 's> {
+    source: &'a str,
+    lines: &'a LineIndex,
+    semantic: &'s Semantic<'a>,
+    const_aliases: FxHashMap<SymbolId, LocalAtomicsAlias>,
+    atomic_candidates: Vec<AtomicsCandidateSite>,
+}
+
+impl<'a> Visit<'a> for AtomicsVisitor<'a, '_> {
+    fn visit_import_declaration(&mut self, _it: &ImportDeclaration<'a>) {}
+    fn visit_export_named_declaration(&mut self, _it: &ExportNamedDeclaration<'a>) {}
+    fn visit_export_from_declaration(&mut self, _it: &ExportFromDeclaration<'a>) {}
+    fn visit_export_all_declaration(&mut self, _it: &ExportAllDeclaration<'a>) {}
+    fn visit_ts_type_alias_declaration(&mut self, _it: &TSTypeAliasDeclaration<'a>) {}
+    fn visit_ts_interface_declaration(&mut self, _it: &TSInterfaceDeclaration<'a>) {}
+    fn visit_ts_type_annotation(&mut self, _it: &TSTypeAnnotation<'a>) {}
+
+    fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+        if it.declare {
+            return;
+        }
+        walk::walk_ts_enum_declaration(self, it);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if let Some(callee) = self.resolve_atomics_callee(call) {
+            self.inspect_atomics_call(call, &callee);
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_binary_expression(&mut self, bin: &BinaryExpression<'a>) {
+        if is_eq_op(bin.operator) {
+            self.inspect_atomics_return_cmp(bin);
+        }
+        walk::walk_binary_expression(self, bin);
+    }
+}
+
+impl<'a> AtomicsVisitor<'a, '_> {
+    fn resolve_atomics_callee(&self, call: &CallExpression<'a>) -> Option<AtomicsCalleeRef> {
+        let callee = unwrap_ts_expr(&call.callee);
+        if let Some(method) = direct_atomics_member(callee, self.semantic) {
+            return Some(AtomicsCalleeRef::Direct(method));
+        }
+        let scoping = self.semantic.scoping();
+        match callee {
+            Expression::Identifier(ident) => {
+                let sym_id = scoping.get_reference(ident.reference_id()).symbol_id()?;
+                if let Some(alias) = self.const_aliases.get(&sym_id) {
+                    return Some(alias_to_callee_ref(alias));
+                }
+                if scoping.symbol_scope_id(sym_id) == scoping.root_scope_id() {
+                    return Some(AtomicsCalleeRef::RootIdent(ident.name.to_string()));
+                }
+                None
+            }
+            Expression::StaticMemberExpression(member) => {
+                let Expression::Identifier(ns_ident) = unwrap_ts_expr(&member.object) else {
+                    return None;
+                };
+                let sym_id = scoping.get_reference(ns_ident.reference_id()).symbol_id()?;
+                if scoping.symbol_scope_id(sym_id) != scoping.root_scope_id() {
+                    return None;
+                }
+                Some(AtomicsCalleeRef::NamespaceMember {
+                    local_ns: ns_ident.name.to_string(),
+                    member: member.property.name.to_string(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn inspect_atomics_call(&mut self, call: &CallExpression<'a>, callee: &AtomicsCalleeRef) {
+        let safe_len = call
+            .arguments
+            .iter()
+            .position(|arg| matches!(arg, Argument::SpreadElement(_)))
+            .unwrap_or(call.arguments.len());
+
+        if ATOMICS_INDEX_ARG < safe_len
+            && let Some(expr) = call.arguments[ATOMICS_INDEX_ARG].as_expression()
+        {
+            let mut leaves = Vec::new();
+            collect_numeric_leaves(expr, self.source, self.lines, &mut leaves);
+            for leaf in leaves {
+                if !leaf.is_zero {
+                    self.atomic_candidates.push(AtomicsCandidateSite {
+                        callee: callee.clone(),
+                        kind: AtomicsSiteKind::SlotIndex,
+                        span: leaf.span,
+                        line: leaf.line,
+                        raw: leaf.raw,
+                    });
+                }
+            }
+        }
+
+        let value_positions = match callee {
+            AtomicsCalleeRef::Direct(method) => method.value_arg_positions(),
+            AtomicsCalleeRef::RootIdent(_) | AtomicsCalleeRef::NamespaceMember { .. } => {
+                ATOMICS_CANDIDATE_VALUE_ARGS
+            }
+        };
+        for &arg_index in value_positions {
+            if arg_index >= safe_len {
+                continue;
+            }
+            let Some(expr) = call.arguments[arg_index].as_expression() else {
+                continue;
+            };
+            let mut leaves = Vec::new();
+            collect_numeric_leaves(expr, self.source, self.lines, &mut leaves);
+            for leaf in leaves {
+                self.atomic_candidates.push(AtomicsCandidateSite {
+                    callee: callee.clone(),
+                    kind: AtomicsSiteKind::ValueArg(arg_index),
+                    span: leaf.span,
+                    line: leaf.line,
+                    raw: leaf.raw,
+                });
+            }
+        }
+    }
+
+    fn inspect_atomics_return_cmp(&mut self, bin: &BinaryExpression<'a>) {
+        if let Some(callee) = self.resolve_call_operand(&bin.left)
+            && let Some(num) = extract_numeric_lit(&bin.right, self.source, self.lines)
+        {
+            self.atomic_candidates.push(AtomicsCandidateSite {
+                callee,
+                kind: AtomicsSiteKind::ReturnCompare,
+                span: num.span,
+                line: num.line,
+                raw: num.raw,
+            });
+            return;
+        }
+        if let Some(callee) = self.resolve_call_operand(&bin.right)
+            && let Some(num) = extract_numeric_lit(&bin.left, self.source, self.lines)
+        {
+            self.atomic_candidates.push(AtomicsCandidateSite {
+                callee,
+                kind: AtomicsSiteKind::ReturnCompare,
+                span: num.span,
+                line: num.line,
+                raw: num.raw,
+            });
+        }
+    }
+
+    fn resolve_call_operand(&self, expr: &Expression<'a>) -> Option<AtomicsCalleeRef> {
+        let Expression::CallExpression(call) = unwrap_ts_expr(expr) else {
+            return None;
+        };
+        let callee = self.resolve_atomics_callee(call)?;
+        if let AtomicsCalleeRef::Direct(method) = callee
+            && !method.is_return_cmp_eligible()
+        {
+            return None;
+        }
+        Some(callee)
+    }
+}
+
+fn alias_to_callee_ref(alias: &LocalAtomicsAlias) -> AtomicsCalleeRef {
+    match alias {
+        LocalAtomicsAlias::Direct(m) => AtomicsCalleeRef::Direct(*m),
+        LocalAtomicsAlias::RootIdent(name) => AtomicsCalleeRef::RootIdent(name.clone()),
+        LocalAtomicsAlias::NamespaceMember { local_ns, member } => {
+            AtomicsCalleeRef::NamespaceMember {
+                local_ns: local_ns.clone(),
+                member: member.clone(),
+            }
+        }
+    }
+}
+
+fn is_unbound_ident(ident: &IdentifierReference<'_>, name: &str, semantic: &Semantic<'_>) -> bool {
+    if ident.name.as_str() != name {
+        return false;
+    }
+    semantic
+        .scoping()
+        .get_reference(ident.reference_id())
+        .symbol_id()
+        .is_none()
+}
+
+fn is_unbound_atomics_expr(expr: &Expression<'_>, semantic: &Semantic<'_>) -> bool {
+    match unwrap_ts_expr(expr) {
+        Expression::Identifier(ident) => is_unbound_ident(ident, "Atomics", semantic),
+        Expression::StaticMemberExpression(member) => {
+            member.property.name.as_str() == "Atomics"
+                && matches!(
+                    unwrap_ts_expr(&member.object),
+                    Expression::Identifier(ident) if is_unbound_ident(ident, "globalThis", semantic)
+                )
+        }
+        _ => false,
+    }
+}
+
+fn direct_atomics_member(expr: &Expression<'_>, semantic: &Semantic<'_>) -> Option<AtomicsMethod> {
+    let Expression::StaticMemberExpression(member) = unwrap_ts_expr(expr) else {
+        return None;
+    };
+    if !is_unbound_atomics_expr(&member.object, semantic) {
+        return None;
+    }
+    AtomicsMethod::from_name(member.property.name.as_str())
+}
+
+fn collect_numeric_leaves(
+    expr: &Expression<'_>,
+    source: &str,
+    lines: &LineIndex,
+    out: &mut Vec<ExtractedNum>,
+) {
+    let inner = unwrap_ts_expr(expr);
+    if let Expression::ConditionalExpression(cond) = inner {
+        collect_numeric_leaves(&cond.consequent, source, lines, out);
+        collect_numeric_leaves(&cond.alternate, source, lines, out);
+        return;
+    }
+    if let Some(num) = extract_numeric_lit(inner, source, lines) {
+        out.push(num);
+    }
+}
+
+pub(crate) fn extract_numeric_lit(
+    expr: &Expression<'_>,
+    source: &str,
+    lines: &LineIndex,
+) -> Option<ExtractedNum> {
+    let outer = unwrap_ts_expr(expr);
+    let outer_span = outer.span();
+    let mut cur = outer;
+    let mut neg = false;
+    while let Expression::UnaryExpression(un) = cur {
+        match un.operator {
+            UnaryOperator::UnaryNegation => neg = !neg,
+            UnaryOperator::UnaryPlus => {}
+            _ => return None,
+        }
+        cur = unwrap_ts_expr(&un.argument);
+    }
+    let (key, is_zero) = match cur {
+        Expression::NumericLiteral(lit) => {
+            let val = if neg { -lit.value } else { lit.value };
+            if !val.is_finite() || val.fract() != 0.0 {
+                return None;
+            }
+            let normalized = if val == 0.0 { 0.0_f64 } else { val };
+            (TsNumKey::Number(normalized.to_bits()), normalized == 0.0)
+        }
+        Expression::BigIntLiteral(lit) => {
+            let digits = lit.value.as_str();
+            let is_zero = digits == "0";
+            (
+                TsNumKey::BigInt {
+                    neg: neg && !is_zero,
+                    digits: digits.to_string(),
+                },
+                is_zero,
+            )
+        }
+        _ => return None,
+    };
+    let raw = source
+        .get(outer_span.start as usize..outer_span.end as usize)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    Some(ExtractedNum {
+        key,
+        span: span_key(outer_span),
+        line: lines.line_of(outer_span.start),
+        raw,
+        is_zero,
+    })
+}

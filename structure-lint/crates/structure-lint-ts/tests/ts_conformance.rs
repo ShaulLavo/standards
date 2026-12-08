@@ -2879,3 +2879,333 @@ function isCompact(mode: string): boolean {
         ]
     );
 }
+
+#[test]
+fn magic_atomic_literal_catches_direct_and_named_aliases_and_skips_noise() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("package.json", r#"{"name":"atomic-app"}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/core.ts",
+                r#"export const atomicsStore = Atomics.store;
+export const { load: atomicsLoad, compareExchange: atomicsCas, add: atomicsAdd } = Atomics;
+export const atomicsWaitAsync = (Atomics as unknown as {
+  waitAsync(a: Int32Array, i: number, v: number, t?: number): unknown;
+}).waitAsync;
+const fake = { store(_a: Int32Array, _i: number, _v: number) {} };
+export { fake as "*" };
+const secretStore = Atomics.store;
+export type { secretStore as TypeOnlyStore };
+export default secretStore;
+"#,
+            ),
+            (
+                "src/star_named.ts",
+                r#"const realStore = Atomics.store;
+export { realStore as "*" };
+"#,
+            ),
+            (
+                "src/cjs_core.cts",
+                r#"export const store = Atomics.store;
+module.exports = { store(_a: Int32Array, _i: number, _v: number) {} };
+"#,
+            ),
+            (
+                "src/cjs_consumer.cts",
+                r#"import legacy = require("./cjs_core.cjs");
+
+export function callCjs(a: Int32Array) {
+  legacy.store(a, 0, 1);
+}
+"#,
+            ),
+            (
+                "src/barrel.ts",
+                r#"export { atomicsStore, atomicsLoad, atomicsCas, atomicsAdd, atomicsWaitAsync } from "./core";
+export type { atomicsStore as TypeReexportStore } from "./core";
+"#,
+            ),
+            (
+                "src/star_barrel.ts",
+                r#"export * from "./core";
+"#,
+            ),
+            (
+                "src/cycle_a.ts",
+                r#"export { loopFn } from "./cycle_b";
+"#,
+            ),
+            (
+                "src/cycle_b.ts",
+                r#"export { loopFn } from "./cycle_a";
+"#,
+            ),
+            (
+                "src/direct.ts",
+                r#"export function directCases(
+  a: Int32Array,
+  b: BigInt64Array,
+  flag: boolean,
+  prev: number,
+  next: number,
+  rest: [number, number],
+) {
+  Atomics.store(a, 0, 1); // +1 (val 1)
+  if (Atomics.compareExchange(a, 0, 0, 1) !== 0) {} // +3 (exp 0, rep 1, cmp 0)
+  Atomics.wait(a, 0, 0, 100); // +1 (val 0; timeout 100 ignored)
+  Atomics.and(a, 0, 0x04); // +1
+  Atomics.or(a, 0, 0x08); // +1
+  Atomics.xor(a, 0, 0x10); // +1
+  Atomics.exchange(b, 0, -1n); // +1
+  globalThis.Atomics.store(a, 0, 2); // +1
+  Atomics.compareExchange(a, 0, prev, flag ? -48 : -64); // +2 (both cond arms)
+  Atomics.store(a, flag ? 1 : 0, next); // +1 (only non-zero idx 1)
+  Atomics.load(a, 2); // +1 (non-zero idx 2)
+  Atomics.add(a, 3, 1); // +1 (non-zero idx 3; add val 1 ignored)
+  if (Atomics.load(a, 0) === 1) {} // +1 (return cmp)
+  if (2 !== Atomics.exchange(a, 0, next)) {} // +1 (return cmp)
+  // Exclusions (0 sites):
+  Atomics.add(a, 0, 1);
+  Atomics.sub(a, 0, 1);
+  Atomics.notify(a, 0, 1);
+  if (Atomics.load(a, 0) > 0) {}
+  Atomics.store(a, 0, next);
+  Atomics.store(a, ...rest, 1);
+}
+"#,
+            ),
+            (
+                "src/aliases.ts",
+                r#"import { atomicsStore, atomicsLoad, atomicsCas, atomicsAdd, atomicsWaitAsync } from "./barrel";
+import * as intr from "./barrel";
+import { "*" as starNamedStore } from "./star_named";
+
+const localStore = Atomics.store;
+const chainedStore = localStore;
+
+declare const sharedBuf: Int32Array;
+export enum RuntimeStatus {
+  Start = Atomics.store(sharedBuf, 0, 1), // +1
+  Ready = Atomics.load(sharedBuf, 1), // +1
+}
+
+export function aliasCases(a: Int32Array) {
+  atomicsStore(a, 0, 1); // +1
+  if (atomicsLoad(a, 0) === 2) {} // +1
+  atomicsCas(a, 0, 0, 1); // +2
+  atomicsWaitAsync(a, 0, 0, 50); // +1 (timeout 50 ignored)
+  intr.atomicsStore(a, 4, 1); // +2 (idx 4, val 1)
+  chainedStore(a, 0, 1); // +1
+  const fnLocal = Atomics.store;
+  fnLocal(a, 0, 1); // +1
+  starNamedStore(a, 0, 1); // +1 (explicit "*" named export of Atomics.store)
+  // Excluded: add value 1 at index 0
+  atomicsAdd(a, 0, 1);
+}
+"#,
+            ),
+            (
+                "src/clean_exclusions.ts",
+                r#"import defaultStore, { "*" as customFake, TypeOnlyStore } from "./core";
+import { atomicsStore as starStore } from "./star_barrel";
+import { atomicsStore, TypeReexportStore } from "./barrel";
+import type { atomicsStore as typeImportedStore } from "./barrel";
+import { loopFn } from "./cycle_a";
+
+export function shadowedAndDeferred(
+  a: Int32Array,
+  atomicsStore: (x: Int32Array, i: number, v: number) => void,
+) {
+  // Shadowed parameter must NOT match imported atomicsStore
+  atomicsStore(a, 0, 1);
+  // Explicit "*" named export pointing to unrelated object must NOT be treated as namespace import
+  customFake.store(a, 0, 1);
+  // Type-only local export, type-only re-export, and import type must NOT resolve at runtime
+  (TypeOnlyStore as unknown as (x: Int32Array, i: number, v: number) => void)(a, 0, 1);
+  (TypeReexportStore as unknown as (x: Int32Array, i: number, v: number) => void)(a, 0, 1);
+  (typeImportedStore as unknown as (x: Int32Array, i: number, v: number) => void)(a, 0, 1);
+  // Deferred export default / export * / cyclic re-export
+  defaultStore(a, 0, 1);
+  starStore(a, 0, 1);
+  loopFn(a, 0, 1);
+}
+
+export function shadowedGlobal(a: Int32Array) {
+  const Atomics = { store(_a: Int32Array, _i: number, _v: number) {} };
+  Atomics.store(a, 0, 1);
+}
+
+export function cleanNamed(a: Int32Array) {
+  const READY = 1;
+  const SLOT = 0;
+  atomicsStore(a, SLOT, READY);
+}
+"#,
+            ),
+        ],
+    );
+
+    let (_model, outcome) = run_ts(dir.path()).unwrap();
+    assert!(outcome.report.complete);
+    let mut got: Vec<(String, u32)> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "magic-atomic-literal")
+        .map(|f| {
+            assert_eq!(f.unit, "sites");
+            (f.key.clone(), f.measure)
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("src/aliases.ts".to_string(), 12),
+            ("src/direct.ts".to_string(), 17),
+        ]
+    );
+
+    // Determinism check across repeated runs
+    let (_m2, outcome2) = run_ts(dir.path()).unwrap();
+    assert_eq!(
+        structure_lint_core::report::render_json(&outcome.report),
+        structure_lint_core::report::render_json(&outcome2.report)
+    );
+}
+
+#[test]
+fn magic_numeric_branch_catches_switches_chains_and_skips_noise() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("package.json", r#"{"name":"branch-app"}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/branches.ts",
+                r#"export function classifySwitch(code: number): string {
+  switch (code) {
+    case -8:
+      return "badf";
+    case -64:
+      return "lost";
+    case 0:
+      return "ok";
+    default:
+      return "other";
+  }
+}
+
+export function classifyIfElse(state: number, enabled: boolean): number {
+  if (state === 0) {
+    return 10;
+  } else if (!enabled) {
+    return 20;
+  } else if (state === 1) {
+    return 30;
+  } else if (state === 2) {
+    return 40;
+  }
+  return 0;
+}
+
+export function runtimeConstPredicates(
+  phase: bigint,
+  mixed: number | bigint,
+  big: number,
+  huge: bigint,
+): boolean {
+  const validPhase = phase !== 1n && phase !== 2n && phase !== 3n; // +3
+  const typeSensitive = mixed == 1 || mixed == 1n || mixed == 2; // +3 (1 != 1n)
+  const hugeNum = big === 1e40 || big === 2e40 || big === 3e40; // +3 (beyond i128)
+  const hugeBig =
+    huge === 10000000000000000000000000000000000000000n ||
+    huge === 20000000000000000000000000000000000000000n ||
+    huge === 30000000000000000000000000000000000000000n; // +3 (beyond i128)
+  return validPhase && typeSensitive && hugeNum && hugeBig;
+}
+"#,
+            ),
+            (
+                "src/clean.ts",
+                r#"export const OK = 0;
+export const ERR = 1;
+export const BUSY = 2;
+
+export function belowThreshold(x: number, y: number, z: number, ratio: number): boolean {
+  switch (x) {
+    case 0:
+      return true;
+    case 1:
+      return false;
+    default:
+      break;
+  }
+  // Equivalent canonical forms + 1 distinct value = 2 distinct values (would hit 3 if broken)
+  const sameZero = x === 0 || x === -0 || x === 1;
+  const sameHex = x === 0x10 || x === 16 || x === 17;
+  // Non-integer floats are excluded
+  const floats = ratio === 0.25 || ratio === 0.5 || ratio === 0.75;
+  // Distinct targets do not cluster
+  const diffTargets = x === 1 || y === 2 || z === 3;
+  // 2-value chain below threshold
+  const two = x === 1 || x === 2;
+  return sameZero || sameHex || floats || diffTargets || two;
+}
+"#,
+            ),
+            (
+                "src/Widget.vue",
+                r#"<template>
+  <div>widget</div>
+</template>
+<script lang="ts">
+export function classify(mode: number): boolean {
+  return mode === 0 || mode === 1 || mode === 2;
+}
+</script>
+"#,
+            ),
+        ],
+    );
+
+    let (_model, outcome) = run_ts(dir.path()).unwrap();
+    assert!(outcome.report.complete);
+    let mut got: Vec<(String, u32, String)> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "magic-numeric-branch")
+        .map(|f| {
+            assert_eq!(f.unit, "sites");
+            (f.key.clone(), f.measure, f.at.clone())
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "src/Widget.vue".to_string(),
+                3,
+                "src/Widget.vue:6".to_string()
+            ),
+            (
+                "src/branches.ts".to_string(),
+                18,
+                "src/branches.ts:3".to_string()
+            ),
+        ]
+    );
+}
