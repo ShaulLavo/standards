@@ -1,4 +1,5 @@
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use crate::config::Config;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use ignore::gitignore::Gitignore;
 use std::fs;
@@ -141,6 +142,9 @@ pub enum DiscoverError {
 #[derive(Debug, Clone)]
 pub struct IgnoreFilter {
     globs: GlobSet,
+    /// The scan root relative to the config root when the config lives elsewhere (`--config-root`):
+    /// globs then match config-root-relative paths, so this prefix is joined before matching.
+    base: Option<PathBuf>,
     root: Option<PathBuf>,
     /// Repo `.gitignore` matchers under `root`, ordered deepest directory first so nested
     /// negations override ancestor `.gitignore` rules without reading ambient global/info excludes.
@@ -149,13 +153,21 @@ pub struct IgnoreFilter {
 
 impl IgnoreFilter {
     pub fn build(patterns: &[String]) -> Result<Self, DiscoverError> {
+        Self::build_globs(patterns, false)
+    }
+
+    /// `segment_bound` makes `*` stop at `/`, so only `**` crosses directories.
+    fn build_globs(patterns: &[String], segment_bound: bool) -> Result<Self, DiscoverError> {
         let mut builder = GlobSetBuilder::new();
         for pattern in patterns {
             let trimmed = pattern.trim_end_matches('/');
-            let glob = Glob::new(trimmed).map_err(|source| DiscoverError::Glob {
-                pattern: pattern.clone(),
-                source,
-            })?;
+            let glob = GlobBuilder::new(trimmed)
+                .literal_separator(segment_bound)
+                .build()
+                .map_err(|source| DiscoverError::Glob {
+                    pattern: pattern.clone(),
+                    source,
+                })?;
             builder.add(glob);
         }
         let globs = builder.build().map_err(|source| DiscoverError::Glob {
@@ -164,13 +176,28 @@ impl IgnoreFilter {
         })?;
         Ok(Self {
             globs,
+            base: None,
             root: None,
             gitignores: Vec::new(),
         })
     }
 
     pub fn build_for_root(root: &Path, patterns: &[String]) -> Result<Self, DiscoverError> {
-        let mut filter = Self::build(patterns)?;
+        Self::build_scoped(root, patterns, None)
+    }
+
+    /// The filter for `config`: its ignore globs, matched against config-root-relative paths with
+    /// segment-bound `*` when the config came from `--config`, plus the repo `.gitignore` rules.
+    pub fn build_for_config(root: &Path, config: &Config) -> Result<Self, DiscoverError> {
+        Self::build_scoped(root, &config.ignore, config.ignore_base.as_deref())
+    }
+
+    fn build_scoped(
+        root: &Path,
+        patterns: &[String],
+        base: Option<&str>,
+    ) -> Result<Self, DiscoverError> {
+        let mut filter = Self::build_globs(patterns, base.is_some())?;
         let mut gitignores = Vec::new();
         collect_repo_gitignores(root, &mut gitignores);
         gitignores.sort_by(|a, b| {
@@ -179,6 +206,7 @@ impl IgnoreFilter {
                 .cmp(&a.0.components().count())
                 .then_with(|| a.0.cmp(&b.0))
         });
+        filter.base = base.filter(|prefix| !prefix.is_empty()).map(PathBuf::from);
         filter.root = Some(root.to_path_buf());
         filter.gitignores = gitignores;
         Ok(filter)
@@ -188,17 +216,7 @@ impl IgnoreFilter {
     /// ignore (e.g. `"scripts/ignored"`) and repo `.gitignore` rules exclude descendants
     /// identically in walks, tsconfig listing, and import closure.
     pub fn is_ignored(&self, rel_posix: &str) -> bool {
-        if self.globs.is_match(rel_posix) {
-            return true;
-        }
-        let mut end = rel_posix.len();
-        while let Some(slash) = rel_posix[..end].rfind('/') {
-            if self.globs.is_match(&rel_posix[..slash]) {
-                return true;
-            }
-            end = slash;
-        }
-        self.matches_repo_gitignore(Path::new(rel_posix), false)
+        self.is_ignored_path_with_kind(Path::new(rel_posix), false)
     }
 
     /// Matches a raw relative `Path` (including non-UTF-8 Unix filenames) and its ancestor
@@ -209,10 +227,18 @@ impl IgnoreFilter {
     }
 
     pub fn is_ignored_path_with_kind(&self, rel: &Path, is_dir: bool) -> bool {
-        if self.globs.is_match(rel) {
+        let based;
+        let matched = match &self.base {
+            Some(base) => {
+                based = base.join(rel);
+                based.as_path()
+            }
+            None => rel,
+        };
+        if self.globs.is_match(matched) {
             return true;
         }
-        let mut cur = rel.parent();
+        let mut cur = matched.parent();
         while let Some(parent) = cur {
             if parent.as_os_str().is_empty() {
                 break;

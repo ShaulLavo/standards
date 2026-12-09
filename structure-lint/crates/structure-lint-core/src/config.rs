@@ -45,6 +45,9 @@ pub struct Config {
     pub go_target: Option<String>,
     pub go_build_tags: Vec<String>,
     pub rules: FxHashMap<String, RuleSetting>,
+    /// Set by `--config-root`: the scan root relative to the config root. `ignore` globs are then
+    /// config-root-relative and `*` stays within one path segment.
+    pub ignore_base: Option<String>,
 }
 
 impl Config {
@@ -59,21 +62,23 @@ impl Config {
     /// Loads `structure-lint.toml` under managed gate policy: rejects `.unknot.allow` and
     /// `.unknot.json`, and allows only scope keys (`projects` non-empty, `ignore`).
     pub fn load_managed(root: &Path) -> Result<Self, ConfigError> {
-        reject_managed_disallowed_file(
-            root,
-            EXEMPTION_FILE,
-            ".unknot.allow is an exemption file. Managed mode requires zero findings or a shrink-only baseline; fix them instead.",
-        )?;
-        reject_managed_disallowed_file(
-            root,
-            LEGACY_CONFIG_FILE,
-            ".unknot.json is no longer read by structure-lint. Migrate scope settings (\"projects\", \"ignore\") to structure-lint.toml and remove .unknot.json.",
-        )?;
+        reject_managed_disallowed_files(root)?;
         let Some(raw) = read_optional_config(root)? else {
             return Ok(Self::default());
         };
         let path = root.join(CONFIG_FILE);
         Self::parse_managed_toml(&raw, &path.display().to_string())
+    }
+
+    /// Loads an explicit managed config file (`--config`) instead of `<root>/structure-lint.toml`,
+    /// under the same policy as [`Config::load_managed`]. The file must exist.
+    pub fn load_managed_file(root: &Path, file: &Path) -> Result<Self, ConfigError> {
+        reject_managed_disallowed_files(root)?;
+        let raw = fs::read_to_string(file).map_err(|source| ConfigError::Read {
+            path: file.display().to_string(),
+            source,
+        })?;
+        Self::parse_managed_toml(&raw, &file.display().to_string())
     }
 
     /// Parses `structure-lint.toml` strictly; TOML rejects duplicate keys natively.
@@ -163,6 +168,19 @@ fn read_optional_config(root: &Path) -> Result<Option<String>, ConfigError> {
             path: path.display().to_string(),
             source,
         })
+}
+
+fn reject_managed_disallowed_files(root: &Path) -> Result<(), ConfigError> {
+    reject_managed_disallowed_file(
+        root,
+        EXEMPTION_FILE,
+        ".unknot.allow is an exemption file. Managed mode requires zero findings or a shrink-only baseline; fix them instead.",
+    )?;
+    reject_managed_disallowed_file(
+        root,
+        LEGACY_CONFIG_FILE,
+        ".unknot.json is no longer read by structure-lint. Migrate scope settings (\"projects\", \"ignore\") to structure-lint.toml and remove .unknot.json.",
+    )
 }
 
 fn reject_managed_disallowed_file(

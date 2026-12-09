@@ -41,7 +41,7 @@ impl LanguageFrontend for RustFrontend {
         let triple = config.rust_target.as_deref().unwrap_or(DEFAULT_RUST_TARGET);
         let base_profile = TargetProfile::build(triple, &config.rust_features, &config.rust_cfgs)
             .map_err(ScanError::Setup)?;
-        let filter = IgnoreFilter::build_for_root(root, &config.ignore)
+        let filter = IgnoreFilter::build_for_config(root, config)
             .map_err(|err| ScanError::Setup(err.to_string()))?;
 
         let crates = discover_crates(root, config, &filter, &base_profile)?;
