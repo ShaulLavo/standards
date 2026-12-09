@@ -116,7 +116,7 @@ fn file_ignore_preserves_nested_cargo_manifest_discovery() {
 }
 
 #[test]
-fn file_ignore_does_not_hide_a_missing_workspace_manifest() {
+fn unrelated_file_ignore_does_not_hide_a_missing_workspace_manifest() {
     let dir = tempdir().unwrap();
     write_files(
         dir.path(),
@@ -126,7 +126,7 @@ fn file_ignore_does_not_hide_a_missing_workspace_manifest() {
         ],
     );
     let config = Config {
-        ignore: vec!["pkg/missing/Cargo.toml".to_string()],
+        ignore: vec!["pkg/missing/notes.txt".to_string()],
         ..Config::default()
     };
     let err = run_rust(dir.path(), &config).unwrap_err();
@@ -137,22 +137,14 @@ fn file_ignore_does_not_hide_a_missing_workspace_manifest() {
 }
 
 #[test]
-fn workspace_prunes_all_children_ignores_before_checking_for_a_manifest() {
-    let dir = tempdir().unwrap();
+fn workspace_skips_ignored_member_manifest() {
+    let dir = workspace_with_missing_manifest();
     let root = dir.path();
-    write_files(
-        root,
-        &[
-            (
-                "Cargo.toml",
-                "[workspace]\nmembers = ['keep', 'pkg/skipped']\n",
-            ),
-            ("keep/Cargo.toml", "[package]\nname = 'keep'\n"),
-            ("keep/src/lib.rs", "pub fn keep() {}\n"),
-            ("pkg/skipped/notes.txt", "not a Cargo manifest\n"),
-        ],
-    );
-    for pattern in ["pkg/skipped/**/*", "pkg/skipped/*"] {
+    for pattern in [
+        "pkg/skipped/**/*",
+        "pkg/skipped/*",
+        "pkg/skipped/Cargo.toml",
+    ] {
         let config = Config {
             ignore: vec![pattern.to_string()],
             ignore_base: Some(String::new()),
@@ -164,14 +156,84 @@ fn workspace_prunes_all_children_ignores_before_checking_for_a_manifest() {
     write_file(root, "pkg/.gitignore", "skipped/*\n");
     assert_only_keep_is_scanned(root, &Config::default());
 
-    for negation in ["!skipped/Cargo.toml", "!skipped/notes.txt"] {
-        write_file(root, "pkg/.gitignore", &format!("skipped/*\n{negation}\n"));
-        let err = run_rust(root, &Config::default()).unwrap_err();
-        assert!(
-            err.contains("missing Cargo.toml"),
-            "unexpected error: {err}"
-        );
+    write_file(root, "pkg/.gitignore", "skipped/*\n!skipped/notes.txt\n");
+    assert_only_keep_is_scanned(root, &Config::default());
+
+    write_file(root, "pkg/.gitignore", "skipped/*\n!skipped/Cargo.toml\n");
+    let err = run_rust(root, &Config::default()).unwrap_err();
+    assert!(
+        err.contains("missing Cargo.toml"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn workspace_skips_ignored_manifest_with_redundant_git_rule() {
+    let dir = workspace_with_missing_manifest();
+    write_file(
+        dir.path(),
+        "pkg/.gitignore",
+        "skipped/*\nskipped/Cargo.toml\n",
+    );
+    assert_only_keep_is_scanned(dir.path(), &Config::default());
+}
+
+#[test]
+fn workspace_skips_ignored_manifest_when_glob_matches_the_file() {
+    let dir = workspace_with_missing_manifest();
+    for pattern in ["pkg/skipped/**/**", "pkg/skipped/?*"] {
+        let config = Config {
+            ignore: vec![pattern.to_string()],
+            ..Config::default()
+        };
+        assert_only_keep_is_scanned(dir.path(), &config);
     }
+}
+
+#[test]
+fn workspace_skips_ignored_path_dependency_manifest() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = 'keep'\n[workspace]\n[dependencies]\nskipped = { path = 'pkg/skipped' }\n",
+            ),
+            ("src/lib.rs", "pub fn keep() {}\n"),
+            ("pkg/.gitignore", "skipped/*\n"),
+            ("pkg/skipped/notes.txt", "not a Cargo manifest\n"),
+        ],
+    );
+    assert_only_keep_is_scanned(dir.path(), &Config::default());
+
+    write_file(
+        dir.path(),
+        "pkg/.gitignore",
+        "skipped/*\n!skipped/Cargo.toml\n",
+    );
+    let err = run_rust(dir.path(), &Config::default()).unwrap_err();
+    assert!(
+        err.contains("path dependency missing Cargo.toml"),
+        "unexpected error: {err}"
+    );
+}
+
+fn workspace_with_missing_manifest() -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = ['keep', 'pkg/skipped']\n",
+            ),
+            ("keep/Cargo.toml", "[package]\nname = 'keep'\n"),
+            ("keep/src/lib.rs", "pub fn keep() {}\n"),
+            ("pkg/skipped/notes.txt", "not a Cargo manifest\n"),
+        ],
+    );
+    dir
 }
 
 fn assert_only_keep_is_scanned(root: &Path, config: &Config) {
