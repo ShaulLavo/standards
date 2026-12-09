@@ -1,0 +1,7 @@
+{
+  "description": "eager fields, locals, reasoned exceptions, other operators and non-collection values pass",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 0,
+  "stdout": ["checked 1 file, no findings"],
+  "git": true
+}

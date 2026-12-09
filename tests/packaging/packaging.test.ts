@@ -308,6 +308,12 @@ function checkOxlint(dir: string, standards: string): void {
   })
   expectRun([standards, 'oxlint'], dir, 1, 'oxc-react-compiler(set-state-in-render)')
   rmSync(join(dir, 'src/Bad.tsx'))
+  write(dir, {
+    'src/cache.ts':
+      'export function ensure(state: { cache?: Map<string, string> }) {\n  state.cache ??= new Map()\n}\n',
+  })
+  expectRun([standards, 'oxlint'], dir, 1, 'eslint-js(no-restricted-syntax)')
+  rmSync(join(dir, 'src/cache.ts'))
 }
 
 function checkTypedOxlint(dir: string, standards: string): void {
