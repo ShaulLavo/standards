@@ -520,6 +520,20 @@ func TestCLIStructureEndToEnd(t *testing.T) {
 	if code := run([]string{"structure", "--cwd", filepath.Join(ignoredRepo, "pkg")}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitError || !strings.Contains(stderr.String(), "isn't valid UTF-8") {
 		t.Fatalf("expected exit 2 on a non-UTF-8 ignored name, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
+	// A wholly ignored directory keeps manifest discovery out, so its broken go.mod isn't read.
+	ignoredModule := standardsDir(t)
+	writeTestFiles(t, ignoredModule, map[string]string{
+		".gitignore":       "/pkg/staged/\n",
+		"pkg/clean/go.mod": "module example.com/clean\n\ngo 1.26.0\n",
+		"pkg/clean/c.go":   "package clean\n\nconst C = 1\n",
+	})
+	initTestGitRepo(t, ignoredModule)
+	writeTestFiles(t, ignoredModule, map[string]string{"pkg/staged/go.mod": "not a go.mod\n"})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", filepath.Join(ignoredModule, "pkg")}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
+		t.Fatalf("expected the ignored module to be skipped, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
 
 	// 2c. Without standards.json the gate fails closed.
 	bare := t.TempDir()

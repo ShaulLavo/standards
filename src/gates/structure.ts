@@ -75,12 +75,12 @@ function isPathList(value: unknown): value is string[] {
 }
 
 /**
- * A path Git ignores as a structure-lint glob: glob characters escaped, and a directory (listed with
- * a trailing "/") covering everything below it.
+ * A path Git ignores as a structure-lint glob: glob characters escaped. A directory (listed with a
+ * trailing "/") names the directory itself, which covers everything below it and keeps discovery
+ * out of it.
  */
 function ignoredGlob(path: string): string {
-  const literal = path.replace(/[*?[\]{}!\\]/g, '\\$&')
-  return literal.endsWith('/') ? `${literal}**` : literal
+  return path.replace(/[*?[\]{}!\\]/g, '\\$&').replace(/\/$/, '')
 }
 
 /**

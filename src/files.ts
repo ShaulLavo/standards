@@ -88,7 +88,7 @@ function splitPaths(listing: Buffer): Buffer[] {
   return paths
 }
 
-const UTF8 = new TextDecoder('utf-8', { fatal: true })
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 /** A Git-listed path as text; a name that isn't UTF-8 can't be matched exactly, so it fails. */
 function decodePath(path: Buffer): string {

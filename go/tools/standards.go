@@ -185,14 +185,11 @@ func StructureConfig(s Standards, ignored []string) (string, error) {
 // globSpecial matches the characters a structure-lint glob reads as syntax.
 var globSpecial = regexp.MustCompile(`[*?[\]{}!\\]`)
 
-// ignoredGlob turns a path Git ignores into a structure-lint glob: glob characters escaped, and a
-// directory (listed with a trailing "/") covering everything below it.
+// ignoredGlob turns a path Git ignores into a structure-lint glob: glob characters escaped. A
+// directory (listed with a trailing "/") names the directory itself, which covers everything below
+// it and keeps discovery out of it.
 func ignoredGlob(path string) string {
-	literal := globSpecial.ReplaceAllString(path, `\$0`)
-	if strings.HasSuffix(literal, "/") {
-		return literal + "**"
-	}
-	return literal
+	return strings.TrimSuffix(globSpecial.ReplaceAllString(path, `\$0`), "/")
 }
 
 // ListIgnored returns the untracked paths under scope (relative to root) that Git ignores, relative

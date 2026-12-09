@@ -194,6 +194,19 @@ test(
     const undecodable = runStructure(dir, ['pkg'])
     expect(undecodable.exitCode).toBe(2)
     expect(undecodable.stderr).toContain("isn't valid UTF-8")
+
+    // A name that starts with U+FEFF is a different file; decoding keeps the mark, so ignoring it
+    // can't hide the tracked file without it.
+    const bom = join(scratch, 'git-ignored-bom')
+    writeFiles(bom, { 'tsconfig.json': TS_CONFIG, 'drop.ts': renderNumericSwitchTs(3) })
+    initGitRepo(bom)
+    writeFiles(bom, {
+      '\uFEFFdrop.ts': '',
+      '.git/info/exclude': '# Git drops a BOM that starts the file\n\uFEFFdrop.ts\n',
+    })
+    const marked = runStructure(bom)
+    expect(marked.exitCode).toBe(1)
+    expect(marked.stdout).toContain('magic-numeric-branch')
   },
   DOWNLOAD_CAP_MS,
 )
