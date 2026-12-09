@@ -132,7 +132,7 @@ pub fn collect_ts(
     model: &mut Model,
     mode: CollectMode,
 ) -> Result<(), ScanError> {
-    let filter = IgnoreFilter::build_for_root(root, &config.ignore)
+    let filter = IgnoreFilter::build_for_config(root, config)
         .map_err(|err| ScanError::Setup(err.to_string()))?;
     let workspace = Workspace::discover(root, &filter);
     let mut plan = ProjectPlan::build(root, config, &filter, &workspace)?;

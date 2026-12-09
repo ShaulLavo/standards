@@ -133,7 +133,7 @@ pub fn load_go_workspace(
 ) -> Result<LoadedGoWorkspace, ScanError> {
     let target = GoTarget::from_config(config.go_target.as_deref(), &config.go_build_tags)
         .map_err(ScanError::Setup)?;
-    let filter = IgnoreFilter::build_for_root(root, &config.ignore)
+    let filter = IgnoreFilter::build_for_config(root, config)
         .map_err(|e| ScanError::Setup(e.to_string()))?;
 
     let discovered = discover_module_seeds(root, config, &filter)?;

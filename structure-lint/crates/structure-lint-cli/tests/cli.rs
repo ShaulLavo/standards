@@ -593,3 +593,136 @@ fn managed_mode_enforces_scope_only_config_mixed_projects_and_per_lang_completen
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn config_root_matches_ignores_against_repo_paths_with_segment_bound_globs() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    let write = |path: &str, text: &str| {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    };
+    let tsconfig = r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#;
+    write("packages/app/tsconfig.json", tsconfig);
+    write("packages/app/src/main.ts", "export const main = 1;\n");
+    write("packages/app/generated/a.ts", "export const a = 1;\n");
+    write("packages/app/assets/b.ts", "export const b = 1;\n");
+    write("packages/team/tsconfig.json", tsconfig);
+    write("packages/team/app/assets/c.ts", "export const c = 1;\n");
+    let scratch = tempdir().unwrap();
+    let config = scratch.path().join("structure-lint.toml");
+    std::fs::write(
+        &config,
+        "projects = [\"packages/app/tsconfig.json\", \"./packages/team/tsconfig.json\"]\n\
+         ignore = [\"**/app/generated/**\", \"packages/*/assets/**\"]\n",
+    )
+    .unwrap();
+    let scan = |dir: &str| {
+        bin()
+            .arg(root.join(dir))
+            .args(["--managed", "--lang", "ts", "--json", "--config"])
+            .arg(&config)
+            .arg("--config-root")
+            .arg(root)
+            .output()
+            .unwrap()
+    };
+
+    // From a workspace, repo-relative ignores still apply and projects outside it drop out.
+    let app = scan("packages/app");
+    assert_eq!(
+        app.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&app.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&app.stdout).unwrap();
+    assert_eq!(report["files"], 1);
+
+    // From the root, `*` stays in one segment: packages/team/app/assets is not packages/*/assets.
+    let all = scan(".");
+    assert_eq!(
+        all.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&all.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
+    assert_eq!(report["files"], 2);
+}
+
+#[test]
+fn config_flags_fail_closed() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    std::fs::create_dir_all(root.join("packages/app")).unwrap();
+    let config = root.join("rules.toml");
+    std::fs::write(&config, "projects = [\"packages/lib/tsconfig.json\"]\n").unwrap();
+    let app = root.join("packages/app");
+    let missing = root.join("missing.toml");
+    let run = |args: &[&std::ffi::OsStr]| bin().args(args).output().unwrap();
+    let cases: Vec<(Vec<&std::ffi::OsStr>, &str)> = vec![
+        (
+            vec![root.as_os_str(), "--config".as_ref(), config.as_os_str()],
+            "--config-root",
+        ),
+        (
+            vec![
+                root.as_os_str(),
+                "--lang".as_ref(),
+                "ts".as_ref(),
+                "--config".as_ref(),
+                config.as_os_str(),
+                "--config-root".as_ref(),
+                root.as_os_str(),
+            ],
+            "--config requires --managed",
+        ),
+        (
+            vec![
+                root.as_os_str(),
+                "--managed".as_ref(),
+                "--lang".as_ref(),
+                "ts".as_ref(),
+                "--config".as_ref(),
+                config.as_os_str(),
+                "--config-root".as_ref(),
+                app.as_os_str(),
+            ],
+            "is not under --config-root",
+        ),
+        (
+            vec![
+                app.as_os_str(),
+                "--managed".as_ref(),
+                "--lang".as_ref(),
+                "ts".as_ref(),
+                "--config".as_ref(),
+                config.as_os_str(),
+                "--config-root".as_ref(),
+                root.as_os_str(),
+            ],
+            "no project in",
+        ),
+        (
+            vec![
+                root.as_os_str(),
+                "--managed".as_ref(),
+                "--lang".as_ref(),
+                "ts".as_ref(),
+                "--config".as_ref(),
+                missing.as_os_str(),
+                "--config-root".as_ref(),
+                root.as_os_str(),
+            ],
+            "cannot read",
+        ),
+    ];
+    for (args, expected) in cases {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{expected}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+}

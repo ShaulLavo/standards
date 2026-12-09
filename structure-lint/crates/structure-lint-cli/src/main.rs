@@ -68,6 +68,14 @@ struct Cli {
     #[arg(long)]
     managed: bool,
 
+    /// Managed config file to read instead of `<dir>/structure-lint.toml` (requires --managed and --config-root).
+    #[arg(long, value_name = "FILE", requires = "config_root")]
+    config: Option<PathBuf>,
+
+    /// Directory the --config file's paths are relative to; DIR must lie under it.
+    #[arg(long, value_name = "DIR", requires = "config")]
+    config_root: Option<PathBuf>,
+
     /// Comma-separated rule IDs to run.
     #[arg(long, value_delimiter = ',')]
     rule: Vec<String>,
@@ -105,6 +113,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<i32, String> {
+    validate_config_flags(&cli)?;
     if cli.managed {
         validate_managed_cli(&cli)?;
     }
@@ -134,11 +143,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         return Err(format!("{}: not a directory", root.display()));
     }
 
-    let mut config = if cli.managed {
-        Config::load_managed(&root).map_err(|err| err.to_string())?
-    } else {
-        Config::load(&root).map_err(|err| err.to_string())?
-    };
+    let mut config = load_config(&cli, &root)?;
     if let Some(target) = cli.rust_target {
         if target.trim().is_empty() {
             return Err("--rust-target must not be empty".to_string());
@@ -246,6 +251,78 @@ fn run(cli: Cli) -> Result<i32, String> {
     Ok(outcome.exit_code)
 }
 
+fn load_config(cli: &Cli, root: &Path) -> Result<Config, String> {
+    if let (Some(file), Some(config_root)) = (&cli.config, &cli.config_root) {
+        return load_rooted_config(root, file, config_root);
+    }
+    let loaded = if cli.managed {
+        Config::load_managed(root)
+    } else {
+        Config::load(root)
+    };
+    loaded.map_err(|err| err.to_string())
+}
+
+/// `--config` with `--config-root`: `ignore` globs and `projects` are relative to the config root,
+/// which must contain the scan root. Projects outside the scan root are out of this run's scope.
+fn load_rooted_config(root: &Path, file: &Path, config_root: &Path) -> Result<Config, String> {
+    let config_root = config_root
+        .canonicalize()
+        .map_err(|err| format!("{}: {err}", config_root.display()))?;
+    let base = root.strip_prefix(&config_root).map_err(|_| {
+        format!(
+            "{} is not under --config-root {}",
+            root.display(),
+            config_root.display()
+        )
+    })?;
+    let base = posix_path(base)?;
+    let mut config = Config::load_managed_file(root, file).map_err(|err| err.to_string())?;
+    if let Some(entries) = config.projects.take() {
+        let rebased: Vec<String> = entries
+            .iter()
+            .filter_map(|entry| rebase_project(entry, &base))
+            .collect();
+        if rebased.is_empty() {
+            return Err(format!(
+                "no project in {} lies under {}",
+                file.display(),
+                root.display()
+            ));
+        }
+        config.projects = Some(rebased);
+    }
+    config.ignore_base = Some(base);
+    Ok(config)
+}
+
+fn posix_path(path: &Path) -> Result<String, String> {
+    let parts: Option<Vec<&str>> = path
+        .components()
+        .map(|part| part.as_os_str().to_str())
+        .collect();
+    parts
+        .map(|parts| parts.join("/"))
+        .ok_or_else(|| format!("non-UTF-8 path: {}", path.display()))
+}
+
+/// A config-root-relative project entry, relative to the scan root, or `None` outside it.
+fn rebase_project(entry: &str, base: &str) -> Option<String> {
+    let normalized: Vec<&str> = entry
+        .trim()
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let joined = normalized.join("/");
+    if base.is_empty() {
+        return Some(joined);
+    }
+    joined
+        .strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .map(str::to_string)
+}
+
 fn parse_cli_languages(raw: &[String]) -> Result<Option<Vec<Language>>, String> {
     if raw.is_empty() {
         return Ok(None);
@@ -299,6 +376,13 @@ fn validate_managed_cli(cli: &Cli) -> Result<(), String> {
     }
     if cli.graph.is_some() {
         return Err("--graph is not allowed with --managed".to_string());
+    }
+    Ok(())
+}
+
+fn validate_config_flags(cli: &Cli) -> Result<(), String> {
+    if cli.config.is_some() && !cli.managed {
+        return Err("--config requires --managed".to_string());
     }
     Ok(())
 }

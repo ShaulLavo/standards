@@ -108,7 +108,7 @@ pub fn load_zig_workspace(
 ) -> Result<LoadedZigWorkspace, ScanError> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let root = root.as_path();
-    let filter = IgnoreFilter::build_for_root(root, &config.ignore)
+    let filter = IgnoreFilter::build_for_config(root, config)
         .map_err(|e| ScanError::Setup(e.to_string()))?;
 
     let seed_files = discover_seed_files(root, config, &filter)?;
