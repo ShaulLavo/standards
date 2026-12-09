@@ -9,5 +9,6 @@
   "stderr": [
     "oxlint printed a malformed diagnostic"
   ],
+  "links": { "pkg/node_modules/oxlint-tsgolint": "$STANDARDS_REPO/node_modules/oxlint-tsgolint" },
   "git": true
 }

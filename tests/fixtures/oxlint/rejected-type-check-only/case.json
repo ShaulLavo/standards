@@ -1,0 +1,7 @@
+{
+  "description": "type checking alone bypasses lint rules and is rejected",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint", "--type-check-only"],
+  "exitCode": 2,
+  "stderr": ["rejected argument --type-check-only: it does not run a lint"],
+  "git": true
+}

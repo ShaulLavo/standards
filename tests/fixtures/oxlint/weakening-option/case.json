@@ -7,7 +7,7 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "\"oxlint.options.denyWarnings\" is not allowed: the shared base enforces it"
+    "\"oxlint.options.denyWarnings\" is not allowed: the gate enforces it"
   ],
   "links": {
     "node_modules/@shaulavo/standards": "$STANDARDS_REPO"

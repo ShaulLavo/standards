@@ -1,0 +1,12 @@
+{
+  "description": "oxlint fails when the analyzer package is installed without its native executable",
+  "command": [
+    "sh",
+    "-c",
+    "cp -R \"$STANDARDS_REPO/dist\" \"$STANDARDS_REPO/config\" \"$STANDARDS_REPO/package.json\" pkg/ && cd project && node ../pkg/dist/cli.js oxlint"
+  ],
+  "exitCode": 2,
+  "stderr": ["oxlint-tsgolint 7.0.2008 is missing its native tsgolint executable"],
+  "links": { "pkg/node_modules/oxlint": "$STANDARDS_REPO/node_modules/oxlint" },
+  "git": true
+}

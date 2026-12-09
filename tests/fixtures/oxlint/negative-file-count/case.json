@@ -9,5 +9,6 @@
   "stderr": [
     "without a \"diagnostics\" list and a \"number_of_files\" count"
   ],
+  "links": { "pkg/node_modules/oxlint-tsgolint": "$STANDARDS_REPO/node_modules/oxlint-tsgolint" },
   "git": true
 }

@@ -9,5 +9,6 @@
   "stderr": [
     "truncated or malformed JSON report"
   ],
+  "links": { "pkg/node_modules/oxlint-tsgolint": "$STANDARDS_REPO/node_modules/oxlint-tsgolint" },
   "git": true
 }

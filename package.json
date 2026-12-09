@@ -34,6 +34,7 @@
     "oxc-plugin-react-compiler": "0.2.0",
     "oxfmt": "0.81.0",
     "oxlint": "1.96.0",
+    "oxlint-tsgolint": "7.0.2008",
     "publint": "0.3.25"
   },
   "devDependencies": {

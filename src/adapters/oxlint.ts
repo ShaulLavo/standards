@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
 import { agreeingExit, GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
@@ -16,12 +18,13 @@ import { dependsOn, workspacePackages } from '../workspace.ts'
 /** Generated at the standards.json root, where oxlint anchors globs and editors look for it. */
 const OXLINT_CONFIG = '.oxlintrc.json'
 
-// Enforcement the shared base sets in `options`; standards.json may not override it.
+// Enforcement the gate owns; standards.json may not override it.
 const ENFORCED_OPTIONS = [
   'denyWarnings',
   'maxWarnings',
   'reportUnusedDisableDirectives',
   'respectEslintDisableDirectives',
+  'typeAware',
 ]
 
 const OWNED_KEYS: Readonly<Record<string, string>> = {
@@ -62,6 +65,7 @@ export const oxlint: ToolAdapter = {
         '--rules',
         '--init',
         '--lsp',
+        '--type-check-only',
         '--debug',
         '-h',
         '--help',
@@ -81,13 +85,32 @@ export const oxlint: ToolAdapter = {
     const enforced = [
       '-c',
       path,
+      '--type-aware',
       '--format=json',
       '--deny-warnings',
       '--report-unused-disable-directives-severity=error',
     ]
-    const run = await runTool('oxlint', binPath(tool, 'oxlint'), enforced.concat(args), cwd)
+    const run = await runTool('oxlint', binPath(tool, 'oxlint'), enforced.concat(args), cwd, {
+      ...process.env,
+      OXLINT_TSGOLINT_PATH: tsgolintPath(),
+    })
     return parseReport(run, `oxlint ${tool.version}`)
   },
+}
+
+function tsgolintPath(): string {
+  const tool = ownDependency('oxlint-tsgolint')
+  const platform = `${process.platform}-${process.arch}`
+  const resolve = createRequire(join(tool.dir, 'package.json')).resolve
+  const binary = process.platform === 'win32' ? 'tsgolint.exe' : 'tsgolint'
+  // Use the same platform package as the npm launcher, but give Oxlint the native executable directly.
+  try {
+    return resolve(`@oxlint-tsgolint/${platform}/${binary}`)
+  } catch {
+    throw new GateError(
+      `${tool.name} ${tool.version} is missing its native tsgolint executable for ${platform}. Reinstall dependencies with optional packages enabled.`,
+    )
+  }
 }
 
 /** The `oxlint` section with the gate-owned keys rejected. */
@@ -98,7 +121,7 @@ export function oxlintSection(standards: Standards): Record<string, unknown> {
   const key = isRecord(options) ? ENFORCED_OPTIONS.find((name) => name in options) : undefined
   if (key !== undefined)
     throw new GateError(
-      `${standards.path}: "oxlint.options.${key}" is not allowed: the shared base enforces it.`,
+      `${standards.path}: "oxlint.options.${key}" is not allowed: the gate enforces it.`,
     )
   return data
 }

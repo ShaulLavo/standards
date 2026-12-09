@@ -108,8 +108,9 @@ export function runTool(
   bin: string,
   args: readonly string[],
   cwd: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<ToolRun> {
-  return runProcess(tool, process.execPath, [bin].concat(args), cwd)
+  return runProcess(tool, process.execPath, [bin].concat(args), cwd, env)
 }
 
 export interface RunProcessOptions {

@@ -1,0 +1,7 @@
+{
+  "description": "the typed lint rule rejects a redundant comparison on a boolean",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 1,
+  "stdout": ["typescript(no-unnecessary-boolean-literal-compare)"],
+  "git": true
+}

@@ -1,0 +1,7 @@
+{
+  "description": "the project config cannot turn off type-aware linting",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 2,
+  "stderr": ["\"oxlint.options.typeAware\" is not allowed: the gate enforces it"],
+  "git": true
+}
