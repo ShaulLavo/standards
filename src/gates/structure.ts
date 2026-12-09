@@ -83,9 +83,12 @@ function ignoredGlob(path: string): string {
   return literal.endsWith('/') ? `${literal}**` : literal
 }
 
-/** A TOML array of strings; JSON string escapes are valid TOML basic strings. */
+/**
+ * A TOML array of strings. JSON string escapes are valid TOML basic strings; TOML also forbids a raw
+ * DEL, which JSON leaves alone.
+ */
 function tomlList(items: readonly string[]): string {
-  return `[${items.map((item) => JSON.stringify(item)).join(', ')}]`
+  return `[${items.map((item) => JSON.stringify(item).replaceAll('\x7f', '\\u007F')).join(', ')}]`
 }
 
 function scanDir(cwd: string, args: readonly string[]): string {

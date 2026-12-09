@@ -489,18 +489,36 @@ func TestCLIStructureEndToEnd(t *testing.T) {
 	// 2d. Untracked files Git ignores drop out, by rules from any .gitignore; tracked files stay.
 	ignoredRepo := standardsDir(t)
 	writeTestFiles(t, ignoredRepo, map[string]string{
-		".gitignore":         "/pkg/staged/\n/pkg/keep/\n",
-		"pkg/.gitignore":     "!/keep/\n",
-		"pkg/go.mod":         "module example.com/pkg\n\ngo 1.26.0\n",
-		"pkg/a.go":           "package pkg\n\nconst A = 1\n",
-		"pkg/keep/needed.go": "package keep\n\nconst Needed = 1\n",
+		".gitignore":      "/pkg/staged/\n/pkg/keep/\n",
+		"pkg/.gitignore":  "!/keep/\n",
+		"pkg/go.mod":      "module example.com/pkg\n\ngo 1.26.0\n",
+		"pkg/a.go":        "package pkg\n\nconst A = 1\n",
+		":(route)/go.mod": "module example.com/route\n\ngo 1.26.0\n",
+		":(route)/r.go":   "package route\n\nconst R = 1\n",
 	})
 	initTestGitRepo(t, ignoredRepo)
-	writeTestFiles(t, ignoredRepo, map[string]string{"pkg/staged/copy.go": "package staged\n\nconst Copy = 1\n"})
+	// Untracked: a staged copy under an ignored directory, and a file a nested .gitignore takes back.
+	writeTestFiles(t, ignoredRepo, map[string]string{
+		"pkg/staged/copy.go": "package staged\n\nconst Copy = 1\n",
+		"pkg/keep/needed.go": "package keep\n\nconst Needed = 1\n",
+	})
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"structure", "--cwd", filepath.Join(ignoredRepo, "pkg")}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass || !strings.Contains(stdout.String(), "checked 2 files, no findings.") {
-		t.Fatalf("expected the ignored staged copy to drop out, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		t.Fatalf("expected the ignored staged copy to drop out and the negated file to stay, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	// A directory name that looks like pathspec magic is still a literal path.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", filepath.Join(ignoredRepo, ":(route)")}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass || !strings.Contains(stdout.String(), "checked 1 file, no findings.") {
+		t.Fatalf("expected the :(route) directory to be scanned literally, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	// An ignored name that isn't UTF-8 can't be excluded exactly, so the scan fails closed.
+	writeTestFiles(t, ignoredRepo, map[string]string{".gitignore": "/pkg/staged/\n/pkg/keep/\n/pkg/bad*\n", "pkg/bad\xff": ""})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", filepath.Join(ignoredRepo, "pkg")}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitError || !strings.Contains(stderr.String(), "isn't valid UTF-8") {
+		t.Fatalf("expected exit 2 on a non-UTF-8 ignored name, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
 	// 2c. Without standards.json the gate fails closed.

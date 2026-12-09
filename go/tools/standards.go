@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // StandardsFile is the one shared config, read from the Git top-level.
@@ -198,7 +199,7 @@ func ignoredGlob(path string) string {
 // to root. A wholly ignored directory is one entry ending in "/". structure-lint applies only the
 // .gitignore files under the scanned directory, so the wrapper passes Git's own answer.
 func ListIgnored(ctx context.Context, root, scope string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, "git", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", scope) // #nosec G204 -- Fixed git subcommand; scope is a pathspec after "--".
+	cmd := exec.CommandContext(ctx, "git", "--literal-pathspecs", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", scope) // #nosec G204 -- Fixed git subcommand; scope is a pathspec after "--".
 	cmd.Dir = root
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -208,9 +209,14 @@ func ListIgnored(ctx context.Context, root, scope string) ([]string, error) {
 	}
 	var paths []string
 	for _, path := range strings.Split(string(out), "\x00") {
-		if path != "" {
-			paths = append(paths, path)
+		if path == "" {
+			continue
 		}
+		// A name that isn't UTF-8 can't be matched exactly, so it fails.
+		if !utf8.ValidString(path) {
+			return nil, fmt.Errorf("git ignores a path that isn't valid UTF-8 (%q); rename it or delete it", path)
+		}
+		paths = append(paths, path)
 	}
 	return paths, nil
 }
@@ -395,7 +401,8 @@ func checkGlob(glob, file string) error {
 	return fmt.Errorf(`%s: exclude entry "%s" is outside the portable subset: root-relative paths with "*" inside a segment and "**" segments, no leading or trailing "/", "!", "?", "[]" or "{}". Write a directory anywhere as "**/name/**"`, file, glob)
 }
 
-// tomlList renders strings as a TOML array; JSON string escapes are valid TOML basic strings.
+// tomlList renders strings as a TOML array. JSON string escapes are valid TOML basic strings; TOML
+// also forbids a raw DEL, which JSON leaves alone.
 func tomlList(items []string) string {
 	quoted := make([]string, 0, len(items))
 	for _, item := range items {
@@ -403,7 +410,7 @@ func tomlList(items []string) string {
 		enc := json.NewEncoder(&b)
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(item)
-		quoted = append(quoted, strings.TrimSuffix(b.String(), "\n"))
+		quoted = append(quoted, strings.ReplaceAll(strings.TrimSuffix(b.String(), "\n"), "\x7f", `\u007F`))
 	}
 	return "[" + strings.Join(quoted, ", ") + "]"
 }

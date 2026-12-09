@@ -55,14 +55,50 @@ export function listFiles(cwd: string): string[] {
 export function listIgnored(root: string, scope: string): string[] {
   const result = spawnSync(
     'git',
-    ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--', scope],
-    { cwd: root, encoding: 'utf8', maxBuffer: GIT_LISTING_BUFFER },
+    [
+      '--literal-pathspecs',
+      'ls-files',
+      '-z',
+      '--others',
+      '--ignored',
+      '--exclude-standard',
+      '--directory',
+      '--',
+      scope,
+    ],
+    { cwd: root, maxBuffer: GIT_LISTING_BUFFER },
   )
   if (result.error)
     throw new GateError(`cannot run git to list ignored files: ${result.error.message}.`)
-  if (result.status !== 0)
-    throw new GateError(`cannot list ignored files with git in ${root}: ${result.stderr.trim()}.`)
-  return result.stdout.split('\0').filter((path) => path !== '')
+  if (result.status !== 0) {
+    throw new GateError(
+      `cannot list ignored files with git in ${root}: ${result.stderr.toString().trim()}.`,
+    )
+  }
+  return splitPaths(result.stdout).map(decodePath)
+}
+
+function splitPaths(listing: Buffer): Buffer[] {
+  const paths: Buffer[] = []
+  let start = 0
+  for (let end = listing.indexOf(0); end !== -1; end = listing.indexOf(0, start)) {
+    if (end > start) paths.push(listing.subarray(start, end))
+    start = end + 1
+  }
+  return paths
+}
+
+const UTF8 = new TextDecoder('utf-8', { fatal: true })
+
+/** A Git-listed path as text; a name that isn't UTF-8 can't be matched exactly, so it fails. */
+function decodePath(path: Buffer): string {
+  try {
+    return UTF8.decode(path)
+  } catch {
+    throw new GateError(
+      `Git ignores a path that isn't valid UTF-8 (${JSON.stringify(path.toString('latin1'))}); rename it or delete it.`,
+    )
+  }
 }
 
 /**
