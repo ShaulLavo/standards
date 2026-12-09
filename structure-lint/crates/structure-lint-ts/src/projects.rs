@@ -257,13 +257,12 @@ impl ProjectPlan {
     pub fn ensure_file_context(
         &mut self,
         abs_file: &Path,
-        root: &Path,
         filter: &IgnoreFilter,
     ) -> Result<(), ScanError> {
         let Some(dir) = abs_file.parent() else {
             return Ok(());
         };
-        let enclosing = self.find_enclosing_configs(dir, root, filter)?;
+        let enclosing = self.find_enclosing_configs(dir, filter)?;
         if enclosing.is_empty() {
             return Ok(());
         }
@@ -327,7 +326,6 @@ impl ProjectPlan {
     fn find_enclosing_configs(
         &mut self,
         start_dir: &Path,
-        root: &Path,
         filter: &IgnoreFilter,
     ) -> Result<Vec<PathBuf>, ScanError> {
         if let Some(cached) = self.enclosing_configs_by_dir.get(start_dir) {
@@ -340,7 +338,7 @@ impl ProjectPlan {
                 found.extend(cached.iter().cloned());
                 break;
             }
-            if let Some(cfg) = read_dir_tsconfig(dir, root, filter)? {
+            if let Some(cfg) = read_dir_tsconfig(dir, filter)? {
                 found.push(cfg);
             }
             if dir.join(".git").exists() {
@@ -543,23 +541,16 @@ fn discover_tsconfigs(root: &Path, filter: &IgnoreFilter) -> Result<Vec<PathBuf>
     Ok(found)
 }
 
-fn read_dir_tsconfig(
-    dir: &Path,
-    root: &Path,
-    filter: &IgnoreFilter,
-) -> Result<Option<PathBuf>, ScanError> {
+fn read_dir_tsconfig(dir: &Path, filter: &IgnoreFilter) -> Result<Option<PathBuf>, ScanError> {
     for candidate in [TSCONFIG, JSCONFIG] {
         let p = dir.join(candidate);
-        if p.strip_prefix(root)
-            .is_ok_and(|rel| filter.is_ignored_path(rel))
-            || p.symlink_metadata().is_err()
-        {
+        if p.symlink_metadata().is_err() || filter.is_ignored_absolute_path(&p) {
             continue;
         }
         let canon = p.canonicalize().map_err(|err| {
             ScanError::Setup(format!("cannot read tsconfig {}: {err}", p.display()))
         })?;
-        if canon.is_file() {
+        if (canon == p || !filter.is_ignored_absolute_path(&canon)) && canon.is_file() {
             return Ok(Some(canon));
         }
     }
@@ -572,7 +563,7 @@ fn walk_tsconfigs(
     filter: &IgnoreFilter,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), ScanError> {
-    if let Some(canon) = read_dir_tsconfig(dir, root, filter)? {
+    if let Some(canon) = read_dir_tsconfig(dir, filter)? {
         out.push(canon);
     }
     let Ok(entries) = fs::read_dir(dir) else {

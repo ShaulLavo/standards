@@ -642,6 +642,34 @@ fn dangling_tsconfig_symlink_fails_closed() {
 }
 
 #[test]
+#[cfg(unix)]
+fn discovered_tsconfig_symlink_respects_ignores_on_its_target() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("pkg/skipped/tsconfig.json", "{invalid JSON}"),
+            ("src/a.ts", "export const a = 1;\n"),
+        ],
+    );
+    std::os::unix::fs::symlink(
+        "pkg/skipped/tsconfig.json",
+        dir.path().join("tsconfig.json"),
+    )
+    .unwrap();
+    let err = run_ts(dir.path()).unwrap_err();
+    assert!(err.contains("invalid JSON"), "unexpected error: {err}");
+
+    write_files(
+        dir.path(),
+        &[("structure-lint.toml", r#"ignore = ["pkg/skipped/**"]"#)],
+    );
+    let (_, outcome) = run_ts(dir.path()).unwrap();
+    assert_eq!(outcome.exit_code, EXIT_CLEAN);
+    assert_eq!(outcome.report.files, 1);
+}
+
+#[test]
 fn loose_subdir_resolves_parent_tsconfig_alias_and_closure_validates_neighbor_tsconfig() {
     let ok_dir = tempdir().unwrap();
     write_files(

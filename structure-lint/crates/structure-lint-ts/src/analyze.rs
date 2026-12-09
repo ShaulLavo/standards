@@ -193,7 +193,7 @@ fn extract_with_closure(
             else {
                 continue;
             };
-            plan.ensure_file_context(&abs, root, filter)?;
+            plan.ensure_file_context(&abs, filter)?;
             let pkg = workspace.package_rel_dir(&abs);
             wave.push((abs, rel, pkg));
         }

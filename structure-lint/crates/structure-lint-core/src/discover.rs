@@ -1,7 +1,7 @@
 use crate::config::Config;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use ignore::WalkBuilder;
-use ignore::gitignore::Gitignore;
+use ignore::gitignore::{Gitignore, Glob as GitignoreGlob};
+use ignore::{Match, WalkBuilder};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -120,7 +120,13 @@ const TEST_INFIXES: &[&str] = &[
 const GENERATED_INFIXES: &[&str] = &[".generated.", ".gen.", ".pb.", "_pb.", "_generated."];
 
 const HEADER_BYTES: usize = 500;
-const RECURSIVE_GLOB_SUFFIX: &str = "/**";
+const ALL_CHILDREN_GLOB_SUFFIXES: &[&str] = &["/**/*", "/**", "/*"];
+
+fn all_children_glob_prefix(pattern: &str) -> Option<&str> {
+    ALL_CHILDREN_GLOB_SUFFIXES
+        .iter()
+        .find_map(|suffix| pattern.strip_suffix(suffix))
+}
 
 #[derive(Debug, Error)]
 pub enum DiscoverError {
@@ -174,8 +180,8 @@ impl IgnoreFilter {
                 source,
             })?;
             builder.add(glob);
-            // `dir/**` matches descendants, not `dir`. Also match its prefix for pruning.
-            if let Some(prefix) = trimmed.strip_suffix(RECURSIVE_GLOB_SUFFIX)
+            // A rule that ignores every child can also prune the directory.
+            if let Some(prefix) = all_children_glob_prefix(trimmed)
                 && let Ok(subtree_root) = compile(prefix)
             {
                 subtree_roots.add(subtree_root);
@@ -247,10 +253,32 @@ impl IgnoreFilter {
             }
             None => rel,
         };
-        if self.globs.is_match(matched) || (is_dir && self.subtree_roots.is_match(matched)) {
+        self.matches_config_globs(matched, is_dir) || self.matches_repo_gitignore(rel, is_dir)
+    }
+
+    /// A discovered file can be outside the scan root but inside the configured glob root.
+    /// Repo `.gitignore` rules still apply only within the scan root.
+    pub fn is_ignored_absolute_path(&self, path: &Path) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        if let Ok(rel) = path.strip_prefix(root) {
+            return self.is_ignored_path(rel);
+        }
+        let Some(base) = &self.base else {
+            return false;
+        };
+        root.ancestors()
+            .nth(base.components().count())
+            .and_then(|glob_root| path.strip_prefix(glob_root).ok())
+            .is_some_and(|rel| self.matches_config_globs(rel, false))
+    }
+
+    fn matches_config_globs(&self, rel: &Path, is_dir: bool) -> bool {
+        if self.globs.is_match(rel) || (is_dir && self.subtree_roots.is_match(rel)) {
             return true;
         }
-        let mut cur = matched.parent();
+        let mut cur = rel.parent();
         while let Some(parent) = cur {
             if parent.as_os_str().is_empty() {
                 break;
@@ -260,7 +288,23 @@ impl IgnoreFilter {
             }
             cur = parent.parent();
         }
-        self.matches_repo_gitignore(rel, is_dir)
+        false
+    }
+
+    /// A missing required child is out of scope only if Git ignores it by an all-children rule
+    /// and no actual child is left in scope by a negation. File-only rules cannot hide its absence.
+    pub fn gitignore_covers_children(&self, required_child: &Path) -> bool {
+        let (Some(root), Some(dir)) = (&self.root, required_child.parent()) else {
+            return false;
+        };
+        let Match::Ignore(rule) = self.gitignore_match(required_child, false) else {
+            return false;
+        };
+        if all_children_glob_prefix(rule.actual()).is_none() {
+            return false;
+        }
+        fs::read_dir(dir)
+            .is_ok_and(|mut entries| entries.all(|entry| child_is_ignored(self, root, entry)))
     }
 
     fn matches_repo_gitignore(&self, rel: &Path, is_dir: bool) -> bool {
@@ -275,14 +319,14 @@ impl IgnoreFilter {
         for (idx, comp) in comps.iter().enumerate() {
             current.push(comp);
             let entry_is_dir = is_dir || idx + 1 < comps.len();
-            if self.matches_single_path(&current, entry_is_dir) {
+            if self.gitignore_match(&current, entry_is_dir).is_ignore() {
                 return true;
             }
         }
         false
     }
 
-    fn matches_single_path(&self, abs: &Path, is_dir: bool) -> bool {
+    fn gitignore_match(&self, abs: &Path, is_dir: bool) -> Match<&GitignoreGlob> {
         // `self.gitignores` is sorted deepest-first; a `.gitignore` in `gi_dir` applies only to
         // strict descendants of `gi_dir`, matching Git's parent-directory pruning semantics.
         for (gi_dir, gi) in &self.gitignores {
@@ -290,15 +334,29 @@ impl IgnoreFilter {
                 continue;
             }
             let matched = gi.matched(abs, is_dir);
-            if matched.is_ignore() {
-                return true;
-            }
-            if matched.is_whitelist() {
-                return false;
+            if !matched.is_none() {
+                return matched;
             }
         }
-        false
+        Match::None
     }
+}
+
+fn child_is_ignored(
+    filter: &IgnoreFilter,
+    root: &Path,
+    entry: std::io::Result<fs::DirEntry>,
+) -> bool {
+    let Ok(entry) = entry else {
+        return false;
+    };
+    let path = entry.path();
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    entry
+        .file_type()
+        .is_ok_and(|kind| filter.is_ignored_path_with_kind(rel, kind.is_dir()))
 }
 
 fn collect_repo_gitignores(dir: &Path, out: &mut Vec<(PathBuf, Gitignore)>) {

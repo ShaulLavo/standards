@@ -137,6 +137,50 @@ fn file_ignore_does_not_hide_a_missing_workspace_manifest() {
 }
 
 #[test]
+fn workspace_prunes_all_children_ignores_before_checking_for_a_manifest() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write_files(
+        root,
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = ['keep', 'pkg/skipped']\n",
+            ),
+            ("keep/Cargo.toml", "[package]\nname = 'keep'\n"),
+            ("keep/src/lib.rs", "pub fn keep() {}\n"),
+            ("pkg/skipped/notes.txt", "not a Cargo manifest\n"),
+        ],
+    );
+    for pattern in ["pkg/skipped/**/*", "pkg/skipped/*"] {
+        let config = Config {
+            ignore: vec![pattern.to_string()],
+            ignore_base: Some(String::new()),
+            ..Config::default()
+        };
+        assert_only_keep_is_scanned(root, &config);
+    }
+
+    write_file(root, "pkg/.gitignore", "skipped/*\n");
+    assert_only_keep_is_scanned(root, &Config::default());
+
+    for negation in ["!skipped/Cargo.toml", "!skipped/notes.txt"] {
+        write_file(root, "pkg/.gitignore", &format!("skipped/*\n{negation}\n"));
+        let err = run_rust(root, &Config::default()).unwrap_err();
+        assert!(
+            err.contains("missing Cargo.toml"),
+            "unexpected error: {err}"
+        );
+    }
+}
+
+fn assert_only_keep_is_scanned(root: &Path, config: &Config) {
+    let (_, outcome) = run_rust(root, config).unwrap();
+    assert_eq!(outcome.exit_code, EXIT_CLEAN);
+    assert_eq!(outcome.report.files, 1);
+}
+
+#[test]
 fn cfg_profile_resolves_mutually_exclusive_platform_modules_and_three_mount_pipe_os() {
     let dir = tempdir().unwrap();
     write_file(

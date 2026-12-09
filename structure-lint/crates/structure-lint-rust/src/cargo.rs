@@ -530,6 +530,12 @@ fn resolve_member_manifest(
     }
     let member_manifest = dir.join("Cargo.toml");
     let has_entry = member_manifest.symlink_metadata().is_ok();
+    if !explicit
+        && !has_entry
+        && filter_ctx.is_some_and(|(_, filter)| filter.gitignore_covers_children(&member_manifest))
+    {
+        return Ok(None);
+    }
     if !explicit && has_entry && is_manifest_filtered(&member_manifest, filter_ctx)? {
         return Ok(None);
     }
