@@ -606,7 +606,7 @@ fn config_root_matches_ignores_against_repo_paths_with_segment_bound_globs() {
     let tsconfig = r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#;
     write("packages/app/tsconfig.json", tsconfig);
     write("packages/app/src/main.ts", "export const main = 1;\n");
-    write("packages/app/generated/a.ts", "export const a = 1;\n");
+    write("packages/app/codegen/a.ts", "export const a = 1;\n");
     write("packages/app/assets/b.ts", "export const b = 1;\n");
     write("packages/team/tsconfig.json", tsconfig);
     write("packages/team/app/assets/c.ts", "export const c = 1;\n");
@@ -614,8 +614,8 @@ fn config_root_matches_ignores_against_repo_paths_with_segment_bound_globs() {
     let config = scratch.path().join("structure-lint.toml");
     std::fs::write(
         &config,
-        "projects = [\"packages/app/tsconfig.json\", \"./packages/team/tsconfig.json\"]\n\
-         ignore = [\"**/app/generated/**\", \"packages/*/assets/**\"]\n",
+        "projects = [\"packages/app\", \"./packages/team/tsconfig.json\"]\n\
+         ignore = [\"**/app/codegen/**\", \"packages/*/assets/**\"]\n",
     )
     .unwrap();
     let scan = |dir: &str| {
@@ -650,6 +650,25 @@ fn config_root_matches_ignores_against_repo_paths_with_segment_bound_globs() {
     );
     let report: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
     assert_eq!(report["files"], 2);
+
+    // A project naming the scan root itself stays in scope as ".".
+    std::fs::write(&config, "projects = [\".\"]\n").unwrap();
+    let dot = bin()
+        .arg(root.join("packages/app"))
+        .args(["--managed", "--lang", "ts", "--json", "--config"])
+        .arg(&config)
+        .arg("--config-root")
+        .arg(root.join("packages/app"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        dot.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&dot.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&dot.stdout).unwrap();
+    assert_eq!(report["files"], 3);
 }
 
 #[test]
@@ -666,6 +685,10 @@ fn config_flags_fail_closed() {
         (
             vec![root.as_os_str(), "--config".as_ref(), config.as_os_str()],
             "--config-root",
+        ),
+        (
+            vec![root.as_os_str(), "--config-root".as_ref(), root.as_os_str()],
+            "--config",
         ),
         (
             vec![
@@ -719,6 +742,24 @@ fn config_flags_fail_closed() {
             "cannot read",
         ),
     ];
+    for (projects, expected) in [
+        ("/packages/app", "is absolute"),
+        ("packages/lib/../app", "contains \"..\""),
+    ] {
+        let bad = root.join("bad.toml");
+        std::fs::write(&bad, format!("projects = [\"{projects}\"]\n")).unwrap();
+        let out = bin()
+            .arg(&app)
+            .args(["--managed", "--lang", "ts", "--config"])
+            .arg(&bad)
+            .arg("--config-root")
+            .arg(root)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{expected}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
     for (args, expected) in cases {
         let out = run(&args);
         assert_eq!(out.status.code(), Some(2), "{expected}");

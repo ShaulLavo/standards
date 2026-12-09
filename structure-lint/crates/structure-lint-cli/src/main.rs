@@ -279,10 +279,10 @@ fn load_rooted_config(root: &Path, file: &Path, config_root: &Path) -> Result<Co
     let base = posix_path(base)?;
     let mut config = Config::load_managed_file(root, file).map_err(|err| err.to_string())?;
     if let Some(entries) = config.projects.take() {
-        let rebased: Vec<String> = entries
-            .iter()
-            .filter_map(|entry| rebase_project(entry, &base))
-            .collect();
+        let mut rebased = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            rebased.extend(rebase_project(entry, &base)?);
+        }
         if rebased.is_empty() {
             return Err(format!(
                 "no project in {} lies under {}",
@@ -307,20 +307,31 @@ fn posix_path(path: &Path) -> Result<String, String> {
 }
 
 /// A config-root-relative project entry, relative to the scan root, or `None` outside it.
-fn rebase_project(entry: &str, base: &str) -> Option<String> {
-    let normalized: Vec<&str> = entry
-        .trim()
+/// Entries are plain relative paths: absolute paths and `..` would name a different file once rebased.
+fn rebase_project(entry: &str, base: &str) -> Result<Option<String>, String> {
+    let trimmed = entry.trim();
+    if trimmed.starts_with('/') {
+        return Err(format!(
+            "project \"{entry}\" is absolute; --config paths are relative to --config-root"
+        ));
+    }
+    let parts: Vec<&str> = trimmed
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
         .collect();
-    let joined = normalized.join("/");
-    if base.is_empty() {
-        return Some(joined);
+    if parts.contains(&"..") {
+        return Err(format!(
+            "project \"{entry}\" contains \"..\"; write it relative to --config-root without it"
+        ));
     }
-    joined
-        .strip_prefix(base)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .map(str::to_string)
+    let base_parts: Vec<&str> = base.split('/').filter(|part| !part.is_empty()).collect();
+    let Some(rest) = parts.strip_prefix(base_parts.as_slice()) else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(".".to_string()));
+    }
+    Ok(Some(rest.join("/")))
 }
 
 fn parse_cli_languages(raw: &[String]) -> Result<Option<Vec<Language>>, String> {
