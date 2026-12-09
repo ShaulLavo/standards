@@ -323,6 +323,17 @@ function checkOxlint(dir: string, standards: string): void {
   })
   expectRun([standards, 'oxlint'], dir, 1, 'eslint-js(no-restricted-syntax)')
   rmSync(join(dir, 'src/cache.ts'))
+  write(dir, {
+    'src/label.ts':
+      "export function relabel(state: object) {\n  Reflect.set(state, 'label', 'new')\n}\n",
+  })
+  expectRun(
+    [standards, 'oxlint'],
+    dir,
+    1,
+    'Use typed properties instead of string-keyed reflection',
+  )
+  rmSync(join(dir, 'src/label.ts'))
 }
 
 function checkTypedOxlint(dir: string, standards: string): void {

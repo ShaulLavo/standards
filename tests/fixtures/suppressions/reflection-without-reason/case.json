@@ -1,0 +1,7 @@
+{
+  "description": "disabling the string-keyed reflection restriction needs a reason",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "suppressions"],
+  "exitCode": 1,
+  "stdout": ["src/reflection.ts:2: oxlint-disable-next-line needs a reason after \" -- \"."],
+  "git": true
+}

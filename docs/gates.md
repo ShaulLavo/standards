@@ -77,6 +77,10 @@ Create collections with their owner. The preset rejects `??=` on object or class
 
 Use a boolean directly instead of comparing it with `true` or `false`. The base preset enables `typescript/no-unnecessary-boolean-literal-compare` with Oxlint's defaults, which still allow comparisons on nullable booleans. Other type-aware rules are opt-in.
 
+Use typed property access on project objects. The preset rejects string keys in `Reflect.set`, `Reflect.deleteProperty`, `Reflect.defineProperty` and `Object.defineProperty`. It also rejects static string and identifier keys in object literals passed to `Object.defineProperties`. Symbol keys and dynamic keys pass. Prototype expressions, members of `WebAssembly`, and the platform globals `globalThis`, `navigator`, `self`, `window`, `document`, `process`, `performance`, `crypto`, `Atomics`, `WebAssembly`, `SharedArrayBuffer`, `Promise` and `Error` are exempt. The rule recognizes those targets by syntax, not by resolving aliases.
+
+To replace a method in a test, use `spyOn(obj, "method")` from `bun:test`. Its key is checked against `keyof` the object, and `mockRestore()` restores the method. Assign fields directly or delete an optional field on a parameter typed with that field. Test private members through a public behavior or an explicit test seam. Inline exceptions use the same reasoned suppression as the collection rule.
+
 ### `standards oxfmt`
 
 - Config: the generated root `.oxfmtrc.json`: the shared style (no semicolons, single quotes, width 100), the `oxfmt` section over it, and `exclude` as `ignorePatterns`. Nested configs are off. The adapter passes the root `.gitignore`, and the current directory's when it has one, as ignore files.

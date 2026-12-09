@@ -1,0 +1,20 @@
+{
+  "description": "direct string-keyed reflection on project objects fails for each operation and each static descriptor form",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 1,
+  "stdout": [
+    "src/reflection.ts:2:3: error eslint-js(no-restricted-syntax)",
+    "src/reflection.ts:6:3: error eslint-js(no-restricted-syntax)",
+    "src/reflection.ts:7:3: error eslint-js(no-restricted-syntax)",
+    "src/reflection.ts:8:3: error eslint-js(no-restricted-syntax)",
+    "src/reflection.ts:9:3: error eslint-js(no-restricted-syntax)",
+    "src/reflection.ts:10:3: error eslint-js(no-restricted-syntax)",
+    "src/reflection.ts:11:3: error eslint-js(no-restricted-syntax)",
+    "src/reflection.ts:12:3: error eslint-js(no-restricted-syntax)",
+    "src/reflection.ts:16:3: error eslint-js(no-restricted-syntax)",
+    "src/reflection.ts:17:3: error eslint-js(no-restricted-syntax)",
+    "spyOn(obj, \"method\") from bun:test"
+  ],
+  "stderr": ["checked 1 file and found 10 problems"],
+  "git": true
+}
