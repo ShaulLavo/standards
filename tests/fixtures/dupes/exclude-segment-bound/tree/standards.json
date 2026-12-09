@@ -1,0 +1,4 @@
+{
+  "exclude": ["packages/*/assets/**"],
+  "dupes": { "minLines": 5, "minTokens": 30 }
+}

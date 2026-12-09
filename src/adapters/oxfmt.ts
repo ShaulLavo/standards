@@ -1,17 +1,18 @@
 import { existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import ignore from 'ignore'
 import type { ToolAdapter } from '../adapter.ts'
 import { agreeingExit, GateError, type Scan } from '../gate.ts'
 import { listFiles, readRecord } from '../files.ts'
 import { jsonText, writeRootGenerated } from '../config/generated.ts'
 import {
+  anchoredExcludes,
   excludedFor,
   loadStandards,
   SECTION,
   section,
   type Standards,
 } from '../config/standards.ts'
+import { excludeMatcher } from '../config/exclude.ts'
 import { checkKeys } from '../config/tool-schema.ts'
 import { binPath, ownDependency, presetPath, runTool, type ToolRun } from '../package.ts'
 import { dependencyNames } from '../workspace.ts'
@@ -83,7 +84,7 @@ export function writeOxfmtConfig(standards: Standards): { path: string; override
   const shared = readRecord(presetPath('oxfmt', 'base.json'))
   delete shared.$schema
   const config = Object.assign(shared, data, {
-    ignorePatterns: excludedFor(standards, SECTION.oxfmt),
+    ignorePatterns: anchoredExcludes(standards, SECTION.oxfmt),
   })
   const path = writeRootGenerated(standards, OXFMT_CONFIG, jsonText(config))
   return { path, overrides: Object.keys(data) }
@@ -91,8 +92,8 @@ export function writeOxfmtConfig(standards: Standards): { path: string; override
 
 /** Files Git doesn't ignore under the root, minus the excluded ones. */
 function ownedFiles(standards: Standards): string[] {
-  const excluded = ignore().add(excludedFor(standards, SECTION.oxfmt))
-  return listFiles(standards.root).filter((file) => !excluded.ignores(file))
+  const excluded = excludeMatcher(excludedFor(standards, SECTION.oxfmt))
+  return listFiles(standards.root).filter((file) => !excluded(file))
 }
 
 function rejectPrettier(root: string, files: readonly string[]): void {

@@ -2,8 +2,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { agreeingExit, GateError, isCount } from '../gate.ts'
-import { isRecord } from '../files.ts'
+import { isRecord, listFiles } from '../files.ts'
 import { jsonText } from '../config/generated.ts'
+import { excludeMatcher } from '../config/exclude.ts'
 import {
   excludedFor,
   loadStandards,
@@ -39,9 +40,6 @@ const ALLOWED_SETTINGS = new Set([
   'kind',
   'similarity',
   'minNodes',
-  'gitignore',
-  'noGitignore',
-  'followSymlinks',
   'skipLocal',
   'skipIsolated',
   'ignoreCase',
@@ -60,6 +58,9 @@ const ALLOWED_SETTINGS = new Set([
 
 const SETTING_REASONS: Readonly<Record<string, string>> = {
   ignore: 'list ignored paths in the top-level "exclude"',
+  gitignore: 'the gate scans the files Git lists, minus "exclude"',
+  noGitignore: 'the gate scans the files Git lists, minus "exclude"',
+  followSymlinks: 'the gate scans the files Git lists, minus "exclude"',
   threshold: 'the baseline decides the verdict, not a duplication percentage',
   exitCode: 'the adapter owns the exit status',
   baseline: `allowances live in ${DUPES_BASELINE}`,
@@ -102,7 +103,11 @@ export function dupesPreflight(cwd: string): string {
   return `${CONFIG} sets scope and thresholds only; ${mode}`
 }
 
-/** jscpd's config from the `dupes` section: the whole root by default, Git-ignored and excluded paths skipped. */
+/**
+ * jscpd's config from the `dupes` section. jscpd's own globs let `*` cross `/` and read the checkout
+ * path as glob syntax, so the gate hands it the files itself: those Git lists under `path`, minus
+ * `exclude`, as absolute paths.
+ */
 function dupesConfig(standards: Standards): string {
   const data = section(standards, SECTION.dupes, SETTING_REASONS)
   const setting = Object.keys(data).find((key) => !ALLOWED_SETTINGS.has(key))
@@ -110,18 +115,23 @@ function dupesConfig(standards: Standards): string {
     throw new GateError(
       `${CONFIG} sets "${setting}": standards dupes does not accept this setting.`,
     )
-  // jscpd resolves paths against its config file's directory, so every path is made absolute.
   const paths = data.path === undefined ? ['.'] : data.path
   if (!Array.isArray(paths) || !paths.every((entry) => typeof entry === 'string'))
     throw new GateError(`${CONFIG} sets "path" to something other than a list of paths.`)
-  const ignored = excludedFor(standards, SECTION.dupes).map((glob) =>
-    glob.startsWith('**/') ? glob : `${standards.root}/${glob}`,
+  const scopes = paths.map((entry) => relative(standards.root, resolve(standards.root, entry)))
+  const excluded = excludeMatcher(excludedFor(standards, SECTION.dupes))
+  const files = listFiles(standards.root).filter(
+    (file) => scopes.some((scope) => inScope(file, scope)) && !excluded(file),
   )
-  const config = Object.assign({ gitignore: true }, data, {
-    path: paths.map((entry) => resolve(standards.root, entry)),
-    ignore: ignored,
-  })
-  return jsonText(config)
+  if (files.length === 0)
+    throw new GateError(`${CONFIG} "path" and the top-level "exclude" leave no files to scan.`)
+  return jsonText(
+    Object.assign({}, data, { path: files.map((file) => join(standards.root, file)) }),
+  )
+}
+
+function inScope(file: string, scope: string): boolean {
+  return scope === '' || file === scope || file.startsWith(`${scope}/`)
 }
 
 async function scanDupes(root: string, configText: string): Promise<Produced> {

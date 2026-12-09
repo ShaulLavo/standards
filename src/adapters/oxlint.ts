@@ -3,7 +3,7 @@ import { agreeingExit, GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
 import { jsonText, writeRootGenerated } from '../config/generated.ts'
 import {
-  excludedFor,
+  anchoredExcludes,
   loadStandards,
   SECTION,
   section,
@@ -112,7 +112,7 @@ export function writeOxlintConfig(standards: Standards): { path: string; preset:
   const react = workspacePackages(standards.root).some((pkg) => dependsOn(pkg.manifest, 'react'))
   const preset = react ? 'react' : 'base'
   const config = Object.assign({ extends: [presetPath('oxlint', `${preset}.json`)] }, data, {
-    ignorePatterns: excludedFor(standards, SECTION.oxlint),
+    ignorePatterns: anchoredExcludes(standards, SECTION.oxlint),
   })
   return { path: writeRootGenerated(standards, OXLINT_CONFIG, jsonText(config)), preset }
 }

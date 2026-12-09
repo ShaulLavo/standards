@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs'
-import ignore from 'ignore'
 import { join } from 'node:path'
 import { verdict } from '../gate.ts'
 import { isRecord, listFiles } from '../files.ts'
@@ -11,6 +10,7 @@ import {
   SECTION,
   type Standards,
 } from '../config/standards.ts'
+import { excludeMatcher } from '../config/exclude.ts'
 import { repeatedFlag } from './flags.ts'
 
 const SCANNED = /\.(?:[cm]?[jt]s|[jt]sx)$/
@@ -33,11 +33,9 @@ export async function suppressions(cwd: string, args: readonly string[]): Promis
     repeatedFlag(args, '--forbid', 'suppressions').flatMap(splitRules).map(bareName),
   )
   const standards = loadStandards(cwd)
-  const excluded = ignore().add(excludedFor(standards, SECTION.oxlint))
+  const excluded = excludeMatcher(excludedFor(standards, SECTION.oxlint))
   const prefix = fromRoot(standards, cwd)
-  const files = listFiles(cwd).filter(
-    (file) => SCANNED.test(file) && !excluded.ignores(join(prefix, file)),
-  )
+  const files = listFiles(cwd).filter((file) => SCANNED.test(file) && !excluded(join(prefix, file)))
   const { parseSync } = await import('oxc-parser')
   const directives = files.flatMap((file) => {
     const text = readFileSync(join(cwd, file), 'utf8')

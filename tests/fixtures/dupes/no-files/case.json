@@ -1,0 +1,7 @@
+{
+  "description": "a path scope that exclude empties fails instead of letting jscpd scan its default",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "dupes"],
+  "exitCode": 2,
+  "stderr": ["leave no files to scan"],
+  "git": true
+}

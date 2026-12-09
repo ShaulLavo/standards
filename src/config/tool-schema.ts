@@ -12,9 +12,10 @@ type SchemaTool = Extract<Section, 'oxlint' | 'oxfmt'>
 /**
  * Fails on a key the pinned tool's configuration schema does not define. Oxfmt ignores unknown keys
  * at every depth, so its section is checked recursively, following `$ref`, `allOf`, `anyOf` and
- * `oneOf`: a misspelled option would otherwise be dropped without a word. Oxlint rejects unknown
- * nested keys itself, and its rule options are free-form, so only its top level and each
- * `overrides` entry are checked.
+ * `oneOf`: a misspelled option would otherwise be dropped without a word. Oxlint rejects most
+ * unknown nested keys itself, and its rule options are free-form, so its top level, each
+ * `overrides` entry and the built-in plugins' `settings` are checked. Settings for other plugins
+ * stay open.
  */
 export function checkKeys(standards: Standards, tool: SchemaTool, data: Schema): void {
   if (Object.keys(data).length === 0) return
@@ -25,11 +26,22 @@ export function checkKeys(standards: Standards, tool: SchemaTool, data: Schema):
     return
   }
   checkObject(data, schema, schema, where, false)
+  checkBuiltInSettings(data.settings, schema, `${where}.settings`)
   const override = definition(schema, 'OxlintOverride')
   const overrides = Array.isArray(data.overrides) ? data.overrides : []
   overrides.forEach((entry, index) => {
     if (isRecord(entry)) checkObject(entry, override, schema, `${where}.overrides[${index}]`, false)
   })
+}
+
+/** Checks `settings.<plugin>` deeply for each plugin the pinned schema defines; others pass through. */
+function checkBuiltInSettings(settings: unknown, schema: Schema, where: string): void {
+  if (!isRecord(settings)) return
+  const known = objectShapes(definition(schema, 'OxlintSettings'), schema)[0] ?? {}
+  for (const [plugin, value] of Object.entries(settings)) {
+    const node = known[plugin]
+    if (isRecord(node)) checkValue(value, node, schema, `${where}.${plugin}`)
+  }
 }
 
 function checkValue(value: unknown, node: Schema, root: Schema, where: string): void {

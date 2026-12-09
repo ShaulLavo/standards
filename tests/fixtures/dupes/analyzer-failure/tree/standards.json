@@ -1,5 +1,7 @@
 {
   "dupes": {
-    "path": ["missing"]
+    "path": ["project/src"],
+    "minLines": 5,
+    "minTokens": 30
   }
 }

@@ -1,4 +1,5 @@
 import type { ToolAdapter } from '../adapter.ts'
+import { optionNames } from '../args.ts'
 import { agreeingExit, GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
 import { EVIDENCE_PREFIX } from '../knip-reporter.ts'
@@ -92,7 +93,9 @@ function knipConfig(standards: Standards): string {
 
 /** Run from a workspace below the root, knip checks only that workspace unless one is named. */
 function workspaceFilter(standards: Standards, cwd: string, args: readonly string[]): string[] {
-  const named = args.some((arg) => WORKSPACE_FLAGS.has(arg) || arg.startsWith('--workspace='))
+  const named = args.some((arg) =>
+    optionNames(arg, 'getopt').some((name) => WORKSPACE_FLAGS.has(name)),
+  )
   const dir = fromRoot(standards, cwd)
   return named || dir === '.' ? [] : ['--workspace', dir]
 }

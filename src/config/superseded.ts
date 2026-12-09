@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
-import ignore from 'ignore'
+import { excludeMatcher } from './exclude.ts'
 import { GateError } from '../gate.ts'
 
 /**
@@ -73,10 +73,10 @@ function supersededFiles(
   if (result.error) throw new GateError(`cannot run git: ${result.error.message}.`)
   if (result.status !== 0)
     throw new GateError(`cannot list files with git in ${root}: ${result.stderr.trim()}.`)
-  const skip = ignore().add(excluded.filter((glob) => glob.endsWith('/**')))
+  const skip = excludeMatcher(excluded.filter((glob) => glob.endsWith('/**')))
   return result.stdout
     .split('\0')
-    .filter((file) => file !== '' && !skip.ignores(join(dirname(file), PROBE)))
+    .filter((file) => file !== '' && !skip(join(dirname(file), PROBE)))
     .filter((file) => supersededKey(file) !== undefined)
 }
 

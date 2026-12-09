@@ -1,0 +1,8 @@
+{
+  "knip": {
+    "workspaces": {
+      "packages/app": { "entry": ["src/main.ts"] },
+      "packages/lib": { "entry": ["src/main.ts"] }
+    }
+  }
+}

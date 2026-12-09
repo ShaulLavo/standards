@@ -180,6 +180,11 @@ export function excludedFor(standards: Standards, tool?: Section): string[] {
     .map((entry) => entry.glob)
 }
 
+/** `exclude` as gitignore patterns anchored at the root, the form oxlint and oxfmt read. */
+export function anchoredExcludes(standards: Standards, tool?: Section): string[] {
+  return excludedFor(standards, tool).map((glob) => `/${glob}`)
+}
+
 /**
  * A tool section with the keys its gate owns rejected. `owned` maps each rejected key to the reason
  * shown to the user.

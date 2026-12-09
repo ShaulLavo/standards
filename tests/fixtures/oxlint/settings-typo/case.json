@@ -1,0 +1,10 @@
+{
+  "description": "a misspelled built-in plugin setting fails, while settings for other plugins stay open",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 2,
+  "stderr": ["\"oxlint.settings.react.versoin\" is not a setting the pinned tool defines."],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  },
+  "git": true
+}
