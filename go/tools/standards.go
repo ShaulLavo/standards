@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -140,10 +141,11 @@ func (s Standards) ExcludedFor(tool string) []string {
 	return globs
 }
 
-// StructureConfig renders structure-lint's managed config for a Go scan: the exclude list as
-// "ignore", relative to the root, which structure-lint reads with --config-root so the globs match
-// repository paths whichever directory is scanned. "projects" lists TypeScript projects for the npm
-// CLI; it is validated here but not passed on, since Go modules are discovered from go.mod.
+// StructureConfig renders structure-lint's managed config from the structure section: "projects"
+// and the exclude list as "ignore", both relative to the root. structure-lint reads it with
+// --config-root, so the globs match repository paths whichever directory is scanned. "projects"
+// lists projects of every language; structure-lint keeps the ones under the scanned directory that
+// the requested language owns, and fails when none remain.
 func StructureConfig(s Standards) (string, error) {
 	data, _ := s.data[sectionStructure].(map[string]any)
 	keys := sortedKeys(data)
@@ -157,12 +159,16 @@ func StructureConfig(s Standards) (string, error) {
 			return "", fmt.Errorf(`%s sets "%s": only "projects" selects its scope`, structureConfigLabel, key)
 		}
 	}
-	if raw, ok := data["projects"]; ok {
-		if _, valid := nonBlankStrings(raw); !valid {
-			return "", fmt.Errorf(`%s sets "projects" to something other than a non-empty list of paths`, structureConfigLabel)
-		}
+	ignore := "ignore = " + tomlList(s.ExcludedFor(sectionStructure)) + "\n"
+	raw, ok := data["projects"]
+	if !ok {
+		return ignore, nil
 	}
-	return "ignore = " + tomlList(s.ExcludedFor(sectionStructure)) + "\n", nil
+	projects, valid := nonBlankStrings(raw)
+	if !valid {
+		return "", fmt.Errorf(`%s sets "projects" to something other than a non-empty list of paths`, structureConfigLabel)
+	}
+	return "projects = " + tomlList(projects) + "\n" + ignore, nil
 }
 
 func sortedKeys(obj map[string]any) []string {
@@ -202,10 +208,28 @@ func checkMinVersion(data map[string]any, file string) error {
 	if !isString {
 		return fmt.Errorf(`%s must set "minVersion" to a semver string such as "0.1.1"`, file)
 	}
-	if !strictSemver.MatchString(version) {
+	if !validSemver(version) {
 		return fmt.Errorf(`%s has invalid minVersion "%s". Use a semver string such as "0.1.1"`, file, version)
 	}
 	return nil
+}
+
+// Limits the npm CLI's semver parser enforces: a whole version of at most 256 characters, and
+// major, minor and patch numbers no larger than JavaScript's largest safe integer.
+const maxSemverLength = 256
+
+func validSemver(version string) bool {
+	match := strictSemver.FindStringSubmatch(version)
+	if match == nil || len(version) > maxSemverLength {
+		return false
+	}
+	for _, part := range match[1:4] {
+		n, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || n > maxSafeJSONInt {
+			return false
+		}
+	}
+	return true
 }
 
 func parseExclude(data map[string]any, file string) ([]excludeEntry, error) {

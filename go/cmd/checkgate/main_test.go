@@ -461,19 +461,29 @@ func TestCLIStructureEndToEnd(t *testing.T) {
 		t.Fatalf("expected the excluded subtree to drop out of scope, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
-	// 2b'. structure.projects names TypeScript projects; a Go module elsewhere still scans.
+	// 2b'. structure.projects lists projects of every language. A Go scan keeps the Go modules under
+	// its directory, so a listed nested module is scanned, and a list with no Go module under the
+	// scanned directory fails closed instead of silently scanning something else.
 	mixed := standardsDir(t)
 	writeTestFiles(t, mixed, map[string]string{
-		"standards.json":    `{"structure": {"projects": ["one/tsconfig.json"]}}`,
-		"one/tsconfig.json": "{}\n",
-		"one/a.ts":          "export const a = 1\n",
-		"two/go.mod":        "module example.com/two\n\ngo 1.26.0\n",
-		"two/two.go":        "package two\n\nconst Two = 2\n",
+		"standards.json":     `{"structure": {"projects": ["one/tsconfig.json", "two/tools"]}}`,
+		"one/tsconfig.json":  "{}\n",
+		"one/a.ts":           "export const a = 1\n",
+		"two/go.mod":         "module example.com/two\n\ngo 1.26.0\n",
+		"two/two.go":         "package two\n\nconst Two = 2\n",
+		"two/tools/go.mod":   "module example.com/two/tools\n\ngo 1.26.0\n",
+		"two/tools/state.go": renderNumericSwitchGo(3),
 	})
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"structure", "--cwd", filepath.Join(mixed, "two")}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
-		t.Fatalf("expected the Go module to scan beside TypeScript projects, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	if code := run([]string{"structure", "--cwd", filepath.Join(mixed, "two")}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitFindings || !strings.Contains(stdout.String(), "magic-numeric-branch [go] tools/state.go") {
+		t.Fatalf("expected the listed nested module to be scanned, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	writeTestFiles(t, mixed, map[string]string{"standards.json": `{"structure": {"projects": ["one/tsconfig.json"]}}`})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", filepath.Join(mixed, "two")}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitError || !strings.Contains(stderr.String(), "no project in") {
+		t.Fatalf("expected exit 2 when no listed project lies under the scan, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
 	// 2c. Without standards.json the gate fails closed.

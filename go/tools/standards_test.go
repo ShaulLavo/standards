@@ -11,6 +11,7 @@ import (
 type standardsCase struct {
 	Name      string   `json:"name"`
 	Standards string   `json:"standards"`
+	Projects  []string `json:"projects"`
 	Ignore    []string `json:"ignore"`
 	Error     string   `json:"error"`
 }
@@ -35,7 +36,7 @@ func TestStandardsCorpus(t *testing.T) {
 		t.Run(tc.Name, func(t *testing.T) {
 			got, err := corpusStructureConfig(tc.Standards)
 			if tc.Error == "" {
-				want := "ignore = " + tomlList(tc.Ignore) + "\n"
+				want := tc.config()
 				if err != nil || got != want {
 					t.Fatalf("want config %q, got %q (err %v)", want, got, err)
 				}
@@ -46,6 +47,15 @@ func TestStandardsCorpus(t *testing.T) {
 			}
 		})
 	}
+}
+
+// config is the structure-lint config an accepted case renders.
+func (tc standardsCase) config() string {
+	ignore := "ignore = " + tomlList(tc.Ignore) + "\n"
+	if tc.Projects == nil {
+		return ignore
+	}
+	return "projects = " + tomlList(tc.Projects) + "\n" + ignore
 }
 
 func corpusStructureConfig(text string) (string, error) {
@@ -69,6 +79,8 @@ func TestInactiveNeedsTheDirectoryItselfUnderAnExcludedSubtree(t *testing.T) {
 		{"*", ".", false},
 		{"*", "one", true},
 		{"src", "src2/x", false},
+		{"legacy ", "legacy", false},
+		{"legacy/**", "legacy", true},
 	} {
 		if got := inactive([]string{tc.subtree}, tc.dir); got != tc.want {
 			t.Errorf("%s/** against %s: got %v, want %v", tc.subtree, tc.dir, got, tc.want)

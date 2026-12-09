@@ -142,6 +142,18 @@ test(
 )
 
 test(
+  'a scan reads standards.json from the scanned checkout, not from the caller',
+  () => {
+    const caller = join(scratch, 'caller-too-new')
+    initGitRepo(caller)
+    writeFiles(caller, { 'standards.json': JSON.stringify({ minVersion: '99.0.0' }) })
+    const result = runStructure(caller, [join(scratch, 'clean')])
+    expect(result).toMatchObject({ exitCode: 0 })
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
   'a directory with zero TypeScript sources fails closed with exit 2 and leaves baseline untouched',
   () => {
     const dir = join(scratch, 'zero-inputs')

@@ -94,7 +94,12 @@ export function parseStandards(
   data: Record<string, unknown>,
   installedVersion = PACKAGE_VERSION,
 ): Standards {
-  const unknownKey = Object.keys(data).find((key) => !TOP_LEVEL.has(key))
+  // The JSONC parser assigns keys onto a plain object, so "__proto__" swaps its prototype instead of
+  // adding a key.
+  const keys = Object.keys(data).concat(
+    Object.getPrototypeOf(data) === Object.prototype ? [] : ['__proto__'],
+  )
+  const unknownKey = keys.find((key) => !TOP_LEVEL.has(key))
   if (unknownKey !== undefined) {
     throw new GateError(
       `${path} sets unknown key "${unknownKey}". Allowed: ${Array.from(TOP_LEVEL).join(', ')}.`,

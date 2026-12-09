@@ -1,6 +1,5 @@
 import { spawnSync } from 'node:child_process'
 import { basename, dirname } from 'node:path'
-import { type Excluded, excludeMatcher } from './exclude.ts'
 import { GateError } from '../gate.ts'
 
 /**
@@ -73,20 +72,42 @@ function supersededFiles(
     throw new GateError(`cannot list files with git in ${root}: ${result.stderr.trim()}.`)
   // A "<dir>/**" entry excludes everything below <dir>, so <dir> itself, or any directory under
   // it, is an inactive tree. A root file never is.
-  const inactive = excludeMatcher(
-    excluded.filter((glob) => glob.endsWith('/**')).map((glob) => glob.slice(0, -'/**'.length)),
-  )
+  const subtrees = excluded
+    .filter((glob) => glob.endsWith('/**'))
+    .map((glob) => glob.slice(0, -'/**'.length).split('/'))
   return result.stdout
     .split('\0')
-    .filter((file) => file !== '' && !inactiveDir(inactive, dirname(file)))
+    .filter((file) => file !== '' && !inactiveDir(subtrees, dirname(file)))
     .filter((file) => supersededKey(file) !== undefined)
 }
 
-function inactiveDir(inactive: Excluded, dir: string): boolean {
+function inactiveDir(subtrees: readonly (readonly string[])[], dir: string): boolean {
+  if (dir === '.') return false
   const segments = dir.split('/')
-  return (
-    dir !== '.' && segments.some((_, index) => inactive(segments.slice(0, index + 1).join('/')))
+  return subtrees.some((glob) =>
+    segments.some((_, index) => matchSegments(glob, segments.slice(0, index + 1))),
   )
+}
+
+/**
+ * Matches a portable glob, split on "/", against path segments: "**" spans any number of segments
+ * and "*" stays within one. Literal, so a segment keeps its spaces, unlike gitignore matching.
+ */
+function matchSegments(glob: readonly string[], segments: readonly string[]): boolean {
+  const [head, ...rest] = glob
+  if (head === undefined) return segments.length === 0
+  if (head === '**')
+    return (
+      segments.some((_, skip) => matchSegments(rest, segments.slice(skip))) ||
+      matchSegments(rest, [])
+    )
+  const [first, ...others] = segments
+  return first !== undefined && segmentPattern(head).test(first) && matchSegments(rest, others)
+}
+
+function segmentPattern(segment: string): RegExp {
+  const literal = segment.split('*').map((part) => part.replace(/[.+^${}()|[\]\\]/g, '\\$&'))
+  return new RegExp(`^${literal.join('[^/]*')}$`)
 }
 
 function supersededKey(file: string): string | undefined {
