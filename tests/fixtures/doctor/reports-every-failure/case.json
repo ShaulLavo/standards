@@ -8,11 +8,12 @@
   "exitCode": 1,
   "stdout": [
     "ok    oxlint: 1.96.0, as pinned",
-    "FAIL  oxlint: missing .oxlintrc.json",
-    "FAIL  knip: missing knip.json",
+    "FAIL  oxlint: missing standards.json",
+    "FAIL  knip: missing standards.json",
     "FAIL  tsc: typescript is not installed",
-    "FAIL  dupes: missing .jscpd.json",
-    "FAIL  lockfile: no bun.lock or package-lock.json"
+    "FAIL  dupes: missing standards.json",
+    "FAIL  lockfile: no bun.lock or package-lock.json",
+    "FAIL  leftover-configs: missing standards.json"
   ],
   "stderr": [
     "checks failed"

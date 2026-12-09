@@ -1,5 +1,5 @@
 {
-  "description": "--ignore-path is rejected; ignores live in .oxfmtignore",
+  "description": "--ignore-path is rejected; ignores live in the standards.json exclude list",
   "command": [
     "node",
     "$STANDARDS_REPO/dist/cli.js",

@@ -1,18 +1,19 @@
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
+import { optionNames } from '../args.ts'
 import { agreeingExit, GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
 import { EVIDENCE_PREFIX } from '../knip-reporter.ts'
+import { jsonText, withScratchFile } from '../config/generated.ts'
+import { fromRoot, loadStandards, SECTION, section, type Standards } from '../config/standards.ts'
 import { binPath, ownDependency, runTool, siblingModule, type ToolRun } from '../package.ts'
 
-const CONFIG_FILES = ['knip.json', 'knip.jsonc']
+const WORKSPACE_FLAGS = new Set(['-W', '--workspace'])
 
 export const knip: ToolAdapter = {
   name: 'knip',
   rejected: [
-    { flags: ['-c', '--config'], reason: 'the adapter always loads ./knip.json' },
-    { flags: ['-D', '--directory'], reason: 'run the command from the project directory instead' },
+    { flags: ['-c', '--config'], reason: 'the adapter generates the config from standards.json' },
+    { flags: ['-D', '--directory'], reason: 'knip always runs from the standards.json directory' },
     {
       flags: [
         '--no-config-hints',
@@ -39,7 +40,8 @@ export const knip: ToolAdapter = {
         '--cycles',
         '--tags',
       ],
-      reason: 'narrowing issue types belongs in knip.json, where it is reviewed',
+      reason:
+        'narrowing issue types belongs in the standards.json "knip" section, where it is reviewed',
     },
     {
       flags: ['--reporter', '--reporter-options', '--preprocessor', '--preprocessor-options'],
@@ -51,33 +53,51 @@ export const knip: ToolAdapter = {
     },
   ],
   preflight(cwd) {
-    return `${relativeConfig(cwd)} found`
+    knipConfig(loadStandards(cwd))
+    return 'config from the standards.json "knip" section'
   },
   async scan(cwd, args) {
     const tool = ownDependency('knip')
-    const enforced = [
-      '-c',
-      join(cwd, relativeConfig(cwd)),
-      '--no-progress',
-      '--treat-config-hints-as-errors',
-      '--treat-tag-hints-as-errors',
-      '--reporter',
-      'symbols',
-      '--reporter',
-      siblingModule('knip-reporter'),
-    ]
-    const run = await runTool('knip', binPath(tool, 'knip'), enforced.concat(args), cwd)
-    return parseReport(run, `knip ${tool.version}`)
+    const standards = loadStandards(cwd)
+    return withScratchFile('knip.json', knipConfig(standards), async (config) => {
+      const enforced = [
+        '-c',
+        config,
+        '--no-progress',
+        '--treat-config-hints-as-errors',
+        '--treat-tag-hints-as-errors',
+        '--reporter',
+        'symbols',
+        '--reporter',
+        siblingModule('knip-reporter'),
+      ].concat(workspaceFilter(standards, cwd, args))
+      const run = await runTool(
+        'knip',
+        binPath(tool, 'knip'),
+        enforced.concat(args),
+        standards.root,
+      )
+      return parseReport(run, `knip ${tool.version}`)
+    })
   },
 }
 
-function relativeConfig(cwd: string): string {
-  const found = CONFIG_FILES.find((file) => existsSync(join(cwd, file)))
-  if (!found)
-    throw new GateError(
-      `missing knip.json in ${cwd}. Knip has no shared config; the project lists its entries there.`,
-    )
-  return found
+/** Knip's own config, verbatim from the `knip` section. */
+const OWNED_KEYS: Readonly<Record<string, string>> = {
+  $schema: 'standards.json names its schema once, at the top level',
+}
+
+function knipConfig(standards: Standards): string {
+  return jsonText(section(standards, SECTION.knip, OWNED_KEYS))
+}
+
+/** Run from a workspace below the root, knip checks only that workspace unless one is named. */
+function workspaceFilter(standards: Standards, cwd: string, args: readonly string[]): string[] {
+  const named = args.some((arg) =>
+    optionNames(arg, 'getopt').some((name) => WORKSPACE_FLAGS.has(name)),
+  )
+  const dir = fromRoot(standards, cwd)
+  return named || dir === '.' ? [] : ['--workspace', dir]
 }
 
 interface Evidence {

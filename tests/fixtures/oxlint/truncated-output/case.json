@@ -8,5 +8,6 @@
   "exitCode": 2,
   "stderr": [
     "truncated or malformed JSON report"
-  ]
+  ],
+  "git": true
 }

@@ -1,0 +1,106 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "standards.json",
+  "description": "The one config file for @shaulavo/standards gates. It lives at the Git top-level and every path in it is relative to that directory.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "minVersion": {
+      "type": "string",
+      "description": "The oldest @shaulavo/standards version this config works with."
+    },
+    "exclude": {
+      "type": "array",
+      "description": "Paths excluded after the shared defaults (**/node_modules/**, **/.git/**). A string excludes from every tool that takes exclusions; an object limits the paths to the listed tools. Knip keeps its own native config.",
+      "items": {
+        "oneOf": [
+          {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!/)(?!.*//)(?!.*/$)(?:\\*\\*|[^*?[\\]{}!\\\\/]*(?:\\*[^*?[\\]{}!\\\\/]+)*\\*?)(?:/(?:\\*\\*|[^*?[\\]{}!\\\\/]*(?:\\*[^*?[\\]{}!\\\\/]+)*\\*?))*$",
+            "description": "Root-relative glob: \"*\" inside one segment, \"**\" as a whole segment. No \"!\", \"?\", \"[]\", \"{}\" or leading/trailing \"/\"."
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["paths", "tools"],
+            "properties": {
+              "paths": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^(?!/)(?!.*//)(?!.*/$)(?:\\*\\*|[^*?[\\]{}!\\\\/]*(?:\\*[^*?[\\]{}!\\\\/]*)*)(?:/(?:\\*\\*|[^*?[\\]{}!\\\\/]*(?:\\*[^*?[\\]{}!\\\\/]*)*))*$",
+                  "description": "Root-relative glob: \"*\" inside one segment, \"**\" as a whole segment. No \"!\", \"?\", \"[]\", \"{}\" or leading/trailing \"/\"."
+                }
+              },
+              "tools": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "enum": ["oxlint", "oxfmt", "dupes", "codequality"]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "oxlint": {
+      "description": "Oxlint config merged over the shared preset (the React preset when a workspace depends on react). $schema, extends, ignorePatterns and the enforced options are owned by the gate.",
+      "allOf": [
+        {
+          "$ref": "https://unpkg.com/oxlint@1.96.0/configuration_schema.json"
+        },
+        {
+          "not": {
+            "anyOf": [
+              {
+                "required": ["extends"]
+              },
+              {
+                "required": ["ignorePatterns"]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "oxfmt": {
+      "description": "Oxfmt options that override the shared style. ignorePatterns is owned by the gate.",
+      "allOf": [
+        {
+          "$ref": "https://unpkg.com/oxfmt@0.81.0/configuration_schema.json"
+        },
+        {
+          "not": {
+            "required": ["ignorePatterns"]
+          }
+        }
+      ]
+    },
+    "knip": {
+      "description": "Knip's native config. Knip always runs from the repository root; exclude does not apply to it.",
+      "$ref": "https://unpkg.com/knip@6.48.0/schema.json"
+    },
+    "dupes": {
+      "description": "jscpd scope and detection thresholds. Ignored paths go in the top-level exclude.",
+      "type": "object",
+      "not": {
+        "required": ["ignore"]
+      }
+    },
+    "codequality": {
+      "description": "cccc settings such as languages. exclude is owned by the gate.",
+      "type": "object",
+      "not": {
+        "required": ["exclude"]
+      }
+    }
+  }
+}

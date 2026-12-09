@@ -2,3 +2,6 @@ node_modules/
 dist/
 target/
 *.tgz
+# Generated from standards.json by the standards gates.
+/.oxlintrc.json
+/.oxfmtrc.json

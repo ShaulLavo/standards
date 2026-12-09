@@ -9,5 +9,6 @@
   "stderr": [
     "resolved oxlint 1.80.0",
     "pins 1.96.0"
-  ]
+  ],
+  "git": true
 }

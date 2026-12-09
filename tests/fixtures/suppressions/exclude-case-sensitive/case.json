@@ -1,0 +1,13 @@
+{
+  "description": "exclude matches case-sensitively, as oxlint does, so a differently cased directory is still scanned",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "suppressions"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "packages/app/src/main.ts:1: oxlint-disable-next-line needs a reason"
+  ],
+  "git": true
+}

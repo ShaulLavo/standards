@@ -8,5 +8,6 @@
   "exitCode": 2,
   "stderr": [
     "cannot read .baselines/dupes.json: EISDIR"
-  ]
+  ],
+  "git": true
 }

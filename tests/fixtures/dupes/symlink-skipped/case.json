@@ -1,0 +1,11 @@
+{
+  "description": "dupes reads regular files only, so a symlink into an excluded directory is not followed",
+  "command": [
+    "sh",
+    "-c",
+    "ln -s ../external src/linked && node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 0,
+  "stdout": ["checked 1 file, no findings"],
+  "git": true
+}

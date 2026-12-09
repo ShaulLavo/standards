@@ -1,5 +1,5 @@
 {
-  "description": "a local Oxfmt config fails because the shared config would silently replace it",
+  "description": "a hand-written root .oxfmtrc.json is superseded by standards.json",
   "command": [
     "node",
     "$STANDARDS_REPO/dist/cli.js",
@@ -8,7 +8,7 @@
   ],
   "exitCode": 2,
   "stderr": [
-    ".oxfmtrc.json would be ignored"
+    ".oxfmtrc.json is superseded by standards.json: move its settings to \"oxfmt\""
   ],
   "git": true
 }

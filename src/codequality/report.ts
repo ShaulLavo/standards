@@ -172,16 +172,21 @@ export function flattenFunctions(report: Pick<Report, 'files'>): FunctionEntry[]
   return entries
 }
 
-function verifyMetric(metric: MetricSummary, values: readonly number[], label: string): void {
+/** cccc's summary of `values`: sum, maximum and nearest-rank percentiles. */
+function metricSummary(values: readonly number[]): MetricSummary {
   const sorted = values.toSorted((left, right) => left - right)
   const percentile = (percent: number) => sorted[Math.ceil((percent / 100) * sorted.length) - 1]
-  const expected: MetricSummary = {
+  return {
     sum: sorted.reduce((total, value) => total + value, 0),
     max: sorted[sorted.length - 1] ?? 0,
     median: percentile(50) ?? 0,
     p90: percentile(90) ?? 0,
     p95: percentile(95) ?? 0,
   }
+}
+
+function verifyMetric(metric: MetricSummary, values: readonly number[], label: string): void {
+  const expected = metricSummary(values)
   for (const key of ['sum', 'max', 'median', 'p90', 'p95'] as const) {
     if (metric[key] !== expected[key]) {
       throw new Error(`Incomplete cccc report: summary.${label}.${key} does not match functions`)
@@ -189,7 +194,7 @@ function verifyMetric(metric: MetricSummary, values: readonly number[], label: s
   }
 }
 
-function verifyComplete(report: Report): void {
+function verifyComplete(report: Report, allowEmpty = false): void {
   const summary = report.summary
   if (summary.parse_error_count > 0 || summary.parse_error_file_count > 0) {
     throw new Error('Incomplete cccc report: analyzer reported parse errors')
@@ -199,7 +204,7 @@ function verifyComplete(report: Report): void {
     throw new Error('Incomplete cccc report: files contain parse errors')
   }
   const functions = flattenFunctions(report)
-  if (report.files.length === 0 || functions.length === 0) {
+  if (!allowEmpty && (report.files.length === 0 || functions.length === 0)) {
     throw new Error('Empty cccc report: expected at least one file and one function')
   }
   if (summary.file_count !== report.files.length || summary.function_count !== functions.length) {
@@ -219,15 +224,41 @@ function verifyComplete(report: Report): void {
   )
 }
 
-/** Parses and strictly validates a cccc JSON report, failing closed on partial or errored scans. */
-export function parseReport(text: string): Report {
-  let value: unknown
+/**
+ * Joins cccc reports for disjoint parts of one scan into the report a single run would give. Each part
+ * is validated against its own summary first, and the joined report is validated as a whole.
+ */
+export function mergeReports(texts: readonly string[]): Report {
+  const parts = texts.map((text) => {
+    const part = parseJson(text)
+    assertReport(part)
+    verifyComplete(part, texts.length > 1)
+    return part
+  })
+  const [only] = parts
+  if (only !== undefined && parts.length === 1) return only
+  const files = parts.flatMap((part) => part.files)
+  const functions = flattenFunctions({ files })
+  // Top-level fields such as the producer are the same in every part.
+  const merged: Report = Object.assign({}, parts[0], {
+    files,
+    summary: {
+      file_count: files.length,
+      function_count: functions.length,
+      parse_error_count: 0,
+      parse_error_file_count: 0,
+      cognitive: metricSummary(functions.map((entry) => entry.cognitive)),
+      cyclomatic: metricSummary(functions.map((entry) => entry.cyclomatic)),
+    },
+  })
+  verifyComplete(merged)
+  return merged
+}
+
+function parseJson(text: string): unknown {
   try {
-    value = JSON.parse(text)
+    return JSON.parse(text)
   } catch (error) {
     throw new Error('Invalid cccc JSON', { cause: error })
   }
-  assertReport(value)
-  verifyComplete(value)
-  return value
 }

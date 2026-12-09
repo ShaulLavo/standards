@@ -1,0 +1,4 @@
+{
+  "exclude": ["external/**"],
+  "dupes": { "minLines": 5, "minTokens": 30 }
+}

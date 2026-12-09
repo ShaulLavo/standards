@@ -1,7 +1,14 @@
 {
-  "description": "malformed .standards.json fails closed with exit 2",
-  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "source"],
+  "description": "malformed standards.json fails closed with exit 2",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "source"
+  ],
   "exitCode": 2,
-  "stderr": ["cannot parse", ".standards.json"],
+  "stderr": [
+    "cannot parse",
+    "standards.json"
+  ],
   "git": true
 }

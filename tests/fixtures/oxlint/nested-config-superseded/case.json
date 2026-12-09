@@ -1,0 +1,16 @@
+{
+  "description": "a workspace package's own .oxlintrc.json is superseded: the root config lints every package",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "packages/ui/.oxlintrc.json is superseded by standards.json: move its settings to \"oxlint\""
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  },
+  "git": true
+}

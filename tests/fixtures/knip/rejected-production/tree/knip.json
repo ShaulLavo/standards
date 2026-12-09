@@ -1,8 +1,0 @@
-{
-  "entry": [
-    "src/app.ts!"
-  ],
-  "project": [
-    "src/**/*.ts!"
-  ]
-}

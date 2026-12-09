@@ -8,5 +8,6 @@
   "exitCode": 1,
   "stdout": [
     "Configuration hints"
-  ]
+  ],
+  "git": true
 }

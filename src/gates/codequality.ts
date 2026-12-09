@@ -9,6 +9,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
+import { stringify } from 'smol-toml'
 import {
   summarizeBreakdowns,
   summarizeHotspots,
@@ -23,8 +24,17 @@ import {
   renderCodequalitySummary,
   type Comparison,
 } from '../codequality/render.ts'
-import { parseReport, type Report } from '../codequality/report.ts'
+import { mergeReports, type Report } from '../codequality/report.ts'
+import {
+  excludedFor,
+  loadStandards,
+  SECTION,
+  section,
+  type Standards,
+} from '../config/standards.ts'
 import { EXIT, GateError } from '../gate.ts'
+import { excludeMatcher, type Excluded } from '../config/exclude.ts'
+import { listRegularFiles } from '../files.ts'
 import { extractBinary, platformTool, verifiedArchive } from '../native-tool.ts'
 import {
   MAX_DETAILS_CHARS,
@@ -38,39 +48,46 @@ const execute = promisify(execFile)
 const MAX_BUFFER = 64 * 1024 * 1024
 const TIMEOUT_MS = 60_000
 
-const DEFAULT_CCCC_TOML = `languages = ["es", "rust", "go"]
-exclude = [
-  "**/node_modules/**",
-  "**/dist/**",
-  "**/build/**",
-  "**/target/**",
-  "**/.build/**",
-  "**/.turbo/**",
-  "**/.next/**",
-  "**/.astro/**",
-  "**/.wrangler/**",
-  "**/.git/**",
-  "**/coverage/**",
-  "**/vendor/**",
-  "**/third-party/**",
-  "**/third_party/**",
-  "**/upstream/**",
-  "**/generated/**",
-  "**/*.min.js",
-  "**/*.min.mjs",
-  "**/*.min.cjs",
+const DEFAULT_LANGUAGES = ['es', 'rust', 'go']
+
+// cccc's own scope: generated, vendored and minified code is not hand-written complexity.
+/** Bytes of file names per cccc run: far below Linux's and macOS's argument limits. */
+const ARGUMENT_BYTES = 128 * 1024
+
+const BUILT_IN_EXCLUDE = [
+  '**/dist/**',
+  '**/build/**',
+  '**/target/**',
+  '**/.build/**',
+  '**/.turbo/**',
+  '**/.next/**',
+  '**/.astro/**',
+  '**/.wrangler/**',
+  '**/coverage/**',
+  '**/vendor/**',
+  '**/third-party/**',
+  '**/third_party/**',
+  '**/upstream/**',
+  '**/generated/**',
+  '**/*.min.js',
+  '**/*.min.mjs',
+  '**/*.min.cjs',
 ]
-`
+// cccc settings a project may set; `exclude` comes from standards.json.
+const CCCC_KEYS = new Set(['languages'])
 
-const USAGE = `Usage: standards codequality [--base <git-ref>] [--config <path>] [--json] [--report-dir <dir>] [--root <dir>]
+const OWNED_KEYS: Readonly<Record<string, string>> = {
+  exclude: 'list excluded paths in the top-level "exclude"',
+}
 
-Measures source complexity with pinned cccc; scores are advisory, analyzer/parse errors fail closed.
+const USAGE = `Usage: standards codequality [--base <git-ref>] [--json] [--report-dir <dir>]
+
+Measures source complexity with pinned cccc from the standards.json directory, using its "codequality"
+section; scores are advisory, analyzer/parse errors fail closed.
 `
 
 interface ParsedOptions {
   readonly base?: string
-  readonly config?: string
-  readonly root?: string
   readonly json: boolean
   readonly reportDir?: string
   readonly help: boolean
@@ -82,8 +99,6 @@ function parseCodequalityArgs(args: readonly string[]): ParsedOptions {
       args: Array.from(args),
       options: {
         base: { type: 'string' },
-        config: { type: 'string' },
-        root: { type: 'string' },
         json: { type: 'boolean', default: false },
         'report-dir': { type: 'string' },
         help: { type: 'boolean', short: 'h', default: false },
@@ -92,8 +107,6 @@ function parseCodequalityArgs(args: readonly string[]): ParsedOptions {
     })
     return {
       base: values.base,
-      config: values.config,
-      root: values.root,
       json: Boolean(values.json),
       reportDir: values['report-dir'],
       help: Boolean(values.help),
@@ -163,45 +176,68 @@ async function resolveAnalyzer(
   return binary
 }
 
-async function resolveConfig(
-  cwd: string,
-  root: string,
-  explicitConfig: string | undefined,
-  tempDir: string,
-): Promise<string> {
-  if (explicitConfig !== undefined) {
-    const configPath = resolve(cwd, explicitConfig)
-    if (!existsSync(configPath) || !statSync(configPath).isFile()) {
-      throw new GateError(`codequality config not found: ${configPath}.`)
-    }
-    return configPath
-  }
-  const repoConfig = join(root, 'cccc.toml')
-  if (existsSync(repoConfig) && statSync(repoConfig).isFile()) return repoConfig
-  const fallback = join(tempDir, 'cccc.toml')
-  await writeFile(fallback, DEFAULT_CCCC_TOML)
-  return fallback
+/**
+ * cccc's config from the `codequality` section over the default languages, with cccc's own exclusions.
+ * The shared `exclude` list selects the files handed to cccc instead: cccc also matches each pattern
+ * against the bare file name and doesn't extend a directory pattern to its contents.
+ */
+function ccccConfig(standards: Standards): string {
+  const data = section(standards, SECTION.codequality, OWNED_KEYS)
+  const unknown = Object.keys(data).find((key) => !CCCC_KEYS.has(key))
+  if (unknown !== undefined)
+    throw new GateError(
+      `${standards.path}: "codequality.${unknown}" is not a cccc setting standards passes on (${Array.from(CCCC_KEYS).join(', ')}).`,
+    )
+  const config = Object.assign({ languages: DEFAULT_LANGUAGES }, data, {
+    exclude: BUILT_IN_EXCLUDE,
+  })
+  return `${stringify(config)}\n`
 }
 
 async function scanDirectory(
   binary: string,
   directory: string,
   config: string,
+  excluded: Excluded,
   signal: AbortSignal,
 ): Promise<Report> {
-  const { stdout, stderr } = await runCommand(
-    binary,
-    ['--config', config, '--no-cache', '--jobs', '4', '.'],
-    directory,
-    signal,
-  )
-  // cccc can return success after skipping an unreadable file. Never publish that as a clean scan.
-  if (stderr.trim()) throw new GateError(`incomplete code quality analysis:\n${stderr.trim()}`)
+  const files = listRegularFiles(directory).filter((file) => !excluded(file))
+  if (files.length === 0)
+    throw new GateError(`the top-level "exclude" leaves no files to analyze in ${directory}.`)
+  const outputs: string[] = []
+  for (const chunk of argumentChunks(files)) {
+    const { stdout, stderr } = await runCommand(
+      binary,
+      ['--config', config, '--no-cache', '--jobs', '4', '--'].concat(chunk),
+      directory,
+      signal,
+    )
+    // cccc can return success after skipping an unreadable file. Never publish that as a clean scan.
+    if (stderr.trim()) throw new GateError(`incomplete code quality analysis:\n${stderr.trim()}`)
+    outputs.push(stdout)
+  }
   try {
-    return parseReport(stdout)
+    return mergeReports(outputs)
   } catch (error) {
     throw new GateError(error instanceof Error ? error.message : String(error))
   }
+}
+
+/** Splits `files` into argument lists well inside the operating system's limit for one process. */
+function argumentChunks(files: readonly string[]): string[][] {
+  const chunks: string[][] = [[]]
+  let size = 0
+  for (const file of files) {
+    const last = chunks[chunks.length - 1] ?? []
+    if (size + file.length + 1 > ARGUMENT_BYTES && last.length > 0) {
+      chunks.push([file])
+      size = file.length + 1
+      continue
+    }
+    last.push(file)
+    size += file.length + 1
+  }
+  return chunks
 }
 
 async function removeCheckout(root: string, checkout: string, temporary: string): Promise<void> {
@@ -218,6 +254,7 @@ async function compareBase<T>(
   binary: string,
   root: string,
   config: string,
+  excluded: Excluded,
   mergeBase: string,
   signal: AbortSignal,
   inspect: (report: Report, checkout: string) => Promise<T>,
@@ -233,7 +270,7 @@ async function compareBase<T>(
       root,
       signal,
     )
-    const report = await scanDirectory(binary, checkout, config, signal)
+    const report = await scanDirectory(binary, checkout, config, excluded, signal)
     result = { report, inspected: await inspect(report, checkout) }
   } catch (error) {
     errors.push(error instanceof Error ? error.message : String(error))
@@ -247,15 +284,6 @@ async function compareBase<T>(
   if (errors.length > 0) throw new GateError(errors.join('\n'))
   if (!result) throw new GateError('base analysis did not produce a report.')
   return result
-}
-
-async function requireWorktreeRoot(
-  git: (args: readonly string[]) => Promise<string>,
-  root: string,
-): Promise<void> {
-  const top = (await git(['rev-parse', '--show-toplevel'])).replace(/\n$/, '')
-  if ((await realpath(top)) === (await realpath(root))) return
-  throw new GateError(`--base requires --root to be the repository root (${top}).`)
 }
 
 async function saveReports(directory: string, json: string, markdown: string): Promise<void> {
@@ -283,10 +311,7 @@ export async function codequality(cwd: string, args: readonly string[]): Promise
   }
   if (options.base === '') throw new GateError('--base requires a Git revision.')
 
-  const root = resolve(cwd, options.root ?? '.')
-  if (!existsSync(root) || !statSync(root).isDirectory()) {
-    throw new GateError(`codequality root directory does not exist: ${root}.`)
-  }
+  const standards = loadStandards(cwd)
 
   const tool = platformTool('cccc')
   const stopped = new AbortController()
@@ -296,7 +321,7 @@ export async function codequality(cwd: string, args: readonly string[]): Promise
 
   const tempDir = await mkdtemp(join(tmpdir(), 'standards-codequality-'))
   try {
-    return await executeCodequality(cwd, root, options, tool.version, tempDir, stopped.signal)
+    return await executeCodequality(cwd, standards, options, tool.version, tempDir, stopped.signal)
   } catch (error) {
     if (error instanceof GateError) throw error
     throw new GateError(error instanceof Error ? error.message : String(error))
@@ -309,21 +334,23 @@ export async function codequality(cwd: string, args: readonly string[]): Promise
 
 async function executeCodequality(
   cwd: string,
-  root: string,
+  standards: Standards,
   options: ParsedOptions,
   expectedVersion: string,
   tempDir: string,
   signal: AbortSignal,
 ): Promise<number> {
-  const binary = await resolveAnalyzer(expectedVersion, cwd, tempDir, signal)
-  const config = await resolveConfig(cwd, root, options.config, tempDir)
+  const root = standards.root
   const git = async (gitArgs: readonly string[]) =>
     (await runCommand('git', ['--no-pager'].concat(gitArgs), root, signal)).stdout
-
-  if (options.base !== undefined) await requireWorktreeRoot(git, root)
+  // Read the work tree before writing anything, since TMPDIR may sit inside it.
   const metadata =
     options.base !== undefined ? await readGitComparison(git, options.base) : undefined
-  const current = await scanDirectory(binary, root, config, signal)
+  const binary = await resolveAnalyzer(expectedVersion, root, tempDir, signal)
+  const config = join(tempDir, 'cccc.toml')
+  await writeFile(config, ccccConfig(standards))
+  const excluded = excludeMatcher(excludedFor(standards, SECTION.codequality))
+  const current = await scanDirectory(binary, root, config, excluded, signal)
 
   let comparison: Comparison | undefined
   if (metadata !== undefined) {
@@ -332,6 +359,7 @@ async function executeCodequality(
       binary,
       root,
       config,
+      excluded,
       metadata.mergeBase,
       signal,
       (report, checkout) => {

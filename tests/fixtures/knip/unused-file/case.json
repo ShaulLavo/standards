@@ -9,5 +9,6 @@
   "stdout": [
     "Unused files",
     "src/orphan.ts"
-  ]
+  ],
+  "git": true
 }

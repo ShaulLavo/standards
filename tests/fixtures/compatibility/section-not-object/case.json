@@ -1,0 +1,7 @@
+{
+  "description": "a tool section that is not an object fails closed instead of meaning no config",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "knip"],
+  "exitCode": 2,
+  "stderr": ["\"knip\" must be an object."],
+  "git": true
+}

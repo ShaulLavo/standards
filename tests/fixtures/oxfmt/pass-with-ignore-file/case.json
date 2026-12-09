@@ -1,5 +1,5 @@
 {
-  "description": ".oxfmtignore keeps generated files out of the shared-config check",
+  "description": "an \"exclude\" glob keeps generated files out of the formatting check",
   "command": [
     "node",
     "$STANDARDS_REPO/dist/cli.js",
@@ -8,7 +8,7 @@
   ],
   "exitCode": 0,
   "stdout": [
-    "standards oxfmt: oxfmt 0.81.0 checked 1 file, no findings."
+    "standards oxfmt: oxfmt 0.81.0 checked 2 files, no findings."
   ],
   "git": true
 }

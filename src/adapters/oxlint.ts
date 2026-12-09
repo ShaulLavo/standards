@@ -1,19 +1,22 @@
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
 import { agreeingExit, GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
+import { jsonText, writeRootGenerated } from '../config/generated.ts'
 import {
-  OXLINT_CONFIG,
-  oxlintChain,
-  reaches,
-  requireBase,
-  type LoadedConfig,
-} from '../oxlint-config.ts'
-import { binPath, ownDependency, runTool, type ToolRun } from '../package.ts'
+  anchoredExcludes,
+  loadStandards,
+  SECTION,
+  section,
+  type Standards,
+} from '../config/standards.ts'
+import { checkKeys } from '../config/tool-schema.ts'
+import { binPath, ownDependency, presetPath, runTool, type ToolRun } from '../package.ts'
 import { dependsOn, workspacePackages } from '../workspace.ts'
 
-// Enforcement the shared base sets in `options`; a consumer config may not override it.
+/** Generated at the standards.json root, where oxlint anchors globs and editors look for it. */
+const OXLINT_CONFIG = '.oxlintrc.json'
+
+// Enforcement the shared base sets in `options`; standards.json may not override it.
 const ENFORCED_OPTIONS = [
   'denyWarnings',
   'maxWarnings',
@@ -21,10 +24,19 @@ const ENFORCED_OPTIONS = [
   'respectEslintDisableDirectives',
 ]
 
+const OWNED_KEYS: Readonly<Record<string, string>> = {
+  $schema: 'the generated file sets it',
+  extends: 'the shared preset is chosen for you (React when a workspace package depends on react)',
+  ignorePatterns: 'list ignored paths in the top-level "exclude"',
+}
+
 export const oxlint: ToolAdapter = {
   name: 'oxlint',
   rejected: [
-    { flags: ['-c', '--config'], reason: `the adapter always loads ./${OXLINT_CONFIG}` },
+    {
+      flags: ['-c', '--config'],
+      reason: `the adapter generates ${OXLINT_CONFIG} from standards.json`,
+    },
     {
       flags: ['-A', '--allow'],
       reason: 'turn rules off in the config, with a reason, not on the command line',
@@ -60,18 +72,15 @@ export const oxlint: ToolAdapter = {
     },
   ],
   preflight(cwd) {
-    const chain = oxlintChain(cwd)
-    requireBase(chain, cwd)
-    rejectEnforcedOptions(chain)
-    requireReactPreset(cwd, chain)
-    return `${OXLINT_CONFIG} extends the shared ${reaches(chain, 'react') ? 'React' : 'base'} preset`
+    const { preset } = writeOxlintConfig(loadStandards(cwd))
+    return `${OXLINT_CONFIG} generated from standards.json over the shared ${preset === 'react' ? 'React' : 'base'} preset`
   },
   async scan(cwd, args) {
     const tool = ownDependency('oxlint')
-    const config = join(cwd, OXLINT_CONFIG)
+    const { path } = writeOxlintConfig(loadStandards(cwd))
     const enforced = [
       '-c',
-      config,
+      path,
       '--format=json',
       '--deny-warnings',
       '--report-unused-disable-directives-severity=error',
@@ -81,42 +90,31 @@ export const oxlint: ToolAdapter = {
   },
 }
 
-function rejectEnforcedOptions(chain: readonly LoadedConfig[]): void {
-  for (const config of chain.filter((entry) => entry.local)) {
-    const options = config.data.options
-    const key = isRecord(options) ? ENFORCED_OPTIONS.find((name) => name in options) : undefined
-    if (key)
-      throw new GateError(
-        `${config.path} sets options.${key}, which the shared base enforces. Remove it.`,
-      )
-  }
+/** The `oxlint` section with the gate-owned keys rejected. */
+export function oxlintSection(standards: Standards): Record<string, unknown> {
+  const data = section(standards, SECTION.oxlint, OWNED_KEYS)
+  checkKeys(standards, SECTION.oxlint, data)
+  const options = data.options
+  const key = isRecord(options) ? ENFORCED_OPTIONS.find((name) => name in options) : undefined
+  if (key !== undefined)
+    throw new GateError(
+      `${standards.path}: "oxlint.options.${key}" is not allowed: the shared base enforces it.`,
+    )
+  return data
 }
 
 /**
- * The config used from `cwd` lints every workspace package, because an explicit config turns off nested ones.
- * A package's own config is used when lint runs from that package, so both must reach the React preset.
+ * Writes the root `.oxlintrc.json`: the shared preset, the `oxlint` section and the exclude list.
+ * A workspace that depends on react gets the React preset, so every package is linted with it.
  */
-function requireReactPreset(cwd: string, chain: readonly LoadedConfig[]): void {
-  const reactPackages = workspacePackages(cwd).filter((pkg) => dependsOn(pkg.manifest, 'react'))
-  const first = reactPackages[0]
-  if (first && !reaches(chain, 'react')) {
-    throw new GateError(
-      `${describe(first.dir, first.name)} depends on react, but ${OXLINT_CONFIG} does not extend ./node_modules/@shaulavo/standards/config/oxlint/react.json.`,
-    )
-  }
-  for (const pkg of reactPackages.filter(
-    (entry) => entry.dir !== '.' && existsSync(join(cwd, entry.dir, OXLINT_CONFIG)),
-  )) {
-    if (!reaches(oxlintChain(join(cwd, pkg.dir)), 'react')) {
-      throw new GateError(
-        `${describe(pkg.dir, pkg.name)} depends on react, but ${pkg.dir}/${OXLINT_CONFIG} does not reach the shared react.json.`,
-      )
-    }
-  }
-}
-
-function describe(dir: string, name: string): string {
-  return dir === '.' ? `package ${name}` : `workspace package ${name} (${dir})`
+export function writeOxlintConfig(standards: Standards): { path: string; preset: string } {
+  const data = oxlintSection(standards)
+  const react = workspacePackages(standards.root).some((pkg) => dependsOn(pkg.manifest, 'react'))
+  const preset = react ? 'react' : 'base'
+  const config = Object.assign({ extends: [presetPath('oxlint', `${preset}.json`)] }, data, {
+    ignorePatterns: anchoredExcludes(standards, SECTION.oxlint),
+  })
+  return { path: writeRootGenerated(standards, OXLINT_CONFIG, jsonText(config)), preset }
 }
 
 interface OxlintDiagnostic {

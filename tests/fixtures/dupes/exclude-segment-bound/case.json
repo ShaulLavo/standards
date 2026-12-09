@@ -1,0 +1,17 @@
+{
+  "description": "exclude globs keep * inside one segment and survive a checkout path with glob characters",
+  "command": [
+    "sh",
+    "-c",
+    "d=\"$(pwd)/repo [copy]\" && mkdir \"$d\" && cp -R src packages standards.json \"$d\"/ && cd \"$d\" && git init -q && node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "at packages/team/app/assets/include.ts:1-8",
+    "at src/root.ts:1-8"
+  ],
+  "git": true,
+  "stderr": [
+    "checked 2 files and found 1 problem"
+  ]
+}

@@ -11,10 +11,11 @@ This document defines the rules every repository built on `@shaulavo/standards` 
 
 ## Shared config
 
-- **Extend presets, never copy them.** `.oxlintrc.json` extends `./node_modules/@shaulavo/standards/config/oxlint/base.json` (or `react.json` when any workspace package depends on `react`). `tsconfig.json` extends `@shaulavo/standards/config/tsconfig/{bun,dom,nodenext}.json`. Formatting uses the shared Oxfmt config with a local `.oxfmtignore`.
-- **Reasoned local overrides.** Any rule override or ignore pattern in a local config carries a comment explaining why it exists.
+- **One `standards.json`.** The Git top-level holds `standards.json`, the only config for the Oxlint, Oxfmt, Knip, jscpd and cccc gates. The gates generate `.oxlintrc.json` and `.oxfmtrc.json` from it at the root, and `.gitignore` lists both as `/.oxlintrc.json` and `/.oxfmtrc.json`. The tools' own config files are superseded and fail the gates ([gates](gates.md#standardsjson)).
+- **Shared presets, never copies.** The generated Oxlint config extends the shared base preset, or the React preset when any workspace package depends on `react`, and formatting starts from the shared Oxfmt style. `tsconfig.json` extends `@shaulavo/standards/config/tsconfig/{bun,dom,nodenext}.json`.
+- **Reasoned local overrides.** Any rule override, style override or `exclude` entry in `standards.json`, and any override in a local tsconfig, carries a comment explaining why it exists.
 - **One owner per tool version.** Consumers install `@shaulavo/standards` as an exact `devDependency` and `typescript` 7 or later (ts-go) for editor and `tsc` support. Do not add direct dependencies on tools `@shaulavo/standards` owns (`oxlint`, `oxfmt`, `knip`, `jscpd`, `publint`, `oxc-plugin-react-compiler`) or retired npm analyzers replaced by its native binaries (`unknot`).
-- **Minimum package version.** Template-managed repositories keep `.standards.json` with `{ "minVersion": "<semver>" }`. Every `standards` gate reads `.standards.json` first and fails with exit code 2 when the installed `@shaulavo/standards` package is older than `minVersion` or the file is malformed.
+- **Minimum package version.** Template-managed repositories set `minVersion` in `standards.json`. Every `standards` command except `tools`, `new` and `report` validates `standards.json` first and fails with exit code 2 when the installed `@shaulavo/standards` package is older than `minVersion` or the file is malformed.
 
 ## CI
 
@@ -62,6 +63,6 @@ This document defines the rules every repository built on `@shaulavo/standards` 
 
 `ShaulLavo/standards` runs the same `doctor` checks against itself, with three explicit exceptions where the repository is the provider rather than a consumer:
 
-- **No `.copier-answers.yml` or `.standards.json` at the repo root.** This repository is the template source (`copier.yml` and `template/`), not a rendered copy of itself.
+- **No `.copier-answers.yml` and no `minVersion`.** This repository is the template source (`copier.yml` and `template/`), not a rendered copy of itself, and its `standards.json` always matches the code beside it.
 - **Pinned analyzers in `dependencies`.** `package.json` declares `oxlint`, `oxfmt`, `knip`, `jscpd`, `publint`, and `oxc-plugin-react-compiler` in `dependencies` because this package ships them (while `actionlint`, `cccc`, `structure-lint`, and `cargo-machete` are pinned native binaries in `standards tools --json`). `doctor` skips `owned-tools` for `@shaulavo/standards`.
-- **Local preset paths.** `.oxlintrc.json` and `tsconfig.json` extend `./config/oxlint/base.json` and `./config/tsconfig/bun.json` directly instead of resolving through `node_modules/@shaulavo/standards`.
+- **Local preset paths.** `tsconfig.json` extends `./config/tsconfig/bun.json` directly instead of resolving through `node_modules/@shaulavo/standards`.

@@ -10,5 +10,6 @@
   "exitCode": 2,
   "stderr": [
     "rejected argument --exclude"
-  ]
+  ],
+  "git": true
 }

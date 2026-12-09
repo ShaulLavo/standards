@@ -1,0 +1,5 @@
+{
+  "oxlint": {
+    "settings": { "react": { "versoin": "18" }, "my-plugin": { "anything": true } }
+  }
+}

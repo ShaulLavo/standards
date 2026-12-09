@@ -9,5 +9,6 @@
   "stdout": [
     "Unused devDependencies (1)",
     "unused-tool"
-  ]
+  ],
+  "git": true
 }

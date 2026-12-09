@@ -1,0 +1,12 @@
+{
+  "oxlint": {
+    "overrides": [
+      {
+        "files": ["src/parser.ts"],
+        "rules": {
+          "max-depth": "off"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "exclude": ["packages/app/gen/**"],
+  "oxlint": {
+    "overrides": [{ "files": ["packages/app/src/legacy/**"], "rules": { "no-var": "off" } }]
+  }
+}

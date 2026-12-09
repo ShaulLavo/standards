@@ -358,12 +358,14 @@ describe('gate result recording via STANDARDS_REPORT_DIR', () => {
     expect(run.stderr).toContain('warning: could not write report record')
   })
 
-  test('standards report runs even when .standards.json minVersion fails a gate', () => {
+  test('standards report runs even when standards.json minVersion fails a gate', () => {
     const incompatibleDir = join(scratch, 'incompatible-min-version')
     const reportDir = join(scratch, 'incompatible-report')
     const summaryFile = join(scratch, 'incompatible-summary.md')
     mkdirSync(incompatibleDir, { recursive: true })
-    writeFileSync(join(incompatibleDir, '.standards.json'), '{"minVersion":"99.0.0"}\n')
+    writeFileSync(join(incompatibleDir, 'standards.json'), '{"minVersion":"99.0.0"}\n')
+    // standards.json is read from the Git top-level.
+    Bun.spawnSync({ cmd: ['git', 'init', '-q'], cwd: incompatibleDir })
 
     const gateRun = runCli(['oxfmt', '--check'], incompatibleDir, {
       STANDARDS_REPORT_DIR: reportDir,
@@ -1456,7 +1458,9 @@ describe('rich gate details and standards report record', () => {
       join(sampleRoot, 'demo.ts'),
       'export function add(a: number, b: number): number {\n  return a + b\n}\n',
     )
-    const cq = runCli(['codequality', '--root', sampleRoot], REPO_ROOT, {
+    writeFileSync(join(sampleRoot, 'standards.json'), '{}\n')
+    Bun.spawnSync(['git', 'init', '-q'], { cwd: sampleRoot })
+    const cq = runCli(['codequality'], sampleRoot, {
       STANDARDS_REPORT_DIR: dir,
     })
     expect(cq.exitCode).toBe(0)

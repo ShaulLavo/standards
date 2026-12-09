@@ -1,0 +1,7 @@
+{
+  "oxlint": {
+    "rules": {
+      "no-console": "warn"
+    }
+  }
+}

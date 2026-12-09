@@ -1,0 +1,16 @@
+{
+  "description": "a workspace package that depends on react gets the React preset without any config",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 1,
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  },
+  "git": true,
+  "stdout": [
+    "rules-of-hooks"
+  ]
+}

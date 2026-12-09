@@ -1,0 +1,14 @@
+{
+  "description": "a workspace named through a grouped short flag wins over the directory knip was run from",
+  "command": [
+    "sh",
+    "-c",
+    "cd packages/app && node \"$STANDARDS_REPO/dist/cli.js\" knip -dW packages/lib"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "Unused files (1)",
+    "packages/lib/src/stray.ts"
+  ],
+  "git": true
+}

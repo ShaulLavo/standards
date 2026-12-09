@@ -1,0 +1,14 @@
+{
+  "description": "run from a workspace, knip runs from the root and reports only that workspace",
+  "command": [
+    "sh",
+    "-c",
+    "cd packages/app && node \"$STANDARDS_REPO/dist/cli.js\" knip"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "Unused files (1)",
+    "packages/app/src/orphan.ts"
+  ],
+  "git": true
+}

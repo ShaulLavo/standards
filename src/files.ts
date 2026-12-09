@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { parse, printParseErrorCode, type ParseError } from 'jsonc-parser/lib/esm/main.js'
 import { GateError } from './gate.ts'
@@ -27,15 +27,15 @@ export function readRecord(path: string): Record<string, unknown> {
   return value
 }
 
+const GIT_LISTING_BUFFER = 1024 * 1024 * 1024
+
 /** Tracked and untracked files that Git doesn't ignore, relative to `cwd`. */
 export function listFiles(cwd: string): string[] {
   const result = spawnSync(
     'git',
     ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
-    {
-      cwd,
-      encoding: 'utf8',
-    },
+    // Large monorepos list tens of megabytes of paths.
+    { cwd, encoding: 'utf8', maxBuffer: GIT_LISTING_BUFFER },
   )
   if (result.error) throw new GateError(`cannot run git to list files: ${result.error.message}.`)
   if (result.status !== 0) {
@@ -45,4 +45,24 @@ export function listFiles(cwd: string): string[] {
   }
   // Deleted but still tracked files are listed too; they have nothing to scan.
   return result.stdout.split('\0').filter((file) => file !== '' && existsSync(join(cwd, file)))
+}
+
+/**
+ * `listFiles` minus symlinks, files below a symlinked directory and submodule checkouts: the regular
+ * files an analyzer handed an explicit file list should read, so nothing it follows escapes the
+ * caller's filter.
+ */
+export function listRegularFiles(cwd: string): string[] {
+  const linked = new Map<string, boolean>()
+  const symlinked = (dir: string): boolean => {
+    if (dir === '.') return false
+    const known = linked.get(dir)
+    if (known !== undefined) return known
+    const result = lstatSync(join(cwd, dir)).isSymbolicLink() || symlinked(dirname(dir))
+    linked.set(dir, result)
+    return result
+  }
+  return listFiles(cwd).filter(
+    (file) => lstatSync(join(cwd, file)).isFile() && !symlinked(dirname(file)),
+  )
 }

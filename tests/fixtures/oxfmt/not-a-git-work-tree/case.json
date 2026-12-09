@@ -8,6 +8,6 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "Run the gate inside a Git work tree"
+    "is not inside a Git work tree"
   ]
 }

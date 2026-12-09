@@ -3,11 +3,14 @@ import { summarizeChanges } from '../src/codequality/changes.ts'
 import { renderCodequalityReport, renderCodequalitySummary } from '../src/codequality/render.ts'
 import {
   flattenFunctions,
-  parseReport,
+  mergeReports,
   type FileReport,
   type FunctionReport,
   type Report,
 } from '../src/codequality/report.ts'
+
+/** One cccc run's report, validated as the gate validates a single-chunk scan. */
+const parseOne = (text: string) => mergeReports([text])
 
 interface MutableFunctionReport {
   name: string
@@ -97,7 +100,7 @@ test('full reports retain raw fields and flatten every nested function exactly o
   file.parse_errors = []
   report.summary.parse_error_files = []
   const text = JSON.stringify(report)
-  const parsed = parseReport(text)
+  const parsed = parseOne(text)
   expect(JSON.stringify(parsed)).toBe(text)
   expect(flattenFunctions(parsed).map((entry) => entry.name)).toEqual([
     'parent',
@@ -116,11 +119,11 @@ test('type-only files are retained when the project contains measurable function
   const { report } = fixture()
   report.files.push({ path: 'src/types.ts', cognitive: 0, cyclomatic: 1, functions: [] })
   report.summary.file_count = 2
-  expect(parseReport(JSON.stringify(report)).summary.file_count).toBe(2)
+  expect(parseOne(JSON.stringify(report)).summary.file_count).toBe(2)
 })
 
 test('malformed JSON, non-report values and truncated top-only output are rejected', () => {
-  expect(() => parseReport('{"files":')).toThrow('Invalid cccc JSON')
+  expect(() => parseOne('{"files":')).toThrow('Invalid cccc JSON')
   for (const value of [
     null,
     [],
@@ -129,7 +132,7 @@ test('malformed JSON, non-report values and truncated top-only output are reject
     {},
     { top: [], summary: fixture().report.summary },
   ]) {
-    expect(() => parseReport(JSON.stringify(value))).toThrow('Invalid cccc report')
+    expect(() => parseOne(JSON.stringify(value))).toThrow('Invalid cccc report')
   }
 })
 
@@ -137,69 +140,69 @@ test('empty reports and reports containing no functions fail', () => {
   const { report, file } = fixture()
   report.files = []
   report.summary.file_count = 0
-  expect(() => parseReport(JSON.stringify(report))).toThrow('Empty cccc report')
+  expect(() => parseOne(JSON.stringify(report))).toThrow('Empty cccc report')
   report.files = [file]
   file.functions = []
   report.summary.file_count = 1
   report.summary.function_count = 0
-  expect(() => parseReport(JSON.stringify(report))).toThrow('Empty cccc report')
+  expect(() => parseOne(JSON.stringify(report))).toThrow('Empty cccc report')
 })
 
 test('required fields and finite nonnegative integer metrics are validated', () => {
   for (const key of ['parse_error_count', 'function_count', 'cognitive']) {
     const { report } = fixture()
     Reflect.deleteProperty(report.summary, key)
-    expect(() => parseReport(JSON.stringify(report))).toThrow(`summary.${key}`)
+    expect(() => parseOne(JSON.stringify(report))).toThrow(`summary.${key}`)
   }
   for (const value of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '2', null]) {
     const { report, child } = fixture()
     Object.assign(child, { cognitive: value })
-    expect(() => parseReport(JSON.stringify(report))).toThrow('children[0].cognitive')
+    expect(() => parseOne(JSON.stringify(report))).toThrow('children[0].cognitive')
   }
   const { report, parent } = fixture()
   parent.line = 0
-  expect(() => parseReport(JSON.stringify(report))).toThrow('functions[0].line')
+  expect(() => parseOne(JSON.stringify(report))).toThrow('functions[0].line')
 })
 
 test('nested records and optional parse error arrays cannot bypass validation', () => {
   const { report, file, child } = fixture()
   Object.assign(child, { children: [null] })
-  expect(() => parseReport(JSON.stringify(report))).toThrow('children[0].children[0]')
+  expect(() => parseOne(JSON.stringify(report))).toThrow('children[0].children[0]')
   child.children = []
   Object.assign(file, { parse_errors: 'none' })
-  expect(() => parseReport(JSON.stringify(report))).toThrow('parse_errors must be an array')
+  expect(() => parseOne(JSON.stringify(report))).toThrow('parse_errors must be an array')
 })
 
 test('parse errors fail even when only one side of the summary reports them', () => {
   for (const key of ['parse_error_count', 'parse_error_file_count'] as const) {
     const { report } = fixture()
     report.summary[key] = 1
-    expect(() => parseReport(JSON.stringify(report))).toThrow('parse errors')
+    expect(() => parseOne(JSON.stringify(report))).toThrow('parse errors')
   }
   const { report, file } = fixture()
   file.parse_errors = ['syntax error on line 3']
-  expect(() => parseReport(JSON.stringify(report))).toThrow('parse errors')
+  expect(() => parseOne(JSON.stringify(report))).toThrow('parse errors')
   file.parse_errors = []
   report.summary.parse_error_files = [file.path]
-  expect(() => parseReport(JSON.stringify(report))).toThrow('parse errors')
+  expect(() => parseOne(JSON.stringify(report))).toThrow('parse errors')
 })
 
 test('filtered functions, mismatched counts and incorrect distribution summaries fail', () => {
   const { report, child } = fixture()
   child.children = []
-  expect(() => parseReport(JSON.stringify(report))).toThrow('summary counts')
+  expect(() => parseOne(JSON.stringify(report))).toThrow('summary counts')
   const counted = fixture().report
   counted.summary.file_count = 2
-  expect(() => parseReport(JSON.stringify(counted))).toThrow('summary counts')
+  expect(() => parseOne(JSON.stringify(counted))).toThrow('summary counts')
   const percentile = fixture().report
   percentile.summary.cognitive.p95 = 2
-  expect(() => parseReport(JSON.stringify(percentile))).toThrow('summary.cognitive.p95')
+  expect(() => parseOne(JSON.stringify(percentile))).toThrow('summary.cognitive.p95')
 })
 
 test('current scorecard sorts all nested functions without mutating the report', () => {
   const { report } = fixture()
   const before = JSON.stringify(report)
-  const parsed = parseReport(before)
+  const parsed = parseOne(before)
   const markdown = renderCodequalityReport(parsed)
   expect(markdown).toContain('| Functions | 4 |')
   expect(markdown).toContain('| Maximum cognitive | 11 |')
@@ -214,7 +217,7 @@ test('Markdown cells escape pipes, formatting, HTML, links and line breaks', () 
   const { report, file, grandchild } = fixture()
   file.path = 'src/[link](url)|<file>\\name.ts\r\nnext'
   grandchild.name = '`code`|*bold*_[link](url)<tag>&\nnext'
-  const markdown = renderCodequalityReport(parseReport(JSON.stringify(report)))
+  const markdown = renderCodequalityReport(parseOne(JSON.stringify(report)))
   expect(markdown).toContain('\\`code\\`&#124;\\*bold\\*\\_\\[link\\](url)&lt;tag&gt;&amp; next')
   expect(markdown).toContain('src/\\[link\\](url)&#124;&lt;file&gt;\\\\name.ts  next:12')
   expect(markdown).not.toContain('<tag>')
@@ -237,8 +240,8 @@ test('baseline comparisons keep project aggregates below changed-file evidence',
   current.summary.file_count = 2
   current.summary.function_count = 5
   current.summary.cyclomatic.sum = 14
-  const parsedCurrent = parseReport(JSON.stringify(current))
-  const parsedBase = parseReport(JSON.stringify(base))
+  const parsedCurrent = parseOne(JSON.stringify(current))
+  const parsedBase = parseOne(JSON.stringify(base))
   const markdown = renderCodequalityReport(parsedCurrent, {
     base: parsedBase,
     changes: summarizeChanges(parsedBase, parsedCurrent, [
@@ -270,7 +273,7 @@ test('the current scorecard is bounded to the twenty highest functions', () => {
   report.summary.function_count = 25
   report.summary.cognitive = { sum: 300, max: 24, median: 12, p90: 22, p95: 23 }
   report.summary.cyclomatic = { sum: 25, max: 1, median: 1, p90: 1, p95: 1 }
-  const markdown = renderCodequalityReport(parseReport(JSON.stringify(report)))
+  const markdown = renderCodequalityReport(parseOne(JSON.stringify(report)))
   expect(markdown.match(/^\| function\d+ /gm)).toHaveLength(20)
   expect(markdown).toContain('| function24 |')
   expect(markdown).not.toContain('| function4 |')

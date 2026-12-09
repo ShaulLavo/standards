@@ -8,5 +8,6 @@
   "exitCode": 2,
   "stderr": [
     "scanned zero files (knip 6.48.0)"
-  ]
+  ],
+  "git": true
 }

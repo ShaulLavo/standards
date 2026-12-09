@@ -1,0 +1,15 @@
+{
+  "description": "the generated root .oxfmtrc.json must be Git-ignored, or it would be committed and drift",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    ".oxfmtrc.json is generated from standards.json",
+    "Add \"/.oxfmtrc.json\" to .gitignore"
+  ],
+  "git": true
+}

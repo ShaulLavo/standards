@@ -15,6 +15,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { readRecord } from '../src/files.ts'
 import {
   REPO_ROOT,
   cleanGitEnv,
@@ -40,7 +41,7 @@ beforeAll(() => {
   templateRepo = join(scratch, 'template-repo')
   createTaggedTemplateRepo(templateRepo, 'v0.1.1')
   commitTemplateChange(templateRepo, 'v9.0.0', {
-    'template/.standards.json': '{\n  "minVersion": "9.0.0"\n}\n',
+    'template/standards.json.jinja': '{\n  "minVersion": "9.0.0"\n}\n',
   })
 }, CAP_MS)
 
@@ -112,7 +113,7 @@ describe('standards new', () => {
       // Full check passes in the fresh repo (with zero commits) including publint and consumer smoke.
       const check = runCmd(['bun', 'run', 'check'], target, env)
       expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
-      expect(check.output).toContain('standards doctor: 22 checks passed.')
+      expect(check.output).toContain('standards doctor: 23 checks passed.')
       expect(check.output).toContain(
         'packed tarball passes publint and works in a clean isolated consumer',
       )
@@ -285,11 +286,11 @@ describe('standards new', () => {
       const localTagged = join(scratch, 'local-tagged-dirty')
       createTaggedTemplateRepo(localTagged, 'v0.1.1')
       commitTemplateChange(localTagged, 'v9.0.0', {
-        'template/.standards.json': '{\n  "minVersion": "9.0.0"\n}\n',
+        'template/standards.json.jinja': '{\n  "minVersion": "9.0.0"\n}\n',
       })
       // Lower the working tree file without committing; Copier still selects tag v9.0.0.
       writeFileSync(
-        join(localTagged, 'template/.standards.json'),
+        join(localTagged, 'template/standards.json.jinja'),
         '{\n  "minVersion": "0.1.1"\n}\n',
       )
 
@@ -317,14 +318,14 @@ describe('standards new', () => {
   )
 
   test(
-    'fails closed when template/.standards.json is missing and leaves targetDir clean',
+    'fails closed when template/standards.json is missing and leaves targetDir clean',
     () => {
       const missingManifestRepo = join(scratch, 'missing-manifest-repo')
       createTaggedTemplateRepo(missingManifestRepo, 'v0.1.1')
-      rmSync(join(missingManifestRepo, 'template/.standards.json'))
+      rmSync(join(missingManifestRepo, 'template/standards.json.jinja'))
       const gitEnv = cleanGitEnv()
       mustRun(['git', 'add', '-A'], missingManifestRepo, gitEnv)
-      mustRun(['git', 'commit', '-q', '-m', 'Drop .standards.json'], missingManifestRepo, gitEnv)
+      mustRun(['git', 'commit', '-q', '-m', 'Drop standards.json'], missingManifestRepo, gitEnv)
       mustRun(['git', 'tag', 'v0.1.2'], missingManifestRepo, gitEnv)
 
       const target = join(scratch, 'missing-manifest-target')
@@ -344,7 +345,7 @@ describe('standards new', () => {
         envWithCopier(),
       )
       expect(result.exitCode).toBe(2)
-      expect(result.stderr).toContain('rendered template is missing .standards.json')
+      expect(result.stderr).toContain('rendered template is missing standards.json')
       expect(existsSync(target)).toBe(false)
     },
     CAP_MS,
@@ -359,7 +360,7 @@ describe('standards new', () => {
       const postTagRepo = join(scratch, 'post-tag-repo')
       createTaggedTemplateRepo(postTagRepo, 'v0.1.1')
       commitTemplateChange(postTagRepo, 'v0.1.1.post1', {
-        'template/.standards.json': '{\n  "minVersion": "9.0.0"\n}\n',
+        'template/standards.json.jinja': '{\n  "minVersion": "9.0.0"\n}\n',
       })
       const postTarget = join(scratch, 'post-tag-target')
       const postRejected = runCmd(
@@ -383,7 +384,7 @@ describe('standards new', () => {
 
       // 2. Dirty local HEAD: committed HEAD requires 9.0.0, working tree lowers it to 0.1.1; Copier renders working tree.
       writeFileSync(
-        join(postTagRepo, 'template/.standards.json'),
+        join(postTagRepo, 'template/standards.json.jinja'),
         '{\n  "minVersion": "0.1.1"\n}\n',
       )
       const dirtyTarget = join(scratch, 'dirty-head-target')
@@ -542,7 +543,7 @@ describe('standards new', () => {
       const remoteRepo = join(scratch, 'remote-tilde-repo')
       createTaggedTemplateRepo(remoteRepo, 'v0.1.2')
       commitTemplateChange(remoteRepo, 'v9.0.0', {
-        'template/.standards.json': '{\n  "minVersion": "9.0.0"\n}\n',
+        'template/standards.json.jinja': '{\n  "minVersion": "9.0.0"\n}\n',
       })
       const tildeTarget = join(scratch, 'remote-tilde-target')
       const tildeResult = runCmd(
@@ -565,9 +566,7 @@ describe('standards new', () => {
       expect({ exitCode: tildeResult.exitCode, output: tildeResult.output }).toMatchObject({
         exitCode: 0,
       })
-      const manifest = JSON.parse(readFileSync(join(tildeTarget, '.standards.json'), 'utf8')) as {
-        readonly minVersion: string
-      }
+      const manifest = readRecord(join(tildeTarget, 'standards.json'))
       expect(manifest.minVersion).toBe('0.1.2')
     },
     CAP_MS,
@@ -640,7 +639,7 @@ describe('standards new', () => {
   })
 
   test(
-    'scaffolds --preset go-library without requiring .standards.json or bun on PATH',
+    'scaffolds --preset go-library without requiring standards.json or bun on PATH',
     () => {
       const target = join(scratch, 'my-go-lib')
       const baseEnv = envWithCopier()
@@ -671,7 +670,7 @@ describe('standards new', () => {
       expect(existsSync(join(target, 'lib.go'))).toBe(true)
       expect(existsSync(join(target, '.golangci.yml'))).toBe(true)
       expect(existsSync(join(target, 'package.json'))).toBe(false)
-      expect(existsSync(join(target, '.standards.json'))).toBe(false)
+      expect(existsSync(join(target, 'standards.json'))).toBe(false)
       expect(created.stdout).toContain('go mod tidy')
       expect(created.stdout).toContain('./scripts/check.sh')
       expect(created.stdout).not.toContain('bun install')
@@ -710,8 +709,7 @@ describe('standards new', () => {
       expect(existsSync(join(target, 'rustfmt.toml'))).toBe(true)
       expect(existsSync(join(target, 'clippy.toml'))).toBe(true)
       expect(existsSync(join(target, 'package.json'))).toBe(true)
-      expect(existsSync(join(target, '.standards.json'))).toBe(true)
-      expect(existsSync(join(target, '.oxlintrc.json'))).toBe(false)
+      expect(existsSync(join(target, 'standards.json'))).toBe(true)
       expect(existsSync(join(target, 'scripts/check.sh'))).toBe(false)
       expect(created.stdout).toContain('bun install')
       expect(created.stdout).toContain('cargo generate-lockfile')

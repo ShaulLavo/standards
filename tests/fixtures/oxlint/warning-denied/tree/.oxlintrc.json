@@ -1,8 +1,0 @@
-{
-  "extends": [
-    "./node_modules/@shaulavo/standards/config/oxlint/base.json"
-  ],
-  "rules": {
-    "no-console": "warn"
-  }
-}

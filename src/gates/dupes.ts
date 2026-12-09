@@ -1,23 +1,31 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, relative } from 'node:path'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { agreeingExit, GateError, isCount } from '../gate.ts'
-import { isRecord, readRecord } from '../files.ts'
+import { isRecord, listRegularFiles } from '../files.ts'
+import { jsonText } from '../config/generated.ts'
+import { excludeMatcher } from '../config/exclude.ts'
+import {
+  excludedFor,
+  loadStandards,
+  SECTION,
+  section,
+  type Standards,
+} from '../config/standards.ts'
 import { binPath, ownDependency, runTool, type ToolRun } from '../package.ts'
 import { judgeBaseline, type Produced } from '../baseline/gate.ts'
 import type { ScanRecord } from '../baseline/compare.ts'
 
-const CONFIG = '.jscpd.json'
+const CONFIG = 'standards.json "dupes"'
 const DUPES_BASELINE = join('.baselines', 'dupes.json')
 const FINGERPRINT = 'jscpdCloneHash/v1'
 const REPORT = 'jscpd-report'
 
-// `.jscpd.json` owns scope and detection thresholds. Output settings are allowed because the adapter
-// overrides them on the command line. Anything else could decide the verdict or skip detection.
+// The `dupes` section owns scope and detection thresholds. Output settings are allowed because the
+// adapter overrides them on the command line. Anything else could decide the verdict or skip detection.
 const ALLOWED_SETTINGS = new Set([
   'path',
   'pattern',
-  'ignore',
   'ignorePattern',
   'format',
   'formatsExts',
@@ -32,9 +40,6 @@ const ALLOWED_SETTINGS = new Set([
   'kind',
   'similarity',
   'minNodes',
-  'gitignore',
-  'noGitignore',
-  'followSymlinks',
   'skipLocal',
   'skipIsolated',
   'ignoreCase',
@@ -52,6 +57,10 @@ const ALLOWED_SETTINGS = new Set([
 ])
 
 const SETTING_REASONS: Readonly<Record<string, string>> = {
+  ignore: 'list ignored paths in the top-level "exclude"',
+  gitignore: 'the gate scans the files Git lists, minus "exclude"',
+  noGitignore: 'the gate scans the files Git lists, minus "exclude"',
+  followSymlinks: 'the gate scans the files Git lists, minus "exclude"',
   threshold: 'the baseline decides the verdict, not a duplication percentage',
   exitCode: 'the adapter owns the exit status',
   baseline: `allowances live in ${DUPES_BASELINE}`,
@@ -63,11 +72,11 @@ const SETTING_REASONS: Readonly<Record<string, string>> = {
 }
 
 /**
- * `standards dupes [--shrink]`: runs jscpd with ./.jscpd.json and compares its clones with
- * `.baselines/dupes.json`, or requires zero clones when that file doesn't exist. A record's key is jscpd's
- * content fingerprint and its measure is how many clone pairs share it. Multiplicity counts across files,
- * so every run scans the whole configured scope. Scope and thresholds belong in .jscpd.json, so no other
- * argument is accepted.
+ * `standards dupes [--shrink]`: runs jscpd from the standards.json directory with its `dupes` section
+ * and compares the clones with `.baselines/dupes.json` there, or requires zero clones when that file
+ * doesn't exist. A record's key is jscpd's content fingerprint and its measure is how many clone pairs
+ * share it. Multiplicity counts across files, so every run scans the whole configured scope. Scope and
+ * thresholds belong in the section, so no other argument is accepted.
  */
 export async function dupes(cwd: string, args: readonly string[]): Promise<number> {
   const rejected = args.find((arg) => arg !== '--shrink')
@@ -76,29 +85,65 @@ export async function dupes(cwd: string, args: readonly string[]): Promise<numbe
       `rejected argument ${rejected}: scope and thresholds belong in ${CONFIG}; the only option is --shrink.`,
     )
   }
-  dupesPreflight(cwd)
-  const produced = await scanDupes(cwd)
-  return judgeBaseline(produced, cwd, join(cwd, DUPES_BASELINE), args.includes('--shrink'))
+  const standards = loadStandards(cwd)
+  const produced = await scanDupes(standards.root, dupesConfig(standards))
+  return judgeBaseline(
+    produced,
+    standards.root,
+    join(standards.root, DUPES_BASELINE),
+    args.includes('--shrink'),
+  )
 }
 
 export function dupesPreflight(cwd: string): string {
-  const path = join(cwd, CONFIG)
-  if (!existsSync(path))
-    throw new GateError(`missing ${CONFIG} in ${cwd}. It sets the scope and thresholds.`)
-  const setting = Object.keys(readRecord(path)).find((key) => !ALLOWED_SETTINGS.has(key))
-  if (setting !== undefined) {
-    const reason = SETTING_REASONS[setting] ?? 'standards dupes does not accept this setting'
-    throw new GateError(`${CONFIG} sets "${setting}": ${reason}.`)
-  }
-  const mode = existsSync(join(cwd, DUPES_BASELINE)) ? `baseline ${DUPES_BASELINE}` : 'zero mode'
+  const standards = loadStandards(cwd)
+  dupesConfig(standards)
+  const baseline = existsSync(join(standards.root, DUPES_BASELINE))
+  const mode = baseline ? `baseline ${DUPES_BASELINE}` : 'zero mode'
   return `${CONFIG} sets scope and thresholds only; ${mode}`
 }
 
-async function scanDupes(cwd: string): Promise<Produced> {
+/**
+ * jscpd's config from the `dupes` section. jscpd's own globs let `*` cross `/` and read the checkout
+ * path as glob syntax, so the gate hands it the files itself: the regular files Git lists under
+ * `path`, minus `exclude`, as absolute paths. Symlinks and submodules are not followed.
+ */
+function dupesConfig(standards: Standards): string {
+  const data = section(standards, SECTION.dupes, SETTING_REASONS)
+  const setting = Object.keys(data).find((key) => !ALLOWED_SETTINGS.has(key))
+  if (setting !== undefined)
+    throw new GateError(
+      `${CONFIG} sets "${setting}": standards dupes does not accept this setting.`,
+    )
+  const paths = data.path === undefined ? ['.'] : data.path
+  if (!Array.isArray(paths) || !paths.every((entry) => typeof entry === 'string'))
+    throw new GateError(`${CONFIG} sets "path" to something other than a list of paths.`)
+  const scopes = paths.map((entry) => relative(standards.root, resolve(standards.root, entry)))
+  const missing = paths.find((entry) => !existsSync(resolve(standards.root, entry)))
+  if (missing !== undefined)
+    throw new GateError(`${CONFIG} "path" lists "${missing}", which does not exist.`)
+  const excluded = excludeMatcher(excludedFor(standards, SECTION.dupes))
+  const files = listRegularFiles(standards.root).filter(
+    (file) => scopes.some((scope) => inScope(file, scope)) && !excluded(file),
+  )
+  if (files.length === 0)
+    throw new GateError(`${CONFIG} "path" and the top-level "exclude" leave no files to scan.`)
+  return jsonText(
+    Object.assign({}, data, { path: files.map((file) => join(standards.root, file)) }),
+  )
+}
+
+function inScope(file: string, scope: string): boolean {
+  return scope === '' || file === scope || file.startsWith(`${scope}/`)
+}
+
+async function scanDupes(root: string, configText: string): Promise<Produced> {
   const tool = ownDependency('jscpd')
   const output = mkdtempSync(join(tmpdir(), 'standards-jscpd-'))
   try {
-    const enforced = ['-c', join(cwd, CONFIG), '-r', 'sarif,json', '-o', output]
+    const config = join(output, 'jscpd.json')
+    writeFileSync(config, configText)
+    const enforced = ['-c', config, '-r', 'sarif,json', '-o', output]
     const flags = [
       '--report-name',
       REPORT,
@@ -108,8 +153,8 @@ async function scanDupes(cwd: string): Promise<Produced> {
       '--no-colors',
       '--no-tips',
     ]
-    const run = await runTool('jscpd', binPath(tool, 'jscpd'), enforced.concat(flags), cwd)
-    return parseReports(run, output, cwd, tool.version)
+    const run = await runTool('jscpd', binPath(tool, 'jscpd'), enforced.concat(flags), root)
+    return parseReports(run, output, root, tool.version)
   } finally {
     rmSync(output, { recursive: true, force: true })
   }

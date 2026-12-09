@@ -18,6 +18,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { compareSemver, parseSemver } from '../src/compatibility.ts'
+import { readRecord } from '../src/files.ts'
 import {
   REPO_ROOT,
   cleanGitEnv,
@@ -32,6 +33,21 @@ import {
 } from './copier.ts'
 
 const CAP_MS = 180_000
+const TEMPLATE_STANDARDS = readFileSync(join(REPO_ROOT, 'template/standards.json.jinja'), 'utf8')
+
+/** The shipped standards.json template with a different minVersion or one more exclude entry. */
+function templateStandards(change: {
+  readonly minVersion?: string
+  readonly exclude?: string
+}): string {
+  const minVersion = change.minVersion ?? '0.1.2'
+  const withVersion = TEMPLATE_STANDARDS.replace(
+    '"minVersion": "0.1.2"',
+    `"minVersion": "${minVersion}"`,
+  )
+  if (change.exclude === undefined) return withVersion
+  return withVersion.replace('"exclude": [', `"exclude": ["${change.exclude}", `)
+}
 const scratch = mkdtempSync(join(tmpdir(), 'standards-template-'))
 let copierBinDir = ''
 let tarball = ''
@@ -69,7 +85,7 @@ const COMBINATIONS: readonly Combination[] = [
       hooks: 'true',
     },
     expectFiles: [
-      '.standards.json',
+      'standards.json',
       '.copier-answers.yml',
       'tsconfig.build.json',
       '.github/workflows/ci.yml',
@@ -443,9 +459,8 @@ describe('Template source tree integrity', () => {
         expect(existsSync(join(dir, 'rustfmt.toml'))).toBe(true)
         expect(existsSync(join(dir, 'clippy.toml'))).toBe(true)
         expect(existsSync(join(dir, 'package.json'))).toBe(true)
-        expect(existsSync(join(dir, '.standards.json'))).toBe(true)
+        expect(existsSync(join(dir, 'standards.json'))).toBe(true)
         expect(existsSync(join(dir, 'scripts/check.sh'))).toBe(false)
-        expect(existsSync(join(dir, '.oxlintrc.json'))).toBe(false)
         expect(existsSync(join(dir, '.golangci.yml'))).toBe(false)
         expect(existsSync(join(dir, surface === 'cli' ? 'src/main.rs' : 'src/lib.rs'))).toBe(true)
         expect(existsSync(join(dir, surface === 'cli' ? 'src/lib.rs' : 'src/main.rs'))).toBe(false)
@@ -686,7 +701,6 @@ describe('Copier template rendering (no Git history)', () => {
         expect(existsSync(join(dir, 'go.mod'))).toBe(true)
         expect(existsSync(join(dir, 'scripts/check.sh'))).toBe(true)
         expect(existsSync(join(dir, 'package.json'))).toBe(false)
-        expect(existsSync(join(dir, '.oxlintrc.json'))).toBe(false)
         expect(existsSync(join(dir, surface === 'cli' ? 'main.go' : 'lib.go'))).toBe(true)
         const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
         expect(ci).toContain('toolchains: go')
@@ -841,7 +855,7 @@ describe('Copier template rendering (no Git history)', () => {
       expect(existsSync(join(dir, '.golangci.yml'))).toBe(true)
       expect(existsSync(join(dir, 'go.mod'))).toBe(true)
       expect(existsSync(join(dir, 'package.json'))).toBe(true)
-      expect(existsSync(join(dir, '.oxlintrc.json'))).toBe(true)
+      expect(existsSync(join(dir, 'standards.json'))).toBe(true)
       const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
       expect(ci).toContain('toolchains: bun node go')
       initAndCheckTs(dir)
@@ -1096,9 +1110,7 @@ describe('Copier template rendering (no Git history)', () => {
         }
         expect(renderedPkg.devDependencies['@shaulavo/standards']).toBe(version)
 
-        const renderedStandards = JSON.parse(
-          readFileSync(join(tsDir, '.standards.json'), 'utf8'),
-        ) as { readonly minVersion: string }
+        const renderedStandards = readRecord(join(tsDir, 'standards.json'))
         expect(renderedStandards.minVersion).toBe('0.1.2')
 
         const ci = readFileSync(join(tsDir, '.github/workflows/ci.yml'), 'utf8')
@@ -1422,7 +1434,7 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
       const templateRepo = join(scratch, 'tpl-update')
       createTaggedTemplateRepo(templateRepo, 'v0.1.2')
       commitTemplateChange(templateRepo, 'v0.1.3', {
-        'template/.oxfmtignore': 'dist/\ncoverage/\n',
+        'template/standards.json.jinja': templateStandards({ exclude: 'coverage/**' }),
       })
 
       const consumer = join(scratch, 'consumer-update')
@@ -1467,7 +1479,7 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
       mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.3'], consumer, env)
 
       // Managed file updated.
-      expect(readFileSync(join(consumer, '.oxfmtignore'), 'utf8')).toContain('coverage/')
+      expect(readFileSync(join(consumer, 'standards.json'), 'utf8')).toContain('"coverage/**"')
       expect(readFileSync(join(consumer, '.copier-answers.yml'), 'utf8')).toContain(
         '_commit: v0.1.3',
       )
@@ -1487,7 +1499,7 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
       const templateRepo = join(scratch, 'tpl-adopt-only')
       createTaggedTemplateRepo(templateRepo, 'v0.1.2')
       commitTemplateChange(templateRepo, 'v0.1.3', {
-        'template/.oxfmtignore': 'dist/\nbuild/\n',
+        'template/standards.json.jinja': templateStandards({ exclude: 'build/**' }),
       })
 
       const consumer = join(scratch, 'consumer-adopt-only')
@@ -1523,8 +1535,7 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
       for (const path of starterPaths) {
         expect(existsSync(join(consumer, path))).toBe(false)
       }
-      expect(existsSync(join(consumer, '.oxlintrc.json'))).toBe(true)
-      expect(existsSync(join(consumer, '.standards.json'))).toBe(true)
+      expect(existsSync(join(consumer, 'standards.json'))).toBe(true)
 
       const env = copierEnv()
       mustRun(['git', 'init', '-q', '-b', 'main'], consumer, env)
@@ -1533,7 +1544,7 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
 
       mustRun(['copier', 'update', '--defaults', '--vcs-ref', 'v0.1.3'], consumer, env)
 
-      expect(readFileSync(join(consumer, '.oxfmtignore'), 'utf8')).toContain('build/')
+      expect(readFileSync(join(consumer, 'standards.json'), 'utf8')).toContain('"build/**"')
       for (const path of starterPaths) {
         expect(existsSync(join(consumer, path))).toBe(false)
       }
@@ -1547,7 +1558,7 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
       const templateRepo = join(scratch, 'tpl-min-version')
       createTaggedTemplateRepo(templateRepo, 'v0.1.2')
       commitTemplateChange(templateRepo, 'v0.1.3', {
-        'template/.standards.json': '{\n  "minVersion": "9.0.0"\n}\n',
+        'template/standards.json.jinja': templateStandards({ minVersion: '9.0.0' }),
       })
 
       const consumer = join(scratch, 'consumer-min-version')
@@ -1590,11 +1601,13 @@ describe('Copier updates, starter exclusion, adopt_configs_only, and update orde
     () => {
       const templateRepo = join(scratch, 'tpl-orders')
       createTaggedTemplateRepo(templateRepo, 'v0.1.2', {
-        'template/.standards.json': '{\n  "minVersion": "0.1.1"\n}\n',
+        'template/standards.json.jinja': templateStandards({ minVersion: '0.1.1' }),
       })
       commitTemplateChange(templateRepo, 'v0.1.3', {
-        'template/.standards.json': '{\n  "minVersion": "0.1.2"\n}\n',
-        'template/.oxfmtignore': 'dist/\n.copier-answers.yml\ntmp/\n',
+        'template/standards.json.jinja': templateStandards({
+          minVersion: '0.1.2',
+          exclude: 'tmp/**',
+        }),
       })
 
       // Order 1: package (0.1.2) is already newer than template v0.1.2 (minVersion 0.1.1), then template updates to v0.1.3.

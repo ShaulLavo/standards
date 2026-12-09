@@ -1,0 +1,19 @@
+{
+  "$schema": "./node_modules/@shaulavo/standards/config/standards.schema.json",
+  "minVersion": "0.1.2"
+{%- if 'ts' in languages %},
+  // Copier rewrites its answers file in its own style.
+  "exclude": [{ "paths": [".copier-answers.yml"], "tools": ["oxfmt"] }],
+  "knip": {
+{%- if surface == 'library' %}
+    "entry": ["src/index.{% if react %}tsx{% else %}ts{% endif %}", "test/**/*.test.{% if react %}{ts,tsx}{% else %}ts{% endif %}"],
+{%- elif surface == 'cli' %}
+    "entry": ["src/cli.{% if react %}tsx{% else %}ts{% endif %}", "test/**/*.test.{% if react %}tsx{% else %}ts{% endif %}"],
+{%- else %}
+    "entry": ["src/main.{% if react %}tsx{% else %}ts{% endif %}", "test/**/*.test.{% if react %}tsx{% else %}ts{% endif %}"],
+{%- endif %}
+    "project": ["src/**/*.{% if react %}{ts,tsx}{% else %}ts{% endif %}", "test/**/*.{% if react %}{ts,tsx}{% else %}ts{% endif %}"]
+  },
+  "dupes": { "path": ["src", "test"], "minLines": 6, "minTokens": 60 }
+{%- endif %}
+}
