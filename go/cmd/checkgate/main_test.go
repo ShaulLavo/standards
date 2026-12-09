@@ -461,6 +461,21 @@ func TestCLIStructureEndToEnd(t *testing.T) {
 		t.Fatalf("expected the excluded subtree to drop out of scope, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
+	// 2b'. structure.projects names TypeScript projects; a Go module elsewhere still scans.
+	mixed := standardsDir(t)
+	writeTestFiles(t, mixed, map[string]string{
+		"standards.json":    `{"structure": {"projects": ["one/tsconfig.json"]}}`,
+		"one/tsconfig.json": "{}\n",
+		"one/a.ts":          "export const a = 1\n",
+		"two/go.mod":        "module example.com/two\n\ngo 1.26.0\n",
+		"two/two.go":        "package two\n\nconst Two = 2\n",
+	})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", filepath.Join(mixed, "two")}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass {
+		t.Fatalf("expected the Go module to scan beside TypeScript projects, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
 	// 2c. Without standards.json the gate fails closed.
 	bare := t.TempDir()
 	testGit(t, bare, "init", "-q", "-b", "main")

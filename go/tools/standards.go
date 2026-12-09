@@ -122,7 +122,7 @@ func ParseStandards(file string, raw []byte) (Standards, error) {
 			return Standards{}, fmt.Errorf(`%s: "%s" must be an object`, file, name)
 		}
 	}
-	excludes, err := parseExclude(data["exclude"], file)
+	excludes, err := parseExclude(data, file)
 	if err != nil {
 		return Standards{}, err
 	}
@@ -140,9 +140,10 @@ func (s Standards) ExcludedFor(tool string) []string {
 	return globs
 }
 
-// StructureConfig renders structure-lint's managed config from the structure section: "projects"
-// and the exclude list as "ignore", both relative to the root. structure-lint reads it with
-// --config-root, so the globs match repository paths whichever directory is scanned.
+// StructureConfig renders structure-lint's managed config for a Go scan: the exclude list as
+// "ignore", relative to the root, which structure-lint reads with --config-root so the globs match
+// repository paths whichever directory is scanned. "projects" lists TypeScript projects for the npm
+// CLI; it is validated here but not passed on, since Go modules are discovered from go.mod.
 func StructureConfig(s Standards) (string, error) {
 	data, _ := s.data[sectionStructure].(map[string]any)
 	keys := sortedKeys(data)
@@ -156,16 +157,12 @@ func StructureConfig(s Standards) (string, error) {
 			return "", fmt.Errorf(`%s sets "%s": only "projects" selects its scope`, structureConfigLabel, key)
 		}
 	}
-	var b strings.Builder
 	if raw, ok := data["projects"]; ok {
-		projects, valid := nonBlankStrings(raw)
-		if !valid {
+		if _, valid := nonBlankStrings(raw); !valid {
 			return "", fmt.Errorf(`%s sets "projects" to something other than a non-empty list of paths`, structureConfigLabel)
 		}
-		b.WriteString("projects = " + tomlList(projects) + "\n")
 	}
-	b.WriteString("ignore = " + tomlList(s.ExcludedFor(sectionStructure)) + "\n")
-	return b.String(), nil
+	return "ignore = " + tomlList(s.ExcludedFor(sectionStructure)) + "\n", nil
 }
 
 func sortedKeys(obj map[string]any) []string {
@@ -194,6 +191,8 @@ func decodeJSONC(raw []byte) (any, error) {
 	return value, nil
 }
 
+// checkMinVersion checks minVersion's syntax only. It names the oldest @shaulavo/standards npm
+// release the file works with, which the npm CLI compares; this module has no npm version.
 func checkMinVersion(data map[string]any, file string) error {
 	raw, ok := data["minVersion"]
 	if !ok {
@@ -209,12 +208,13 @@ func checkMinVersion(data map[string]any, file string) error {
 	return nil
 }
 
-func parseExclude(value any, file string) ([]excludeEntry, error) {
+func parseExclude(data map[string]any, file string) ([]excludeEntry, error) {
 	entries := make([]excludeEntry, 0, len(defaultExclude))
 	for _, glob := range defaultExclude {
 		entries = append(entries, excludeEntry{glob: glob})
 	}
-	if value == nil {
+	value, present := data["exclude"]
+	if !present {
 		return entries, nil
 	}
 	list, ok := value.([]any)
@@ -376,10 +376,6 @@ var superseded = []struct {
 	{regexp.MustCompile(`^knip\.config\.[^/]+$|^knip\.[cm]?[jt]s$`), "knip", true},
 }
 
-// supersededProbe is a path no project uses, deep below a directory, to ask whether its whole
-// subtree is excluded.
-const supersededProbe = ".standards-probe/deep/.standards-probe.ts"
-
 // rejectSuperseded fails when Git tracks, or would add, a config file standards.json replaces. The
 // one exemption is an inactive tree: a directory under a global exclude entry ending in "/**".
 func rejectSuperseded(ctx context.Context, root string, excluded []string) error {
@@ -394,12 +390,12 @@ func rejectSuperseded(ctx context.Context, root string, excluded []string) error
 	subtrees := make([]string, 0, len(excluded))
 	for _, glob := range excluded {
 		if strings.HasSuffix(glob, "/**") {
-			subtrees = append(subtrees, glob)
+			subtrees = append(subtrees, strings.TrimSuffix(glob, "/**"))
 		}
 	}
 	for _, file := range strings.Split(string(out), "\x00") {
 		key := supersededKey(file)
-		if key == "" || file == StandardsFile || matchesAny(subtrees, path.Join(path.Dir(file), supersededProbe)) {
+		if key == "" || file == StandardsFile || inactive(subtrees, path.Dir(file)) {
 			continue
 		}
 		return fmt.Errorf(`%s is superseded by standards.json: move its settings to "%s" and delete it`, file, key)
@@ -423,11 +419,19 @@ func supersededKey(file string) string {
 	return ""
 }
 
-func matchesAny(globs []string, file string) bool {
-	segments := strings.Split(file, "/")
-	for _, glob := range globs {
-		if matchSegments(strings.Split(glob, "/"), segments) {
-			return true
+// inactive reports whether dir, or one of its ancestors below the root, is a directory a global
+// "<dir>/**" entry excludes whole. A root file is never inactive.
+func inactive(subtrees []string, dir string) bool {
+	if dir == "." {
+		return false
+	}
+	segments := strings.Split(dir, "/")
+	for _, subtree := range subtrees {
+		glob := strings.Split(subtree, "/")
+		for depth := 1; depth <= len(segments); depth++ {
+			if matchSegments(glob, segments[:depth]) {
+				return true
+			}
 		}
 	}
 	return false

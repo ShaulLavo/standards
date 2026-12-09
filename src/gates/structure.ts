@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 import { judgeBaseline, type Produced } from '../baseline/gate.ts'
 import { isRecord } from '../files.ts'
 import {
@@ -90,8 +90,12 @@ function scanDir(cwd: string, args: readonly string[]): string {
       `rejected arguments ${args.join(' ')}: standards structure accepts one directory.`,
     )
   }
-  const dir = resolve(cwd, args[0] ?? '.')
-  if (!existsSync(dir)) throw new GateError(`${dir} does not exist.`)
+  // Resolved by the file system, not lexically, so `link/..` is the link target's parent as Git and
+  // structure-lint see it.
+  const arg = args[0] ?? '.'
+  const given = isAbsolute(arg) ? arg : `${cwd}${sep}${arg}`
+  if (!existsSync(given)) throw new GateError(`${resolve(cwd, arg)} does not exist.`)
+  const dir = realpathSync.native(given)
   if (!statSync(dir).isDirectory()) throw new GateError(`${dir} is not a directory.`)
   return dir
 }

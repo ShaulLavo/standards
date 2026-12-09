@@ -1,5 +1,13 @@
 import { afterAll, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { judgeBaseline } from '../src/baseline/gate.ts'
@@ -110,6 +118,25 @@ test(
     const result = runStructure(dir, ['pkg'])
     expect(result).toMatchObject({ exitCode: 0 })
     expect(result.stdout).toContain('structure-lint 0.1.5 checked 1 file, no findings.')
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
+  'a scan directory resolves through symlinks the way the file system does',
+  () => {
+    const dir = join(scratch, 'symlinked-scan')
+    writeFiles(dir, {
+      'one/tsconfig.json': TS_CONFIG,
+      'one/a.ts': 'export const a = 1\n',
+      'one/generated/b.ts': 'export const b = 1\n',
+      'two/c.ts': 'export const c = 1\n',
+    })
+    symlinkSync('one/generated', join(dir, 'alias'))
+    initGitRepo(dir)
+    const viaLink = runStructure(dir, ['alias/..'])
+    expect(viaLink).toMatchObject({ exitCode: 0 })
+    expect(viaLink.stdout).toBe(runStructure(dir, ['one']).stdout)
   },
   DOWNLOAD_CAP_MS,
 )
@@ -693,8 +720,13 @@ test('owned-tools reports direct unknot dependency as retired rather than suppli
 interface CorpusCase {
   readonly name: string
   readonly standards: string
-  readonly structure?: string
+  readonly projects?: readonly string[]
+  readonly ignore?: readonly string[]
   readonly error?: string
+}
+
+function tomlList(items: readonly string[]): string {
+  return `[${items.map((item) => JSON.stringify(item)).join(', ')}]`
 }
 
 // The Go wrapper runs the same corpus (go/tools/standards_test.go), so both accept and reject the
@@ -710,7 +742,11 @@ test.each(CORPUS.cases.map((entry) => [entry.name, entry] as const))(
     const path = join(dir, 'standards.json')
     writeFileSync(path, entry.standards)
     const render = () => structureConfig(parseStandards(path, readRecord(path)))
-    if (entry.structure === undefined) expect(render).toThrow(entry.error)
-    else expect(render()).toBe(entry.structure)
+    if (entry.error !== undefined) {
+      expect(render).toThrow(entry.error)
+      return
+    }
+    const projects = entry.projects === undefined ? '' : `projects = ${tomlList(entry.projects)}\n`
+    expect(render()).toBe(`${projects}ignore = ${tomlList(entry.ignore ?? [])}\n`)
   },
 )

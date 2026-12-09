@@ -1,35 +1,41 @@
 {
-  "description": "standards.json files both wrappers must accept or reject alike. An accepted case lists the structure-lint config it renders; a rejected case lists a fragment of the error.",
+  "description": "standards.json files both wrappers must accept or reject alike. An accepted case lists the root-relative ignore globs and projects structure-lint receives; the Go wrapper passes no projects, since Go modules are found from go.mod. A rejected case lists a fragment of the error.",
   "cases": [
     {
       "name": "empty file uses the shared defaults",
       "standards": "{}",
-      "structure": "ignore = [\"**/node_modules/**\", \"**/.git/**\"]\n"
+      "ignore": ["**/node_modules/**", "**/.git/**"]
     },
     {
       "name": "comments and trailing commas",
       "standards": "{\n  // shared config\n  \"minVersion\": \"0.1.0\",\n  \"exclude\": [\"dist/**\",],\n}\n",
-      "structure": "ignore = [\"**/node_modules/**\", \"**/.git/**\", \"dist/**\"]\n"
+      "ignore": ["**/node_modules/**", "**/.git/**", "dist/**"]
     },
     {
       "name": "comment markers inside strings and commas before comments",
       "standards": "{\n  \"$schema\": \"https://example.com/a//b/*c*/.json\", /* \"exclude\": 1, */\n  \"exclude\": [\"a/**\", // tail, ]\n  ],\n}\n",
-      "structure": "ignore = [\"**/node_modules/**\", \"**/.git/**\", \"a/**\"]\n"
+      "ignore": ["**/node_modules/**", "**/.git/**", "a/**"]
+    },
+    {
+      "name": "line comment ended by a lone carriage return",
+      "standards": "{\"exclude\": [// generated\r\"gen/**\"]}",
+      "ignore": ["**/node_modules/**", "**/.git/**", "gen/**"]
     },
     {
       "name": "tool-scoped entries reach only their tools",
       "standards": "{\"exclude\": [\"**/gen/**\", {\"paths\": [\"pkg/legacy/**\", \"src/*.d.ts\"], \"tools\": [\"structure\", \"dupes\"]}, {\"paths\": [\"web/**\"], \"tools\": [\"oxlint\"]}]}",
-      "structure": "ignore = [\"**/node_modules/**\", \"**/.git/**\", \"**/gen/**\", \"pkg/legacy/**\", \"src/*.d.ts\"]\n"
+      "ignore": ["**/node_modules/**", "**/.git/**", "**/gen/**", "pkg/legacy/**", "src/*.d.ts"]
     },
     {
       "name": "projects and other tool sections",
       "standards": "{\"$schema\": \"./node_modules/@shaulavo/standards/config/standards.schema.json\", \"structure\": {\"projects\": [\"packages/app\", \"go\"]}, \"knip\": {\"entry\": [\"src/index.ts\"]}, \"dupes\": {}, \"codequality\": {}, \"oxlint\": {}, \"oxfmt\": {}}",
-      "structure": "projects = [\"packages/app\", \"go\"]\nignore = [\"**/node_modules/**\", \"**/.git/**\"]\n"
+      "projects": ["packages/app", "go"],
+      "ignore": ["**/node_modules/**", "**/.git/**"]
     },
     {
       "name": "prerelease minVersion",
       "standards": "{\"minVersion\": \"0.1.0-rc.1\"}",
-      "structure": "ignore = [\"**/node_modules/**\", \"**/.git/**\"]\n"
+      "ignore": ["**/node_modules/**", "**/.git/**"]
     },
     {
       "name": "unparseable text",
@@ -44,6 +50,21 @@
     {
       "name": "two values",
       "standards": "{} {}",
+      "error": "cannot parse"
+    },
+    {
+      "name": "comma with no value before it in an object",
+      "standards": "{,}",
+      "error": "cannot parse"
+    },
+    {
+      "name": "comma with no value before it in a list",
+      "standards": "{\"exclude\": [,]}",
+      "error": "cannot parse"
+    },
+    {
+      "name": "doubled comma",
+      "standards": "{\"exclude\": [\"a/**\",,]}",
       "error": "cannot parse"
     },
     {
@@ -75,6 +96,16 @@
       "name": "exclude that is not a list",
       "standards": "{\"exclude\": \"dist/**\"}",
       "error": "\"exclude\" must be a list"
+    },
+    {
+      "name": "exclude set to null",
+      "standards": "{\"exclude\": null}",
+      "error": "\"exclude\" must be a list"
+    },
+    {
+      "name": "section set to null",
+      "standards": "{\"dupes\": null}",
+      "error": "\"dupes\" must be an object"
     },
     {
       "name": "bare directory name",

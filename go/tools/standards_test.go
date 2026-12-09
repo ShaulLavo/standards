@@ -9,10 +9,10 @@ import (
 )
 
 type standardsCase struct {
-	Name      string  `json:"name"`
-	Standards string  `json:"standards"`
-	Structure *string `json:"structure"`
-	Error     string  `json:"error"`
+	Name      string   `json:"name"`
+	Standards string   `json:"standards"`
+	Ignore    []string `json:"ignore"`
+	Error     string   `json:"error"`
 }
 
 // TestStandardsCorpus runs the corpus the npm wrapper's tests also run, so both accept and reject
@@ -34,9 +34,10 @@ func TestStandardsCorpus(t *testing.T) {
 	for _, tc := range corpus.Cases {
 		t.Run(tc.Name, func(t *testing.T) {
 			got, err := corpusStructureConfig(tc.Standards)
-			if tc.Structure != nil {
-				if err != nil || got != *tc.Structure {
-					t.Fatalf("want config %q, got %q (err %v)", *tc.Structure, got, err)
+			if tc.Error == "" {
+				want := "ignore = " + tomlList(tc.Ignore) + "\n"
+				if err != nil || got != want {
+					t.Fatalf("want config %q, got %q (err %v)", want, got, err)
 				}
 				return
 			}
@@ -55,19 +56,22 @@ func corpusStructureConfig(text string) (string, error) {
 	return StructureConfig(standards)
 }
 
-func TestMatchSegmentsReadsDoubleStarAsAnyDepth(t *testing.T) {
+func TestInactiveNeedsTheDirectoryItselfUnderAnExcludedSubtree(t *testing.T) {
 	for _, tc := range []struct {
-		glob, path string
-		want       bool
+		subtree, dir string
+		want         bool
 	}{
-		{"tests/fixtures/**", "tests/fixtures/a/.p/x.ts", true},
-		{"**/fixtures/**", "fixtures/.p/x.ts", true},
-		{"packages/*/assets/**", "packages/app/assets/.p/x.ts", true},
-		{"packages/*/assets/**", "packages/team/app/assets/.p/x.ts", false},
-		{"src/*/**", "src.p/x.ts", false},
+		{"tests/fixtures", "tests/fixtures/a", true},
+		{"tests/fixtures", "tests/fixtures", true},
+		{"**/fixtures", "pkg/fixtures/case", true},
+		{"packages/*/assets", "packages/app/assets", true},
+		{"packages/*/assets", "packages/team/app/assets", false},
+		{"*", ".", false},
+		{"*", "one", true},
+		{"src", "src2/x", false},
 	} {
-		if got := matchesAny([]string{tc.glob}, tc.path); got != tc.want {
-			t.Errorf("%s against %s: got %v, want %v", tc.glob, tc.path, got, tc.want)
+		if got := inactive([]string{tc.subtree}, tc.dir); got != tc.want {
+			t.Errorf("%s/** against %s: got %v, want %v", tc.subtree, tc.dir, got, tc.want)
 		}
 	}
 }

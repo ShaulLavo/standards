@@ -108,7 +108,7 @@
       "additionalProperties": false,
       "properties": {
         "projects": {
-          "description": "Root-relative tsconfig projects to resolve imports with.",
+          "description": "Root-relative TypeScript projects to resolve imports with. A scan uses the ones under its directory; Go modules are found from go.mod.",
           "type": "array",
           "minItems": 1,
           "items": {

@@ -40,7 +40,7 @@ Each tool section holds that tool's native config minus the keys its gate owns, 
 - `knip`: Knip's config, passed through as is. Knip does not read `exclude`, and an `exclude` entry that names it fails: scope it with `entry`, `project` and `ignore` here.
 - `dupes`: jscpd scope and detection thresholds (listed under `standards dupes` below). `ignore` is rejected: use `exclude`.
 - `codequality`: `languages` only (default `es`, `rust`, `go`). `exclude` is rejected: use the top-level one.
-- `structure`: `projects` only, a non-empty list of root-relative tsconfig projects. `ignore` is rejected: use `exclude`. Rules are fixed; findings are allowed in a baseline. `standards structure` and `checkgate structure` both read this section, and the Go module validates the whole file the same way.
+- `structure`: `projects` only, a non-empty list of root-relative TypeScript projects. A scan uses the ones under its directory. `ignore` is rejected: use `exclude`. Rules are fixed; findings are allowed in a baseline. `checkgate structure` reads `exclude` and finds Go modules from `go.mod`. The Go module validates the whole file the same way, except that only the npm CLI compares `minVersion` with its installed version.
 
 ### Generated files
 

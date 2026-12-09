@@ -1,0 +1,7 @@
+{
+  "description": "a root structure-lint.toml is superseded even when every subdirectory is excluded",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "structure"],
+  "exitCode": 2,
+  "stderr": ["structure-lint.toml is superseded by standards.json: move its settings to \"structure\""],
+  "git": true
+}
