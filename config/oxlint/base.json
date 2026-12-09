@@ -33,8 +33,8 @@
     "eslint-js/no-restricted-syntax": [
       "error",
       {
-        // Inside :has(), :not(* *) anchors to this assignment. Follow its .right and only wrapper .expression edges.
-        "selector": "AssignmentExpression[operator='??='][left.type='MemberExpression']:has(:matches(:not(* *) > .right, :not(* *) > .right .expression):not(* :not(:matches(TSAsExpression, TSSatisfiesExpression, TSNonNullExpression, ParenthesizedExpression)) *, * * :not(.expression) *):matches(ArrayExpression[elements.length=0], NewExpression:matches([callee.type='Identifier'][callee.name=/^(Set|Map|WeakMap|WeakSet)$/], [callee.type='MemberExpression'][callee.computed=false][callee.object.type='Identifier'][callee.object.name='globalThis'][callee.property.type='Identifier'][callee.property.name=/^(Set|Map|WeakMap|WeakSet)$/])))",
+        // Inside :has(), :not(* *) anchors to this assignment. Follow its .left or .right and only wrapper .expression edges.
+        "selector": "AssignmentExpression[operator='??=']:matches([left.type='MemberExpression'], [left.type='TSNonNullExpression']:has(:not(* *) > .left MemberExpression.expression:not(* :not(TSNonNullExpression) *))):has(:matches(:not(* *) > .right, :not(* *) > .right .expression):not(* :not(:matches(TSAsExpression, TSTypeAssertion, TSSatisfiesExpression, TSNonNullExpression, ParenthesizedExpression)) *, * * :not(.expression) *):matches(ArrayExpression[elements.length=0], NewExpression:matches([callee.type='Identifier'][callee.name=/^(Set|Map|WeakMap|WeakSet)$/], [callee.type='MemberExpression'][callee.object.type='Identifier'][callee.object.name='globalThis']:matches([callee.computed=false][callee.property.type='Identifier'][callee.property.name=/^(Set|Map|WeakMap|WeakSet)$/], [callee.computed=true]:matches([callee.property.type='Literal'][callee.property.value=/^(Set|Map|WeakMap|WeakSet)$/], [callee.property.type='TemplateLiteral'][callee.property.expressions.length=0][callee.property.quasis.0.value.cooked=/^(Set|Map|WeakMap|WeakSet)$/])))))",
         "message": "Create the collection with its owner in a field initializer or constructor instead of on first use."
       }
     ],

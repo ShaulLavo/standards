@@ -22,5 +22,21 @@ export function update(
   state.keys &&= []
   state.date ??= new Date()
   state.timestamp ??= new globalThis.Date()
+  state.timestamp ??= new globalThis['Date']()
   state.keys ??= normalize([]) as string[]
+  state.keys ??= ['first']
+}
+
+export function resolve(
+  state: { date?: Date; cache?: Map<string, string> | WeakMap<object, string> },
+  other: { Map: new () => Date },
+  Map: 'Map' | 'WeakMap',
+) {
+  state.date ??= new other.Map()
+  state.cache ??= new globalThis[Map]()
+}
+
+export function collectFrom(keys?: string[]) {
+  keys! ??= []
+  return keys
 }
