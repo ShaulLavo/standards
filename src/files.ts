@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { parse, printParseErrorCode, type ParseError } from 'jsonc-parser/lib/esm/main.js'
@@ -45,4 +45,12 @@ export function listFiles(cwd: string): string[] {
   }
   // Deleted but still tracked files are listed too; they have nothing to scan.
   return result.stdout.split('\0').filter((file) => file !== '' && existsSync(join(cwd, file)))
+}
+
+/**
+ * `listFiles` minus symlinks and submodule checkouts: the regular files an analyzer handed an explicit
+ * file list should read, so nothing it recurses into or follows escapes the caller's filter.
+ */
+export function listRegularFiles(cwd: string): string[] {
+  return listFiles(cwd).filter((file) => lstatSync(join(cwd, file)).isFile())
 }

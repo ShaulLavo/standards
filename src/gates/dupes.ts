@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { agreeingExit, GateError, isCount } from '../gate.ts'
-import { isRecord, listFiles } from '../files.ts'
+import { isRecord, listRegularFiles } from '../files.ts'
 import { jsonText } from '../config/generated.ts'
 import { excludeMatcher } from '../config/exclude.ts'
 import {
@@ -105,8 +105,8 @@ export function dupesPreflight(cwd: string): string {
 
 /**
  * jscpd's config from the `dupes` section. jscpd's own globs let `*` cross `/` and read the checkout
- * path as glob syntax, so the gate hands it the files itself: those Git lists under `path`, minus
- * `exclude`, as absolute paths.
+ * path as glob syntax, so the gate hands it the files itself: the regular files Git lists under
+ * `path`, minus `exclude`, as absolute paths. Symlinks and submodules are not followed.
  */
 function dupesConfig(standards: Standards): string {
   const data = section(standards, SECTION.dupes, SETTING_REASONS)
@@ -119,8 +119,11 @@ function dupesConfig(standards: Standards): string {
   if (!Array.isArray(paths) || !paths.every((entry) => typeof entry === 'string'))
     throw new GateError(`${CONFIG} sets "path" to something other than a list of paths.`)
   const scopes = paths.map((entry) => relative(standards.root, resolve(standards.root, entry)))
+  const missing = paths.find((entry) => !existsSync(resolve(standards.root, entry)))
+  if (missing !== undefined)
+    throw new GateError(`${CONFIG} "path" lists "${missing}", which does not exist.`)
   const excluded = excludeMatcher(excludedFor(standards, SECTION.dupes))
-  const files = listFiles(standards.root).filter(
+  const files = listRegularFiles(standards.root).filter(
     (file) => scopes.some((scope) => inScope(file, scope)) && !excluded(file),
   )
   if (files.length === 0)

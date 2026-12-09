@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type { Breakdowns } from '../src/codequality/breakdown.ts'
 import type { ChangeSummary } from '../src/codequality/changes.ts'
 import type { Report } from '../src/codequality/report.ts'
@@ -173,6 +173,37 @@ test('CLI analyzes actual TypeScript, Rust and Go and excludes broken upstream s
   })
 })
 
+test('CLI applies exclude as the other gates do: root-anchored, segment-bound, covering directories', () => {
+  fixture((root) => {
+    writeFileSync(
+      join(root, 'standards.json'),
+      '{ "exclude": ["*.ts", "packages/app/assets", "src/nest*"] }\n',
+    )
+    const files: Record<string, string> = {
+      'root.ts': simpleSource,
+      'src/keep.ts': simpleSource,
+      'src/nested/inner.ts': simpleSource,
+      'src/other/kept.ts': simpleSource,
+      'packages/app/assets/asset.ts': simpleSource,
+      'packages/app/src/app.ts': simpleSource,
+    }
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true })
+      writeFileSync(join(root, path), text)
+    }
+
+    const result = runCli(root, ['--json'])
+    expect(result.stderr).toBe('')
+    expect(result.exitCode).toBe(0)
+    const report: Report = JSON.parse(result.stdout)
+    expect(report.files.map((file) => file.path).sort()).toEqual([
+      'packages/app/src/app.ts',
+      'src/keep.ts',
+      'src/other/kept.ts',
+    ])
+  })
+})
+
 test('CLI reports complexity above thirty without introducing a score gate', () => {
   fixture((root) => {
     const branches = Array.from(
@@ -199,7 +230,18 @@ test('CLI rejects an empty analysis without publishing a scorecard', () => {
     const result = runCli(root, ['--json'])
     expect(result.exitCode).not.toBe(0)
     expect(result.stdout).toBe('')
-    expect(result.stderr).toContain('no matching files found')
+    expect(result.stderr).toContain('Empty cccc report')
+  })
+})
+
+test('CLI fails when exclude leaves nothing to analyze instead of letting cccc scan the root', () => {
+  fixture((root) => {
+    writeFileSync(join(root, 'standards.json'), '{ "exclude": ["**"] }\n')
+    writeFileSync(join(root, 'example.ts'), simpleSource)
+    const result = runCli(root, ['--json'])
+    expect(result.exitCode).toBe(2)
+    expect(result.stdout).toBe('')
+    expect(result.stderr).toContain('leaves no files to analyze')
   })
 })
 
@@ -1057,7 +1099,7 @@ test('CLI default config excludes minified bundles and vendored directories whil
     const report: Report = JSON.parse(result.stdout)
     expect(report.summary.file_count).toBe(1)
     expect(report.summary.function_count).toBe(1)
-    expect(report.files.map((file) => file.path)).toEqual(['./src/owned.ts'])
+    expect(report.files.map((file) => file.path)).toEqual(['src/owned.ts'])
   })
 })
 

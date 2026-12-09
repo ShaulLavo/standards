@@ -1,0 +1,7 @@
+{
+  "description": "a dupes path that does not exist fails even when another path does",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "dupes"],
+  "exitCode": 2,
+  "stderr": ["lists \"tests\", which does not exist"],
+  "git": true
+}

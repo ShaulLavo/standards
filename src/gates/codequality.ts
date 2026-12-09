@@ -33,6 +33,8 @@ import {
   type Standards,
 } from '../config/standards.ts'
 import { EXIT, GateError } from '../gate.ts'
+import { excludeMatcher, type Excluded } from '../config/exclude.ts'
+import { listRegularFiles } from '../files.ts'
 import { extractBinary, platformTool, verifiedArchive } from '../native-tool.ts'
 import {
   MAX_DETAILS_CHARS,
@@ -171,7 +173,11 @@ async function resolveAnalyzer(
   return binary
 }
 
-/** cccc's config from the `codequality` section over the default languages, with the exclude list and cccc's own exclusions. */
+/**
+ * cccc's config from the `codequality` section over the default languages, with cccc's own exclusions.
+ * The shared `exclude` list is applied to the file list instead: cccc also matches each pattern
+ * against the bare file name and doesn't extend a directory pattern to its contents.
+ */
 function ccccConfig(standards: Standards): string {
   const data = section(standards, SECTION.codequality, OWNED_KEYS)
   const unknown = Object.keys(data).find((key) => !CCCC_KEYS.has(key))
@@ -180,7 +186,7 @@ function ccccConfig(standards: Standards): string {
       `${standards.path}: "codequality.${unknown}" is not a cccc setting standards passes on (${Array.from(CCCC_KEYS).join(', ')}).`,
     )
   const config = Object.assign({ languages: DEFAULT_LANGUAGES }, data, {
-    exclude: excludedFor(standards, SECTION.codequality).concat(BUILT_IN_EXCLUDE),
+    exclude: BUILT_IN_EXCLUDE,
   })
   return `${stringify(config)}\n`
 }
@@ -189,11 +195,15 @@ async function scanDirectory(
   binary: string,
   directory: string,
   config: string,
+  excluded: Excluded,
   signal: AbortSignal,
 ): Promise<Report> {
+  const files = listRegularFiles(directory).filter((file) => !excluded(file))
+  if (files.length === 0)
+    throw new GateError(`the top-level "exclude" leaves no files to analyze in ${directory}.`)
   const { stdout, stderr } = await runCommand(
     binary,
-    ['--config', config, '--no-cache', '--jobs', '4', '.'],
+    ['--config', config, '--no-cache', '--jobs', '4', '--'].concat(files),
     directory,
     signal,
   )
@@ -220,6 +230,7 @@ async function compareBase<T>(
   binary: string,
   root: string,
   config: string,
+  excluded: Excluded,
   mergeBase: string,
   signal: AbortSignal,
   inspect: (report: Report, checkout: string) => Promise<T>,
@@ -235,7 +246,7 @@ async function compareBase<T>(
       root,
       signal,
     )
-    const report = await scanDirectory(binary, checkout, config, signal)
+    const report = await scanDirectory(binary, checkout, config, excluded, signal)
     result = { report, inspected: await inspect(report, checkout) }
   } catch (error) {
     errors.push(error instanceof Error ? error.message : String(error))
@@ -314,7 +325,8 @@ async function executeCodequality(
   const binary = await resolveAnalyzer(expectedVersion, root, tempDir, signal)
   const config = join(tempDir, 'cccc.toml')
   await writeFile(config, ccccConfig(standards))
-  const current = await scanDirectory(binary, root, config, signal)
+  const excluded = excludeMatcher(excludedFor(standards, SECTION.codequality))
+  const current = await scanDirectory(binary, root, config, excluded, signal)
 
   let comparison: Comparison | undefined
   if (metadata !== undefined) {
@@ -323,6 +335,7 @@ async function executeCodequality(
       binary,
       root,
       config,
+      excluded,
       metadata.mergeBase,
       signal,
       (report, checkout) => {
