@@ -595,6 +595,54 @@ fn managed_mode_enforces_scope_only_config_mixed_projects_and_per_lang_completen
 }
 
 #[test]
+fn config_root_applies_gitignore_files_above_the_scan_root() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    let write = |path: &str, text: &str| {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    };
+    // Staged copies the package build writes, ignored by the repository root, plus a sibling the
+    // rule must not reach and a nested negation that keeps one file in scope.
+    write(
+        ".gitignore",
+        "packages/app/staged/\npackages/app/gen/*\n!packages/app/gen/kept.ts\n",
+    );
+    write(
+        "packages/app/tsconfig.json",
+        r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+    );
+    write("packages/app/src/main.ts", "export const main = 1;\n");
+    write("packages/app/staged/copy.ts", "export const copy = 1;\n");
+    write(
+        "packages/app/staged-not/real.ts",
+        "export const real = 1;\n",
+    );
+    write("packages/app/gen/dropped.ts", "export const dropped = 1;\n");
+    write("packages/app/gen/kept.ts", "export const kept = 1;\n");
+    let scratch = tempdir().unwrap();
+    let config = scratch.path().join("structure-lint.toml");
+    std::fs::write(&config, "ignore = []\n").unwrap();
+    let output = bin()
+        .arg(root.join("packages/app"))
+        .args(["--managed", "--lang", "ts", "--json", "--config"])
+        .arg(&config)
+        .arg("--config-root")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["files"], 3, "{report}");
+}
+
+#[test]
 fn config_root_matches_ignores_against_repo_paths_with_segment_bound_globs() {
     let repo = tempdir().unwrap();
     let root = repo.path();

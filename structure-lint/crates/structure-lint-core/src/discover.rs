@@ -199,6 +199,9 @@ impl IgnoreFilter {
     ) -> Result<Self, DiscoverError> {
         let mut filter = Self::build_globs(patterns, base.is_some())?;
         let mut gitignores = Vec::new();
+        if let Some(prefix) = base {
+            collect_ancestor_gitignores(root, prefix, &mut gitignores);
+        }
         collect_repo_gitignores(root, &mut gitignores);
         gitignores.sort_by(|a, b| {
             b.0.components()
@@ -286,6 +289,20 @@ impl IgnoreFilter {
             }
         }
         false
+    }
+}
+
+/// The `.gitignore` files in the directories between the config root and the scan root, when the
+/// scan root lies `base` below the config root. A scan of a subdirectory then honors the same
+/// repository rules as a scan of the whole tree.
+fn collect_ancestor_gitignores(root: &Path, base: &str, out: &mut Vec<(PathBuf, Gitignore)>) {
+    let depth = Path::new(base).components().count();
+    for dir in root.ancestors().skip(1).take(depth) {
+        let gi_path = dir.join(".gitignore");
+        if gi_path.is_file() {
+            let (gi, _err) = Gitignore::new(&gi_path);
+            out.push((dir.to_path_buf(), gi));
+        }
     }
 }
 
