@@ -745,6 +745,7 @@ fn config_flags_fail_closed() {
     for (projects, expected) in [
         ("/packages/app", "is absolute"),
         ("packages/lib/../app", "contains \"..\""),
+        ("  ", "must not be empty"),
     ] {
         let bad = root.join("bad.toml");
         std::fs::write(&bad, format!("projects = [\"{projects}\"]\n")).unwrap();

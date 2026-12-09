@@ -310,6 +310,9 @@ fn posix_path(path: &Path) -> Result<String, String> {
 /// Entries are plain relative paths: absolute paths and `..` would name a different file once rebased.
 fn rebase_project(entry: &str, base: &str) -> Result<Option<String>, String> {
     let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return Err("explicit project entry must not be empty".to_string());
+    }
     if trimmed.starts_with('/') {
         return Err(format!(
             "project \"{entry}\" is absolute; --config paths are relative to --config-root"
