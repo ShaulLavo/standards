@@ -131,6 +131,69 @@ fn f7b_partial_cover_and_configless_nested_root_admit_loose_sources() {
 }
 
 #[test]
+fn file_ignore_preserves_nested_project_discovery() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("structure-lint.toml", r#"ignore = ["pkg/sub/x.ts"]"#),
+            ("tsconfig.json", r#"{"files":["root.ts"]}"#),
+            ("root.ts", "export const root = 1;\n"),
+            ("pkg/sub/tsconfig.json", "{}"),
+            ("pkg/sub/x.ts", "export const ignored = 1;\n"),
+            (
+                "pkg/sub/a/a.ts",
+                "import { b } from '../b/b';\nexport const a = () => b();\n",
+            ),
+            (
+                "pkg/sub/b/b.ts",
+                "import { a } from '../a/a';\nexport const b = () => a();\n",
+            ),
+        ],
+    );
+
+    let (_, outcome) = run_ts(dir.path()).unwrap();
+    assert_eq!(outcome.exit_code, EXIT_FINDINGS);
+    assert_eq!(outcome.report.files, 3);
+    assert_eq!(outcome.report.findings[0].rule, "module-cycle");
+
+    write_files(
+        dir.path(),
+        &[("structure-lint.toml", r#"ignore = ["pkg/sub/**"]"#)],
+    );
+    let (_, outcome) = run_ts(dir.path()).unwrap();
+    assert_eq!(outcome.exit_code, EXIT_CLEAN);
+    assert_eq!(outcome.report.files, 1);
+}
+
+#[test]
+fn ignored_manifests_do_not_configure_loose_sources_or_their_imports() {
+    for manifest in ["pkg/staged/tsconfig.json", "pkg/staged/jsconfig.json"] {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (manifest, "{not valid JSON}"),
+                (
+                    "pkg/staged/a.ts",
+                    "import { b } from './b';\nexport const a = b;\n",
+                ),
+                ("pkg/staged/b.ts", "export const b = 1;\n"),
+            ],
+        );
+        let err = run_ts(dir.path()).unwrap_err();
+        assert!(err.contains(manifest), "unexpected error: {err}");
+
+        let config = format!("ignore = [\"{manifest}\"]\n");
+        write_files(dir.path(), &[("structure-lint.toml", &config)]);
+        let (_, outcome) = run_ts(dir.path()).unwrap();
+        assert_eq!(outcome.exit_code, EXIT_CLEAN);
+        assert_eq!(outcome.report.files, 2);
+        assert_eq!(outcome.report.unresolved_internal, 0);
+    }
+}
+
+#[test]
 fn nuxt4_parent_relative_include_and_sfc_resolution() {
     let dir = tempdir().unwrap();
     write_files(
@@ -576,6 +639,34 @@ fn dangling_tsconfig_symlink_fails_closed() {
         err.contains("cannot read tsconfig"),
         "dangling tsconfig symlink must fail closed: {err}"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn discovered_tsconfig_symlink_respects_ignores_on_its_target() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("pkg/skipped/tsconfig.json", "{invalid JSON}"),
+            ("src/a.ts", "export const a = 1;\n"),
+        ],
+    );
+    std::os::unix::fs::symlink(
+        "pkg/skipped/tsconfig.json",
+        dir.path().join("tsconfig.json"),
+    )
+    .unwrap();
+    let err = run_ts(dir.path()).unwrap_err();
+    assert!(err.contains("invalid JSON"), "unexpected error: {err}");
+
+    write_files(
+        dir.path(),
+        &[("structure-lint.toml", r#"ignore = ["pkg/skipped/**"]"#)],
+    );
+    let (_, outcome) = run_ts(dir.path()).unwrap();
+    assert_eq!(outcome.exit_code, EXIT_CLEAN);
+    assert_eq!(outcome.report.files, 1);
 }
 
 #[test]

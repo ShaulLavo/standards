@@ -6,10 +6,12 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use structure_lint_core::config::Config;
 use structure_lint_core::discover::{
-    IgnoreFilter, is_excluded_rel_path, is_skip_dir_name, normalize_rel_path,
+    IgnoreFilter, is_excluded_rel_dir, is_excluded_rel_path, is_skip_dir_name, normalize_rel_path,
 };
 use structure_lint_core::engine::ScanError;
 use toml::Value;
+
+const CARGO_MANIFEST: &str = "Cargo.toml";
 
 #[derive(Debug, Clone)]
 pub struct CrateTarget {
@@ -91,7 +93,7 @@ fn resolve_explicit_manifests(root: &Path, projects: &[String]) -> Result<Vec<Pa
     for entry in projects {
         let candidate = root.join(entry);
         let manifest_path = if candidate.is_dir() {
-            candidate.join("Cargo.toml")
+            candidate.join(CARGO_MANIFEST)
         } else {
             candidate
         };
@@ -104,7 +106,7 @@ fn resolve_explicit_manifests(root: &Path, projects: &[String]) -> Result<Vec<Pa
         let canon = manifest_path.canonicalize().map_err(|err| {
             ScanError::Setup(format!("cannot resolve {}: {err}", manifest_path.display()))
         })?;
-        expand_manifest_entry(&canon, None, true, &mut manifests)?;
+        expand_manifest_entry(&canon, None, &mut manifests)?;
     }
     Ok(manifests.into_iter().collect())
 }
@@ -118,7 +120,7 @@ fn auto_discover_manifests(root: &Path, filter: &IgnoreFilter) -> Result<Vec<Pat
         if is_excluded_by_workspace(&manifest, &ws_excludes) {
             continue;
         }
-        expand_manifest_entry(&manifest, Some((root, filter)), false, &mut resolved)?;
+        expand_manifest_entry(&manifest, Some((root, filter)), &mut resolved)?;
     }
     Ok(resolved.into_iter().collect())
 }
@@ -180,14 +182,11 @@ fn discover_dir_manifest(
     dir: &Path,
     filter: &IgnoreFilter,
 ) -> Result<Option<PathBuf>, ScanError> {
-    let manifest = dir.join("Cargo.toml");
+    let manifest = dir.join(CARGO_MANIFEST);
     if manifest.symlink_metadata().is_err() {
         return Ok(None);
     }
-    let is_ignored = normalize_rel_path(root, &manifest)
-        .map_err(|err| ScanError::Setup(err.to_string()))?
-        .is_some_and(|rel| filter.is_ignored(&rel));
-    if is_ignored {
+    if is_manifest_filtered(&manifest, Some((root, filter)))? {
         return Ok(None);
     }
     if !manifest.is_file() {
@@ -245,22 +244,21 @@ fn should_skip_manifest_dir(
     else {
         return Ok(false);
     };
-    Ok(is_excluded_rel_path(&format!("{rel}/lib.rs"), filter))
+    Ok(is_excluded_rel_dir(&rel))
 }
 
 /// Returns true when an explicit `structure-lint.toml` `projects` entry belongs to the Rust frontend.
 pub fn owns_explicit_project(root: &Path, entry: &str) -> bool {
     let candidate = root.join(entry);
-    if Path::new(entry).file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
+    if Path::new(entry).file_name().and_then(|n| n.to_str()) == Some(CARGO_MANIFEST) {
         return true;
     }
-    candidate.is_dir() && candidate.join("Cargo.toml").symlink_metadata().is_ok()
+    candidate.is_dir() && candidate.join(CARGO_MANIFEST).symlink_metadata().is_ok()
 }
 
 fn expand_manifest_entry(
     manifest_path: &Path,
     filter_ctx: Option<(&Path, &IgnoreFilter)>,
-    explicit: bool,
     out: &mut BTreeSet<PathBuf>,
 ) -> Result<(), ScanError> {
     let table = parse_cargo_toml(manifest_path)?;
@@ -277,21 +275,13 @@ fn expand_manifest_entry(
     let ws_dep_paths = collect_workspace_dep_paths(workspace);
     let members = string_array(workspace.get("members"));
     for member_pat in members {
-        expand_workspace_member(
-            ws_dir,
-            &member_pat,
-            &excludes,
-            filter_ctx,
-            explicit,
-            &mut ws_members,
-        )?;
+        expand_workspace_member(ws_dir, &member_pat, &excludes, filter_ctx, &mut ws_members)?;
     }
     expand_implicit_path_members(
         ws_dir,
         &excludes,
         &ws_dep_paths,
         filter_ctx,
-        explicit,
         &mut ws_members,
     )?;
     for member in ws_members {
@@ -322,7 +312,6 @@ struct WorkspaceExpandCtx<'a> {
     excludes: &'a GlobSet,
     ws_dep_paths: &'a FxHashMap<String, String>,
     filter_ctx: Option<(&'a Path, &'a IgnoreFilter)>,
-    explicit: bool,
 }
 
 /// Expands implicit Cargo workspace members referenced via direct or inherited (`workspace = true`)
@@ -332,7 +321,6 @@ fn expand_implicit_path_members(
     excludes: &GlobSet,
     ws_dep_paths: &FxHashMap<String, String>,
     filter_ctx: Option<(&Path, &IgnoreFilter)>,
-    explicit: bool,
     members: &mut Vec<PathBuf>,
 ) -> Result<(), ScanError> {
     let ctx = WorkspaceExpandCtx {
@@ -340,7 +328,6 @@ fn expand_implicit_path_members(
         excludes,
         ws_dep_paths,
         filter_ctx,
-        explicit,
     };
     let mut seen: FxHashSet<PathBuf> = members.iter().cloned().collect();
     let mut cursor = 0usize;
@@ -362,13 +349,8 @@ fn expand_single_manifest_path_deps(
     let table = parse_cargo_toml(current)?;
     let pkg_dir = current.parent().expect("manifest has parent dir");
     for dep_dir in collect_local_path_deps(&table, pkg_dir, ctx.ws_dir, ctx.ws_dep_paths) {
-        let Some(canon) = resolve_implicit_member_manifest(
-            ctx.ws_dir,
-            &dep_dir,
-            ctx.excludes,
-            ctx.filter_ctx,
-            ctx.explicit,
-        )?
+        let Some(canon) =
+            resolve_implicit_member_manifest(ctx.ws_dir, &dep_dir, ctx.excludes, ctx.filter_ctx)?
         else {
             continue;
         };
@@ -384,7 +366,6 @@ fn resolve_implicit_member_manifest(
     dep_dir: &Path,
     excludes: &GlobSet,
     filter_ctx: Option<(&Path, &IgnoreFilter)>,
-    explicit: bool,
 ) -> Result<Option<PathBuf>, ScanError> {
     let Ok(rel_to_ws) = dep_dir.strip_prefix(ws_dir) else {
         return Ok(None);
@@ -396,18 +377,15 @@ fn resolve_implicit_member_manifest(
     if excludes.is_match(&rel_str) {
         return Ok(None);
     }
-    if !explicit && is_dir_filtered(dep_dir, filter_ctx)? {
+    let manifest = dep_dir.join(CARGO_MANIFEST);
+    if is_manifest_filtered(&manifest, filter_ctx)? {
         return Ok(None);
     }
-    let manifest = dep_dir.join("Cargo.toml");
     if manifest.symlink_metadata().is_err() {
         return Err(ScanError::Setup(format!(
             "workspace path dependency missing Cargo.toml at {}",
             manifest.display()
         )));
-    }
-    if !explicit && is_manifest_filtered(&manifest, filter_ctx)? {
-        return Ok(None);
     }
     if !manifest.is_file() {
         return Err(ScanError::Setup(format!(
@@ -492,7 +470,6 @@ fn expand_workspace_member(
     pattern: &str,
     excludes: &GlobSet,
     filter_ctx: Option<(&Path, &IgnoreFilter)>,
-    explicit: bool,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), ScanError> {
     let matched_dirs = resolve_member_dirs(ws_dir, pattern)?;
@@ -503,9 +480,7 @@ fn expand_workspace_member(
         )));
     }
     for dir in matched_dirs {
-        if let Some(canon) =
-            resolve_member_manifest(ws_dir, &dir, pattern, excludes, filter_ctx, explicit)?
-        {
+        if let Some(canon) = resolve_member_manifest(ws_dir, &dir, pattern, excludes, filter_ctx)? {
             out.push(canon);
         }
     }
@@ -518,23 +493,18 @@ fn resolve_member_manifest(
     pattern: &str,
     excludes: &GlobSet,
     filter_ctx: Option<(&Path, &IgnoreFilter)>,
-    explicit: bool,
 ) -> Result<Option<PathBuf>, ScanError> {
     let rel_to_ws = dir.strip_prefix(ws_dir).unwrap_or(dir);
     let rel_str = rel_to_ws.to_string_lossy().replace('\\', "/");
     if excludes.is_match(&rel_str) {
         return Ok(None);
     }
-    if !explicit && is_dir_filtered(dir, filter_ctx)? {
-        return Ok(None);
-    }
-    let member_manifest = dir.join("Cargo.toml");
-    let has_entry = member_manifest.symlink_metadata().is_ok();
-    if !explicit && has_entry && is_manifest_filtered(&member_manifest, filter_ctx)? {
+    let member_manifest = dir.join(CARGO_MANIFEST);
+    if is_manifest_filtered(&member_manifest, filter_ctx)? {
         return Ok(None);
     }
     if !member_manifest.is_file() {
-        if has_entry {
+        if member_manifest.symlink_metadata().is_ok() {
             return Err(ScanError::Setup(format!(
                 "Cargo workspace member \"{pattern}\" has unreadable or broken symlink Cargo.toml at {}",
                 member_manifest.display()
@@ -545,9 +515,6 @@ fn resolve_member_manifest(
             member_manifest.display()
         )));
     }
-    if !explicit && is_manifest_filtered(&member_manifest, filter_ctx)? {
-        return Ok(None);
-    }
     let canon = member_manifest.canonicalize().map_err(|err| {
         ScanError::Setup(format!(
             "cannot canonicalize {}: {err}",
@@ -557,27 +524,6 @@ fn resolve_member_manifest(
     Ok(Some(canon))
 }
 
-fn is_dir_filtered(
-    dir: &Path,
-    filter_ctx: Option<(&Path, &IgnoreFilter)>,
-) -> Result<bool, ScanError> {
-    let Some((root, filter)) = filter_ctx else {
-        return Ok(false);
-    };
-    let Ok(rel_path) = dir.strip_prefix(root) else {
-        return Ok(false);
-    };
-    if filter.is_ignored_path_with_kind(rel_path, true) {
-        return Ok(true);
-    }
-    let Some(rel) =
-        normalize_rel_path(root, dir).map_err(|err| ScanError::Setup(err.to_string()))?
-    else {
-        return Ok(false);
-    };
-    Ok(is_excluded_rel_path(&format!("{rel}/Cargo.toml"), filter))
-}
-
 fn is_manifest_filtered(
     manifest: &Path,
     filter_ctx: Option<(&Path, &IgnoreFilter)>,
@@ -585,6 +531,12 @@ fn is_manifest_filtered(
     let Some((root, filter)) = filter_ctx else {
         return Ok(false);
     };
+    if manifest
+        .strip_prefix(root)
+        .is_ok_and(|rel| filter.is_ignored_path(rel))
+    {
+        return Ok(true);
+    }
     let Some(rel) =
         normalize_rel_path(root, manifest).map_err(|err| ScanError::Setup(err.to_string()))?
     else {

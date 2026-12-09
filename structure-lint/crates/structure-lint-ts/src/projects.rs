@@ -11,10 +11,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use structure_lint_core::config::Config;
 use structure_lint_core::discover::{
-    IgnoreFilter, SKIP_DIRS, has_generated_header, is_excluded_rel_path, normalize_rel_path,
-    walk_product_files_matching,
+    IgnoreFilter, SKIP_DIRS, has_generated_header, is_excluded_rel_dir, is_excluded_rel_path,
+    normalize_rel_path, walk_product_files_matching,
 };
 use structure_lint_core::engine::ScanError;
+
+const TSCONFIG: &str = "tsconfig.json";
+const JSCONFIG: &str = "jsconfig.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PathPattern {
@@ -90,10 +93,10 @@ pub struct ProjectPlan {
     pub seeds: Vec<PathBuf>,
     /// All known `compilerOptions.paths` patterns across projects and enclosing configs.
     pub path_patterns: Vec<PathPattern>,
-    /// Cached per-project resolvers (`TsconfigDiscovery::Manual`), borrowed resolvers (`References::Disabled`), and one `Auto` resolver.
+    /// Cached per-project resolvers, borrowed resolvers without references, and a configless fallback.
     manual_resolvers: Vec<Resolver>,
     borrowed_project_resolvers: Vec<Resolver>,
-    auto_resolver: Resolver,
+    configless_resolver: Resolver,
     /// Validated enclosing / solution configs available for loose files and ancestor alias borrowing.
     extra_contexts: Vec<ExtraConfigContext>,
     extra_by_config: FxHashMap<PathBuf, usize>,
@@ -229,7 +232,7 @@ impl ProjectPlan {
             .iter()
             .map(|proj| build_resolver(Some(proj.config_path.clone()), false))
             .collect();
-        let auto_resolver = build_resolver(None, true);
+        let configless_resolver = build_resolver(None, false);
 
         Ok(Self {
             projects,
@@ -240,7 +243,7 @@ impl ProjectPlan {
             path_patterns: pattern_set.into_iter().collect(),
             manual_resolvers,
             borrowed_project_resolvers,
-            auto_resolver,
+            configless_resolver,
             extra_contexts,
             extra_by_config,
             file_extra_context: FxHashMap::default(),
@@ -251,11 +254,15 @@ impl ProjectPlan {
     /// Validates and binds enclosing `tsconfig.json` / `jsconfig.json` contexts for every admitted
     /// file: unowned files fail closed on their nearest enclosing config, and all ancestor configs
     /// above any file are indexed for alias borrowing independently of seed ownership.
-    pub fn ensure_file_context(&mut self, abs_file: &Path) -> Result<(), ScanError> {
+    pub fn ensure_file_context(
+        &mut self,
+        abs_file: &Path,
+        filter: &IgnoreFilter,
+    ) -> Result<(), ScanError> {
         let Some(dir) = abs_file.parent() else {
             return Ok(());
         };
-        let enclosing = self.find_enclosing_configs(dir)?;
+        let enclosing = self.find_enclosing_configs(dir, filter)?;
         if enclosing.is_empty() {
             return Ok(());
         }
@@ -316,10 +323,15 @@ impl ProjectPlan {
         Ok(ctx_idx)
     }
 
-    fn find_enclosing_configs(&mut self, start_dir: &Path) -> Result<Vec<PathBuf>, ScanError> {
+    fn find_enclosing_configs(
+        &mut self,
+        start_dir: &Path,
+        filter: &IgnoreFilter,
+    ) -> Result<Vec<PathBuf>, ScanError> {
         if let Some(cached) = self.enclosing_configs_by_dir.get(start_dir) {
             return Ok(cached.clone());
         }
+        let glob_root = filter.configured_glob_root();
         let mut found: Vec<PathBuf> = Vec::new();
         let mut cur = Some(start_dir);
         while let Some(dir) = cur {
@@ -327,10 +339,14 @@ impl ProjectPlan {
                 found.extend(cached.iter().cloned());
                 break;
             }
-            if let Some(cfg) = read_dir_tsconfig(dir)? {
+            if let Some(cfg) = read_dir_tsconfig(dir, filter)? {
                 found.push(cfg);
             }
-            if dir.join(".git").exists() {
+            let at_boundary = match glob_root {
+                Some(root) => dir == root,
+                None => dir.join(".git").exists(),
+            };
+            if at_boundary {
                 break;
             }
             cur = dir.parent();
@@ -357,7 +373,7 @@ impl ProjectPlan {
         if let Some(&idx) = self.file_extra_context.get(file) {
             return &self.extra_contexts[idx].resolver;
         }
-        &self.auto_resolver
+        &self.configless_resolver
     }
 
     /// Borrowed resolvers for alias fallback: co-listing projects plus alias-bearing ancestor configs.
@@ -416,13 +432,13 @@ fn build_resolver(manual_tsconfig: Option<PathBuf>, allow_references: bool) -> R
     } else {
         TsconfigReferences::Disabled
     };
-    let tsconfig = match manual_tsconfig {
-        Some(config_file) => Some(TsconfigDiscovery::Manual(TsconfigOptions {
+    // Only use configs selected by ProjectPlan, so the resolver can't rediscover an ignored one.
+    let tsconfig = manual_tsconfig.map(|config_file| {
+        TsconfigDiscovery::Manual(TsconfigOptions {
             config_file,
             references,
-        })),
-        None => Some(TsconfigDiscovery::Auto),
-    };
+        })
+    });
     Resolver::new(ResolveOptions {
         extensions: vec![
             ".ts".into(),
@@ -484,8 +500,7 @@ pub fn owns_explicit_project(root: &Path, entry: &str) -> bool {
 }
 
 fn dir_has_ts_config(dir: &Path) -> bool {
-    dir.join("tsconfig.json").symlink_metadata().is_ok()
-        || dir.join("jsconfig.json").symlink_metadata().is_ok()
+    dir.join(TSCONFIG).symlink_metadata().is_ok() || dir.join(JSCONFIG).symlink_metadata().is_ok()
 }
 
 fn is_jsonc_object_file(path: &Path) -> bool {
@@ -513,11 +528,11 @@ fn resolve_config_entry(path: &Path) -> Result<PathBuf, ScanError> {
 }
 
 fn resolve_dir_config_target(dir: &Path) -> PathBuf {
-    let ts = dir.join("tsconfig.json");
+    let ts = dir.join(TSCONFIG);
     if ts.symlink_metadata().is_ok() {
         return ts;
     }
-    let js = dir.join("jsconfig.json");
+    let js = dir.join(JSCONFIG);
     if js.symlink_metadata().is_ok() {
         return js;
     }
@@ -531,16 +546,17 @@ fn discover_tsconfigs(root: &Path, filter: &IgnoreFilter) -> Result<Vec<PathBuf>
     Ok(found)
 }
 
-fn read_dir_tsconfig(dir: &Path) -> Result<Option<PathBuf>, ScanError> {
-    for candidate in ["tsconfig.json", "jsconfig.json"] {
+fn read_dir_tsconfig(dir: &Path, filter: &IgnoreFilter) -> Result<Option<PathBuf>, ScanError> {
+    for candidate in [TSCONFIG, JSCONFIG] {
         let p = dir.join(candidate);
-        if fs::symlink_metadata(&p).is_ok() {
-            let canon = p.canonicalize().map_err(|err| {
-                ScanError::Setup(format!("cannot read tsconfig {}: {err}", p.display()))
-            })?;
-            if canon.is_file() {
-                return Ok(Some(canon));
-            }
+        if p.symlink_metadata().is_err() || filter.is_ignored_absolute_path(&p) {
+            continue;
+        }
+        let canon = p.canonicalize().map_err(|err| {
+            ScanError::Setup(format!("cannot read tsconfig {}: {err}", p.display()))
+        })?;
+        if (canon == p || !filter.is_ignored_absolute_path(&canon)) && canon.is_file() {
+            return Ok(Some(canon));
         }
     }
     Ok(None)
@@ -552,7 +568,7 @@ fn walk_tsconfigs(
     filter: &IgnoreFilter,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), ScanError> {
-    if let Some(canon) = read_dir_tsconfig(dir)? {
+    if let Some(canon) = read_dir_tsconfig(dir, filter)? {
         out.push(canon);
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -574,7 +590,7 @@ fn walk_tsconfigs(
             continue;
         }
         if let Ok(Some(rel)) = normalize_rel_path(root, &path)
-            && is_excluded_rel_path(&format!("{rel}/x.ts"), filter)
+            && is_excluded_rel_dir(&rel)
         {
             continue;
         }
@@ -680,7 +696,7 @@ fn expand_project(
     let is_jsconfig = canon
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "jsconfig.json");
+        .is_some_and(|n| n == JSCONFIG);
 
     let explicit_empty_files = merged
         .files
@@ -929,7 +945,7 @@ fn resolve_extends_spec(dir: &Path, spec: &str) -> Result<PathBuf, ScanError> {
         if !spec.ends_with(".json") {
             candidates.push(dir.join(format!("{spec}.json")));
         }
-        candidates.push(base.join("tsconfig.json"));
+        candidates.push(base.join(TSCONFIG));
         for candidate in candidates {
             if candidate.is_file() {
                 return candidate.canonicalize().map_err(|err| {

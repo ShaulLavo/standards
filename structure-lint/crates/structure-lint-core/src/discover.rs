@@ -206,7 +206,7 @@ impl IgnoreFilter {
                 .cmp(&a.0.components().count())
                 .then_with(|| a.0.cmp(&b.0))
         });
-        filter.base = base.filter(|prefix| !prefix.is_empty()).map(PathBuf::from);
+        filter.base = base.map(PathBuf::from);
         filter.root = Some(root.to_path_buf());
         filter.gitignores = gitignores;
         Ok(filter)
@@ -229,16 +229,41 @@ impl IgnoreFilter {
     pub fn is_ignored_path_with_kind(&self, rel: &Path, is_dir: bool) -> bool {
         let based;
         let matched = match &self.base {
-            Some(base) => {
+            Some(base) if !base.as_os_str().is_empty() => {
                 based = base.join(rel);
                 based.as_path()
             }
-            None => rel,
+            _ => rel,
         };
-        if self.globs.is_match(matched) {
+        self.matches_config_globs(matched) || self.matches_repo_gitignore(rel, is_dir)
+    }
+
+    /// The explicit `--config-root`, when configured, even if it equals the scan root.
+    pub fn configured_glob_root(&self) -> Option<&Path> {
+        let root = self.root.as_deref()?;
+        let base = self.base.as_deref()?;
+        root.ancestors().nth(base.components().count())
+    }
+
+    /// A discovered file can be outside the scan root but inside the configured glob root.
+    /// Repo `.gitignore` rules still apply only within the scan root.
+    pub fn is_ignored_absolute_path(&self, path: &Path) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        if let Ok(rel) = path.strip_prefix(root) {
+            return self.is_ignored_path(rel);
+        }
+        self.configured_glob_root()
+            .and_then(|glob_root| path.strip_prefix(glob_root).ok())
+            .is_some_and(|rel| self.matches_config_globs(rel))
+    }
+
+    fn matches_config_globs(&self, rel: &Path) -> bool {
+        if self.globs.is_match(rel) {
             return true;
         }
-        let mut cur = matched.parent();
+        let mut cur = rel.parent();
         while let Some(parent) = cur {
             if parent.as_os_str().is_empty() {
                 break;
@@ -248,7 +273,7 @@ impl IgnoreFilter {
             }
             cur = parent.parent();
         }
-        self.matches_repo_gitignore(rel, is_dir)
+        false
     }
 
     fn matches_repo_gitignore(&self, rel: &Path, is_dir: bool) -> bool {
@@ -278,11 +303,8 @@ impl IgnoreFilter {
                 continue;
             }
             let matched = gi.matched(abs, is_dir);
-            if matched.is_ignore() {
-                return true;
-            }
-            if matched.is_whitelist() {
-                return false;
+            if !matched.is_none() {
+                return matched.is_ignore();
             }
         }
         false
@@ -359,6 +381,11 @@ pub fn normalize_rel_path(root: &Path, path: &Path) -> Result<Option<String>, Di
 
 pub fn is_skip_dir_name(name: &str) -> bool {
     SKIP_DIRS.contains(&name) || (name.starts_with('.') && name != ".")
+}
+
+pub fn is_excluded_rel_dir(rel_posix: &str) -> bool {
+    let dirs: Vec<&str> = rel_posix.split('/').collect();
+    is_excluded_dir_chain(&dirs, "")
 }
 
 pub fn is_excluded_rel_path(rel_posix: &str, filter: &IgnoreFilter) -> bool {
@@ -577,7 +604,8 @@ where
         let Ok(rel_path) = entry.path().strip_prefix(&root_owned) else {
             return false;
         };
-        if filter_clone.is_ignored_path(rel_path) {
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        if filter_clone.is_ignored_path_with_kind(rel_path, is_dir) {
             return false;
         }
         let rel = match normalize_rel_path(&root_owned, entry.path()) {
@@ -585,11 +613,7 @@ where
             Ok(None) => return false,
             Err(_) => return true,
         };
-        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-            let dirs: Vec<&str> = rel.split('/').collect();
-            return !is_excluded_dir_chain(&dirs, "");
-        }
-        true
+        !is_dir || !is_excluded_rel_dir(&rel)
     });
 
     let mut out = Vec::new();
@@ -643,6 +667,23 @@ mod tests {
         assert!(!has_generated_header_str(
             "// Normal helper for generating reports\nexport function run() {}"
         ));
+    }
+
+    #[test]
+    fn directory_matching_does_not_promote_child_ignores() {
+        let filter = IgnoreFilter::build_globs(
+            &[
+                "pkg/one/x.ts".to_string(),
+                "pkg/two/".to_string(),
+                "pkg/three/**".to_string(),
+            ],
+            true,
+        )
+        .unwrap();
+        assert!(!filter.is_ignored_path_with_kind(Path::new("pkg/one"), true));
+        assert!(filter.is_ignored_path_with_kind(Path::new("pkg/two"), true));
+        assert!(!filter.is_ignored_path_with_kind(Path::new("pkg/three"), true));
+        assert!(filter.is_ignored_path(Path::new("pkg/three/x.ts")));
     }
 
     #[test]

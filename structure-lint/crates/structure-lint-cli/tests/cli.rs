@@ -595,6 +595,110 @@ fn managed_mode_enforces_scope_only_config_mixed_projects_and_per_lang_completen
 }
 
 #[test]
+fn config_root_filters_ancestor_tsconfig_without_inheriting_gitignore() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    std::fs::create_dir(root.join("app")).unwrap();
+    std::fs::write(root.join("app/main.ts"), "export const main = 1;\n").unwrap();
+    std::fs::write(root.join("tsconfig.json"), "{invalid JSON}").unwrap();
+    std::fs::write(root.join(".gitignore"), "tsconfig.json\napp/main.ts\n").unwrap();
+    let config = root.join("structure-lint.toml");
+    let scan = || {
+        bin()
+            .arg(root.join("app"))
+            .args(["--managed", "--lang", "ts", "--json", "--config"])
+            .arg(&config)
+            .arg("--config-root")
+            .arg(root)
+            .output()
+            .unwrap()
+    };
+
+    std::fs::write(&config, "").unwrap();
+    let unfiltered = scan();
+    assert_eq!(unfiltered.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unfiltered.stderr).contains("invalid JSON"));
+
+    std::fs::write(&config, r#"ignore = ["tsconfig.json"]"#).unwrap();
+    let filtered = scan();
+    assert_eq!(
+        filtered.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&filtered.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    assert_eq!(report["files"], 1);
+}
+
+#[test]
+fn config_root_discovers_parent_tsconfig_across_nested_git_root() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    let app = root.join("app");
+    let config = root.join("structure-lint.toml");
+    std::fs::create_dir_all(app.join("a")).unwrap();
+    std::fs::create_dir_all(app.join("b")).unwrap();
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"paths":{"@demo/*":["./app/*"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("a/a.ts"),
+        "import { b } from '@demo/b/b';\nexport const a = () => b();\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("b/b.ts"),
+        "import { a } from '@demo/a/a';\nexport const b = () => a();\n",
+    )
+    .unwrap();
+    let scan = |glob_root: &std::path::Path| {
+        bin()
+            .arg(&app)
+            .args(["--managed", "--lang", "ts", "--json", "--config"])
+            .arg(&config)
+            .arg("--config-root")
+            .arg(glob_root)
+            .output()
+            .unwrap()
+    };
+
+    std::fs::write(&config, "").unwrap();
+    let active = scan(root);
+    assert_eq!(
+        active.status.code(),
+        Some(1),
+        "{}{}",
+        String::from_utf8_lossy(&active.stdout),
+        String::from_utf8_lossy(&active.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&active.stdout).unwrap();
+    assert_eq!(report["findings"][0]["rule"], "module-cycle");
+
+    let outside_glob_root = scan(&app);
+    assert_eq!(outside_glob_root.status.code(), Some(0));
+
+    std::fs::write(&config, r#"ignore = ["tsconfig.json"]"#).unwrap();
+    let ignored = scan(root);
+    assert_eq!(ignored.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&ignored.stdout).unwrap();
+    assert_eq!(report["files"], 2);
+    assert_eq!(report["findings"], serde_json::json!([]));
+}
+
+#[test]
 fn config_root_matches_ignores_against_repo_paths_with_segment_bound_globs() {
     let repo = tempdir().unwrap();
     let root = repo.path();
