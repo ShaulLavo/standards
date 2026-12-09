@@ -22,6 +22,7 @@ export function patchDynamic(
   Reflect.defineProperty(state, `label${suffix}`, descriptor)
   Object.defineProperties(state, descriptors)
   Object.defineProperties(state, descriptors satisfies PropertyDescriptorMap)
+  Object.defineProperties(state, { [key as string]: descriptor })
   Object.defineProperties(state, { __proto__: null })
   Object.defineProperties(state, { '__proto__': null })
   Object.defineProperties(

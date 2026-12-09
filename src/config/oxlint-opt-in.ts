@@ -20,6 +20,8 @@ export function reflectionOptIn(
     throw new GateError(
       `${path}: unknown restriction ${JSON.stringify(unknown)} in "${SETTING}". Supported: "${REFLECTION}".`,
     )
+  if (new Set(value).size !== value.length)
+    throw new GateError(`${path}: "${SETTING}" contains duplicate restriction names.`)
   if (value.length === 0) return false
   checkRestrictedSyntaxOverride(path, 'oxlint.rules', config.rules)
   const overrides = Array.isArray(config.overrides) ? config.overrides : []
@@ -37,7 +39,13 @@ function checkRestrictedSyntaxOverride(path: string, setting: string, rules: unk
   )
 }
 
-export function addReflectionRestriction(config: Record<string, unknown>): Record<string, unknown> {
+export function addReflectionRestriction(
+  path: string,
+  config: Record<string, unknown>,
+): Record<string, unknown> {
+  const rules = config.rules
+  if (rules !== undefined && !isRecord(rules))
+    throw new GateError(`${path}: "oxlint.rules" must be an object.`)
   const base = readRecord(presetPath('oxlint', 'base.json'))
   const rule = isRecord(base.rules) ? base.rules[RESTRICTED_SYNTAX] : undefined
   if (!Array.isArray(rule) || rule.length < 2)
@@ -47,7 +55,7 @@ export function addReflectionRestriction(config: Record<string, unknown>): Recor
   return {
     ...config,
     rules: {
-      ...(isRecord(config.rules) ? config.rules : {}),
+      ...rules,
       [RESTRICTED_SYNTAX]: rule.concat(reflectionRestriction()),
     },
   }

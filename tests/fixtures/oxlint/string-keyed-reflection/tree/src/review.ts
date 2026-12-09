@@ -12,4 +12,9 @@ export function patch(state: { labels?: string[] }, d: PropertyDescriptor, __pro
   Object.defineProperties(state, { ['__proto__']: d })
   Object.defineProperties(state, { __proto__ })
   state.labels ??= []
+  Object.defineProperties(state, { ['label' as const]: d })
+  window.Reflect.set(state, 'label', true)
+  self.Object.defineProperty(state, 'label', d)
+  Object.defineProperty(state!, 'label', d)
+  Reflect.set(Object.prototype, 'label', 1, state!)
 }

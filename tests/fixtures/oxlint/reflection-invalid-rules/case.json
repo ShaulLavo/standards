@@ -1,0 +1,7 @@
+{
+  "description": "an opt-in does not hide a malformed root rules map",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 2,
+  "stderr": ["\"oxlint.rules\" must be an object"],
+  "git": true
+}

@@ -1,0 +1,7 @@
+{
+  "description": "duplicate opt-ins fail closed",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 2,
+  "stderr": ["\"oxlint.optIn\" contains duplicate restriction names"],
+  "git": true
+}

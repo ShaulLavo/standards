@@ -59,6 +59,7 @@
         "optIn": {
           "type": "array",
           "description": "Optional restrictions added to the default preset. With an opt-in, standards owns the eslint-js/no-restricted-syntax array.",
+          "uniqueItems": true,
           "items": { "enum": ["string-keyed-reflection"] }
         },
         "categories": {

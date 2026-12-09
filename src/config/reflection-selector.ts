@@ -8,7 +8,8 @@ const STATIC_STRING = ':matches(Literal[value=type(string)], TemplateLiteral[exp
 const PROTOTYPE_INITIALIZER =
   "[computed=false][kind='init'][method=false][shorthand=false]:matches([key.type='Identifier'][key.name='__proto__'], [key.type='Literal'][key.value='__proto__'])"
 const DESCRIPTOR_PROPERTY =
-  " > Property:matches([computed=false][key.type='Identifier'], [key.type='Literal'][key.value=type(string)], [key.type='TemplateLiteral'][key.expressions.length=0])" +
+  ' > Property' +
+  matches("[computed=false][key.type='Identifier']", hasUnwrapped('.key', STATIC_STRING)) +
   `:not(${PROTOTYPE_INITIALIZER})`
 
 export function reflectionRestriction(): { selector: string; message: string } {
@@ -37,51 +38,54 @@ function matches(...selectors: readonly string[]): string {
   return `:matches(${selectors.join(', ')})`
 }
 
-function identifier(path: string, name: string): string {
-  return `[${path}.type='Identifier'][${path}.name=${name}]`
+function identifier(prefix: string, name: string): string {
+  return `[${prefix}type='Identifier'][${prefix}name=${name}]`
 }
 
-function staticMember(path: string, name: string): string {
-  const dot = `[${path}.computed=false]${identifier(`${path}.property`, name)}`
-  const quoted = `[${path}.property.type='Literal'][${path}.property.value=${name}]`
-  const template = `[${path}.property.type='TemplateLiteral'][${path}.property.expressions.length=0][${path}.property.quasis.0.value.cooked=${name}]`
+function staticMember(prefix: string, name: string): string {
+  const dot = `[${prefix}computed=false]${identifier(`${prefix}property.`, name)}`
+  const quoted = `[${prefix}property.type='Literal'][${prefix}property.value=${name}]`
+  const template = `[${prefix}property.type='TemplateLiteral'][${prefix}property.expressions.length=0][${prefix}property.quasis.0.value.cooked=${name}]`
   return (
-    `[${path}.type='MemberExpression']` +
-    matches(dot, `[${path}.computed=true]` + matches(quoted, template))
+    `[${prefix}type='MemberExpression']` +
+    matches(dot, `[${prefix}computed=true]` + matches(quoted, template))
   )
 }
 
-function qualified(path: string, host: string, name: string): string {
-  return identifier(`${path}.object`, host) + staticMember(path, name)
+function hostMember(prefix: string, name: string): string {
+  return identifier(`${prefix}object.`, HOST_NAMES) + staticMember(prefix, name)
 }
 
 function method(owner: string, name: string): string {
   const symbol = `'${owner}'`
   return (
-    staticMember('callee', name) +
-    matches(identifier('callee.object', symbol), qualified('callee.object', "'globalThis'", symbol))
+    staticMember('callee.', name) +
+    matches(identifier('callee.object.', symbol), hostMember('callee.object.', symbol))
   )
 }
 
 function exemptArgument(index: number): string {
-  const path = `arguments.${index}`
   const wasm =
-    `[${path}.type='MemberExpression']` +
+    "[type='MemberExpression']" +
+    matches(identifier('object.', "'WebAssembly'"), hostMember('object.', "'WebAssembly'"))
+  return hasArgument(
+    index,
     matches(
-      identifier(`${path}.object`, "'WebAssembly'"),
-      qualified(`${path}.object`, HOST_NAMES, "'WebAssembly'"),
-    )
-  return matches(
-    identifier(path, PLATFORM_NAMES),
-    qualified(path, HOST_NAMES, PLATFORM_NAMES),
-    wasm,
-    staticMember(path, "'prototype'"),
+      identifier('', PLATFORM_NAMES),
+      hostMember('', PLATFORM_NAMES),
+      wasm,
+      staticMember('', "'prototype'"),
+    ),
   )
 }
 
 function hasArgument(index: number, value: string, child = ''): string {
-  // Inside :has(), :not(* *) anchors to the call. Any nested path must follow wrapper .expression edges.
-  const argument = `:not(* *) > .arguments:nth-child(${index + 1})`
+  return hasUnwrapped(`.arguments:nth-child(${index + 1})`, value, child)
+}
+
+function hasUnwrapped(field: string, value: string, child = ''): string {
+  // Inside :has(), :not(* *) anchors to the checked node. Deeper paths must follow wrapper .expression edges.
+  const direct = `:not(* *) > ${field}`
   const wrapped = `.expression${value}:not(* :not(${WRAPPER_TYPES}) *, * * :not(.expression) *)`
-  return `:has(${argument}${value}${child}, ${argument} ${wrapped}${child})`
+  return `:has(${direct}${value}${child}, ${direct} ${wrapped}${child})`
 }

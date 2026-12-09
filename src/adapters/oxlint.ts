@@ -217,7 +217,7 @@ export function writeOxlintConfig(standards: Standards): GeneratedOxlintConfig {
   const { data, reflection } = oxlintSection(standards)
   const react = workspacePackages(standards.root).some((pkg) => dependsOn(pkg.manifest, 'react'))
   const preset = react ? 'react' : 'base'
-  const nativeConfig = reflection ? addReflectionRestriction(data) : data
+  const nativeConfig = reflection ? addReflectionRestriction(standards.path, data) : data
   const config = Object.assign(
     { extends: [presetPath('oxlint', `${preset}.json`)] },
     nativeConfig,

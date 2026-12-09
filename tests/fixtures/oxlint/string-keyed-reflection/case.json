@@ -30,11 +30,16 @@
     "src/review.ts:12:3: error eslint-js(no-restricted-syntax)",
     "src/review.ts:13:3: error eslint-js(no-restricted-syntax)",
     "src/review.ts:14:3: error eslint-js(no-restricted-syntax): Create the collection with its owner",
+    "src/review.ts:15:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:16:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:17:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:18:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:19:3: error eslint-js(no-restricted-syntax)",
     "spyOn(obj, \"method\").mockImplementation(...)",
     "clean up with mockRestore()"
   ],
   "stderr": [
-    "checked 2 files and found 23 problems"
+    "checked 2 files and found 28 problems"
   ],
   "git": true
 }
