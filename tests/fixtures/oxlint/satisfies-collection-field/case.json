@@ -1,0 +1,8 @@
+{
+  "description": "satisfies does not conceal a lazy collection",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 1,
+  "stdout": ["src/collections.ts:2:3: error eslint-js(no-restricted-syntax)"],
+  "stderr": ["checked 1 file and found 1 problem"],
+  "git": true
+}

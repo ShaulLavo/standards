@@ -1,0 +1,12 @@
+{
+  "description": "dot access and literal bracket keys on globalThis identify lazy collection constructors",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 1,
+  "stdout": [
+    "src/collections.ts:2:3: error eslint-js(no-restricted-syntax)",
+    "src/collections.ts:3:3: error eslint-js(no-restricted-syntax)",
+    "src/collections.ts:4:3: error eslint-js(no-restricted-syntax)"
+  ],
+  "stderr": ["checked 1 file and found 3 problems"],
+  "git": true
+}

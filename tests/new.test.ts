@@ -113,7 +113,7 @@ describe('standards new', () => {
       // Full check passes in the fresh repo (with zero commits) including publint and consumer smoke.
       const check = runCmd(['bun', 'run', 'check'], target, env)
       expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
-      expect(check.output).toContain('standards doctor: 23 checks passed.')
+      expect(check.output).toContain('and its pinned tools match the lockfile')
       expect(check.output).toContain(
         'packed tarball passes publint and works in a clean isolated consumer',
       )
