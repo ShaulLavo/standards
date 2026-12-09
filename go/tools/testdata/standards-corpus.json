@@ -83,6 +83,46 @@
       "error": "sets unknown key \"__proto__\""
     },
     {
+      "name": "prototype key with a value",
+      "standards": "{\"__proto__\": 0}",
+      "error": "sets unknown key \"__proto__\""
+    },
+    {
+      "name": "prototype key inside an exclude entry",
+      "standards": "{\"exclude\": [{\"__proto__\": {\"paths\": [\"src/**\"], \"tools\": [\"structure\"]}}]}",
+      "error": "sets unknown key \"__proto__\""
+    },
+    {
+      "name": "repeated top-level key",
+      "standards": "{\"exclude\": [\"a/**\"], \"exclude\": []}",
+      "error": "sets \"exclude\" twice in one object"
+    },
+    {
+      "name": "repeated key inside a section",
+      "standards": "{\"structure\": {\"projects\": [\"clean\", \"tools\"], \"projects\": [\"clean\"]}}",
+      "error": "sets \"projects\" twice in one object"
+    },
+    {
+      "name": "the same key in sibling objects",
+      "standards": "{\"exclude\": [{\"paths\": [\"a/**\"], \"tools\": [\"dupes\"]}, {\"paths\": [\"b/**\"], \"tools\": [\"dupes\"]}]}",
+      "ignore": ["**/node_modules/**", "**/.git/**"]
+    },
+    {
+      "name": "lone high surrogate",
+      "standards": "{\"exclude\": [\"legacy\\ud800/**\"]}",
+      "error": "has a string with a lone surrogate"
+    },
+    {
+      "name": "lone low surrogate",
+      "standards": "{\"exclude\": [\"legacy\\udc00/**\"]}",
+      "error": "has a string with a lone surrogate"
+    },
+    {
+      "name": "surrogate pair",
+      "standards": "{\"exclude\": [\"emoji\\ud83d\\ude00/**\"]}",
+      "ignore": ["**/node_modules/**", "**/.git/**", "emoji😀/**"]
+    },
+    {
       "name": "section that is not an object",
       "standards": "{\"structure\": []}",
       "error": "\"structure\" must be an object"

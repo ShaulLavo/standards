@@ -55,7 +55,7 @@ A gate fails when Git does not ignore them. Each gate rewrites its file before i
 
 ### Superseded files
 
-`standards.json` replaces `.oxlintrc.json[c]`, `.oxfmtrc.json[c]`, `.oxfmtignore`, `knip.json[c]`, `.knip.json[c]`, `.jscpd.json`, `cccc.toml`, `structure-lint.toml` and `.standards.json`, plus `oxlint.config.*`, `oxfmt.config.*`, `knip.config.*` and `knip.{js,ts,cjs,mjs,cts,mts}` at the root. A tracked or untracked, non-ignored copy anywhere fails and names the key to move its settings into. A second `standards.json` below the root fails the same way: only the root file is read. The one exemption is a directory under a global `exclude` entry ending in `/**`, such as `tests/fixtures/**`, where no linted source sits. A file-only glob, or excluding the config file itself, is not enough. `.golangci.yml` and `lefthook.yml` are not affected.
+`standards.json` replaces `.oxlintrc.json[c]`, `.oxfmtrc.json[c]`, `.oxfmtignore`, `knip.json[c]`, `.knip.json[c]`, `.jscpd.json`, `cccc.toml`, `structure-lint.toml`, `.unknot.json` and `.standards.json`, plus `oxlint.config.*`, `oxfmt.config.*`, `knip.config.*` and `knip.{js,ts,cjs,mjs,cts,mts}` at the root. A tracked or untracked, non-ignored copy anywhere fails and names the key to move its settings into. A second `standards.json` below the root fails the same way: only the root file is read. The one exemption is a directory under a global `exclude` entry ending in `/**`, such as `tests/fixtures/**`, where no linted source sits. A file-only glob, or excluding the config file itself, is not enough. `.golangci.yml` and `lefthook.yml` are not affected.
 
 ## Tool adapters
 

@@ -12,8 +12,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { judgeBaseline } from '../src/baseline/gate.ts'
 import { CONTRACT_CHECKS } from '../src/gates/contract.ts'
-import { parseStandards } from '../src/config/standards.ts'
-import { readRecord } from '../src/files.ts'
+import { parseStandards, readStandardsFile } from '../src/config/standards.ts'
 import { parseReport, structureConfig, structurePreflight } from '../src/gates/structure.ts'
 import { isolatedPath } from './harness/case.ts'
 
@@ -753,7 +752,7 @@ test.each(CORPUS.cases.map((entry) => [entry.name, entry] as const))(
     const dir = mkdtempSync(join(scratch, 'corpus-'))
     const path = join(dir, 'standards.json')
     writeFileSync(path, entry.standards)
-    const render = () => structureConfig(parseStandards(path, readRecord(path)))
+    const render = () => structureConfig(parseStandards(path, readStandardsFile(path)))
     if (entry.error !== undefined) {
       expect(render).toThrow(entry.error)
       return

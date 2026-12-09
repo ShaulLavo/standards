@@ -99,13 +99,19 @@ func LoadStandards(ctx context.Context, cwd string) (Standards, error) {
 
 // ParseStandards validates standards.json text (JSON with comments) whose directory is the root.
 func ParseStandards(file string, raw []byte) (Standards, error) {
-	value, err := decodeJSONC(raw)
+	value, standard, err := decodeJSONC(raw)
+	if errors.Is(err, errLoneSurrogate) {
+		return Standards{}, fmt.Errorf("%s has a string with a lone surrogate", file)
+	}
 	if err != nil {
 		return Standards{}, fmt.Errorf("cannot parse %s: %w", file, err)
 	}
 	data, ok := value.(map[string]any)
 	if !ok {
 		return Standards{}, fmt.Errorf("%s must contain a JSON object", file)
+	}
+	if err := checkKeys(standard); err != nil {
+		return Standards{}, fmt.Errorf("%s %w", file, err)
 	}
 	for _, key := range sortedKeys(data) {
 		if !slices.Contains(topLevel, key) {
@@ -180,21 +186,22 @@ func sortedKeys(obj map[string]any) []string {
 	return keys
 }
 
-func decodeJSONC(raw []byte) (any, error) {
+// decodeJSONC decodes JSONC text, returning the value and the plain JSON it was read from.
+func decodeJSONC(raw []byte) (any, []byte, error) {
 	standard, err := standardizeJSONC(raw)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(standard))
 	dec.UseNumber()
 	var value any
 	if err := dec.Decode(&value); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("unexpected text after the top-level value")
+		return nil, nil, errors.New("unexpected text after the top-level value")
 	}
-	return value, nil
+	return value, standard, nil
 }
 
 // checkMinVersion checks minVersion's syntax only. It names the oldest @shaulavo/standards npm
@@ -393,6 +400,7 @@ var superseded = []struct {
 	{regexp.MustCompile(`^\.jscpd\.json$`), "dupes", false},
 	{regexp.MustCompile(`^cccc\.toml$`), "codequality", false},
 	{regexp.MustCompile(`^structure-lint\.toml$`), "structure", false},
+	{regexp.MustCompile(`^\.unknot\.json$`), "structure", false},
 	{regexp.MustCompile(`^\.standards\.json$`), "minVersion", false},
 	{regexp.MustCompile(`^standards\.json$`), "the root standards.json", false},
 	{regexp.MustCompile(`^oxlint\.config\.[^/]+$`), "oxlint", true},

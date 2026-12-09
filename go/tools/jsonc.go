@@ -1,6 +1,9 @@
 package tools
 
-import "errors"
+import (
+	"errors"
+	"strconv"
+)
 
 // standardizeJSONC turns JSON with comments and trailing commas, the dialect standards.json uses,
 // into plain JSON for encoding/json. It blanks comments and dangling commas in place, so offsets in
@@ -53,18 +56,48 @@ func afterValue(b byte) bool {
 	return b != 0 && b != '{' && b != '[' && b != ',' && b != ':'
 }
 
+// errLoneSurrogate marks a \u escape for half of a UTF-16 surrogate pair without its other half,
+// which encoding/json would silently replace with U+FFFD.
+var errLoneSurrogate = errors.New("lone surrogate")
+
 // stringEnd returns the index of the quote closing the string that opens at start.
 func stringEnd(src []byte, start int) (int, error) {
+	pendingHigh := false
 	for i := start + 1; i < len(src); i++ {
-		if src[i] == '\\' {
-			i++
-			continue
-		}
-		if src[i] == '"' {
+		if src[i] == '"' && !pendingHigh {
 			return i, nil
 		}
+		if src[i] != '\\' {
+			if pendingHigh {
+				return 0, errLoneSurrogate
+			}
+			continue
+		}
+		unit, isUnit := escapedUnit(src, i)
+		if pendingHigh != (isUnit && unit >= 0xDC00 && unit <= 0xDFFF) {
+			return 0, errLoneSurrogate
+		}
+		pendingHigh = isUnit && unit >= 0xD800 && unit <= 0xDBFF
+		i += escapeLength(isUnit) - 1
 	}
 	return 0, errors.New("unterminated string")
+}
+
+// escapeLength is the length of an escape: \uXXXX or a backslash and one character.
+func escapeLength(isUnit bool) int {
+	if isUnit {
+		return len(`\uXXXX`)
+	}
+	return len(`\n`)
+}
+
+// escapedUnit reads the UTF-16 unit of a \uXXXX escape starting at the backslash at i.
+func escapedUnit(src []byte, i int) (uint16, bool) {
+	if i+5 >= len(src) || src[i+1] != 'u' {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(string(src[i+2:i+6]), 16, 16)
+	return uint16(n), err == nil
 }
 
 // commentEnd returns the index just past the comment that opens at start.

@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { validateMinVersion } from '../compatibility.ts'
+import { visit } from 'jsonc-parser/lib/esm/main.js'
 import { isRecord, readRecord } from '../files.ts'
 import { GateError } from '../gate.ts'
 import { PACKAGE_VERSION } from '../package.ts'
@@ -66,7 +67,7 @@ function gitTopLevel(cwd: string): string | undefined {
 export function checkStandards(cwd: string): void {
   const root = gitTopLevel(cwd)
   const path = root === undefined ? undefined : join(root, STANDARDS_FILE)
-  if (path !== undefined && existsSync(path)) parseStandards(path, readRecord(path))
+  if (path !== undefined && existsSync(path)) parseStandards(path, readStandardsFile(path))
 }
 
 /**
@@ -83,9 +84,49 @@ export function loadStandards(cwd: string, installedVersion = PACKAGE_VERSION): 
       `missing ${STANDARDS_FILE} in ${root}. It holds the project's shared config; create it with {"minVersion": "${installedVersion}"}.`,
     )
   }
-  const standards = parseStandards(path, readRecord(path), installedVersion)
+  const standards = parseStandards(path, readStandardsFile(path), installedVersion)
   rejectSuperseded(standards.root, excludedFor(standards))
   return standards
+}
+
+/**
+ * Reads standards.json, rejecting what a parsed object can't show: a key repeated in one object,
+ * where the last copy would silently win; a "__proto__" key, which the parser turns into a prototype;
+ * and a string with a lone surrogate, which no tool's matcher reads the same way.
+ */
+export function readStandardsFile(path: string): Record<string, unknown> {
+  const data = readRecord(path)
+  const problem = textProblem(readFileSync(path, 'utf8'))
+  if (problem !== undefined) throw new GateError(`${path} ${problem}.`)
+  return data
+}
+
+function textProblem(text: string): string | undefined {
+  const objects: Set<string>[] = []
+  let problem: string | undefined
+  const note = (found: string) => {
+    problem ??= found
+  }
+  visit(text, {
+    onObjectBegin: () => {
+      objects.push(new Set())
+    },
+    onObjectEnd: () => {
+      objects.pop()
+    },
+    onObjectProperty: (name) => {
+      const seen = objects.at(-1)
+      if (name === '__proto__') note('sets unknown key "__proto__"')
+      if (seen?.has(name)) note(`sets "${name}" twice in one object`)
+      seen?.add(name)
+      if (!name.isWellFormed()) note('has a string with a lone surrogate')
+    },
+    onLiteralValue: (value) => {
+      if (typeof value === 'string' && !value.isWellFormed())
+        note('has a string with a lone surrogate')
+    },
+  })
+  return problem
 }
 
 /** Validates an already-read standards.json object whose directory is the project root. */
@@ -94,12 +135,7 @@ export function parseStandards(
   data: Record<string, unknown>,
   installedVersion = PACKAGE_VERSION,
 ): Standards {
-  // The JSONC parser assigns keys onto a plain object, so "__proto__" swaps its prototype instead of
-  // adding a key.
-  const keys = Object.keys(data).concat(
-    Object.getPrototypeOf(data) === Object.prototype ? [] : ['__proto__'],
-  )
-  const unknownKey = keys.find((key) => !TOP_LEVEL.has(key))
+  const unknownKey = Object.keys(data).find((key) => !TOP_LEVEL.has(key))
   if (unknownKey !== undefined) {
     throw new GateError(
       `${path} sets unknown key "${unknownKey}". Allowed: ${Array.from(TOP_LEVEL).join(', ')}.`,
