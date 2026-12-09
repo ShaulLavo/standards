@@ -126,6 +126,7 @@ function consumerFiles(): Record<string, string> {
     'standards.json': json({
       exclude: ['generated/**'],
       oxlint: {
+        optIn: ['string-keyed-reflection'],
         overrides: [
           { files: [BOOLEAN_FIXTURE], rules: { [`typescript/${BOOLEAN_COMPARE_RULE}`]: 'error' } },
         ],
@@ -329,6 +330,12 @@ function checkOxlint(dir: string, standards: string): void {
   })
   expectRun(
     [standards, 'oxlint'],
+    dir,
+    1,
+    'Use typed properties instead of string-keyed reflection',
+  )
+  expectRun(
+    [standards, 'oxlint', '--fix', 'src/label.ts'],
     dir,
     1,
     'Use typed properties instead of string-keyed reflection',

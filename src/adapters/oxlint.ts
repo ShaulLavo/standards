@@ -6,6 +6,7 @@ import type { ToolAdapter } from '../adapter.ts'
 import { agreeingExit, GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
 import { jsonText, writeRootGenerated } from '../config/generated.ts'
+import { addReflectionRestriction, reflectionOptIn } from '../config/oxlint-opt-in.ts'
 import {
   anchoredExcludes,
   loadStandards,
@@ -184,9 +185,12 @@ function tsgolintPath(): string {
   }
 }
 
-/** The `oxlint` section with the gate-owned keys rejected. */
-export function oxlintSection(standards: Standards): Record<string, unknown> {
-  const data = section(standards, SECTION.oxlint, OWNED_KEYS)
+/** The native `oxlint` config and the restriction selected by standards. */
+export function oxlintSection(standards: Standards): {
+  data: Record<string, unknown>
+  reflection: boolean
+} {
+  const { optIn, ...data } = section(standards, SECTION.oxlint, OWNED_KEYS)
   checkKeys(standards, SECTION.oxlint, data)
   const options = data.options
   const key = isRecord(options) ? ENFORCED_OPTIONS.find((name) => name in options) : undefined
@@ -196,7 +200,7 @@ export function oxlintSection(standards: Standards): Record<string, unknown> {
       `${standards.path}: "oxlint.options.${key}" is not allowed: the gate enforces it.${remedy}`,
     )
   }
-  return data
+  return { data, reflection: reflectionOptIn(standards.path, optIn, data) }
 }
 
 interface GeneratedOxlintConfig {
@@ -210,12 +214,15 @@ interface GeneratedOxlintConfig {
  * A workspace that depends on react gets the React preset, so every package is linted with it.
  */
 export function writeOxlintConfig(standards: Standards): GeneratedOxlintConfig {
-  const data = oxlintSection(standards)
+  const { data, reflection } = oxlintSection(standards)
   const react = workspacePackages(standards.root).some((pkg) => dependsOn(pkg.manifest, 'react'))
   const preset = react ? 'react' : 'base'
-  const config = Object.assign({ extends: [presetPath('oxlint', `${preset}.json`)] }, data, {
-    ignorePatterns: anchoredExcludes(standards, SECTION.oxlint),
-  })
+  const nativeConfig = reflection ? addReflectionRestriction(data) : data
+  const config = Object.assign(
+    { extends: [presetPath('oxlint', `${preset}.json`)] },
+    nativeConfig,
+    { ignorePatterns: anchoredExcludes(standards, SECTION.oxlint) },
+  )
   return { path: writeRootGenerated(standards, OXLINT_CONFIG, jsonText(config)), preset, config }
 }
 

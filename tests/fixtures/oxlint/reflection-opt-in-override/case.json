@@ -1,0 +1,7 @@
+{
+  "description": "an opted-in project's root rule cannot replace the composed selectors",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 2,
+  "stderr": ["\"oxlint.rules\" cannot override \"eslint-js/no-restricted-syntax\" when \"oxlint.optIn\" is enabled"],
+  "git": true
+}

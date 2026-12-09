@@ -90,7 +90,7 @@ function directiveProblems(entry: Directive, forbidden: ReadonlySet<string>): st
 /** A forbidden rule may not be reconfigured in the standards.json `oxlint` section, including overrides. */
 function configProblems(standards: Standards, forbidden: ReadonlySet<string>): string[] {
   if (forbidden.size === 0) return []
-  return ruleBlocks(oxlintSection(standards))
+  return ruleBlocks(oxlintSection(standards).data)
     .flatMap((rules) => Object.keys(rules))
     .filter((rule) => forbidden.has(bareName(rule)))
     .map(

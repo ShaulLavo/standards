@@ -1,0 +1,1 @@
+{"oxlint":{"optIn":["string-keyed-reflection"],"overrides":[{"files":["src/**"],"rules":{"eslint-js/no-restricted-syntax":"off"}}]}}

@@ -3,6 +3,7 @@ export function fakeBrowser(descriptor: PropertyDescriptor, href: string) {
   Object.defineProperties(navigator, { locks: descriptor })
   Reflect.defineProperty(globalThis.navigator, 'locks', descriptor)
   Reflect.defineProperty(window['navigator'], 'locks', descriptor)
+  Reflect.defineProperty(window[`navigator`], 'locks', descriptor)
   Reflect.defineProperty(self, 'crossOriginIsolated', descriptor)
   Reflect.set(window, 'location', { href })
   Reflect.defineProperty(document, 'cookie', descriptor)
@@ -25,5 +26,8 @@ export function fakePrototypes(descriptor: PropertyDescriptor) {
   Object.defineProperty(WebAssembly.Memory.prototype, 'buffer', descriptor)
   Object.defineProperty(Object.prototype, 'value', descriptor)
   Object.defineProperties(Map.prototype, { get: descriptor, set: descriptor })
+  Object.defineProperty(Map[`prototype`], 'size', descriptor)
   Reflect.defineProperty(ReadableStream['prototype'], 'values', descriptor)
+  Reflect.set(Object.prototype, 'label', 1)
+  Reflect.set(Object.prototype, 'label', 1, globalThis)
 }

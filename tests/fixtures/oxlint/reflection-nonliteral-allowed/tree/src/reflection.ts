@@ -21,6 +21,9 @@ export function patchDynamic(
   Reflect.deleteProperty(state, key)
   Reflect.defineProperty(state, `label${suffix}`, descriptor)
   Object.defineProperties(state, descriptors)
+  Object.defineProperties(state, descriptors satisfies PropertyDescriptorMap)
+  Object.defineProperties(state, { __proto__: null })
+  Object.defineProperties(state, { '__proto__': null })
   Object.defineProperties(
     { label: false },
     { [key]: { value: false }, [`label${suffix}`]: descriptor, [Symbol.iterator]: descriptor, 0: descriptor, ...descriptors },

@@ -1,6 +1,10 @@
 {
-  "description": "direct string-keyed reflection on project objects fails for each operation and each static descriptor form",
-  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "description": "opt-in adds reflection checks without replacing the collection restriction",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
   "exitCode": 1,
   "stdout": [
     "src/reflection.ts:2:3: error eslint-js(no-restricted-syntax)",
@@ -13,8 +17,24 @@
     "src/reflection.ts:12:3: error eslint-js(no-restricted-syntax)",
     "src/reflection.ts:16:3: error eslint-js(no-restricted-syntax)",
     "src/reflection.ts:17:3: error eslint-js(no-restricted-syntax)",
-    "spyOn(obj, \"method\") from bun:test"
+    "src/review.ts:2:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:3:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:4:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:5:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:6:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:7:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:8:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:9:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:10:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:11:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:12:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:13:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:14:3: error eslint-js(no-restricted-syntax): Create the collection with its owner",
+    "spyOn(obj, \"method\").mockImplementation(...)",
+    "clean up with mockRestore()"
   ],
-  "stderr": ["checked 1 file and found 10 problems"],
+  "stderr": [
+    "checked 2 files and found 23 problems"
+  ],
   "git": true
 }
