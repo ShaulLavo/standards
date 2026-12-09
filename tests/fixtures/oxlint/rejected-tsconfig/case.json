@@ -1,0 +1,7 @@
+{
+  "description": "a tsconfig override is rejected because it would not reach the type-aware backend",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint", "--tsconfig", "tsconfig.lint.json"],
+  "exitCode": 2,
+  "stderr": ["rejected argument --tsconfig: the type-aware backend ignores --tsconfig", "Use the project's tsconfig.json"],
+  "git": true
+}

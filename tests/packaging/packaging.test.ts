@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
 // The packed tarball, installed into clean consumers the way users install it. Each consumer also
-// depends on competing oxlint, oxfmt, knip and jscpd packages whose binaries fail with a marker, so a
+// depends on competing tool packages whose binaries fail with a marker, so a
 // gate that runs anything but the copy this package pins fails the test. The tarball packs the dist/
 // that `bun run check` already built, without lifecycle scripts, so checking it never builds twice.
 const REPO_ROOT = resolve(import.meta.dir, '../..')
@@ -24,8 +24,13 @@ const scratch = mkdtempSync(join(tmpdir(), 'standards-packaging-'))
 const packDir = process.env.STANDARDS_PACK_DIR || join(scratch, 'pack')
 let tarball = ''
 
-const COMPETING_TOOLS = ['oxlint', 'oxfmt', 'knip', 'jscpd', 'unknot']
+const TSGOLINT_PACKAGE = 'oxlint-tsgolint'
+const COMPETING_TOOLS = ['oxlint', TSGOLINT_PACKAGE, 'oxfmt', 'knip', 'jscpd', 'unknot']
 const COMPETITOR_MARKER = 'competing binary ran'
+const BOOLEAN_COMPARE_RULE = 'no-unnecessary-boolean-literal-compare'
+const BOOLEAN_COMPARE_DIAGNOSTIC = `typescript(${BOOLEAN_COMPARE_RULE})`
+const BOOLEAN_FIXTURE = 'src/flag.ts'
+const FIX_MODES = ['--fix', '--fix-suggestions', '--fix-dangerously']
 
 interface Consumer {
   readonly name: string
@@ -112,6 +117,7 @@ function consumerFiles(): Record<string, string> {
         knip: `file:${competitor('knip')}`,
         oxfmt: `file:${competitor('oxfmt')}`,
         oxlint: `file:${competitor('oxlint')}`,
+        [TSGOLINT_PACKAGE]: `file:${competitor(TSGOLINT_PACKAGE)}`,
         typescript: '7.0.2',
         unknot: `file:${competitor('unknot')}`,
       },
@@ -119,11 +125,16 @@ function consumerFiles(): Record<string, string> {
     '.gitignore': 'node_modules/\n/.oxlintrc.json\n/.oxfmtrc.json\n',
     'standards.json': json({
       exclude: ['generated/**'],
+      oxlint: {
+        overrides: [
+          { files: [BOOLEAN_FIXTURE], rules: { [`typescript/${BOOLEAN_COMPARE_RULE}`]: 'error' } },
+        ],
+      },
       knip: {
         entry: ['src/main.tsx', 'tools/run.ts'],
         project: ['src/**/*.{ts,tsx}', 'tools/**/*.ts'],
         // Knip counts itself as used, so only the other competitors need ignoring.
-        ignoreDependencies: ['oxlint', 'oxfmt', 'jscpd', 'unknot'],
+        ignoreDependencies: ['oxlint', TSGOLINT_PACKAGE, 'oxfmt', 'jscpd', 'unknot'],
       },
       dupes: { path: ['src', 'tools'], minLines: 5, minTokens: 30 },
     }),
@@ -143,10 +154,18 @@ function competitor(tool: string): string {
   return join(scratch, 'competitors', tool)
 }
 
+function toolCommand(tool: string): string {
+  return tool === TSGOLINT_PACKAGE ? 'tsgolint' : tool
+}
+
 /** A package with the tool's name and binary that fails loudly when anything runs it. */
 function writeCompetitor(tool: string): void {
   write(competitor(tool), {
-    'package.json': json({ name: tool, version: '0.0.0-competitor', bin: { [tool]: 'bin.mjs' } }),
+    'package.json': json({
+      name: tool,
+      version: '0.0.0-competitor',
+      bin: { [toolCommand(tool)]: 'bin.mjs' },
+    }),
     'bin.mjs': `#!/usr/bin/env node\nconsole.error('${COMPETITOR_MARKER}: ${tool}')\nprocess.exit(3)\n`,
   })
 }
@@ -193,9 +212,15 @@ function checkConsumer(consumer: Consumer): void {
   const standards = join(dir, 'node_modules/.bin/standards')
   // The project's own binaries are the competitors, so the gates below prove they run the pinned copies.
   for (const tool of COMPETING_TOOLS) {
-    expectRun([join(dir, 'node_modules/.bin', tool), '--version'], dir, 3, COMPETITOR_MARKER)
+    expectRun(
+      [join(dir, 'node_modules/.bin', toolCommand(tool)), '--version'],
+      dir,
+      3,
+      COMPETITOR_MARKER,
+    )
   }
   checkOxlint(dir, standards)
+  checkTypedOxlint(dir, standards)
   checkOxfmt(dir, standards)
   for (const config of ['tsconfig.json', 'tsconfig.dom.json', 'tsconfig.node.json']) {
     expectRun([standards, 'tsc', '-p', config], dir, 0, 'tsc 7.0.2 checked')
@@ -298,6 +323,54 @@ function checkOxlint(dir: string, standards: string): void {
   })
   expectRun([standards, 'oxlint'], dir, 1, 'eslint-js(no-restricted-syntax)')
   rmSync(join(dir, 'src/cache.ts'))
+}
+
+function checkTypedOxlint(dir: string, standards: string): void {
+  const path = BOOLEAN_FIXTURE
+  const command = [standards, 'oxlint', path]
+  write(dir, { [path]: 'export const enabled = (flag: boolean | null) => flag === true\n' })
+  expectRun(command, dir, 0, 'checked 1 file, no findings')
+  const source = 'export function enabled(flag: boolean) {\n  return true ===\n    flag\n}\n'
+  write(dir, { [path]: source })
+  expectRun(command, dir, 1, BOOLEAN_COMPARE_DIAGNOSTIC)
+  const execute = [
+    'bun',
+    '-e',
+    [
+      `import { enabled } from './${path}'`,
+      'const on = enabled(true)',
+      'const off = enabled(false)',
+      'console.log(`enabled(true)=${on}, enabled(false)=${off}`)',
+      'if (on !== true || off !== false) process.exitCode = 1',
+    ].join('\n'),
+  ]
+  const outcomes = FIX_MODES.map((mode) => {
+    write(dir, { [path]: source })
+    const fix = run(
+      [standards, 'oxlint', mode, '--deny', `typescript/${BOOLEAN_COMPARE_RULE}`, '--', path],
+      dir,
+    )
+    const execution = run(execute, dir)
+    const check = run(command, dir)
+    return { mode, fix: ruleVerdict(fix), execution, check: ruleVerdict(check) }
+  })
+  const reportedRule = { exitCode: 1, reportedRule: true }
+  expect(outcomes).toEqual(
+    FIX_MODES.map((mode) => ({
+      mode,
+      fix: reportedRule,
+      execution: { exitCode: 0, output: 'enabled(true)=true, enabled(false)=false\n' },
+      check: reportedRule,
+    })),
+  )
+  write(dir, { [path]: "export const kind = 'text' as 'text'\n" })
+  expectRun(command.concat('--fix'), dir, 0, 'checked 1 file, no findings')
+  expect(readFileSync(join(dir, path), 'utf8')).toBe("export const kind = 'text' as const\n")
+  rmSync(join(dir, path))
+}
+
+function ruleVerdict(run: Run): { exitCode: number; reportedRule: boolean } {
+  return { exitCode: run.exitCode, reportedRule: run.output.includes(BOOLEAN_COMPARE_DIAGNOSTIC) }
 }
 
 /** An `exclude` glob must keep an unformatted file out of both the check and the write mode. */

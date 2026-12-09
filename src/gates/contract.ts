@@ -17,6 +17,7 @@ const PACKAGE_NAME = '@shaulavo/standards'
 
 const OWNED_TOOLS = [
   'oxlint',
+  'oxlint-tsgolint',
   'oxfmt',
   'knip',
   'jscpd',

@@ -35,7 +35,7 @@ Each tool section holds that tool's native config minus the keys its gate owns, 
 
 - `minVersion`: the oldest `@shaulavo/standards` version the file works with. An older installed package fails.
 - `exclude`: the one exclusion list, read by `oxlint`, `oxfmt`, `dupes`, `codequality` and `structure`; `suppressions` skips what oxlint skips. A string applies to all of them; `{ "paths": [...], "tools": [...] }` applies only to the tools it names. Globs are a portable subset every tool reads the same way: case-sensitive, root-relative, `/`-separated, `*` inside one segment and `**` as a whole segment. No leading or trailing `/`, `./`, `..`, `!`, `?`, `[]` or `{}`. Write a directory anywhere as `**/tmp/**`, not `tmp/`.
-- `oxlint`: merged over the shared preset. The React preset is used when any workspace package depends on `react`, otherwise the base preset. `extends`, `ignorePatterns`, `$schema` and the enforced `options` (`denyWarnings`, `maxWarnings`, `reportUnusedDisableDirectives`, `respectEslintDisableDirectives`) are rejected. Top-level and `overrides[]` keys are checked against the pinned oxlint schema.
+- `oxlint`: merged over the shared preset. The React preset is used when any workspace package depends on `react`, otherwise the base preset. `extends`, `ignorePatterns`, `$schema` and the enforced `options` (`denyWarnings`, `maxWarnings`, `reportUnusedDisableDirectives`, `respectEslintDisableDirectives`, `typeAware`) are rejected. Top-level and `overrides[]` keys are checked against the pinned oxlint schema.
 - `oxfmt`: merged over the shared style; keys set here win. `ignorePatterns` and `$schema` are rejected. Every key, at any depth, is checked against the pinned oxfmt schema, so a misspelled option fails instead of being dropped.
 - `knip`: Knip's config, passed through as is. Knip does not read `exclude`, and an `exclude` entry that names it fails: scope it with `entry`, `project` and `ignore` here.
 - `dupes`: jscpd scope and detection thresholds (listed under `standards dupes` below). `ignore` is rejected: use `exclude`.
@@ -51,7 +51,9 @@ Oxlint and oxfmt find their config by location and resolve its globs against the
 /.oxfmtrc.json
 ```
 
-A gate fails when Git does not ignore them. Each gate rewrites its file before it runs. `standards sync` writes both without running a gate: run it after cloning or editing `standards.json` (a `prepare` script works) so editors and scripts that call the tools directly see the current config. Knip, jscpd, cccc and structure-lint get their config in a scratch file that is deleted after the run.
+A gate fails when Git does not ignore them. Each gate rewrites its file before it runs. `standards sync` writes both without running a gate. Run it after cloning or editing `standards.json` so editors and scripts that call the tools directly see the current config. Direct Oxlint runs with `-c .oxlintrc.json` use only the non-type-aware rules. Run `standards oxlint` for type-aware rules and the pinned TypeScript backend. Knip, jscpd, cccc and structure-lint get their config in a scratch file that is deleted after the run.
+
+A direct Oxlint run can exit 1 on an `oxlint-disable` directive for a type-aware rule, even with a reason, because the rule did not run and the directive counts as unused. For direct calls only, use `oxlint -c .oxlintrc.json --report-unused-disable-directives-severity=off` to turn off unused-directive errors. `standards oxlint` still treats unused directives as errors and rejects that flag.
 
 ### Superseded files
 
@@ -65,12 +67,15 @@ Each adapter runs the binary from this package's own dependencies, at the versio
 
 - Config: the generated root `.oxlintrc.json`: the shared base or React preset, the `oxlint` section, and `exclude` as `ignorePatterns`. Nested configs are superseded; put per-directory settings in `overrides`.
 
-- Always on: `--deny-warnings`, stale disable directives as errors, and the JSON report the adapter counts files from.
-- Rejected: `-c`/`--config`, `-A`/`--allow`, `--quiet`, `--silent`, `--max-warnings`, `--report-unused-disable-directives[-severity]`, `--disable-{unicorn,oxc,typescript}-plugin`, `--no-error-on-unmatched-pattern`, `-f`/`--format`, and the modes that don't lint (`--print-config`, `--rules`, `--init`, `--lsp`, `--debug`, `--help`, `--version`).
+- Always on: type-aware linting with the pinned `oxlint-tsgolint` executable, `--deny-warnings`, stale disable directives as errors, and the JSON report the adapter counts files from.
+- Fix modes: `--fix`, `--fix-suggestions` and `--fix-dangerously` first run a read-only check. If a typed rule reports that it requires `strictNullChecks`, the gate exits 2 before applying any fixes. Enable it in the relevant `tsconfig.json` and retry. The boolean literal comparison rule is check-only. The fix pass skips it, and the final check still reports it.
+- Rejected: `-c`/`--config`, `--tsconfig`, `-A`/`--allow`, `--quiet`, `--silent`, `--max-warnings`, `--report-unused-disable-directives[-severity]`, `--disable-{unicorn,oxc,typescript}-plugin`, `--no-error-on-unmatched-pattern`, `-f`/`--format`, and the modes that don't lint (`--print-config`, `--rules`, `--init`, `--lsp`, `--type-check-only`, `--debug`, `--help`, `--version`). The type-aware backend ignores `--tsconfig`. Use the project's `tsconfig.json` and extend shared settings from it.
 
 The base preset allows three levels of nesting counting the function body (`max-depth` 2, since oxlint does not count the body itself; each nested function starts its own count), no nested ternaries, no else after return, no `const enum` (`oxc/no-const-enum`, preferring `as const` objects or regular enums as preset policy), unused bindings, strict equality, import cycles and `ban-ts-comment` with descriptions. `eslint-disable` comments are ignored, so only `oxlint-disable` directives suppress anything. The React preset adds the hooks rules and the React Compiler rules. It loads the compiler plugin from this package, so the project needs no plugin dependency.
 
 Create collections with their owner. The preset rejects `??=` on object or class fields when the right-hand side is `new Set()`, `new Map()`, `new WeakMap()`, `new WeakSet()` or `[]`. It recognizes dot access and literal bracket keys on `globalThis`. Parentheses, type assertions, `satisfies` and non-null assertions on the value do not bypass the check. Neither does a non-null assertion on the field. Use a field initializer, constructor or object literal. Local variables are not affected. An inline exception uses `oxlint-disable-next-line eslint-js/no-restricted-syntax -- reason`, which the suppressions gate checks.
+
+Use a boolean directly instead of comparing it with `true` or `false`. The base preset enables `typescript/no-unnecessary-boolean-literal-compare` with Oxlint's defaults, which still allow comparisons on nullable booleans. Other type-aware rules are opt-in.
 
 ### `standards oxfmt`
 

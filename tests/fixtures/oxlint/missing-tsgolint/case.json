@@ -1,0 +1,12 @@
+{
+  "description": "oxlint fails when its pinned type-aware analyzer is not installed",
+  "command": [
+    "sh",
+    "-c",
+    "cp -R \"$STANDARDS_REPO/dist\" \"$STANDARDS_REPO/config\" \"$STANDARDS_REPO/package.json\" pkg/ && cd project && node ../pkg/dist/cli.js oxlint"
+  ],
+  "exitCode": 2,
+  "stderr": ["oxlint-tsgolint is not installed with @shaulavo/standards"],
+  "links": { "pkg/node_modules/oxlint": "$STANDARDS_REPO/node_modules/oxlint" },
+  "git": true
+}

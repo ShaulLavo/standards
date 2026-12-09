@@ -7,6 +7,9 @@
   ],
   "exitCode": 2,
   "stderr": ["Failed to load JS plugin", "oxlint-plugin-eslint"],
-  "links": { "pkg/node_modules/oxlint": "$STANDARDS_REPO/node_modules/oxlint" },
+  "links": {
+    "pkg/node_modules/oxlint": "$STANDARDS_REPO/node_modules/oxlint",
+    "pkg/node_modules/oxlint-tsgolint": "$STANDARDS_REPO/node_modules/oxlint-tsgolint"
+  },
   "git": true
 }

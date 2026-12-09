@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto'
+import { closeSync, openSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
 import { agreeingExit, GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
@@ -15,13 +19,24 @@ import { dependsOn, workspacePackages } from '../workspace.ts'
 
 /** Generated at the standards.json root, where oxlint anchors globs and editors look for it. */
 const OXLINT_CONFIG = '.oxlintrc.json'
+const FIX_FLAGS = new Set(['--fix', '--fix-suggestions', '--fix-dangerously'])
+// The pinned fixer can insert a newline after return and change the returned value.
+// https://github.com/oxc-project/tsgolint/blob/v7.0.2008/internal/rules/no_unnecessary_boolean_literal_compare/no_unnecessary_boolean_literal_compare.go#L202
+const CHECK_ONLY_RULE = 'typescript/no-unnecessary-boolean-literal-compare'
+// The pinned backend reports this prerequisite with the rule's ordinary diagnostic code.
+const STRICT_NULL_CHECKS_REQUIRED =
+  'This rule requires the `strictNullChecks` compiler option to be turned on to function correctly.'
+const TYPE_AWARE_OPTION = 'typeAware'
+const TYPE_AWARE_REMEDY =
+  'Use standards oxlint for type-aware rules. Direct Oxlint runs with the generated config only use non-type-aware rules'
 
-// Enforcement the shared base sets in `options`; standards.json may not override it.
+// Enforcement the gate owns; standards.json may not override it.
 const ENFORCED_OPTIONS = [
   'denyWarnings',
   'maxWarnings',
   'reportUnusedDisableDirectives',
   'respectEslintDisableDirectives',
+  TYPE_AWARE_OPTION,
 ]
 
 const OWNED_KEYS: Readonly<Record<string, string>> = {
@@ -35,7 +50,12 @@ export const oxlint: ToolAdapter = {
   rejected: [
     {
       flags: ['-c', '--config'],
-      reason: `the adapter generates ${OXLINT_CONFIG} from standards.json`,
+      reason: `the adapter generates ${OXLINT_CONFIG} from standards.json. ${TYPE_AWARE_REMEDY}`,
+    },
+    {
+      flags: ['--tsconfig'],
+      reason:
+        "the type-aware backend ignores --tsconfig. Use the project's tsconfig.json and extend shared settings from it",
     },
     {
       flags: ['-A', '--allow'],
@@ -62,6 +82,7 @@ export const oxlint: ToolAdapter = {
         '--rules',
         '--init',
         '--lsp',
+        '--type-check-only',
         '--debug',
         '-h',
         '--help',
@@ -77,17 +98,90 @@ export const oxlint: ToolAdapter = {
   },
   async scan(cwd, args) {
     const tool = ownDependency('oxlint')
-    const { path } = writeOxlintConfig(loadStandards(cwd))
-    const enforced = [
-      '-c',
-      path,
-      '--format=json',
-      '--deny-warnings',
-      '--report-unused-disable-directives-severity=error',
-    ]
-    const run = await runTool('oxlint', binPath(tool, 'oxlint'), enforced.concat(args), cwd)
-    return parseReport(run, `oxlint ${tool.version}`)
+    const generated = writeOxlintConfig(loadStandards(cwd))
+    const bin = binPath(tool, 'oxlint')
+    const env = { ...process.env, OXLINT_TSGOLINT_PATH: tsgolintPath() }
+    const run = (flags: readonly string[], path = generated.path, unused = 'error') =>
+      runTool(
+        'oxlint',
+        bin,
+        [
+          '-c',
+          path,
+          '--type-aware',
+          '--format=json',
+          '--deny-warnings',
+          `--report-unused-disable-directives-severity=${unused}`,
+        ].concat(flags),
+        cwd,
+        env,
+      )
+    const toolName = `oxlint ${tool.version}`
+    const checkArgs = withoutFixFlags(args)
+    if (checkArgs.length === args.length) return parseReport(await run(args), toolName)
+    const check = parseReport(await run(checkArgs), toolName, { beforeFix: true })
+    if (check.inputs === 0) return check
+    await withFixConfig(generated, async (path) => {
+      parseReport(await run(fixPassArgs(args), path, 'off'), toolName)
+    })
+    return parseReport(await run(checkArgs), toolName)
   },
+}
+
+function withoutFixFlags(args: readonly string[]): string[] {
+  const separator = args.indexOf('--')
+  return args.filter((arg, index) => (separator !== -1 && index > separator) || !FIX_FLAGS.has(arg))
+}
+
+function fixPassArgs(args: readonly string[]): string[] {
+  const separator = args.indexOf('--')
+  const allow = ['--allow', CHECK_ONLY_RULE]
+  if (separator === -1) return args.concat(allow)
+  return args.slice(0, separator).concat(allow, args.slice(separator))
+}
+
+async function withFixConfig(
+  generated: GeneratedOxlintConfig,
+  run: (path: string) => Promise<void>,
+): Promise<void> {
+  // Keep the project's relative globs and plugin paths anchored at the generated config's directory.
+  const path = join(dirname(generated.path), `.standards-oxlint-fix-${randomUUID()}.json`)
+  const overrides = Array.isArray(generated.config.overrides) ? generated.config.overrides : []
+  // CLI filters only affect base rules. The last override also wins over consumer file overrides.
+  const config = {
+    ...generated.config,
+    overrides: overrides.concat({ files: ['**/*'], rules: { [CHECK_ONLY_RULE]: 'off' } }),
+  }
+  let file: number | undefined
+  try {
+    try {
+      file = openSync(path, 'wx')
+      writeFileSync(file, jsonText(config))
+    } catch (error) {
+      throw new GateError(`cannot write the temporary Oxlint fix config: ${String(error)}`)
+    }
+    await run(path)
+  } finally {
+    if (file !== undefined) {
+      closeSync(file)
+      rmSync(path, { force: true })
+    }
+  }
+}
+
+function tsgolintPath(): string {
+  const tool = ownDependency('oxlint-tsgolint')
+  const platform = `${process.platform}-${process.arch}`
+  const resolve = createRequire(join(tool.dir, 'package.json')).resolve
+  const binary = process.platform === 'win32' ? 'tsgolint.exe' : 'tsgolint'
+  // Use the same platform package as the npm launcher, but give Oxlint the native executable directly.
+  try {
+    return resolve(`@oxlint-tsgolint/${platform}/${binary}`)
+  } catch {
+    throw new GateError(
+      `${tool.name} ${tool.version} is missing its native tsgolint executable for ${platform}. Reinstall dependencies with optional packages enabled.`,
+    )
+  }
 }
 
 /** The `oxlint` section with the gate-owned keys rejected. */
@@ -96,25 +190,33 @@ export function oxlintSection(standards: Standards): Record<string, unknown> {
   checkKeys(standards, SECTION.oxlint, data)
   const options = data.options
   const key = isRecord(options) ? ENFORCED_OPTIONS.find((name) => name in options) : undefined
-  if (key !== undefined)
+  if (key !== undefined) {
+    const remedy = key === TYPE_AWARE_OPTION ? ` ${TYPE_AWARE_REMEDY}.` : ''
     throw new GateError(
-      `${standards.path}: "oxlint.options.${key}" is not allowed: the shared base enforces it.`,
+      `${standards.path}: "oxlint.options.${key}" is not allowed: the gate enforces it.${remedy}`,
     )
+  }
   return data
+}
+
+interface GeneratedOxlintConfig {
+  readonly path: string
+  readonly preset: string
+  readonly config: Record<string, unknown>
 }
 
 /**
  * Writes the root `.oxlintrc.json`: the shared preset, the `oxlint` section and the exclude list.
  * A workspace that depends on react gets the React preset, so every package is linted with it.
  */
-export function writeOxlintConfig(standards: Standards): { path: string; preset: string } {
+export function writeOxlintConfig(standards: Standards): GeneratedOxlintConfig {
   const data = oxlintSection(standards)
   const react = workspacePackages(standards.root).some((pkg) => dependsOn(pkg.manifest, 'react'))
   const preset = react ? 'react' : 'base'
   const config = Object.assign({ extends: [presetPath('oxlint', `${preset}.json`)] }, data, {
     ignorePatterns: anchoredExcludes(standards, SECTION.oxlint),
   })
-  return { path: writeRootGenerated(standards, OXLINT_CONFIG, jsonText(config)), preset }
+  return { path: writeRootGenerated(standards, OXLINT_CONFIG, jsonText(config)), preset, config }
 }
 
 interface OxlintDiagnostic {
@@ -126,7 +228,7 @@ interface OxlintDiagnostic {
   readonly labels?: readonly { readonly span: { readonly line: number; readonly column: number } }[]
 }
 
-function parseReport(run: ToolRun, tool: string): Scan {
+function parseReport(run: ToolRun, tool: string, options?: { readonly beforeFix: true }): Scan {
   if (run.exitCode !== 0 && run.exitCode !== 1) {
     throw new GateError(
       `oxlint failed with exit code ${run.exitCode}:\n${(run.stderr + run.stdout).trim()}`,
@@ -144,10 +246,19 @@ function parseReport(run: ToolRun, tool: string): Scan {
     throw new GateError(
       'oxlint printed a malformed diagnostic: it needs a message, severity and file name, and well-formed code, help and labels.',
     )
-  const shown = diagnostics.map(render)
   // Warnings are denied, so the exit code must agree with the diagnostics list. A scan of zero files fails in verdict.
-  if (files > 0) agreeingExit('oxlint', run.exitCode, shown.length)
+  if (files > 0) agreeingExit('oxlint', run.exitCode, diagnostics.length)
+  if (options?.beforeFix) checkFixPrerequisites(diagnostics)
+  const shown = diagnostics.map(render)
   return { tool, inputs: files, unit: 'files', findings: shown.length, report: shown.join('\n') }
+}
+
+function checkFixPrerequisites(diagnostics: readonly OxlintDiagnostic[]): void {
+  const prerequisite = diagnostics.find(({ message }) => message === STRICT_NULL_CHECKS_REQUIRED)
+  if (!prerequisite) return
+  throw new GateError(
+    `cannot apply fixes: missing type-aware lint prerequisite.\n${render(prerequisite)}\nEnable strictNullChecks in the relevant tsconfig.json and retry with standards oxlint.`,
+  )
 }
 
 function parseJson(run: ToolRun): Record<string, unknown> {

@@ -1,0 +1,11 @@
+{
+  "description": "every fix mode fails without changing bytes when a type-aware rule requires strictNullChecks",
+  "command": [
+    "sh",
+    "-c",
+    "cp src/flag.ts flag.before || exit 99; for mode in --fix --fix-suggestions --fix-dangerously; do code=0; node \"$STANDARDS_REPO/dist/cli.js\" oxlint \"$mode\" src/flag.ts || code=$?; cmp -s flag.before src/flag.ts || { echo \"$mode changed source bytes\" >&2; exit 99; }; if [ \"$code\" -ne 2 ]; then exit \"$code\"; fi; done; exit 2"
+  ],
+  "exitCode": 2,
+  "stderr": ["cannot apply fixes: missing type-aware lint prerequisite", "requires the `strictNullChecks` compiler option"],
+  "git": true
+}

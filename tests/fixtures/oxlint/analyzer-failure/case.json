@@ -10,5 +10,6 @@
     "oxlint failed with exit code 3",
     "thread main panicked"
   ],
+  "links": { "pkg/node_modules/oxlint-tsgolint": "$STANDARDS_REPO/node_modules/oxlint-tsgolint" },
   "git": true
 }
