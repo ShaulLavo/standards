@@ -851,6 +851,7 @@ describe('structured gate metrics and provenance', () => {
     const cleanReport = join(scratch, 'suppressions-clean-report')
     mkdirSync(cleanProject, { recursive: true })
     writeFileSync(join(cleanProject, 'index.ts'), 'export const value = 1\n')
+    writeFileSync(join(cleanProject, 'standards.json'), '{}\n')
     Bun.spawnSync(['git', 'init', '-q'], { cwd: cleanProject })
 
     const cleanRun = await runCliAsync(['suppressions'], cleanProject, {
@@ -879,6 +880,7 @@ describe('structured gate metrics and provenance', () => {
         '',
       ].join('\n'),
     )
+    writeFileSync(join(mixedProject, 'standards.json'), '{}\n')
     Bun.spawnSync(['git', 'init', '-q'], { cwd: mixedProject })
 
     const mixedRun = await runCliAsync(['suppressions'], mixedProject, {

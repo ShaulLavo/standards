@@ -1,0 +1,24 @@
+{
+  "$schema": "./config/standards.schema.json",
+  "exclude": ["tests/fixtures/**", "template/**", "structure-lint/**"],
+  "knip": {
+    // The build entries in package.json, plus the tests.
+    "entry": [
+      "src/cli.ts",
+      "src/knip-reporter.ts",
+      "src/react-compiler-plugin.ts",
+      "tests/**/*.test.ts"
+    ],
+    "project": ["src/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts", "!tests/fixtures/**"],
+    // The CLI resolves and runs these from its own install, and the tsconfig presets extend the bases, so nothing imports them.
+    "ignoreDependencies": ["@tsconfig/node24", "jscpd", "oxfmt", "oxlint", "publint"],
+    // External CLI prerequisites: Copier for `standards new`, and `gofmt` from the Go toolchain for `scripts/check-go.ts`.
+    "ignoreBinaries": ["copier", "gofmt"]
+  },
+  "dupes": {
+    "path": ["src", "tests", "actions", ".github"],
+    "format": ["typescript", "yaml"],
+    "minLines": 6,
+    "minTokens": 60
+  }
+}

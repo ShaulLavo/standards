@@ -1,5 +1,0 @@
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "extends": ["./config/oxlint/base.json"],
-  "ignorePatterns": ["dist/**", "tests/fixtures/**", "template/**", "structure-lint/**"]
-}

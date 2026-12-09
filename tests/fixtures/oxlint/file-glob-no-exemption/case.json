@@ -1,0 +1,7 @@
+{
+  "description": "a file-only exclude glob does not make a directory inactive, so a config there is still superseded",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 2,
+  "stderr": ["tests/fixtures/.oxlintrc.json is superseded by standards.json"],
+  "git": true
+}

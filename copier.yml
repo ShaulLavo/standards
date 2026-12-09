@@ -28,12 +28,8 @@ _exclude:
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/README.md{% endif %}"
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/LICENSE{% endif %}"
   # Conditional template-managed config files.
-  - "{% if 'ts' not in languages %}/.oxlintrc.json{% endif %}"
-  - "{% if 'ts' not in languages %}/.oxfmtignore{% endif %}"
-  - "{% if 'ts' not in languages %}/.jscpd.json{% endif %}"
-  - "{% if 'ts' not in languages %}/knip.json{% endif %}"
   - "{% if 'ts' not in languages %}/tsconfig.json{% endif %}"
-  - "{% if 'ts' not in languages and 'rust' not in languages %}/.standards.json{% endif %}"
+  - "{% if 'ts' not in languages and 'rust' not in languages %}/standards.json{% endif %}"
   - "{% if 'ts' not in languages or surface != 'library' %}/tsconfig.build.json{% endif %}"
   - "{% if 'go' not in languages %}/.golangci.yml{% endif %}"
   - "{% if 'rust' not in languages %}/rustfmt.toml{% endif %}"

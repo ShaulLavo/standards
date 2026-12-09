@@ -9,5 +9,6 @@
   "exitCode": 2,
   "stderr": [
     "rejected argument -np: production and strict modes skip devDependencies"
-  ]
+  ],
+  "git": true
 }

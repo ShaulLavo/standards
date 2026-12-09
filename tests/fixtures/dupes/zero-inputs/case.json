@@ -8,5 +8,6 @@
   "exitCode": 2,
   "stderr": [
     "scanned zero files (jscpd 5.4.3)"
-  ]
+  ],
+  "git": true
 }

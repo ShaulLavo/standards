@@ -8,6 +8,8 @@
 | `standards structure` | `<dir>/.baselines/structure.json`    | the rule and structure-lint's own TS key, such as `scattered-string-domain .::open`, `magic-atomic-literal src/ipc.ts`, or `magic-numeric-branch src/state.ts` | the rule's measured value, such as comparison sites or line count |
 | `checkgate structure` | `<dir>/.baselines/structure-go.json` | the rule and structure-lint's own Go key, such as `scattered-string-domain [go] p::k` or `magic-numeric-branch [go] state.go`                                  | the rule's measured value, such as comparison sites or line count |
 
+`dupes` keeps its baseline at the Git top-level, next to `standards.json`, wherever it runs from.
+
 Keys depend on content or relative file path, not line numbers, so shifting lines inside a file keeps its key and measure. For per-file site rules (`magic-atomic-literal` and `magic-numeric-branch`), the measure is the net count of flagged sites in that file: lowering the count ratchets under `--shrink`, and `--shrink` removes the entry once the file has no flagged sites left for that rule (for `magic-numeric-branch`, when no cluster in the file reaches three distinct literals). Renaming the file changes its key, and a 1-for-1 intra-file literal swap keeps the same measure whenever the file's flagged-site count stays the same.
 
 ## The file

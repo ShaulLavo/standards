@@ -1,0 +1,6 @@
+{
+  "dupes": {
+    "path": ["src"],
+    "threshold": 5
+  }
+}

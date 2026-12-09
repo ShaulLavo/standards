@@ -15,5 +15,6 @@
   ],
   "links": {
     "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
-  }
+  },
+  "git": true
 }

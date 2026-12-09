@@ -33,7 +33,7 @@ beforeAll(async () => {
 afterAll(() => {
   rmSync(ccccDir, { recursive: true, force: true })
 })
-const configuration = 'languages = ["es", "rust", "go"]\nexclude = ["ignored/**"]\n'
+const configuration = '{ "exclude": ["ignored/**"] }\n'
 const simpleSource = 'export function score(value: number): number { return value; }\n'
 const branchingSource =
   'export function score(value: number): number { if (value < 0) return 0; return value; }\n'
@@ -59,7 +59,9 @@ function fixture(run: (root: string) => void) {
   const root = mkdtempSync(join(tmpdir(), 'standards-codequality-test-'))
   try {
     mkdirSync(join(root, 'temporary'))
-    writeFileSync(join(root, 'cccc.toml'), configuration)
+    writeFileSync(join(root, 'standards.json'), configuration)
+    // The gate reads standards.json from the Git top-level, so every fixture is a work tree.
+    git(root, ['init', '-q'])
     run(root)
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -83,7 +85,7 @@ function runCli(
   extraEnv: Readonly<Record<string, string>> = {},
 ) {
   const result = Bun.spawnSync({
-    cmd: ['node', cli, 'codequality', '--root', root].concat(args),
+    cmd: ['node', cli, 'codequality'].concat(args),
     cwd: root,
     env: fixtureEnv({ CCCC: binary, TMPDIR: temporary, ...extraEnv }),
     stdout: 'pipe',
@@ -224,10 +226,10 @@ test('CLI reports a missing analyzer instead of publishing an empty result', () 
 
 test('CLI compares both revisions with current configuration and removes its worktree', () => {
   fixture((root) => {
-    writeFileSync(join(root, 'cccc.toml'), 'invalid = [\n')
+    writeFileSync(join(root, 'standards.json'), '{\n')
     writeFileSync(join(root, 'example.ts'), simpleSource)
     const base = commitFixture(root)
-    writeFileSync(join(root, 'cccc.toml'), configuration)
+    writeFileSync(join(root, 'standards.json'), configuration)
     writeFileSync(join(root, 'example.ts'), branchingSource)
     const before = repositoryState(root)
 
@@ -971,29 +973,6 @@ test('CLI rejects a missing base without changing the repository or publishing c
   })
 })
 
-test('CLI rejects a comparison rooted below the repository so both scans share one scope', () => {
-  fixture((root) => {
-    mkdirSync(join(root, 'src'))
-    writeFileSync(join(root, 'src', 'cccc.toml'), configuration)
-    writeFileSync(join(root, 'src', 'example.ts'), simpleSource)
-    const base = commitFixture(root)
-    const before = repositoryState(root)
-
-    const result = Bun.spawnSync({
-      cmd: ['node', cli, 'codequality', '--root', join(root, 'src'), '--base', base, '--json'],
-      cwd: root,
-      env: fixtureEnv({ CCCC: analyzer, TMPDIR: join(root, 'temporary') }),
-      stdout: 'pipe',
-      stderr: 'pipe',
-      timeout: 60_000,
-    })
-    expect(result.exitCode).not.toBe(0)
-    expect(result.stdout.toString()).toBe('')
-    expect(result.stderr.toString()).toContain('--base requires --root to be the repository root')
-    expect(repositoryState(root)).toEqual(before)
-  })
-})
-
 test('CLI cleans comparison worktrees when the historical source cannot be parsed', () => {
   fixture((root) => {
     writeFileSync(join(root, 'example.ts'), 'export function broken(: {\n')
@@ -1009,16 +988,16 @@ test('CLI cleans comparison worktrees when the historical source cannot be parse
   })
 })
 
-test('CLI uses built-in default config when cccc.toml is absent, rejects missing --config, and records STANDARDS_REPORT_DIR', () => {
+test('CLI applies built-in exclusions with an empty standards.json, rejects the removed --config, and records STANDARDS_REPORT_DIR', () => {
   fixture((root) => {
-    rmSync(join(root, 'cccc.toml'))
+    writeFileSync(join(root, 'standards.json'), '{}\n')
     mkdirSync(join(root, 'dist'))
     writeFileSync(join(root, 'dist', 'broken.js'), 'export function ignored(: {\n')
     writeFileSync(join(root, 'example.ts'), simpleSource)
     const reportDir = join(root, 'ignored-reports')
 
     const run = Bun.spawnSync({
-      cmd: ['node', cli, 'codequality', '--root', root, '--json'],
+      cmd: ['node', cli, 'codequality', '--json'],
       cwd: root,
       env: fixtureEnv({ CCCC: analyzer, STANDARDS_REPORT_DIR: reportDir }),
       stdout: 'pipe',
@@ -1041,15 +1020,15 @@ test('CLI uses built-in default config when cccc.toml is absent, rejects missing
     expect(recorded.status).toBe('pass')
     expect(recorded.summary).toContain('cccc 1.10.2: 1 files, 1 functions')
 
-    const missingCfg = runCli(root, ['--config', join(root, 'missing.toml'), '--json'])
-    expect(missingCfg.exitCode).toBe(2)
-    expect(missingCfg.stderr).toContain('codequality config not found')
+    const removed = runCli(root, ['--config', join(root, 'cccc.toml'), '--json'])
+    expect(removed.exitCode).toBe(2)
+    expect(removed.stderr).toContain("Unknown option '--config'")
   })
 })
 
 test('CLI default config excludes minified bundles and vendored directories while analyzing owned source', () => {
   fixture((root) => {
-    rmSync(join(root, 'cccc.toml'))
+    writeFileSync(join(root, 'standards.json'), '{}\n')
     mkdirSync(join(root, 'bench', 'web'), { recursive: true })
     mkdirSync(join(root, 'third_party'), { recursive: true })
     mkdirSync(join(root, 'upstream'), { recursive: true })
@@ -1071,22 +1050,6 @@ test('CLI default config excludes minified bundles and vendored directories whil
     writeFileSync(join(root, 'packages', 'app', 'third_party', 'nested.ts'), simpleSource)
     writeFileSync(join(root, 'packages', 'app', 'upstream', 'nested.ts'), simpleSource)
     writeFileSync(join(root, 'src', 'owned.ts'), simpleSource)
-
-    const noExcludeConfig = join(root, 'temporary', 'no-exclude.toml')
-    writeFileSync(noExcludeConfig, 'languages = ["es", "rust", "go"]\nexclude = []\n')
-    const unfiltered = runCli(root, ['--config', noExcludeConfig, '--json'])
-    expect(unfiltered.exitCode).toBe(0)
-    const unfilteredReport: Report = JSON.parse(unfiltered.stdout)
-    expect(unfilteredReport.files.map((file) => file.path).sort()).toEqual([
-      './bar.min.cjs',
-      './bench/web/lezer.min.js',
-      './foo.min.mjs',
-      './packages/app/third_party/nested.ts',
-      './packages/app/upstream/nested.ts',
-      './src/owned.ts',
-      './third_party/lib.ts',
-      './upstream/orig.ts',
-    ])
 
     const result = runCli(root, ['--json'])
     expect(result.exitCode).toBe(0)

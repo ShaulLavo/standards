@@ -1,0 +1,13 @@
+{
+  "description": "an .oxlintrc.jsonc, which oxlint would also discover, is superseded",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "src/.oxlintrc.jsonc is superseded by standards.json: move its settings to \"oxlint\""
+  ],
+  "git": true
+}

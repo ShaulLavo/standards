@@ -9,5 +9,6 @@
   "stderr": [
     "jscpd reported a problem with this run:",
     "Warning: --kind ast: no such clones are found without --similarity"
-  ]
+  ],
+  "git": true
 }

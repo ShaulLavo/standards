@@ -1,5 +1,5 @@
 {
-  "description": "a .jscpd.json setting that would decide the verdict fails",
+  "description": "a \"dupes\" setting that would decide the verdict fails",
   "command": [
     "node",
     "$STANDARDS_REPO/dist/cli.js",
@@ -7,6 +7,7 @@
   ],
   "exitCode": 2,
   "stderr": [
-    ".jscpd.json sets \"threshold\": the baseline decides the verdict"
-  ]
+    "\"dupes.threshold\" is not allowed: the baseline decides the verdict"
+  ],
+  "git": true
 }

@@ -1,8 +1,0 @@
-{
-  "entry": [
-    "nothing/x.ts"
-  ],
-  "project": [
-    "nothing/**/*.ts"
-  ]
-}

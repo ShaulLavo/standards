@@ -1,0 +1,13 @@
+{
+  "description": "a second standards.json below the root is superseded: the Git top-level holds the only one",
+  "command": [
+    "sh",
+    "-c",
+    "cd packages/app && node \"$STANDARDS_REPO/dist/cli.js\" oxlint"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "packages/app/standards.json is superseded by standards.json"
+  ],
+  "git": true
+}

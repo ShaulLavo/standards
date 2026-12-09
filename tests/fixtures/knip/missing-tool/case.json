@@ -8,5 +8,6 @@
   "exitCode": 2,
   "stderr": [
     "knip is not installed with @shaulavo/standards"
-  ]
+  ],
+  "git": true
 }

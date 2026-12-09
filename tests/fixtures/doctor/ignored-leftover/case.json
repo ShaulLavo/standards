@@ -1,0 +1,11 @@
+{
+  "description": "doctor names a Git-ignored superseded config an editor could still read, without failing on it",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "doctor"],
+  "exitCode": 1,
+  "stdout": [
+    "ok    oxlint: .oxlintrc.json generated from standards.json",
+    "ok    leftover-configs: Git ignores packages/app/.oxlintrc.json, which standards.json replaces"
+  ],
+  "stderr": ["checks failed"],
+  "git": true
+}

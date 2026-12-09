@@ -1,7 +1,13 @@
 {
-  "description": "unknown field in .standards.json fails closed with exit 2",
-  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "source"],
+  "description": "an unknown key in standards.json fails closed with exit 2",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "source"
+  ],
   "exitCode": 2,
-  "stderr": ["unknown field \"min_version\""],
+  "stderr": [
+    "sets unknown key \"min_version\""
+  ],
   "git": true
 }

@@ -1,0 +1,14 @@
+{
+  "description": "a misspelled oxfmt option fails instead of being dropped silently",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "\"oxfmt.printWidht\" is not a setting the pinned tool defines"
+  ],
+  "git": true
+}

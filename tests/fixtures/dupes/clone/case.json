@@ -12,5 +12,6 @@
   ],
   "stderr": [
     "standards dupes: jscpd 5.4.3 checked 2 files and found 1 problem."
-  ]
+  ],
+  "git": true
 }

@@ -1,0 +1,8 @@
+{
+  "dupes": {
+    "path": ["src"],
+    "minLines": 5,
+    "minTokens": 30,
+    "similarity": 1
+  }
+}

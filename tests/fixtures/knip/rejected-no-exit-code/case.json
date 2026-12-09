@@ -9,5 +9,6 @@
   "exitCode": 2,
   "stderr": [
     "rejected argument --no-exit-code"
-  ]
+  ],
+  "git": true
 }

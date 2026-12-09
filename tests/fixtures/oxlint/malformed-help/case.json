@@ -8,5 +8,6 @@
   "exitCode": 2,
   "stderr": [
     "oxlint printed a malformed diagnostic"
-  ]
+  ],
+  "git": true
 }

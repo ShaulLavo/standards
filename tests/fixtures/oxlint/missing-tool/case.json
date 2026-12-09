@@ -8,5 +8,6 @@
   "exitCode": 2,
   "stderr": [
     "oxlint is not installed with @shaulavo/standards"
-  ]
+  ],
+  "git": true
 }

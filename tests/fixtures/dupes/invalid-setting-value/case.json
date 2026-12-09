@@ -9,5 +9,6 @@
   "stderr": [
     "jscpd reported a problem with this run:",
     "invalid value for 'mode': bogus"
-  ]
+  ],
+  "git": true
 }

@@ -11,5 +11,6 @@
   ],
   "links": {
     "pkg/node_modules/jscpd": "$STANDARDS_REPO/tests/fixtures/_fakes/jscpd"
-  }
+  },
+  "git": true
 }

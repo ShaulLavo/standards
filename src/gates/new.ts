@@ -12,7 +12,9 @@ import {
 } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import validateNpmPackageName from 'validate-npm-package-name'
-import { STANDARDS_CONFIG, checkMinVersion, compareSemver, parseSemver } from '../compatibility.ts'
+import { compareSemver, parseSemver } from '../compatibility.ts'
+import { STANDARDS_FILE, parseStandards } from '../config/standards.ts'
+import { readRecord } from '../files.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { PACKAGE_VERSION, runProcess } from '../package.ts'
 import { readValueFlag } from './flags.ts'
@@ -66,7 +68,7 @@ interface CommandRecord {
 
 /**
  * `standards new <dir> [--preset ts-library]`: scaffolds a new project from the task-free Copier
- * template, checks prerequisites and `.standards.json` minimum version, initializes Git, and
+ * template, checks prerequisites and the `standards.json` minimum version, initializes Git, and
  * installs dependencies.
  */
 export async function newProject(cwd: string, args: readonly string[]): Promise<number> {
@@ -181,11 +183,12 @@ async function renderIntoTarget(input: {
 
 function requireRenderedMinVersion(dir: string): void {
   if (!existsSync(join(dir, 'package.json'))) return
-  const manifestPath = join(dir, STANDARDS_CONFIG)
+  const manifestPath = join(dir, STANDARDS_FILE)
   if (!existsSync(manifestPath)) {
-    throw new GateError(`rendered template is missing ${STANDARDS_CONFIG}.`)
+    throw new GateError(`rendered template is missing ${STANDARDS_FILE}.`)
   }
-  checkMinVersion(dir)
+  // The staging directory is not a Git repository yet, so the staged file is validated directly.
+  parseStandards(manifestPath, readRecord(manifestPath))
 }
 
 function moveStagingToTarget(stagingDir: string, targetDir: string): void {

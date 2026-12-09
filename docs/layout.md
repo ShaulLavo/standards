@@ -4,8 +4,8 @@ Each directory has one owner. Directories appear as their first content lands.
 
 | Path                            | Contents                                                                                       |
 | ------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `src/`                          | The `standards` CLI: per-tool adapters and the gates that need their own logic.                |
-| `config/`                       | Shared Oxlint, Oxfmt and tsconfig presets that consumers extend.                               |
+| `src/`                          | The `standards` CLI: the `standards.json` loader, per-tool adapters and the other gates.       |
+| `config/`                       | Shared Oxlint, Oxfmt and tsconfig presets, and the `standards.json` schema.                    |
 | `go/`                           | The `checkgate` Go module: baseline comparison and the golangci-lint pin.                      |
 | `.github/workflows/check.yml`   | The reusable workflow. It sets up the requested toolchains and runs the caller's `check` once. |
 | `.github/workflows/release.yml` | Publishes a new `package.json` version to npm and tags it ([CI](ci.md#releasing)).             |
@@ -44,6 +44,6 @@ The harness copies `tree/` into a scratch directory, runs `command` there and ch
 
 Cases that need a broken tool copy the built package next to fake tool packages under `tree/pkg/node_modules/`, or link a shared one from `tests/fixtures/_fakes/`. Those fake executables are JavaScript, because Node won't run TypeScript from `node_modules`.
 
-`tests/packaging/` packs the `dist/` that `check` already built with `npm pack --ignore-scripts`, runs `standards publint` on that tarball, and installs the same tarball into clean consumers with Bun's isolated and hoisted linkers and with npm. With `STANDARDS_PACK_DIR` naming an empty directory, the tarball stays there for the release workflow to publish. Each consumer also depends on competing `oxlint`, `oxfmt`, `knip` and `jscpd` packages whose binaries exit with a marker, so a gate that runs anything but the pinned copy fails. The oxfmt probe adds an unformatted file under `.oxfmtignore` and checks that neither `--check` nor write mode touches it.
+`tests/packaging/` packs the `dist/` that `check` already built with `npm pack --ignore-scripts`, runs `standards publint` on that tarball, and installs the same tarball into clean consumers with Bun's isolated and hoisted linkers and with npm. With `STANDARDS_PACK_DIR` naming an empty directory, the tarball stays there for the release workflow to publish. Each consumer also depends on competing `oxlint`, `oxfmt`, `knip` and `jscpd` packages whose binaries exit with a marker, so a gate that runs anything but the pinned copy fails. The oxfmt probe adds an unformatted file under a `standards.json` `exclude` entry and checks that neither `--check` nor write mode touches it.
 
 `tests/comparison/` is the baseline comparison corpus ([baselines](baselines.md)); `tests/comparison.test.ts` runs it against the TypeScript comparison and `go/baseline/comparison_test.go` runs it against the Go comparison. `tests/merge.test.ts` runs the merge guard against recorded GitHub API fixtures and a mock `gh` CLI ([merge guard](merge.md)). `tests/actionlint.test.ts` downloads the pinned actionlint into a scratch cache and runs it on small repositories. `tests/skills.test.ts` runs `skills-ref` (`agentskills validate`) against `skills/*`, tests cold installation from `skills/sources.json`, and verifies dependency and harness-capability checks ([skills](skills.md)).

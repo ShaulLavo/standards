@@ -1,0 +1,18 @@
+{
+  "description": "root-relative overrides and excludes apply when the gate runs from a package, and plain oxlint there finds the generated root config",
+  "command": [
+    "sh",
+    "-c",
+    "cd packages/app && node \"$STANDARDS_REPO/dist/cli.js\" oxlint; status=$?; \"$STANDARDS_REPO/node_modules/.bin/oxlint\" --format=unix; exit $status"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "src/main.ts:1:1: error eslint(no-var)",
+    "src/main.ts:1:1: Unexpected var",
+    "1 problem"
+  ],
+  "git": true,
+  "stderr": [
+    "checked 2 files and found 1 problem"
+  ]
+}

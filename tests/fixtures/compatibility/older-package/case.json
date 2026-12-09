@@ -1,5 +1,5 @@
 {
-  "description": "any standards command fails closed when installed package is older than .standards.json minVersion",
+  "description": "any standards command fails closed when installed package is older than standards.json minVersion",
   "command": ["node", "$STANDARDS_REPO/dist/cli.js", "source"],
   "exitCode": 2,
   "stderr": [

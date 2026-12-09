@@ -7,7 +7,7 @@
   ],
   "exitCode": 1,
   "stdout": [
-    "ok    oxlint: .oxlintrc.json extends the shared base preset",
+    "ok    oxlint: .oxlintrc.json generated from standards.json over the shared base preset",
     "ok    tsc: typescript 7.0.2",
     "FAIL  lockfile: the lockfile records @shaulavo/standards 9.9.9"
   ],

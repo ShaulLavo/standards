@@ -1,5 +1,0 @@
-{
-  "extends": [
-    "../pkg/config/oxlint/base.json"
-  ]
-}

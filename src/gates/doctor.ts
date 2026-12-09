@@ -8,6 +8,8 @@ import { EXIT, GateError } from '../gate.ts'
 import { isRecord, readJsonc, readRecord } from '../files.ts'
 import { PACKAGE_ROOT, PACKAGE_VERSION, ownDependency, pinnedDependencies } from '../package.ts'
 import { recordGateNote } from '../report.ts'
+import { excludedFor, loadStandards } from '../config/standards.ts'
+import { ignoredLeftovers } from '../config/superseded.ts'
 import { CONTRACT_CHECKS } from './contract.ts'
 import { dupesPreflight } from './dupes.ts'
 import { structurePreflight } from './structure.ts'
@@ -38,6 +40,7 @@ export function doctor(cwd: string, args: readonly string[]): number {
       { label: 'dupes', run: dupesPreflight },
       { label: 'structure', run: structurePreflight },
       { label: 'lockfile', run: lockfileCheck },
+      { label: 'leftover-configs', run: leftoverConfigs },
     ])
     .concat(CONTRACT_CHECKS)
   const results = checks.map((check) => outcome(check, cwd))
@@ -63,6 +66,14 @@ function outcome(check: Check, cwd: string): { ok: boolean; line: string } {
     if (!(error instanceof GateError)) throw error
     return { ok: false, line: `FAIL  ${check.label}: ${error.message}` }
   }
+}
+
+/** Names Git-ignored superseded configs an editor could still read. It notes them; it does not fail. */
+function leftoverConfigs(cwd: string): string {
+  const standards = loadStandards(cwd)
+  const files = ignoredLeftovers(standards.root, excludedFor(standards))
+  if (files.length === 0) return 'no ignored config files that standards.json replaces'
+  return `Git ignores ${files.join(', ')}, which standards.json replaces; delete them so editors read the generated config.`
 }
 
 /** What a lockfile records for the installed standards package. */

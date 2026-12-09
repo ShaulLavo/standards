@@ -19,3 +19,7 @@ bun run check
 ```
 
 In `ShaulLavo/standards`, `bun run check` builds `dist/`, runs every gate and `standards doctor` on the repository itself, then runs the unit tests, fixture cases, comparison corpus, packaging checks, and Copier template tests.
+
+## Editor config
+
+Editors read Oxlint and Oxfmt settings from `.oxlintrc.json` and `.oxfmtrc.json` at the repository root. Both are generated from `standards.json` and Git-ignored, so a fresh clone has neither until a gate runs. Write them with `bunx standards sync`, or `node dist/cli.js sync` in `ShaulLavo/standards` after a build, and again after editing `standards.json`.

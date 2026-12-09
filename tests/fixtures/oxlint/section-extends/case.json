@@ -1,0 +1,16 @@
+{
+  "description": "the \"oxlint\" section may not choose its own preset with extends",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "\"oxlint.extends\" is not allowed: the shared preset is chosen for you"
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  },
+  "git": true
+}

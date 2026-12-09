@@ -10,21 +10,58 @@
 }
 ```
 
-Every gate fails closed. Exit code 1 means the gate found problems. Exit code 2 means it could not reach a trustworthy verdict: a missing or unextended config, a missing tool, a rejected argument, zero scanned inputs, or analyzer output that is incomplete, inconsistent or malformed. Every adapter applies one rule to a report: each field the gate reads or prints must be well formed, and the tool's exit status must agree with the finding count (0 with none, the findings status with at least one). A pass always reports how many inputs the analyzer itself processed.
+Every gate fails closed. Exit code 1 means the gate found problems. Exit code 2 means it could not reach a trustworthy verdict: a missing or invalid `standards.json`, a missing tool, a rejected argument, zero scanned inputs, or analyzer output that is incomplete, inconsistent or malformed. Every adapter applies one rule to a report: each field the gate reads or prints must be well formed, and the tool's exit status must agree with the finding count (0 with none, the findings status with at least one). A pass always reports how many inputs the analyzer itself processed.
+
+## `standards.json`
+
+One `standards.json` at the Git top-level configures the TypeScript gates. It is JSONC (comments and trailing commas are fine), and every path in it is relative to that directory. `oxlint`, `oxfmt`, `knip`, `suppressions`, `dupes`, `codequality` and `sync` fail with exit 2 when it is missing, wherever in the repository they run. Every other command except `tools`, `new` and `report` validates it when it exists.
+
+```jsonc
+{
+  "$schema": "./node_modules/@shaulavo/standards/config/standards.schema.json",
+  "minVersion": "0.2.11",
+  // Appended to the defaults, **/node_modules/** and **/.git/**.
+  "exclude": ["packages/*/assets/**", { "paths": ["CHANGELOG.md"], "tools": ["oxfmt"] }],
+  "oxlint": { "rules": {}, "overrides": [] },
+  "oxfmt": { "printWidth": 120 },
+  "knip": { "workspaces": { "packages/app": { "entry": ["src/main.ts"] } } },
+  "dupes": { "path": ["src"], "minTokens": 60 },
+  "codequality": { "languages": ["es", "go"] },
+}
+```
+
+Each tool section holds that tool's native config minus the keys its gate owns, so the tool's own docs apply. Unknown top-level keys fail.
+
+- `minVersion`: the oldest `@shaulavo/standards` version the file works with. An older installed package fails.
+- `exclude`: the one exclusion list, read by `oxlint`, `oxfmt`, `dupes` and `codequality`; `suppressions` skips what oxlint skips. A string applies to all of them; `{ "paths": [...], "tools": [...] }` applies only to the tools it names. Globs are a portable subset every tool reads the same way: root-relative, `/`-separated, `*` inside one segment and `**` as a whole segment. No leading or trailing `/`, `./`, `..`, `!`, `?`, `[]` or `{}`. Write a directory anywhere as `**/tmp/**`, not `tmp/`.
+- `oxlint`: merged over the shared preset. The React preset is used when any workspace package depends on `react`, otherwise the base preset. `extends`, `ignorePatterns`, `$schema` and the enforced `options` (`denyWarnings`, `maxWarnings`, `reportUnusedDisableDirectives`, `respectEslintDisableDirectives`) are rejected. Top-level and `overrides[]` keys are checked against the pinned oxlint schema.
+- `oxfmt`: merged over the shared style; keys set here win. `ignorePatterns` and `$schema` are rejected. Every key, at any depth, is checked against the pinned oxfmt schema, so a misspelled option fails instead of being dropped.
+- `knip`: Knip's config, passed through as is. Knip does not read `exclude`, and an `exclude` entry that names it fails: scope it with `entry`, `project` and `ignore` here.
+- `dupes`: jscpd scope and detection thresholds (listed under `standards dupes` below). `ignore` is rejected: use `exclude`.
+- `codequality`: `languages` only (default `es`, `rust`, `go`). `exclude` is rejected: use the top-level one.
+
+### Generated files
+
+Oxlint and oxfmt find their config by location and resolve its globs against the config's directory, so the gates write `.oxlintrc.json` and `.oxfmtrc.json` next to `standards.json`. Editors pick them up from there too. Both files must be Git-ignored:
+
+```gitignore
+/.oxlintrc.json
+/.oxfmtrc.json
+```
+
+A gate fails when Git does not ignore them. Each gate rewrites its file before it runs. `standards sync` writes both without running a gate: run it after cloning or editing `standards.json` (a `prepare` script works) so editors and scripts that call the tools directly see the current config. Knip, jscpd and cccc get their config in a scratch file that is deleted after the run.
+
+### Superseded files
+
+`standards.json` replaces `.oxlintrc.json[c]`, `.oxfmtrc.json[c]`, `.oxfmtignore`, `knip.json[c]`, `.knip.json[c]`, `.jscpd.json`, `cccc.toml` and `.standards.json`, plus `oxlint.config.*`, `oxfmt.config.*`, `knip.config.*` and `knip.{js,ts,cjs,mjs,cts,mts}` at the root. A tracked or untracked, non-ignored copy anywhere fails and names the key to move its settings into. A second `standards.json` below the root fails the same way: only the root file is read. The one exemption is a directory under a global `exclude` entry ending in `/**`, such as `tests/fixtures/**`, where no linted source sits. A file-only glob, or excluding the config file itself, is not enough. `structure-lint.toml`, `.golangci.yml` and `lefthook.yml` are not affected.
 
 ## Tool adapters
 
-Each adapter runs the binary from this package's own dependencies, at the version this package pins, even when the project has another version installed. It passes an explicit config, so a missing config fails instead of falling back to defaults. Other native arguments pass through, except the ones listed below. Each letter of a short-flag group such as `-np` is checked, so pass a short option's value as a separate argument.
+Each adapter runs the binary from this package's own dependencies, at the version this package pins, even when the project has another version installed. It passes an explicit config built from `standards.json`. Other native arguments pass through, except the ones listed below. Each letter of a short-flag group such as `-np` is checked, so pass a short option's value as a separate argument.
 
 ### `standards oxlint`
 
-- Config: `./.oxlintrc.json`. It must extend the shared base, and a project where any workspace package depends on `react` must extend the React preset instead:
-
-  ```json
-  { "extends": ["./node_modules/@shaulavo/standards/config/oxlint/react.json"] }
-  ```
-
-  A React workspace package with its own `.oxlintrc.json` must reach `react.json` too. Local configs may add globs, ignores and overrides, but not the enforced `options` (`denyWarnings`, `maxWarnings`, `reportUnusedDisableDirectives`, `respectEslintDisableDirectives`).
+- Config: the generated root `.oxlintrc.json`: the shared base or React preset, the `oxlint` section, and `exclude` as `ignorePatterns`. Nested configs are superseded; put per-directory settings in `overrides`.
 
 - Always on: `--deny-warnings`, stale disable directives as errors, and the JSON report the adapter counts files from.
 - Rejected: `-c`/`--config`, `-A`/`--allow`, `--quiet`, `--silent`, `--max-warnings`, `--report-unused-disable-directives[-severity]`, `--disable-{unicorn,oxc,typescript}-plugin`, `--no-error-on-unmatched-pattern`, `-f`/`--format`, and the modes that don't lint (`--print-config`, `--rules`, `--init`, `--lsp`, `--debug`, `--help`, `--version`).
@@ -33,13 +70,13 @@ The base preset allows three levels of nesting counting the function body (`max-
 
 ### `standards oxfmt`
 
-- Config: the shared style (no semicolons, single quotes, width 100). Projects list ignored paths in `./.oxfmtignore`, in `.gitignore` syntax; the adapter passes it and `.gitignore` as ignore files.
-- Preflight: Oxfmt is the only formatter. A `prettier`, `prettier-plugin-*`, `@*/prettier-plugin-*`, `@prettier/*` or `eslint-plugin-prettier` dependency, a `prettier` key in a `package.json`, any `.prettierrc*`, `prettier.config.*` or `.prettierignore`, and any local `.oxfmtrc*` or `oxfmt.config.*` fail. Paths listed in `.oxfmtignore`, such as vendored code and fixtures, are skipped. The scan lists files with Git, so it needs a Git work tree.
+- Config: the generated root `.oxfmtrc.json`: the shared style (no semicolons, single quotes, width 100), the `oxfmt` section over it, and `exclude` as `ignorePatterns`. Nested configs are off. The adapter passes the root `.gitignore`, and the current directory's when it has one, as ignore files.
+- Preflight: Oxfmt is the only formatter. A `prettier`, `prettier-plugin-*`, `@*/prettier-plugin-*`, `@prettier/*` or `eslint-plugin-prettier` dependency, a `prettier` key in a `package.json`, and any `.prettierrc*`, `prettier.config.*` or `.prettierignore` fail, except under an excluded path. The scan lists files with Git, so it needs a Git work tree.
 - Rejected: `-c`/`--config`, `--ignore-path`, `--no-error-on-unmatched-pattern`, `--list-different`, `--init`, `--migrate`, `--lsp`, `--stdin-filepath`, `--help`, `--version`.
 
 ### `standards knip`
 
-- Config: `./knip.json` or `./knip.jsonc`. Knip has no `extends`, so the project lists its entries there.
+- Config: the `knip` section, written to a scratch file. Knip has no `extends`, so the project lists its entries there. Knip always runs from the root with its native `workspaces` model; run from a workspace directory, the adapter adds `--workspace <dir>` unless you pass `-W`/`--workspace` yourself.
 - Always on: configuration and tag hints are errors.
 - Rejected: `-c`/`--config`, `-D`/`--directory`, `-p`/`--production` and `-s`/`--strict` (they skip devDependencies and test files), `--no-config-hints`, `--no-tag-hints`, `--no-exit-code`, `--max-issues`, `--max-show-issues`, `--include`, `--exclude`, `--dependencies`, `--exports`, `--files`, `--cycles`, `--tags`, `--reporter`, `--reporter-options`, `--preprocessor`, `--preprocessor-options`, `--watch`, `--help`, `--version`.
 
@@ -54,13 +91,15 @@ The base preset allows three levels of nesting counting the function body (`max-
 ## Gates with their own logic
 
 - `standards source [--allow <pattern>]...` fails on any tracked or untracked `.js`, `.mjs` or `.cjs` file outside the allowed patterns (`.gitignore` syntax). Ignored build output is never scanned.
-- `standards suppressions [--forbid <rules>]...` requires a `-- reason` on every `oxlint-disable*` and `eslint-disable*` directive. `--forbid` takes comma-separated rule names and also fails a directive that disables every rule, or a local lint config that reconfigures a forbidden rule. Files the local `.oxlintrc.json` ignores are skipped.
-- `standards dupes [--shrink]` runs jscpd with `./.jscpd.json` and compares the clones with `.baselines/dupes.json`, or requires none when that file doesn't exist ([baselines](baselines.md)). `.jscpd.json` sets scope and detection thresholds: `path`, `pattern`, `ignore`, `ignorePattern`, `format`, `formatsExts`, `formatsNames`, `crossFormats`, `minTokens`, `minLines`, `maxLines`, `maxSize`, `maxGapLines`, `mode`, `kind`, `similarity`, `minNodes`, `gitignore`, `noGitignore`, `followSymlinks`, `skipLocal`, `skipIsolated` and the `ignore*` matching options. Output settings are accepted and overridden. Any other setting fails, among them `threshold`, `exitCode`, jscpd's own `baseline` options and `changed`. Clone multiplicity counts across files, so every run scans the whole scope, and no jscpd argument is accepted.
+- `standards suppressions [--forbid <rules>]...` requires a `-- reason` on every `oxlint-disable*` and `eslint-disable*` directive. `--forbid` takes comma-separated rule names and also fails a directive that disables every rule, or an `oxlint` section that configures a forbidden rule, including in `overrides`. Files excluded for oxlint are skipped.
+- `standards dupes [--shrink]` runs jscpd from the root with the `dupes` section and compares the clones with the root `.baselines/dupes.json`, or requires none when that file doesn't exist ([baselines](baselines.md)). It scans the whole root unless `path` narrows it, skipping excluded files and, unless `gitignore` is set to `false`, Git-ignored ones. The section sets scope and detection thresholds: `path`, `pattern`, `ignorePattern`, `format`, `formatsExts`, `formatsNames`, `crossFormats`, `minTokens`, `minLines`, `maxLines`, `maxSize`, `maxGapLines`, `mode`, `kind`, `similarity`, `minNodes`, `gitignore`, `noGitignore`, `followSymlinks`, `skipLocal`, `skipIsolated` and the `ignore*` matching options. Output settings are accepted and overridden. Any other setting fails, among them `ignore` (use `exclude`), `threshold`, `exitCode`, jscpd's own `baseline` options and `changed`. Clone multiplicity counts across files, so every run scans the whole scope, and no jscpd argument is accepted.
 - `standards structure [dir] [--shrink]` runs the pinned native `structure-lint` binary in `--managed` mode with its default TypeScript rules (including `scattered-string-domain`, `magic-atomic-literal`, and `magic-numeric-branch`) and compares the findings with `<dir>/.baselines/structure.json`, or requires none when that file doesn't exist. The release archive is downloaded once into `$XDG_CACHE_HOME/standards` (default `~/.cache/standards`) and verified against its pinned SHA-256 (from `go/tools/structure-lint.json`) before every run. `--managed` rejects `.unknot.allow`, legacy `.unknot.json`, and any `structure-lint.toml` key outside `projects` and `ignore`, and rejects analyzer flags.
+- `standards codequality [--base <ref>] [--json] [--report-dir <dir>]` scores complexity with the pinned cccc across the whole root, using the `codequality` section, cccc's built-in exclusions for build output, vendored, generated and minified code, and `exclude`. Scores are advisory; analyzer and parse errors fail closed.
+- `standards sync` writes the generated root configs ([generated files](#generated-files)). It takes no arguments.
 - `standards publint <file.tgz>` checks the metadata of a packed package with the pinned publint. Errors and warnings fail; suggestions print. Pass the tarball your build already packed; it never packs or builds one itself.
 - `standards actionlint` lints `.github/workflows` with the pinned actionlint. The release archive is downloaded once into `$XDG_CACHE_HOME/standards` (default `~/.cache/standards`), and its SHA-256 is checked against the pin before every run; a cached archive that doesn't match fails. The ShellCheck and pyflakes integrations are off, because they would run whatever version is on `PATH`. Settings and narrow ignores, each with a reason comment, go in `.github/actionlint.yaml`. It takes no arguments.
 - `standards audit [--fail-on <critical|high|moderate|low>] [--eco <bun|cargo|go>]...` runs off-the-shelf dependency vulnerability scanners (`bun audit --json`, `cargo audit --json`, `govulncheck -json ./...`) for detected lockfiles (`bun.lock`/`bun.lockb`, `Cargo.lock`, `go.mod`). By default it runs in advisory mode (non-blocking exit `0`), filtering advisories to `high`/`critical` (plus `unknown` severity such as Go OSV records without CVSS) and recording a collapsible Markdown advisory table in the report. Pass `--fail-on <level>` to exit `1` on advisories at or above `<level>` and fail closed (exit `2`) on missing tools or scanner errors. `govulncheck` counts only symbol-level reachable findings (`trace[0].function`), deduplicated by OSV ID.
-- `standards doctor` runs every preflight together, checks each pinned tool resolves at its pinned version, checks the lockfile records the installed standards version and its pins, and checks every observable rule from [the repository contract](repo-contract.md). It summarizes; each gate still checks itself.
+- `standards doctor` runs every preflight together, checks each pinned tool resolves at its pinned version, checks the lockfile records the installed standards version and its pins, and checks every observable rule from [the repository contract](repo-contract.md). It also names Git-ignored copies of the superseded config files, which gates never read but an editor might, without failing on them. It summarizes; each gate still checks itself.
 - `standards new <dir> [--preset ts-library]` scaffolds a new project from the task-free Copier template, initializes Git, and installs dependencies ([creating a new project](new-project.md)).
 - `standards merge <pr> [--repo <owner/repo>] [--dry-run]` verifies PR state, effective writer approval at `head` (or Markdown-only commits on top of it), merge-queue absence, and required status checks from branch protection, rulesets and GraphQL `statusCheckRollup` before running `gh pr merge <pr> --squash --match-head-commit <head>` ([merge guard](merge.md)).
 - `standards skills <validate|install>` validates `skills/sources.json`, Agent Skills frontmatter, `.claude-plugin/` manifests, and skill dependencies, or installs local and pinned upstream skills into a destination directory ([skills](skills.md)).
@@ -70,8 +109,6 @@ The base preset allows three levels of nesting counting the function body (`max-
 
 - `checkgate golangci` runs the pinned `golangci-lint` binary against the checkout's `.golangci.yml`. The shared config (`go/.golangci.yml` and `template/.golangci.yml`) enables `usestdlibvars` (standard-library HTTP/time constants), `iotamixing` (no mixed `iota` and explicit values in one `const` block), and `exhaustive` with `default-signifies-exhaustive: true` (enum switches without a `default:` branch must cover every named constant; switches with an explicit `default:` branch pass so defensive fallbacks over open/external enums stay ergonomic). Existing Go repositories adopt config additions by updating their local `.golangci.yml`.
 - `checkgate structure [--cwd <dir>] [--shrink]` runs the same pinned `structure-lint` binary (`go/tools/structure-lint.json`, freshly extracted from the SHA-256-verified archive in `$XDG_CACHE_HOME/standards`) in `--managed --lang go` mode and compares findings (including `scattered-string-domain` and `magic-numeric-branch`) against `<dir>/.baselines/structure-go.json` (or requires zero findings when that file does not exist). Mixed TypeScript+Go repositories keep `.baselines/structure.json` and `.baselines/structure-go.json` disjoint so each language can ratchet independently.
-
-Every gate command except `tools` and `new` checks `.standards.json` first when present and fails closed with exit 2 if the file is malformed or requires a newer `@shaulavo/standards` version.
 
 ## CI
 

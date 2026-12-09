@@ -8,6 +8,8 @@
   "exitCode": 2,
   "stderr": [
     "jscpd failed with exit code 1 and wrote no report",
-    "path does not exist: ", "/work/missing"
-  ]
+    "path does not exist: ",
+    "/work/missing"
+  ],
+  "git": true
 }

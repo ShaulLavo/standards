@@ -8,5 +8,6 @@
   "exitCode": 2,
   "stderr": [
     "knip printed a malformed evidence line"
-  ]
+  ],
+  "git": true
 }

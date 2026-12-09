@@ -1,5 +1,5 @@
 {
-  "description": "a project without .jscpd.json fails",
+  "description": "a project without standards.json fails",
   "command": [
     "node",
     "$STANDARDS_REPO/dist/cli.js",
@@ -7,6 +7,7 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "missing .jscpd.json"
-  ]
+    "missing standards.json"
+  ],
+  "git": true
 }

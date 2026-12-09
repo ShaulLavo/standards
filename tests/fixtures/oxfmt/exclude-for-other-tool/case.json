@@ -1,0 +1,14 @@
+{
+  "description": "an exclude entry scoped to oxlint does not hide the file from oxfmt",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxfmt",
+    "--check"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "src/messy.ts"
+  ],
+  "git": true
+}

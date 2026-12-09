@@ -1,0 +1,7 @@
+{
+  "description": "an exclude glob outside the portable subset fails closed with exit 2",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "source"],
+  "exitCode": 2,
+  "stderr": ["exclude entry \"src/{a,b}/**\" is outside the portable subset"],
+  "git": true
+}

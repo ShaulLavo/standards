@@ -1,5 +1,5 @@
 {
-  "description": "a local config may not override the enforced options",
+  "description": "the \"oxlint\" section may not override the enforced options",
   "command": [
     "node",
     "$STANDARDS_REPO/dist/cli.js",
@@ -7,9 +7,10 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "sets options.denyWarnings"
+    "\"oxlint.options.denyWarnings\" is not allowed: the shared base enforces it"
   ],
   "links": {
     "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
-  }
+  },
+  "git": true
 }

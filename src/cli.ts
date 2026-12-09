@@ -4,7 +4,7 @@ import { knip } from './adapters/knip.ts'
 import { oxfmt } from './adapters/oxfmt.ts'
 import { oxlint } from './adapters/oxlint.ts'
 import { tsc } from './adapters/tsc.ts'
-import { checkMinVersion } from './compatibility.ts'
+import { checkStandards } from './config/standards.ts'
 import { EXIT, GateError } from './gate.ts'
 import { actionlint } from './gates/actionlint.ts'
 import { audit } from './gates/audit.ts'
@@ -21,6 +21,7 @@ import { skills } from './gates/skills.ts'
 import { source } from './gates/source.ts'
 import { structure } from './gates/structure.ts'
 import { suppressions } from './gates/suppressions.ts'
+import { sync } from './gates/sync.ts'
 import { tools } from './gates/tools.ts'
 import { consumeGateNote, gateStatusFromExit, resetGateNote, writeGateRecord } from './report.ts'
 import { envProducerAttempt, envProducerJob } from './report-metrics.ts'
@@ -47,18 +48,19 @@ const COMMANDS: Record<string, Command> = {
   new: newProject,
   report,
   skills,
+  sync,
   tools,
 }
 
-const SKIP_MIN_VERSION = new Set(['tools', 'new', 'report'])
-const SKIP_REPORT_RECORD = new Set(['tools', 'merge', 'new', 'report'])
+const SKIP_STANDARDS_CHECK = new Set(['tools', 'new', 'report'])
+const SKIP_REPORT_RECORD = new Set(['tools', 'merge', 'new', 'report', 'sync'])
 
 const USAGE = `Usage: standards <command> [arguments]
 
 Tool adapters (native arguments pass through, except ones that weaken enforcement):
-  oxlint        lint with ./.oxlintrc.json, which extends the shared preset
-  oxfmt         format with the shared config and ./.oxfmtignore
-  knip          find unused code with ./knip.json, hints as errors
+  oxlint        lint with the shared preset and the standards.json "oxlint" section
+  oxfmt         format with the shared style and the standards.json "oxfmt" section
+  knip          find unused code with the standards.json "knip" section, hints as errors
   tsc           type-check a tsconfig with TypeScript 7 or later
 
 Gates:
@@ -73,6 +75,7 @@ Gates:
   codequality   complexity scorecard via pinned cccc [--base <ref>] [--report-dir <dir>]
   size          measure or compare artifact sizes    <measure|report> [options]
   doctor        run every preflight and repo-contract check together
+  sync          write every config generated from standards.json (for editors and hooks)
   merge         verify approval and checks, then squash-merge  <pr> [--repo [<host>/]<owner>/<repo>] [--dry-run]
   new           create a new project from the template  <dir> [--preset ts-library]
   report        summarize recorded gates, run a wrapped command, or record custom rows  --status <success|failure|cancelled> [--comment] | run ... | record ...
@@ -93,7 +96,7 @@ async function main(argv: readonly string[]): Promise<number> {
   resetGateNote()
   try {
     const cwd = process.cwd()
-    if (!SKIP_MIN_VERSION.has(name)) checkMinVersion(cwd)
+    if (!SKIP_STANDARDS_CHECK.has(name)) checkStandards(cwd)
     const exitCode = await command(cwd, args)
     recordCompletion(name, exitCode, startedAt)
     return exitCode

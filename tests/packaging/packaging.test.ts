@@ -116,20 +116,19 @@ function consumerFiles(): Record<string, string> {
         unknot: `file:${competitor('unknot')}`,
       },
     }),
-    '.gitignore': 'node_modules/\n',
-    '.jscpd.json': json({ path: ['src', 'tools'], minLines: 5, minTokens: 30 }),
-    '.oxfmtignore': 'generated/\n',
-    '.oxlintrc.json': json({
-      extends: ['./node_modules/@shaulavo/standards/config/oxlint/react.json'],
+    '.gitignore': 'node_modules/\n/.oxlintrc.json\n/.oxfmtrc.json\n',
+    'standards.json': json({
+      exclude: ['generated/**'],
+      knip: {
+        entry: ['src/main.tsx', 'tools/run.ts'],
+        project: ['src/**/*.{ts,tsx}', 'tools/**/*.ts'],
+        // Knip counts itself as used, so only the other competitors need ignoring.
+        ignoreDependencies: ['oxlint', 'oxfmt', 'jscpd', 'unknot'],
+      },
+      dupes: { path: ['src', 'tools'], minLines: 5, minTokens: 30 },
     }),
     'AGENTS.md': '# Consumer\n\n## Verification map\n\n- **Routine:** `bun run check`\n',
     'renovate.json': json({ extends: ['github>ShaulLavo/standards//renovate/default'] }),
-    'knip.json': json({
-      entry: ['src/main.tsx', 'tools/run.ts'],
-      project: ['src/**/*.{ts,tsx}', 'tools/**/*.ts'],
-      // Knip counts itself as used, so only the other competitors need ignoring.
-      ignoreDependencies: ['oxlint', 'oxfmt', 'jscpd', 'unknot'],
-    }),
     'tsconfig.json': json({ extends: preset('bun'), include: ['src'] }),
     'tsconfig.dom.json': json({ extends: preset('dom'), include: ['src'] }),
     'tsconfig.node.json': json({ extends: preset('nodenext'), include: ['tools'] }),
@@ -209,7 +208,7 @@ function checkConsumer(consumer: Consumer): void {
   // Competing tools in devDependencies are caught by doctor's owned-tools contract check.
   expectRun([standards, 'doctor'], dir, 1, 'docs/repo-contract.md#shared-config')
   stripCompetingDevDependencies(dir)
-  expectRun([standards, 'doctor'], dir, 0, '22 checks passed')
+  expectRun([standards, 'doctor'], dir, 0, '23 checks passed')
   checkReport(dir, standards)
 }
 
@@ -295,7 +294,7 @@ function checkOxlint(dir: string, standards: string): void {
   rmSync(join(dir, 'src/Bad.tsx'))
 }
 
-/** `.oxfmtignore` must keep an unformatted file out of both the check and the write mode. */
+/** An `exclude` glob must keep an unformatted file out of both the check and the write mode. */
 function checkOxfmt(dir: string, standards: string): void {
   // Write mode first brings the generated config files to the shared style.
   expectRun([standards, 'oxfmt'], dir, 0, 'oxfmt 0.81.0 checked')

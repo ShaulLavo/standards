@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
-import { compareSemver, parseSemver, validateMinVersionConfig } from '../src/compatibility.ts'
+import { compareSemver, parseSemver, validateMinVersion } from '../src/compatibility.ts'
+import { parseStandards } from '../src/config/standards.ts'
 import { extractWorkflowUses, workflowPinProblem } from '../src/gates/contract.ts'
 
 test('parses and compares semver strings including prereleases and build metadata', () => {
@@ -27,9 +28,9 @@ test('parses and compares semver strings including prereleases and build metadat
   expect(withBuild).toBeDefined()
   expect(plain).toBeDefined()
   expect(compareSemver(withBuild!, plain!)).toBe(0)
-  expect(
-    validateMinVersionConfig({ minVersion: '1.0.0+build.1' }, '.standards.json', '1.0.0+build.2'),
-  ).toBe('1.0.0+build.1')
+  expect(validateMinVersion('1.0.0+build.1', 'standards.json', '1.0.0+build.2')).toBe(
+    '1.0.0+build.1',
+  )
 })
 
 test.each(['', '1.0', '01.0.0', '1.0.0-', '1.0.0-01', 'v1.0.0', '=1.0.0', ' 1.0.0 ', 'abc'])(
@@ -39,22 +40,29 @@ test.each(['', '1.0', '01.0.0', '1.0.0-', '1.0.0-01', 'v1.0.0', '=1.0.0', ' 1.0.
   },
 )
 
-test('validateMinVersionConfig enforces installed >= minVersion and rejects bad shapes', () => {
-  expect(validateMinVersionConfig({ minVersion: '0.1.1' }, '.standards.json', '0.1.1')).toBe(
-    '0.1.1',
+test('standards.json enforces installed >= minVersion and rejects bad shapes', () => {
+  expect(validateMinVersion('0.1.1', 'standards.json', '0.1.1')).toBe('0.1.1')
+  expect(validateMinVersion('0.1.1', 'standards.json', '0.2.0')).toBe('0.1.1')
+  expect(() => validateMinVersion('0.1.2', 'standards.json', '0.1.1')).toThrow(
+    'requires @shaulavo/standards >= 0.1.2, but 0.1.1 is installed',
   )
-  expect(validateMinVersionConfig({ minVersion: '0.1.1' }, '.standards.json', '0.2.0')).toBe(
-    '0.1.1',
+  expect(() => validateMinVersion(1, 'standards.json', '0.1.1')).toThrow('must set "minVersion"')
+  expect(() => parseStandards('/r/standards.json', { extra: 1 }, '0.1.1')).toThrow(
+    'unknown key "extra"',
   )
-  expect(() =>
-    validateMinVersionConfig({ minVersion: '0.1.2' }, '.standards.json', '0.1.1'),
-  ).toThrow('requires @shaulavo/standards >= 0.1.2, but 0.1.1 is installed')
-  expect(() => validateMinVersionConfig({}, '.standards.json', '0.1.1')).toThrow(
-    'must set "minVersion"',
+  expect(() => parseStandards('/r/standards.json', { exclude: ['!keep/**'] }, '0.1.1')).toThrow(
+    'outside the portable subset',
   )
-  expect(() =>
-    validateMinVersionConfig({ minVersion: '0.1.1', extra: 1 }, '.standards.json', '0.1.1'),
-  ).toThrow('unknown field "extra"')
+  for (const glob of ['/abs/**', 'dir/', 'a/**b', 'src/{a,b}', '../up', 'x?.ts'])
+    expect(() => parseStandards('/r/standards.json', { exclude: [glob] }, '0.1.1')).toThrow(
+      'outside the portable subset',
+    )
+  expect(
+    parseStandards('/r/standards.json', { exclude: ['**/gen/**', 'src/*.gen.ts'] }, '0.1.1'),
+  ).toBeDefined()
+  expect(() => parseStandards('/r/standards.json', { knip: [] }, '0.1.1')).toThrow(
+    '"knip" must be an object',
+  )
 })
 
 test('extractWorkflowUses parses YAML jobs, steps, quoted keys, and flow mappings with comments', () => {

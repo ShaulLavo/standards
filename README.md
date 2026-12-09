@@ -2,7 +2,7 @@
 
 Shared code-quality gates, CI, project template and Renovate preset for TypeScript, Go and Rust repositories.
 
-Each consumer keeps its own `check` command, scopes, exceptions and baselines. This repository supplies the tools, presets, the reusable workflow and the template they share.
+Each consumer keeps its own `check` command, scopes, exceptions and baselines, with the TypeScript gate settings in one `standards.json`. This repository supplies the tools, presets, the reusable workflow and the template they share.
 
 ## Develop
 

@@ -1,27 +1,43 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import ignore from 'ignore'
 import type { ToolAdapter } from '../adapter.ts'
 import { agreeingExit, GateError, type Scan } from '../gate.ts'
 import { listFiles, readRecord } from '../files.ts'
+import { jsonText, writeRootGenerated } from '../config/generated.ts'
+import {
+  excludedFor,
+  loadStandards,
+  SECTION,
+  section,
+  type Standards,
+} from '../config/standards.ts'
+import { checkKeys } from '../config/tool-schema.ts'
 import { binPath, ownDependency, presetPath, runTool, type ToolRun } from '../package.ts'
 import { dependencyNames } from '../workspace.ts'
 
-/** The consumer's ignore list, in .gitignore syntax. It is the only formatter setting a consumer owns. */
-const OXFMT_IGNORE = '.oxfmtignore'
+/** Generated at the standards.json root, where oxfmt anchors globs and editors look for it. */
+const OXFMT_CONFIG = '.oxfmtrc.json'
 
 const PRETTIER_FILE = /^(?:\.prettierrc(?:\..+)?|prettier\.config\.[^/]+|\.prettierignore)$/
 const PRETTIER_PACKAGE =
   /^(?:prettier|eslint-plugin-prettier|prettier-plugin-.+|@[^/]+\/prettier-plugin-.*|@prettier\/.+)$/
-const LOCAL_OXFMT_CONFIG = /^(?:\.oxfmtrc\.jsonc?|oxfmt\.config\.[^/]+)$/
+
+const OWNED_KEYS: Readonly<Record<string, string>> = {
+  $schema: 'the generated file sets it',
+  ignorePatterns: 'list ignored paths in the top-level "exclude"',
+}
 
 export const oxfmt: ToolAdapter = {
   name: 'oxfmt',
   rejected: [
-    { flags: ['-c', '--config'], reason: 'the adapter always uses the shared config' },
+    {
+      flags: ['-c', '--config'],
+      reason: `the adapter generates ${OXFMT_CONFIG} from standards.json`,
+    },
     {
       flags: ['--ignore-path'],
-      reason: `the adapter passes .gitignore and ${OXFMT_IGNORE}; list ignores there`,
+      reason: 'the adapter passes .gitignore; list other ignores in the standards.json "exclude"',
     },
     { flags: ['--no-error-on-unmatched-pattern'], reason: 'a scan with no files must fail' },
     { flags: ['--list-different'], reason: 'it prints no file count; use --check' },
@@ -40,37 +56,51 @@ export const oxfmt: ToolAdapter = {
     },
   ],
   preflight(cwd) {
-    const files = ownedFiles(cwd)
-    rejectPrettier(cwd, files)
-    rejectLocalConfig(files)
-    return `no Prettier; formatting uses the shared config${existsSync(join(cwd, OXFMT_IGNORE)) ? ` and ${OXFMT_IGNORE}` : ''}`
+    const standards = loadStandards(cwd)
+    const overrides = writeOxfmtConfig(standards).overrides
+    rejectPrettier(standards.root, ownedFiles(standards))
+    const style = overrides.length > 0 ? ` with ${overrides.join(', ')} overridden` : ''
+    return `no Prettier; ${OXFMT_CONFIG} generated from standards.json over the shared style${style}`
   },
   async scan(cwd, args) {
     const tool = ownDependency('oxfmt')
-    const ignores = ['.gitignore', OXFMT_IGNORE]
-      .filter((file) => existsSync(join(cwd, file)))
+    const standards = loadStandards(cwd)
+    const { path } = writeOxfmtConfig(standards)
+    // Explicit, so oxfmt never falls back to a .prettierignore.
+    const ignores = Array.from(new Set([standards.root, cwd]), (dir) => join(dir, '.gitignore'))
+      .filter((file) => existsSync(file))
       .flatMap((file) => ['--ignore-path', file])
-    const enforced = ['-c', presetPath('oxfmt', 'base.json'), '--disable-nested-config'].concat(
-      ignores,
-    )
+    const enforced = ['-c', path, '--disable-nested-config'].concat(ignores)
     const run = await runTool('oxfmt', binPath(tool, 'oxfmt'), enforced.concat(args), cwd)
     return parseReport(run, `oxfmt ${tool.version}`)
   },
 }
 
-/** Files Git doesn't ignore, minus the vendored and fixture paths the consumer lists in .oxfmtignore. */
-function ownedFiles(cwd: string): string[] {
-  const path = join(cwd, OXFMT_IGNORE)
-  const listed = existsSync(path) ? ignore().add(readFileSync(path, 'utf8')) : ignore()
-  return listFiles(cwd).filter((file) => !listed.ignores(file))
+/** Writes the root `.oxfmtrc.json`: the shared style, the `oxfmt` section's explicit overrides, and the exclude list. */
+export function writeOxfmtConfig(standards: Standards): { path: string; overrides: string[] } {
+  const data = section(standards, SECTION.oxfmt, OWNED_KEYS)
+  checkKeys(standards, SECTION.oxfmt, data)
+  const shared = readRecord(presetPath('oxfmt', 'base.json'))
+  delete shared.$schema
+  const config = Object.assign(shared, data, {
+    ignorePatterns: excludedFor(standards, SECTION.oxfmt),
+  })
+  const path = writeRootGenerated(standards, OXFMT_CONFIG, jsonText(config))
+  return { path, overrides: Object.keys(data) }
 }
 
-function rejectPrettier(cwd: string, files: readonly string[]): void {
+/** Files Git doesn't ignore under the root, minus the excluded ones. */
+function ownedFiles(standards: Standards): string[] {
+  const excluded = ignore().add(excludedFor(standards, SECTION.oxfmt))
+  return listFiles(standards.root).filter((file) => !excluded.ignores(file))
+}
+
+function rejectPrettier(root: string, files: readonly string[]): void {
   const config = files.find((file) => PRETTIER_FILE.test(basename(file)))
   if (config)
     throw new GateError(`${config} is a Prettier file. Oxfmt is the only formatter; delete it.`)
   for (const file of files.filter((entry) => basename(entry) === 'package.json')) {
-    const manifest = readRecord(join(cwd, file))
+    const manifest = readRecord(join(root, file))
     if ('prettier' in manifest)
       throw new GateError(`${file} has a "prettier" key. Oxfmt is the only formatter; remove it.`)
     const dependency = dependencyNames(manifest).find((name) => PRETTIER_PACKAGE.test(name))
@@ -79,14 +109,6 @@ function rejectPrettier(cwd: string, files: readonly string[]): void {
         `${file} depends on ${dependency}. Oxfmt is the only formatter; remove it.`,
       )
   }
-}
-
-function rejectLocalConfig(files: readonly string[]): void {
-  const config = files.find((file) => LOCAL_OXFMT_CONFIG.test(basename(file)))
-  if (!config) return
-  throw new GateError(
-    `${config} would be ignored: standards oxfmt always uses the shared config. Delete it and list ignored paths in ${OXFMT_IGNORE}.`,
-  )
 }
 
 // The whole summary line, so output cut part-way through it is not read as a count.

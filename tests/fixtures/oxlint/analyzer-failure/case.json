@@ -9,5 +9,6 @@
   "stderr": [
     "oxlint failed with exit code 3",
     "thread main panicked"
-  ]
+  ],
+  "git": true
 }

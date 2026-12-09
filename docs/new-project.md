@@ -28,7 +28,9 @@ bunx @shaulavo/standards@<version> new my-lib --preset ts-library
 - `hooks: true`
 - `adopt_configs_only: false`
 
-`standards new` delegates rendering to `copier copy` in a temporary staging directory at the tag matching the installed package version (`v<version>`), verifies the rendered `.standards.json` minimum version before moving files into the target directory, initializes an empty Git work tree (`git init -q`), runs `bun install`, and prints the exact commands run plus next steps.
+`standards new` delegates rendering to `copier copy` in a temporary staging directory at the tag matching the installed package version (`v<version>`), validates the rendered `standards.json`, including its minimum version, before moving files into the target directory, initializes an empty Git work tree (`git init -q`), runs `bun install`, and prints the exact commands run plus next steps.
+
+A TypeScript project gets one `standards.json` holding `minVersion`, its Knip entries and its jscpd scope, plus a `.gitignore` that ignores the generated `/.oxlintrc.json` and `/.oxfmtrc.json` ([gates](gates.md#standardsjson)). There are no separate Oxlint, Oxfmt, Knip or jscpd config files.
 
 ## Interactive mode and options
 

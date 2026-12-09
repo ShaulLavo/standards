@@ -8,5 +8,6 @@
   "exitCode": 2,
   "stderr": [
     "without a \"diagnostics\" list and a \"number_of_files\" count"
-  ]
+  ],
+  "git": true
 }
