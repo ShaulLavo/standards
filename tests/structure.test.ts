@@ -153,6 +153,37 @@ test(
 )
 
 test(
+  'a scan skips untracked files Git ignores, by rules from any .gitignore, and fails on a wholly ignored scan root',
+  () => {
+    const dir = join(scratch, 'git-ignored')
+    writeFiles(dir, {
+      '.gitignore': '/pkg/staged/\n/pkg/keep/\n',
+      'pkg/.gitignore': '!/keep/\n',
+      'pkg/tsconfig.json': TS_CONFIG,
+      'pkg/src/a.ts': 'export const a = 1\n',
+      'pkg/keep/needed.ts': 'export const needed = 1\n',
+    })
+    initGitRepo(dir)
+    // Written after the commit: an ignored file Git never tracked, as a build would stage it.
+    writeFiles(dir, { 'pkg/staged/copy.ts': 'export const copy = 1\n' })
+    const scoped = runStructure(dir, ['pkg'])
+    expect(scoped).toMatchObject({ exitCode: 0 })
+    expect(scoped.stdout).toContain('checked 2 files, no findings.')
+
+    // Git keeps tracked files under an ignore rule, so they stay in scope; untracked ones drop out.
+    writeFiles(dir, {
+      '.gitignore': '/pkg/\n/gen/\n',
+      'gen/tsconfig.json': TS_CONFIG,
+      'gen/x.ts': 'export const x = 1\n',
+    })
+    expect(runStructure(dir, ['pkg']).stdout).toContain('checked 2 files, no findings.')
+    const ignoredRoot = runStructure(dir, ['gen'])
+    expect(ignoredRoot.exitCode).toBe(2)
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
   'a directory with zero TypeScript sources fails closed with exit 2 and leaves baseline untouched',
   () => {
     const dir = join(scratch, 'zero-inputs')

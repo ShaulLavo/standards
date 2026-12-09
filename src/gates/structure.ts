@@ -1,8 +1,8 @@
 import { existsSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, resolve, sep } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { judgeBaseline, type Produced } from '../baseline/gate.ts'
-import { isRecord } from '../files.ts'
+import { isRecord, listIgnored } from '../files.ts'
 import {
   excludedFor,
   loadStandards,
@@ -48,10 +48,10 @@ export function structurePreflight(dir: string): string {
 
 /**
  * structure-lint's managed config from the `structure` section: `projects` and the `exclude` list as
- * `ignore`, both relative to the root. structure-lint reads it with `--config-root`, so the globs
- * match repository paths whichever directory is scanned.
+ * `ignore`, both relative to the root, plus `ignored`, the root-relative paths Git ignores. structure-lint reads it
+ * with `--config-root`, so the globs match repository paths whichever directory is scanned.
  */
-export function structureConfig(standards: Standards): string {
+export function structureConfig(standards: Standards, ignored: readonly string[] = []): string {
   const data = section(standards, SECTION.structure, OWNED_KEYS)
   const unknown = Object.keys(data).find((key) => key !== 'projects')
   if (unknown !== undefined)
@@ -61,7 +61,8 @@ export function structureConfig(standards: Standards): string {
     throw new GateError(
       `${CONFIG} sets "projects" to something other than a non-empty list of paths.`,
     )
-  const ignore = `ignore = ${tomlList(excludedFor(standards, SECTION.structure))}\n`
+  const globs = excludedFor(standards, SECTION.structure).concat(ignored.map(ignoredGlob))
+  const ignore = `ignore = ${tomlList(globs)}\n`
   return projects === undefined ? ignore : `projects = ${tomlList(projects)}\n${ignore}`
 }
 
@@ -71,6 +72,15 @@ function isPathList(value: unknown): value is string[] {
     value.length > 0 &&
     value.every((entry) => typeof entry === 'string' && entry.trim() !== '')
   )
+}
+
+/**
+ * A path Git ignores as a structure-lint glob: glob characters escaped, and a directory (listed with
+ * a trailing "/") covering everything below it.
+ */
+function ignoredGlob(path: string): string {
+  const literal = path.replace(/[*?[\]{}!\\]/g, '\\$&')
+  return literal.endsWith('/') ? `${literal}**` : literal
 }
 
 /** A TOML array of strings; JSON string escapes are valid TOML basic strings. */
@@ -101,7 +111,9 @@ function scanDir(cwd: string, args: readonly string[]): string {
 }
 
 async function scanStructure(dir: string, standards: Standards): Promise<Produced> {
-  const configText = structureConfig(standards)
+  // structure-lint applies only the .gitignore files under the scanned directory; Git applies them all.
+  const ignored = listIgnored(standards.root, relative(standards.root, dir) || '.')
+  const configText = structureConfig(standards, ignored)
   const tool = platformTool('structure-lint')
   const archive = await verifiedArchive(tool)
   const tempDir = mkdtempSync(join(tmpdir(), 'standards-structure-lint-'))

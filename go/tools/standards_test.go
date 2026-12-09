@@ -63,7 +63,7 @@ func corpusStructureConfig(text string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return StructureConfig(standards)
+	return StructureConfig(standards, nil)
 }
 
 func TestInactiveNeedsTheDirectoryItselfUnderAnExcludedSubtree(t *testing.T) {

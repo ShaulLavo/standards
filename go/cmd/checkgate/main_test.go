@@ -486,6 +486,23 @@ func TestCLIStructureEndToEnd(t *testing.T) {
 		t.Fatalf("expected exit 2 when no listed project lies under the scan, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
+	// 2d. Untracked files Git ignores drop out, by rules from any .gitignore; tracked files stay.
+	ignoredRepo := standardsDir(t)
+	writeTestFiles(t, ignoredRepo, map[string]string{
+		".gitignore":         "/pkg/staged/\n/pkg/keep/\n",
+		"pkg/.gitignore":     "!/keep/\n",
+		"pkg/go.mod":         "module example.com/pkg\n\ngo 1.26.0\n",
+		"pkg/a.go":           "package pkg\n\nconst A = 1\n",
+		"pkg/keep/needed.go": "package keep\n\nconst Needed = 1\n",
+	})
+	initTestGitRepo(t, ignoredRepo)
+	writeTestFiles(t, ignoredRepo, map[string]string{"pkg/staged/copy.go": "package staged\n\nconst Copy = 1\n"})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", filepath.Join(ignoredRepo, "pkg")}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass || !strings.Contains(stdout.String(), "checked 2 files, no findings.") {
+		t.Fatalf("expected the ignored staged copy to drop out, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
 	// 2c. Without standards.json the gate fails closed.
 	bare := t.TempDir()
 	testGit(t, bare, "init", "-q", "-b", "main")

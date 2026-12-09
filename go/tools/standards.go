@@ -152,7 +152,7 @@ func (s Standards) ExcludedFor(tool string) []string {
 // --config-root, so the globs match repository paths whichever directory is scanned. "projects"
 // lists projects of every language; structure-lint keeps the ones under the scanned directory that
 // the requested language owns, and fails when none remain.
-func StructureConfig(s Standards) (string, error) {
+func StructureConfig(s Standards, ignored []string) (string, error) {
 	data, _ := s.data[sectionStructure].(map[string]any)
 	keys := sortedKeys(data)
 	for _, key := range keys {
@@ -165,7 +165,11 @@ func StructureConfig(s Standards) (string, error) {
 			return "", fmt.Errorf(`%s sets "%s": only "projects" selects its scope`, structureConfigLabel, key)
 		}
 	}
-	ignore := "ignore = " + tomlList(s.ExcludedFor(sectionStructure)) + "\n"
+	globs := s.ExcludedFor(sectionStructure)
+	for _, path := range ignored {
+		globs = append(globs, ignoredGlob(path))
+	}
+	ignore := "ignore = " + tomlList(globs) + "\n"
 	raw, ok := data["projects"]
 	if !ok {
 		return ignore, nil
@@ -175,6 +179,40 @@ func StructureConfig(s Standards) (string, error) {
 		return "", fmt.Errorf(`%s sets "projects" to something other than a non-empty list of paths`, structureConfigLabel)
 	}
 	return "projects = " + tomlList(projects) + "\n" + ignore, nil
+}
+
+// globSpecial matches the characters a structure-lint glob reads as syntax.
+var globSpecial = regexp.MustCompile(`[*?[\]{}!\\]`)
+
+// ignoredGlob turns a path Git ignores into a structure-lint glob: glob characters escaped, and a
+// directory (listed with a trailing "/") covering everything below it.
+func ignoredGlob(path string) string {
+	literal := globSpecial.ReplaceAllString(path, `\$0`)
+	if strings.HasSuffix(literal, "/") {
+		return literal + "**"
+	}
+	return literal
+}
+
+// ListIgnored returns the untracked paths under scope (relative to root) that Git ignores, relative
+// to root. A wholly ignored directory is one entry ending in "/". structure-lint applies only the
+// .gitignore files under the scanned directory, so the wrapper passes Git's own answer.
+func ListIgnored(ctx context.Context, root, scope string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "git", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", scope) // #nosec G204 -- Fixed git subcommand; scope is a pathspec after "--".
+	cmd.Dir = root
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("cannot list ignored files with git in %s: %s", root, strings.TrimSpace(stderr.String()))
+	}
+	var paths []string
+	for _, path := range strings.Split(string(out), "\x00") {
+		if path != "" {
+			paths = append(paths, path)
+		}
+	}
+	return paths, nil
 }
 
 func sortedKeys(obj map[string]any) []string {

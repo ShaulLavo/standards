@@ -251,7 +251,17 @@ func runStructure(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
 		return baseline.ExitError
 	}
-	configText, err := tools.StructureConfig(standards)
+	scope, err := filepath.Rel(standards.Root, realCwd)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
+		return baseline.ExitError
+	}
+	ignored, err := tools.ListIgnored(context.Background(), standards.Root, filepath.ToSlash(scope))
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
+		return baseline.ExitError
+	}
+	configText, err := tools.StructureConfig(standards, ignored)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
 		return baseline.ExitError

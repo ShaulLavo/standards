@@ -48,6 +48,24 @@ export function listFiles(cwd: string): string[] {
 }
 
 /**
+ * Untracked paths under `scope` (relative to `root`) that Git ignores, relative to `root`. A wholly
+ * ignored directory is one entry ending in "/". Gates that walk the tree themselves exclude these,
+ * so every gate scans what Git would add.
+ */
+export function listIgnored(root: string, scope: string): string[] {
+  const result = spawnSync(
+    'git',
+    ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--', scope],
+    { cwd: root, encoding: 'utf8', maxBuffer: GIT_LISTING_BUFFER },
+  )
+  if (result.error)
+    throw new GateError(`cannot run git to list ignored files: ${result.error.message}.`)
+  if (result.status !== 0)
+    throw new GateError(`cannot list ignored files with git in ${root}: ${result.stderr.trim()}.`)
+  return result.stdout.split('\0').filter((path) => path !== '')
+}
+
+/**
  * `listFiles` minus symlinks, files below a symlinked directory and submodule checkouts: the regular
  * files an analyzer handed an explicit file list should read, so nothing it follows escapes the
  * caller's filter.
