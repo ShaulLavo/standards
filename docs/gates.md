@@ -70,6 +70,8 @@ Each adapter runs the binary from this package's own dependencies, at the versio
 
 The base preset allows three levels of nesting counting the function body (`max-depth` 2, since oxlint does not count the body itself; each nested function starts its own count), no nested ternaries, no else after return, no `const enum` (`oxc/no-const-enum`, preferring `as const` objects or regular enums as preset policy), unused bindings, strict equality, import cycles and `ban-ts-comment` with descriptions. `eslint-disable` comments are ignored, so only `oxlint-disable` directives suppress anything. The React preset adds the hooks rules and the React Compiler rules. It loads the compiler plugin from this package, so the project needs no plugin dependency.
 
+Create collections with their owner. The preset rejects `??=` on object or class fields when the right-hand side is `new Set()`, `new Map()`, `new WeakMap()`, `new WeakSet()` or `[]`. Use a field initializer, constructor or object literal. Local variables are not affected. An inline exception uses `oxlint-disable-next-line eslint-js/no-restricted-syntax -- reason`, which the suppressions gate checks.
+
 ### `standards oxfmt`
 
 - Config: the generated root `.oxfmtrc.json`: the shared style (no semicolons, single quotes, width 100), the `oxfmt` section over it, and `exclude` as `ignorePatterns`. Nested configs are off. The adapter passes the root `.gitignore`, and the current directory's when it has one, as ignore files.

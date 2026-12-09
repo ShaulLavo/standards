@@ -1,0 +1,7 @@
+{
+  "description": "eager fields, nullish assignment to a local variable and a reasoned exception pass",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 0,
+  "stdout": ["checked 1 file, no findings"],
+  "git": true
+}

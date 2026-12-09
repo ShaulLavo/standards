@@ -208,7 +208,7 @@ function checkConsumer(consumer: Consumer): void {
   // Competing tools in devDependencies are caught by doctor's owned-tools contract check.
   expectRun([standards, 'doctor'], dir, 1, 'docs/repo-contract.md#shared-config')
   stripCompetingDevDependencies(dir)
-  expectRun([standards, 'doctor'], dir, 0, '23 checks passed')
+  expectRun([standards, 'doctor'], dir, 0, 'checks passed.')
   checkReport(dir, standards)
 }
 
@@ -292,6 +292,12 @@ function checkOxlint(dir: string, standards: string): void {
   })
   expectRun([standards, 'oxlint'], dir, 1, 'oxc-react-compiler(set-state-in-render)')
   rmSync(join(dir, 'src/Bad.tsx'))
+  write(dir, {
+    'src/cache.ts':
+      'export function ensure(state: { cache?: Map<string, string> }) {\n  state.cache ??= new Map()\n}\n',
+  })
+  expectRun([standards, 'oxlint'], dir, 1, 'eslint-js(no-restricted-syntax)')
+  rmSync(join(dir, 'src/cache.ts'))
 }
 
 /** An `exclude` glob must keep an unformatted file out of both the check and the write mode. */

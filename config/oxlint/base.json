@@ -1,6 +1,7 @@
 {
   "$schema": "../../node_modules/oxlint/configuration_schema.json",
   "plugins": ["typescript", "unicorn", "oxc", "import"],
+  "jsPlugins": [{ "name": "eslint-js", "specifier": "oxlint-plugin-eslint" }],
   "categories": {
     "correctness": "error"
   },
@@ -29,6 +30,13 @@
     "no-duplicate-imports": "error",
     "import/no-cycle": "error",
     "oxc/no-const-enum": "error",
+    "eslint-js/no-restricted-syntax": [
+      "error",
+      {
+        "selector": "AssignmentExpression[operator='??='][left.type='MemberExpression']:matches([right.type='ArrayExpression'][right.elements.length=0], [right.type='NewExpression'][right.callee.type='Identifier'][right.callee.name=/^(Set|Map|WeakMap|WeakSet)$/])",
+        "message": "Create the collection with its owner in a field initializer or constructor instead of on first use."
+      }
+    ],
     "typescript/ban-ts-comment": [
       "error",
       {
