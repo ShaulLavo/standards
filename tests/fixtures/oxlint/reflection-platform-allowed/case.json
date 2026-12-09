@@ -1,0 +1,7 @@
+{
+  "description": "platform globals, the WebAssembly namespace and prototype patches pass",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 0,
+  "stdout": ["checked 1 file, no findings"],
+  "git": true
+}

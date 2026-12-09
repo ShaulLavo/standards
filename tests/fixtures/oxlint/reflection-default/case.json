@@ -1,0 +1,8 @@
+{
+  "description": "reflection is off by default but the collection restriction remains on",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 1,
+  "stdout": ["src/defaults.ts:3:3: error eslint-js(no-restricted-syntax): Create the collection with its owner"],
+  "stderr": ["checked 1 file and found 1 problem"],
+  "git": true
+}

@@ -52,24 +52,44 @@
       }
     },
     "oxlint": {
-      "description": "Oxlint config merged over the shared preset (the React preset when a workspace depends on react). $schema, extends, ignorePatterns and the enforced options are owned by the gate.",
-      "allOf": [
-        {
-          "$ref": "https://unpkg.com/oxlint@1.96.0/configuration_schema.json"
+      "description": "Oxlint config merged over the shared preset (the React preset when a workspace depends on react). optIn is read by standards, not Oxlint. $schema, extends, ignorePatterns and the enforced options are owned by the gate.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "optIn": {
+          "type": "array",
+          "description": "Optional restrictions added to the default preset. With an opt-in, standards owns the eslint-js/no-restricted-syntax array.",
+          "uniqueItems": true,
+          "items": { "enum": ["string-keyed-reflection"] }
         },
-        {
-          "not": {
-            "anyOf": [
-              {
-                "required": ["extends"]
-              },
-              {
-                "required": ["ignorePatterns"]
-              }
-            ]
-          }
+        "categories": {
+          "$ref": "https://unpkg.com/oxlint@1.96.0/configuration_schema.json#/properties/categories"
+        },
+        "env": {
+          "$ref": "https://unpkg.com/oxlint@1.96.0/configuration_schema.json#/properties/env"
+        },
+        "globals": {
+          "$ref": "https://unpkg.com/oxlint@1.96.0/configuration_schema.json#/properties/globals"
+        },
+        "jsPlugins": {
+          "$ref": "https://unpkg.com/oxlint@1.96.0/configuration_schema.json#/properties/jsPlugins"
+        },
+        "options": {
+          "$ref": "https://unpkg.com/oxlint@1.96.0/configuration_schema.json#/properties/options"
+        },
+        "overrides": {
+          "$ref": "https://unpkg.com/oxlint@1.96.0/configuration_schema.json#/properties/overrides"
+        },
+        "plugins": {
+          "$ref": "https://unpkg.com/oxlint@1.96.0/configuration_schema.json#/properties/plugins"
+        },
+        "rules": {
+          "$ref": "https://unpkg.com/oxlint@1.96.0/configuration_schema.json#/properties/rules"
+        },
+        "settings": {
+          "$ref": "https://unpkg.com/oxlint@1.96.0/configuration_schema.json#/properties/settings"
         }
-      ]
+      }
     },
     "oxfmt": {
       "description": "Oxfmt options that override the shared style. ignorePatterns is owned by the gate.",

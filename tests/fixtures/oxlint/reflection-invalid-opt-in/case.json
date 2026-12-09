@@ -1,0 +1,7 @@
+{
+  "description": "oxlint opt-ins must be names",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "sync"],
+  "exitCode": 2,
+  "stderr": ["\"oxlint.optIn\" must be a list of restriction names"],
+  "git": true
+}

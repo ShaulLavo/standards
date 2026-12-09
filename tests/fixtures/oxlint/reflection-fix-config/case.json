@@ -1,0 +1,12 @@
+{
+  "description": "the fix invocation receives the composed selectors without the opt-in setting",
+  "command": [
+    "sh",
+    "-c",
+    "cp -R \"$STANDARDS_REPO/dist\" \"$STANDARDS_REPO/config\" \"$STANDARDS_REPO/package.json\" pkg/ && cd project && node ../pkg/dist/cli.js oxlint --fix && test -f fix-config-observed && test ! -e \"$(cat fix-config-observed)\""
+  ],
+  "exitCode": 0,
+  "stdout": ["checked 1 file, no findings"],
+  "links": { "pkg/node_modules/oxlint-tsgolint": "$STANDARDS_REPO/node_modules/oxlint-tsgolint" },
+  "git": true
+}

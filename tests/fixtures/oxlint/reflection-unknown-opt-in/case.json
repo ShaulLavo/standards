@@ -1,0 +1,7 @@
+{
+  "description": "unknown opt-in names fail before running oxlint",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 2,
+  "stderr": ["unknown restriction \"not-a-restriction\" in \"oxlint.optIn\""],
+  "git": true
+}
