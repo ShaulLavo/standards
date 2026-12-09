@@ -33,7 +33,8 @@
     "eslint-js/no-restricted-syntax": [
       "error",
       {
-        "selector": "AssignmentExpression[operator='??='][left.type='MemberExpression']:matches([right.type='ArrayExpression'][right.elements.length=0], [right.type='NewExpression'][right.callee.type='Identifier'][right.callee.name=/^(Set|Map|WeakMap|WeakSet)$/])",
+        // Inside :has(), :not(* *) anchors to this assignment. Follow its .right and only wrapper .expression edges.
+        "selector": "AssignmentExpression[operator='??='][left.type='MemberExpression']:has(:matches(:not(* *) > .right, :not(* *) > .right .expression):not(* :not(:matches(TSAsExpression, TSSatisfiesExpression, TSNonNullExpression, ParenthesizedExpression)) *, * * :not(.expression) *):matches(ArrayExpression[elements.length=0], NewExpression:matches([callee.type='Identifier'][callee.name=/^(Set|Map|WeakMap|WeakSet)$/], [callee.type='MemberExpression'][callee.computed=false][callee.object.type='Identifier'][callee.object.name='globalThis'][callee.property.type='Identifier'][callee.property.name=/^(Set|Map|WeakMap|WeakSet)$/])))",
         "message": "Create the collection with its owner in a field initializer or constructor instead of on first use."
       }
     ],
