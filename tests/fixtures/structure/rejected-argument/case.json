@@ -9,5 +9,6 @@
   "exitCode": 2,
   "stderr": [
     "rejected argument --update-allow"
-  ]
+  ],
+  "git": true
 }

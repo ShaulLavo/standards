@@ -52,7 +52,8 @@ const COMMANDS: Record<string, Command> = {
   tools,
 }
 
-const SKIP_STANDARDS_CHECK = new Set(['tools', 'new', 'report'])
+// `structure` loads the standards.json of the directory it scans, which may be another checkout.
+const SKIP_STANDARDS_CHECK = new Set(['tools', 'new', 'report', 'structure'])
 const SKIP_REPORT_RECORD = new Set(['tools', 'merge', 'new', 'report', 'sync'])
 
 const USAGE = `Usage: standards <command> [arguments]

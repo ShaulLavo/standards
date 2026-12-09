@@ -1,6 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { basename, dirname, join } from 'node:path'
-import { excludeMatcher } from './exclude.ts'
+import { basename, dirname } from 'node:path'
 import { GateError } from '../gate.ts'
 
 /**
@@ -14,6 +13,8 @@ const SUPERSEDED: readonly (readonly [RegExp, string])[] = [
   [/^\.?knip\.jsonc?$/, 'knip'],
   [/^\.jscpd\.json$/, 'dupes'],
   [/^cccc\.toml$/, 'codequality'],
+  [/^structure-lint\.toml$/, 'structure'],
+  [/^\.unknot\.json$/, 'structure'],
   [/^\.standards\.json$/, 'minVersion'],
   [/^standards\.json$/, 'the root standards.json'],
 ]
@@ -24,9 +25,6 @@ const ROOT_ONLY: readonly (readonly [RegExp, string])[] = [
   [/^oxfmt\.config\.[^/]+$/, 'oxfmt'],
   [/^knip\.config\.[^/]+$|^knip\.[cm]?[jt]s$/, 'knip'],
 ]
-
-/** A path no project uses, deep below a directory, to ask whether its whole subtree is excluded. */
-const PROBE = join('.standards-probe', 'deep', '.standards-probe.ts')
 
 /** Root files the gates generate from standards.json; Git ignores them by design. */
 const GENERATED = new Set(['.oxlintrc.json', '.oxfmtrc.json'])
@@ -73,11 +71,44 @@ function supersededFiles(
   if (result.error) throw new GateError(`cannot run git: ${result.error.message}.`)
   if (result.status !== 0)
     throw new GateError(`cannot list files with git in ${root}: ${result.stderr.trim()}.`)
-  const skip = excludeMatcher(excluded.filter((glob) => glob.endsWith('/**')))
+  // A "<dir>/**" entry excludes everything below <dir>, so <dir> itself, or any directory under
+  // it, is an inactive tree. A root file never is.
+  const subtrees = excluded
+    .filter((glob) => glob.endsWith('/**'))
+    .map((glob) => glob.slice(0, -'/**'.length).split('/'))
   return result.stdout
     .split('\0')
-    .filter((file) => file !== '' && !skip(join(dirname(file), PROBE)))
+    .filter((file) => file !== '' && !inactiveDir(subtrees, dirname(file)))
     .filter((file) => supersededKey(file) !== undefined)
+}
+
+function inactiveDir(subtrees: readonly (readonly string[])[], dir: string): boolean {
+  if (dir === '.') return false
+  const segments = dir.split('/')
+  return subtrees.some((glob) =>
+    segments.some((_, index) => matchSegments(glob, segments.slice(0, index + 1))),
+  )
+}
+
+/**
+ * Matches a portable glob, split on "/", against path segments: "**" spans any number of segments
+ * and "*" stays within one. Literal, so a segment keeps its spaces, unlike gitignore matching.
+ */
+function matchSegments(glob: readonly string[], segments: readonly string[]): boolean {
+  const [head, ...rest] = glob
+  if (head === undefined) return segments.length === 0
+  if (head === '**')
+    return (
+      segments.some((_, skip) => matchSegments(rest, segments.slice(skip))) ||
+      matchSegments(rest, [])
+    )
+  const [first, ...others] = segments
+  return first !== undefined && segmentPattern(head).test(first) && matchSegments(rest, others)
+}
+
+function segmentPattern(segment: string): RegExp {
+  const literal = segment.split('*').map((part) => part.replace(/[.+^${}()|[\]\\]/g, '\\$&'))
+  return new RegExp(`^${literal.join('[^/]*')}$`)
 }
 
 function supersededKey(file: string): string | undefined {

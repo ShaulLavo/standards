@@ -1,0 +1,7 @@
+{
+  "description": "structure.ignore fails; the top-level exclude owns ignored paths",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "structure"],
+  "exitCode": 2,
+  "stderr": ["\"structure.ignore\" is not allowed: list ignored paths in the top-level \"exclude\""],
+  "git": true
+}

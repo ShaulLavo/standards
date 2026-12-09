@@ -12,7 +12,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { judgeBaseline } from '../src/baseline/gate.ts'
 import { CONTRACT_CHECKS } from '../src/gates/contract.ts'
-import { parseReport, structurePreflight } from '../src/gates/structure.ts'
+import { parseStandards, readStandardsFile } from '../src/config/standards.ts'
+import { parseReport, structureConfig, structurePreflight } from '../src/gates/structure.ts'
 import { isolatedPath } from './harness/case.ts'
 
 // `standards structure` against the real pinned `structure-lint` release. The first run downloads
@@ -32,7 +33,21 @@ function writeFiles(dir: string, files: Readonly<Record<string, string>>): void 
   }
 }
 
+/** A Git work tree with a default standards.json and nothing committed yet. */
+function startRepo(dir: string): void {
+  writeFiles(dir, { 'standards.json': '{}\n' })
+  git(dir, ['init', '-q', '-b', 'main'])
+}
+
 function initGitRepo(dir: string): void {
+  if (!existsSync(join(dir, 'standards.json'))) writeFiles(dir, { 'standards.json': '{}\n' })
+  git(dir, ['init', '-q', '-b', 'main'])
+  git(dir, ['add', '-A'])
+  git(dir, ['commit', '-q', '-m', 'base'])
+  git(dir, ['update-ref', 'refs/remotes/origin/main', 'HEAD'])
+}
+
+function git(dir: string, args: readonly string[]): void {
   const env = {
     PATH: isolatedPath(),
     HOME: scratch,
@@ -41,21 +56,13 @@ function initGitRepo(dir: string): void {
     GIT_COMMITTER_NAME: 'test',
     GIT_COMMITTER_EMAIL: 'test@example.com',
   }
-  const runGit = (args: string[]) => {
-    const res = Bun.spawnSync(['git'].concat(args), {
-      cwd: dir,
-      env,
-      stdout: 'pipe',
-      stderr: 'pipe',
-    })
-    if (res.exitCode !== 0) {
-      throw new Error(`git ${args.join(' ')} failed: ${res.stderr.toString()}`)
-    }
-  }
-  runGit(['init', '-q', '-b', 'main'])
-  runGit(['add', '-A'])
-  runGit(['commit', '-q', '-m', 'base'])
-  runGit(['update-ref', 'refs/remotes/origin/main', 'HEAD'])
+  const res = Bun.spawnSync(['git'].concat(args), {
+    cwd: dir,
+    env,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  if (res.exitCode !== 0) throw new Error(`git ${args.join(' ')} failed: ${res.stderr.toString()}`)
 }
 
 function runStructure(cwd: string, extraArgs: readonly string[] = []) {
@@ -84,10 +91,11 @@ test(
       'src/a.ts': "import { b } from './b.ts'\nexport const a = b + 1\n",
       'src/b.ts': 'export const b = 41\n',
     })
+    initGitRepo(dir)
     const result = runStructure(dir)
     expect(result).toMatchObject({ exitCode: 0 })
     expect(result.stdout).toContain(
-      'standards structure: structure-lint 0.1.4 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.5 checked 2 files, no findings.',
     )
     expect(existsSync(join(cache, 'standards'))).toBe(true)
   },
@@ -95,19 +103,51 @@ test(
 )
 
 test(
-  'structure-lint.toml may select scope with ignore patterns',
+  'the top-level exclude matches root-relative paths when a subdirectory is scanned',
   () => {
     const dir = join(scratch, 'config-scope')
     writeFiles(dir, {
-      'tsconfig.json': TS_CONFIG,
-      'structure-lint.toml': 'ignore = ["src/legacy/**"]\n',
-      'src/ok.ts': 'export const ok = 1\n',
-      'src/legacy/a/x.ts': "import { y } from '../b/y.ts'\nexport const x = y + 1\n",
-      'src/legacy/b/y.ts': "import { x } from '../a/x.ts'\nexport const y = x + 1\n",
+      'standards.json': JSON.stringify({ exclude: ['pkg/src/legacy/**'] }),
+      'pkg/tsconfig.json': TS_CONFIG,
+      'pkg/src/ok.ts': 'export const ok = 1\n',
+      'pkg/src/legacy/a/x.ts': "import { y } from '../b/y.ts'\nexport const x = y + 1\n",
+      'pkg/src/legacy/b/y.ts': "import { x } from '../a/x.ts'\nexport const y = x + 1\n",
     })
-    const result = runStructure(dir)
+    initGitRepo(dir)
+    const result = runStructure(dir, ['pkg'])
     expect(result).toMatchObject({ exitCode: 0 })
-    expect(result.stdout).toContain('structure-lint 0.1.4 checked 1 file, no findings.')
+    expect(result.stdout).toContain('structure-lint 0.1.5 checked 1 file, no findings.')
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
+  'a scan directory resolves through symlinks the way the file system does',
+  () => {
+    const dir = join(scratch, 'symlinked-scan')
+    writeFiles(dir, {
+      'one/tsconfig.json': TS_CONFIG,
+      'one/a.ts': 'export const a = 1\n',
+      'one/generated/b.ts': 'export const b = 1\n',
+      'two/c.ts': 'export const c = 1\n',
+    })
+    symlinkSync('one/generated', join(dir, 'alias'))
+    initGitRepo(dir)
+    const viaLink = runStructure(dir, ['alias/..'])
+    expect(viaLink).toMatchObject({ exitCode: 0 })
+    expect(viaLink.stdout).toBe(runStructure(dir, ['one']).stdout)
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
+  'a scan reads standards.json from the scanned checkout, not from the caller',
+  () => {
+    const caller = join(scratch, 'caller-too-new')
+    initGitRepo(caller)
+    writeFiles(caller, { 'standards.json': JSON.stringify({ minVersion: '99.0.0' }) })
+    const result = runStructure(caller, [join(scratch, 'clean')])
+    expect(result).toMatchObject({ exitCode: 0 })
   },
   DOWNLOAD_CAP_MS,
 )
@@ -139,6 +179,7 @@ test(
       'src/a/one.ts': "import { b } from '../b/one.ts'\nexport const a = b + 1\n",
       'src/b/one.ts': "import { a } from '../a/one.ts'\nexport const b = a + 1\n",
     })
+    startRepo(dir)
     const unbaselined = runStructure(dir)
     expect(unbaselined.exitCode).toBe(1)
     expect(unbaselined.stdout).toContain(
@@ -166,7 +207,7 @@ test(
     expect(allowed.exitCode).toBe(0)
     expect(allowed.stdout).toContain('1 allowed by .baselines/structure.json')
     expect(allowed.stdout).toContain(
-      'standards structure: structure-lint 0.1.4 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.5 checked 2 files, no findings.',
     )
 
     // Pure line shift inside the cycle keeps the same key and edge measure -> still passes.
@@ -204,6 +245,7 @@ test(
     })
 
     // Discover the exact shrinkable duplicate-type key from the real binary output.
+    startRepo(dir)
     const initial = runStructure(dir)
     expect(initial.exitCode).toBe(1)
     const match = /(duplicate-type \S+): measures 3 and has no baseline entry/.exec(initial.stdout)
@@ -270,6 +312,7 @@ test(
       ].join('\n'),
     })
 
+    startRepo(dir)
     const initial = runStructure(dir)
     expect(initial.exitCode).toBe(1)
     expect(initial.stdout).toContain(
@@ -333,6 +376,7 @@ test(
       'src/state.ts': renderNumericSwitchTs(2),
       'src/atomics.ts': renderAtomicsSitesTs(0),
     })
+    startRepo(growthDir)
     expect(runStructure(growthDir).exitCode).toBe(0)
 
     // Crossing the 3-literal numeric branch threshold (2 -> 3) and adding raw Atomics literals fails unbaselined.
@@ -641,74 +685,23 @@ test('blank finding key fails closed before judgeBaseline --shrink and leaves ba
 })
 
 test(
-  'structurePreflight reports pinned readiness offline and --managed enforces scope-only structure-lint.toml',
+  'structurePreflight reports pinned readiness offline and rejects a structure section it would not honor',
   () => {
-    expect(structurePreflight(scratch)).toContain('structure-lint 0.1.4')
-    expect(structurePreflight(scratch)).toContain('managed mode, default rules')
+    const ready = join(scratch, 'preflight-ready')
+    initGitRepo(ready)
+    expect(structurePreflight(ready)).toContain('structure-lint 0.1.5')
+    expect(structurePreflight(ready)).toContain('managed mode, default rules')
 
-    const emptyKeyDir = join(scratch, 'empty-toml-key')
-    writeFiles(emptyKeyDir, {
-      'tsconfig.json': TS_CONFIG,
-      'src/a.ts': 'export const a = 1\n',
-      'structure-lint.toml': '"" = 1\n',
-    })
-    const emptyKey = runStructure(emptyKeyDir)
-    expect(emptyKey.exitCode).toBe(2)
-    expect(emptyKey.stderr).toContain('structure-lint.toml sets ""')
-
-    const badProjectsDir = join(scratch, 'bad-projects-type')
-    writeFiles(badProjectsDir, {
-      'tsconfig.json': TS_CONFIG,
-      'src/a.ts': 'export const a = 1\n',
-      'structure-lint.toml': 'projects = 1\n',
-    })
-    const badProjects = runStructure(badProjectsDir)
-    expect(badProjects.exitCode).toBe(2)
-    expect(badProjects.stderr).toContain('structure-lint failed with exit code 2')
-
-    const badIgnoreDir = join(scratch, 'bad-ignore-type')
-    writeFiles(badIgnoreDir, {
-      'tsconfig.json': TS_CONFIG,
-      'src/a.ts': 'export const a = 1\n',
-      'structure-lint.toml': 'ignore = ["src/legacy/**", 2]\n',
-    })
-    const badIgnore = runStructure(badIgnoreDir)
-    expect(badIgnore.exitCode).toBe(2)
-    expect(badIgnore.stderr).toContain('structure-lint failed with exit code 2')
-
-    const emptyProjectsDir = join(scratch, 'empty-projects-list')
-    writeFiles(emptyProjectsDir, {
-      'tsconfig.json': TS_CONFIG,
-      'src/a.ts': 'export const a = 1\n',
-      'structure-lint.toml': 'projects = []\n',
-    })
-    const emptyProjects = runStructure(emptyProjectsDir)
-    expect(emptyProjects.exitCode).toBe(2)
-    expect(emptyProjects.stderr).toContain('structure-lint.toml "projects" must not be empty')
-
-    const emptyIgnoreDir = join(scratch, 'empty-ignore-list')
-    writeFiles(emptyIgnoreDir, {
-      'tsconfig.json': TS_CONFIG,
-      'src/a.ts': 'export const a = 1\n',
-      'structure-lint.toml': 'ignore = []\n',
-    })
-    expect(runStructure(emptyIgnoreDir).exitCode).toBe(0)
-
-    const danglingDir = join(scratch, 'dangling-config-symlink')
-    writeFiles(danglingDir, { 'tsconfig.json': TS_CONFIG, 'src/a.ts': 'export const a = 1\n' })
-    symlinkSync(join(danglingDir, 'missing.toml'), join(danglingDir, 'structure-lint.toml'))
-    expect(runStructure(danglingDir).exitCode).toBe(2)
-
-    const invalidUtf8Dir = join(scratch, 'invalid-utf8-config')
-    writeFiles(invalidUtf8Dir, { 'tsconfig.json': TS_CONFIG, 'src/a.ts': 'export const a = 1\n' })
-    writeFileSync(
-      join(invalidUtf8Dir, 'structure-lint.toml'),
-      Buffer.concat([Buffer.from([0x23, 0x20, 0xff, 0x0a]), Buffer.from('ignore = []\n')]),
+    const badProjects = join(scratch, 'preflight-bad-projects')
+    writeFiles(badProjects, { 'standards.json': JSON.stringify({ structure: { projects: 1 } }) })
+    initGitRepo(badProjects)
+    expect(() => structurePreflight(badProjects)).toThrow(
+      'sets "projects" to something other than a non-empty list of paths',
     )
-    expect(runStructure(invalidUtf8Dir).exitCode).toBe(2)
 
     const fileArgDir = join(scratch, 'file-as-scan-dir')
     writeFiles(fileArgDir, { 'src/a.ts': 'export const a = 1\n' })
+    initGitRepo(fileArgDir)
     const fileResult = runStructure(fileArgDir, ['src/a.ts'])
     expect(fileResult.exitCode).toBe(2)
     expect(fileResult.stderr).toContain('is not a directory')
@@ -734,3 +727,37 @@ test('owned-tools reports direct unknot dependency as retired rather than suppli
   )
   expect(message).not.toContain('so versions come from @shaulavo/standards')
 })
+
+interface CorpusCase {
+  readonly name: string
+  readonly standards: string
+  readonly projects?: readonly string[]
+  readonly ignore?: readonly string[]
+  readonly error?: string
+}
+
+function tomlList(items: readonly string[]): string {
+  return `[${items.map((item) => JSON.stringify(item)).join(', ')}]`
+}
+
+// The Go wrapper runs the same corpus (go/tools/standards_test.go), so both accept and reject the
+// same standards.json files and render the same structure-lint config.
+const CORPUS = JSON.parse(
+  readFileSync(resolve(import.meta.dir, '../go/tools/testdata/standards-corpus.json'), 'utf8'),
+) as { readonly cases: readonly CorpusCase[] }
+
+test.each(CORPUS.cases.map((entry) => [entry.name, entry] as const))(
+  'standards.json corpus: %s',
+  (_name, entry) => {
+    const dir = mkdtempSync(join(scratch, 'corpus-'))
+    const path = join(dir, 'standards.json')
+    writeFileSync(path, entry.standards)
+    const render = () => structureConfig(parseStandards(path, readStandardsFile(path)))
+    if (entry.error !== undefined) {
+      expect(render).toThrow(entry.error)
+      return
+    }
+    const projects = entry.projects === undefined ? '' : `projects = ${tomlList(entry.projects)}\n`
+    expect(render()).toBe(`${projects}ignore = ${tomlList(entry.ignore ?? [])}\n`)
+  },
+)

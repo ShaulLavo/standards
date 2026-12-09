@@ -1,0 +1,7 @@
+{
+  "description": "an empty structure.projects list fails instead of scanning nothing",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "structure"],
+  "exitCode": 2,
+  "stderr": ["standards.json \"structure\" sets \"projects\" to something other than a non-empty list of paths"],
+  "git": true
+}

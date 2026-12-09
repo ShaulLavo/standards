@@ -1,0 +1,7 @@
+{
+  "description": "an exclude naming \"legacy \" does not exempt a structure-lint.toml under \"legacy\"",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "structure"],
+  "exitCode": 2,
+  "stderr": ["legacy/structure-lint.toml is superseded by standards.json"],
+  "git": true
+}

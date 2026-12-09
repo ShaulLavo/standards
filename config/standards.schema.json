@@ -43,7 +43,7 @@
                 "minItems": 1,
                 "uniqueItems": true,
                 "items": {
-                  "enum": ["oxlint", "oxfmt", "dupes", "codequality"]
+                  "enum": ["oxlint", "oxfmt", "dupes", "codequality", "structure"]
                 }
               }
             }
@@ -100,6 +100,22 @@
       "type": "object",
       "not": {
         "required": ["exclude"]
+      }
+    },
+    "structure": {
+      "description": "structure-lint scope. Ignored paths go in the top-level exclude; rules are fixed and findings are allowed in .baselines/structure.json.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projects": {
+          "description": "Root-relative projects in any language (a tsconfig.json or go.mod, or its directory). Once set, each structure scan uses the listed projects under its directory that its language owns and fails when there are none.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
       }
     }
   }

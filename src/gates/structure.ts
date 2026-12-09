@@ -1,8 +1,15 @@
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 import { judgeBaseline, type Produced } from '../baseline/gate.ts'
 import { isRecord } from '../files.ts'
+import {
+  excludedFor,
+  loadStandards,
+  SECTION,
+  section,
+  type Standards,
+} from '../config/standards.ts'
 import { agreeingExit, GateError, isCount } from '../gate.ts'
 import { extractBinary, platformTool, verifiedArchive } from '../native-tool.ts'
 import { runProcess, type ToolRun } from '../package.ts'
@@ -10,6 +17,10 @@ import { runProcess, type ToolRun } from '../package.ts'
 const STRUCTURE_BASELINE = join('.baselines', 'structure.json')
 const DEFAULT_LANGUAGES = ['ts'] as const
 const SHIPPED_LANGUAGES = new Set<string>(DEFAULT_LANGUAGES)
+const CONFIG = 'standards.json "structure"'
+const OWNED_KEYS: Readonly<Record<string, string>> = {
+  ignore: 'list ignored paths in the top-level "exclude"',
+}
 
 /**
  * `standards structure [dir] [--shrink]`: runs the pinned native `structure-lint` binary in
@@ -24,14 +35,47 @@ export async function structure(cwd: string, args: readonly string[]): Promise<n
     cwd,
     args.filter((arg) => arg !== '--shrink'),
   )
-  const produced = await scanStructure(dir)
+  const produced = await scanStructure(dir, loadStandards(dir))
   return judgeBaseline(produced, dir, join(dir, STRUCTURE_BASELINE), shrinking)
 }
 
 /** Offline doctor readiness check: reports pinned version and host platform availability only. */
-export function structurePreflight(_dir: string): string {
+export function structurePreflight(dir: string): string {
+  structureConfig(loadStandards(dir))
   const tool = platformTool('structure-lint')
   return `structure-lint ${tool.version} (${tool.platform}), managed mode, default rules`
+}
+
+/**
+ * structure-lint's managed config from the `structure` section: `projects` and the `exclude` list as
+ * `ignore`, both relative to the root. structure-lint reads it with `--config-root`, so the globs
+ * match repository paths whichever directory is scanned.
+ */
+export function structureConfig(standards: Standards): string {
+  const data = section(standards, SECTION.structure, OWNED_KEYS)
+  const unknown = Object.keys(data).find((key) => key !== 'projects')
+  if (unknown !== undefined)
+    throw new GateError(`${CONFIG} sets "${unknown}": only "projects" selects its scope.`)
+  const projects = data.projects
+  if (projects !== undefined && !isPathList(projects))
+    throw new GateError(
+      `${CONFIG} sets "projects" to something other than a non-empty list of paths.`,
+    )
+  const ignore = `ignore = ${tomlList(excludedFor(standards, SECTION.structure))}\n`
+  return projects === undefined ? ignore : `projects = ${tomlList(projects)}\n${ignore}`
+}
+
+function isPathList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((entry) => typeof entry === 'string' && entry.trim() !== '')
+  )
+}
+
+/** A TOML array of strings; JSON string escapes are valid TOML basic strings. */
+function tomlList(items: readonly string[]): string {
+  return `[${items.map((item) => JSON.stringify(item)).join(', ')}]`
 }
 
 function scanDir(cwd: string, args: readonly string[]): string {
@@ -46,24 +90,28 @@ function scanDir(cwd: string, args: readonly string[]): string {
       `rejected arguments ${args.join(' ')}: standards structure accepts one directory.`,
     )
   }
-  const dir = resolve(cwd, args[0] ?? '.')
-  if (!existsSync(dir)) throw new GateError(`${dir} does not exist.`)
+  // Resolved by the file system, not lexically, so `link/..` is the link target's parent as Git and
+  // structure-lint see it.
+  const arg = args[0] ?? '.'
+  const given = isAbsolute(arg) ? arg : `${cwd}${sep}${arg}`
+  if (!existsSync(given)) throw new GateError(`${resolve(cwd, arg)} does not exist.`)
+  const dir = realpathSync.native(given)
   if (!statSync(dir).isDirectory()) throw new GateError(`${dir} is not a directory.`)
   return dir
 }
 
-async function scanStructure(dir: string): Promise<Produced> {
+async function scanStructure(dir: string, standards: Standards): Promise<Produced> {
+  const configText = structureConfig(standards)
   const tool = platformTool('structure-lint')
   const archive = await verifiedArchive(tool)
   const tempDir = mkdtempSync(join(tmpdir(), 'standards-structure-lint-'))
   try {
     const bin = extractBinary(archive, tool, tempDir)
-    const run = await runProcess(
-      'structure-lint',
-      bin,
-      [dir, '--managed', '--lang', DEFAULT_LANGUAGES.join(','), '--json'],
-      dir,
-    )
+    const config = join(tempDir, 'structure-lint.toml')
+    writeFileSync(config, configText)
+    const managed = ['--managed', '--lang', DEFAULT_LANGUAGES.join(','), '--json']
+    const scope = ['--config', config, '--config-root', standards.root]
+    const run = await runProcess('structure-lint', bin, [dir].concat(managed, scope), dir)
     return parseReport(run, `structure-lint ${tool.version}`, DEFAULT_LANGUAGES)
   } finally {
     rmSync(tempDir, { recursive: true, force: true })

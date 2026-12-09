@@ -424,6 +424,7 @@ describe('Template source tree integrity', () => {
       expect(readFileSync(join(scopedDir, 'go.mod'), 'utf8')).toContain(
         'module github.com/ShaulLavo/sample-go',
       )
+      mustRun(['git', 'init', '-q'], scopedDir, cleanGitEnv())
       const check = runCmd(['./scripts/check.sh'], scopedDir, copierEnv())
       expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
     },
@@ -701,6 +702,8 @@ describe('Copier template rendering (no Git history)', () => {
         expect(existsSync(join(dir, 'go.mod'))).toBe(true)
         expect(existsSync(join(dir, 'scripts/check.sh'))).toBe(true)
         expect(existsSync(join(dir, 'package.json'))).toBe(false)
+        // checkgate structure reads standards.json; with no npm package there is no schema to point at.
+        expect(Object.keys(readRecord(join(dir, 'standards.json')))).toEqual([])
         expect(existsSync(join(dir, surface === 'cli' ? 'main.go' : 'lib.go'))).toBe(true)
         const ci = readFileSync(join(dir, '.github/workflows/ci.yml'), 'utf8')
         expect(ci).toContain('toolchains: go')
@@ -709,7 +712,7 @@ describe('Copier template rendering (no Git history)', () => {
         const check = runCmd(['./scripts/check.sh'], dir, copierEnv())
         expect({ exitCode: check.exitCode, output: check.output }).toMatchObject({ exitCode: 0 })
         expect(check.output).toContain(
-          'checkgate structure: structure-lint 0.1.4 checked 1 file, no findings.',
+          'checkgate structure: structure-lint 0.1.5 checked 1 file, no findings.',
         )
       }
     },
@@ -776,6 +779,7 @@ describe('Copier template rendering (no Git history)', () => {
         false,
       )
       const localEnv = proxyEnv('gomodcache-local')
+      mustRun(['git', 'init', '-q'], localDir, cleanGitEnv())
       mustRun(['go', 'mod', 'tidy'], localDir, localEnv)
       const localCheck = runCmd(['./scripts/check.sh'], localDir, localEnv)
       expect({ exitCode: localCheck.exitCode, output: localCheck.output }).toMatchObject({
@@ -798,6 +802,7 @@ describe('Copier template rendering (no Git history)', () => {
         false,
       )
       const ciEnv = proxyEnv('gomodcache-ci')
+      mustRun(['git', 'init', '-q'], ciDir, cleanGitEnv())
       mustRun(['go', 'mod', 'download', 'all'], ciDir, ciEnv)
       const ciCheck = runCmd(['./scripts/check.sh'], ciDir, ciEnv)
       expect({ exitCode: ciCheck.exitCode, output: ciCheck.output }).toMatchObject({
@@ -823,6 +828,7 @@ describe('Copier template rendering (no Git history)', () => {
         `require github.com/ShaulLavo/standards/go ${goVersion}`,
       )
       const mixedEnv = proxyEnv('gomodcache-mixed')
+      mustRun(['git', 'init', '-q'], mixedDir, cleanGitEnv())
       mustRun(['go', 'mod', 'tidy'], mixedDir, mixedEnv)
       const mixedCheck = runCmd(['./scripts/check.sh'], mixedDir, mixedEnv)
       expect({ exitCode: mixedCheck.exitCode, output: mixedCheck.output }).toMatchObject({

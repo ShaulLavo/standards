@@ -1,0 +1,3 @@
+{
+  "structure": { "ignore": ["src/legacy/**"] }
+}

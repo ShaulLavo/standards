@@ -13,8 +13,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path'
 import validateNpmPackageName from 'validate-npm-package-name'
 import { compareSemver, parseSemver } from '../compatibility.ts'
-import { STANDARDS_FILE, parseStandards } from '../config/standards.ts'
-import { readRecord } from '../files.ts'
+import { STANDARDS_FILE, parseStandards, readStandardsFile } from '../config/standards.ts'
 import { EXIT, GateError } from '../gate.ts'
 import { PACKAGE_VERSION, runProcess } from '../package.ts'
 import { readValueFlag } from './flags.ts'
@@ -188,7 +187,7 @@ function requireRenderedMinVersion(dir: string): void {
     throw new GateError(`rendered template is missing ${STANDARDS_FILE}.`)
   }
   // The staging directory is not a Git repository yet, so the staged file is validated directly.
-  parseStandards(manifestPath, readRecord(manifestPath))
+  parseStandards(manifestPath, readStandardsFile(manifestPath))
 }
 
 function moveStagingToTarget(stagingDir: string, targetDir: string): void {

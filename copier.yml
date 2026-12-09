@@ -29,7 +29,6 @@ _exclude:
   - "{% if _copier_operation == 'update' or adopt_configs_only %}/LICENSE{% endif %}"
   # Conditional template-managed config files.
   - "{% if 'ts' not in languages %}/tsconfig.json{% endif %}"
-  - "{% if 'ts' not in languages and 'rust' not in languages %}/standards.json{% endif %}"
   - "{% if 'ts' not in languages or surface != 'library' %}/tsconfig.build.json{% endif %}"
   - "{% if 'go' not in languages %}/.golangci.yml{% endif %}"
   - "{% if 'rust' not in languages %}/rustfmt.toml{% endif %}"

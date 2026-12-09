@@ -1,0 +1,246 @@
+{
+  "description": "standards.json files both wrappers must accept or reject alike. An accepted case lists the projects and root-relative ignore globs structure-lint receives; a rejected case lists a fragment of the error.",
+  "cases": [
+    {
+      "name": "empty file uses the shared defaults",
+      "standards": "{}",
+      "ignore": ["**/node_modules/**", "**/.git/**"]
+    },
+    {
+      "name": "comments and trailing commas",
+      "standards": "{\n  // shared config\n  \"minVersion\": \"0.1.0\",\n  \"exclude\": [\"dist/**\",],\n}\n",
+      "ignore": ["**/node_modules/**", "**/.git/**", "dist/**"]
+    },
+    {
+      "name": "comment markers inside strings and commas before comments",
+      "standards": "{\n  \"$schema\": \"https://example.com/a//b/*c*/.json\", /* \"exclude\": 1, */\n  \"exclude\": [\"a/**\", // tail, ]\n  ],\n}\n",
+      "ignore": ["**/node_modules/**", "**/.git/**", "a/**"]
+    },
+    {
+      "name": "line comment ended by a lone carriage return",
+      "standards": "{\"exclude\": [// generated\r\"gen/**\"]}",
+      "ignore": ["**/node_modules/**", "**/.git/**", "gen/**"]
+    },
+    {
+      "name": "tool-scoped entries reach only their tools",
+      "standards": "{\"exclude\": [\"**/gen/**\", {\"paths\": [\"pkg/legacy/**\", \"src/*.d.ts\"], \"tools\": [\"structure\", \"dupes\"]}, {\"paths\": [\"web/**\"], \"tools\": [\"oxlint\"]}]}",
+      "ignore": ["**/node_modules/**", "**/.git/**", "**/gen/**", "pkg/legacy/**", "src/*.d.ts"]
+    },
+    {
+      "name": "projects and other tool sections",
+      "standards": "{\"$schema\": \"./node_modules/@shaulavo/standards/config/standards.schema.json\", \"structure\": {\"projects\": [\"packages/app\", \"go\"]}, \"knip\": {\"entry\": [\"src/index.ts\"]}, \"dupes\": {}, \"codequality\": {}, \"oxlint\": {}, \"oxfmt\": {}}",
+      "projects": ["packages/app", "go"],
+      "ignore": ["**/node_modules/**", "**/.git/**"]
+    },
+    {
+      "name": "prerelease minVersion",
+      "standards": "{\"minVersion\": \"0.1.0-rc.1\"}",
+      "ignore": ["**/node_modules/**", "**/.git/**"]
+    },
+    {
+      "name": "unparseable text",
+      "standards": "{\"exclude\": [}",
+      "error": "cannot parse"
+    },
+    {
+      "name": "unterminated block comment",
+      "standards": "{} /* open",
+      "error": "cannot parse"
+    },
+    {
+      "name": "two values",
+      "standards": "{} {}",
+      "error": "cannot parse"
+    },
+    {
+      "name": "comma with no value before it in an object",
+      "standards": "{,}",
+      "error": "cannot parse"
+    },
+    {
+      "name": "comma with no value before it in a list",
+      "standards": "{\"exclude\": [,]}",
+      "error": "cannot parse"
+    },
+    {
+      "name": "doubled comma",
+      "standards": "{\"exclude\": [\"a/**\",,]}",
+      "error": "cannot parse"
+    },
+    {
+      "name": "top-level list",
+      "standards": "[]",
+      "error": "must contain a JSON object"
+    },
+    {
+      "name": "unknown top-level key",
+      "standards": "{\"lint\": {}}",
+      "error": "sets unknown key \"lint\""
+    },
+    {
+      "name": "prototype key",
+      "standards": "{\"__proto__\": null}",
+      "error": "sets unknown key \"__proto__\""
+    },
+    {
+      "name": "prototype key with a value",
+      "standards": "{\"__proto__\": 0}",
+      "error": "sets unknown key \"__proto__\""
+    },
+    {
+      "name": "prototype key inside an exclude entry",
+      "standards": "{\"exclude\": [{\"__proto__\": {\"paths\": [\"src/**\"], \"tools\": [\"structure\"]}}]}",
+      "error": "sets unknown key \"__proto__\""
+    },
+    {
+      "name": "repeated top-level key",
+      "standards": "{\"exclude\": [\"a/**\"], \"exclude\": []}",
+      "error": "sets \"exclude\" twice in one object"
+    },
+    {
+      "name": "repeated key inside a section",
+      "standards": "{\"structure\": {\"projects\": [\"clean\", \"tools\"], \"projects\": [\"clean\"]}}",
+      "error": "sets \"projects\" twice in one object"
+    },
+    {
+      "name": "the same key in sibling objects",
+      "standards": "{\"exclude\": [{\"paths\": [\"a/**\"], \"tools\": [\"dupes\"]}, {\"paths\": [\"b/**\"], \"tools\": [\"dupes\"]}]}",
+      "ignore": ["**/node_modules/**", "**/.git/**"]
+    },
+    {
+      "name": "lone high surrogate",
+      "standards": "{\"exclude\": [\"legacy\\ud800/**\"]}",
+      "error": "has a string with a lone surrogate"
+    },
+    {
+      "name": "lone low surrogate",
+      "standards": "{\"exclude\": [\"legacy\\udc00/**\"]}",
+      "error": "has a string with a lone surrogate"
+    },
+    {
+      "name": "surrogate pair",
+      "standards": "{\"exclude\": [\"emoji\\ud83d\\ude00/**\"]}",
+      "ignore": ["**/node_modules/**", "**/.git/**", "emoji😀/**"]
+    },
+    {
+      "name": "section that is not an object",
+      "standards": "{\"structure\": []}",
+      "error": "\"structure\" must be an object"
+    },
+    {
+      "name": "minVersion number",
+      "standards": "{\"minVersion\": 1}",
+      "error": "must set \"minVersion\" to a semver string"
+    },
+    {
+      "name": "minVersion with a v",
+      "standards": "{\"minVersion\": \"v0.2.11\"}",
+      "error": "has invalid minVersion \"v0.2.11\""
+    },
+    {
+      "name": "minVersion beyond the largest safe integer",
+      "standards": "{\"minVersion\": \"9007199254740992.0.0\"}",
+      "error": "has invalid minVersion \"9007199254740992.0.0\""
+    },
+    {
+      "name": "exclude that is not a list",
+      "standards": "{\"exclude\": \"dist/**\"}",
+      "error": "\"exclude\" must be a list"
+    },
+    {
+      "name": "exclude set to null",
+      "standards": "{\"exclude\": null}",
+      "error": "\"exclude\" must be a list"
+    },
+    {
+      "name": "section set to null",
+      "standards": "{\"dupes\": null}",
+      "error": "\"dupes\" must be an object"
+    },
+    {
+      "name": "bare directory name",
+      "standards": "{\"exclude\": [\"tmp/\"]}",
+      "error": "exclude entry \"tmp/\" is outside the portable subset"
+    },
+    {
+      "name": "leading slash",
+      "standards": "{\"exclude\": [\"/dist/**\"]}",
+      "error": "exclude entry \"/dist/**\" is outside the portable subset"
+    },
+    {
+      "name": "parent segment",
+      "standards": "{\"exclude\": [\"../shared/**\"]}",
+      "error": "exclude entry \"../shared/**\" is outside the portable subset"
+    },
+    {
+      "name": "partial double star",
+      "standards": "{\"exclude\": [\"a/**b\"]}",
+      "error": "exclude entry \"a/**b\" is outside the portable subset"
+    },
+    {
+      "name": "negation",
+      "standards": "{\"exclude\": [\"!keep/**\"]}",
+      "error": "exclude entry \"!keep/**\" is outside the portable subset"
+    },
+    {
+      "name": "brace set",
+      "standards": "{\"exclude\": [\"src/*.{js,ts}\"]}",
+      "error": "exclude entry \"src/*.{js,ts}\" is outside the portable subset"
+    },
+    {
+      "name": "entry that is neither glob nor object",
+      "standards": "{\"exclude\": [1]}",
+      "error": "each \"exclude\" entry is a glob or"
+    },
+    {
+      "name": "entry with an unknown key",
+      "standards": "{\"exclude\": [{\"paths\": [\"a/**\"], \"tools\": [\"dupes\"], \"why\": \"x\"}]}",
+      "error": "an \"exclude\" entry sets unknown key \"why\""
+    },
+    {
+      "name": "entry without tools",
+      "standards": "{\"exclude\": [{\"paths\": [\"a/**\"], \"tools\": []}]}",
+      "error": "an \"exclude\" entry needs \"tools\" as a non-empty list of strings"
+    },
+    {
+      "name": "entry without paths",
+      "standards": "{\"exclude\": [{\"paths\": [], \"tools\": [\"dupes\"]}]}",
+      "error": "an \"exclude\" entry needs \"paths\" as a non-empty list of strings"
+    },
+    {
+      "name": "entry naming an unknown tool",
+      "standards": "{\"exclude\": [{\"paths\": [\"a/**\"], \"tools\": [\"eslint\"]}]}",
+      "error": "\"exclude\" entry tools must list some of"
+    },
+    {
+      "name": "entry naming knip",
+      "standards": "{\"exclude\": [{\"paths\": [\"a/**\"], \"tools\": [\"knip\"]}]}",
+      "error": "\"knip\" does not read \"exclude\""
+    },
+    {
+      "name": "structure.ignore",
+      "standards": "{\"structure\": {\"ignore\": [\"a/**\"]}}",
+      "error": "\"structure.ignore\" is not allowed: list ignored paths in the top-level \"exclude\""
+    },
+    {
+      "name": "structure rules",
+      "standards": "{\"structure\": {\"rules\": {}}}",
+      "error": "standards.json \"structure\" sets \"rules\": only \"projects\" selects its scope"
+    },
+    {
+      "name": "empty projects",
+      "standards": "{\"structure\": {\"projects\": []}}",
+      "error": "sets \"projects\" to something other than a non-empty list of paths"
+    },
+    {
+      "name": "blank project",
+      "standards": "{\"structure\": {\"projects\": [\" \"]}}",
+      "error": "sets \"projects\" to something other than a non-empty list of paths"
+    },
+    {
+      "name": "projects that is not a list",
+      "standards": "{\"structure\": {\"projects\": \"go\"}}",
+      "error": "sets \"projects\" to something other than a non-empty list of paths"
+    }
+  ]
+}

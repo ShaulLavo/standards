@@ -1,5 +1,5 @@
 {
-  "description": "legacy .unknot.json fails closed instead of being silently ignored",
+  "description": "legacy .unknot.json is superseded by the structure section",
   "command": [
     "node",
     "$STANDARDS_REPO/dist/cli.js",
@@ -7,6 +7,7 @@
   ],
   "exitCode": 2,
   "stderr": [
-    ".unknot.json is no longer read by structure-lint"
-  ]
+    ".unknot.json is superseded by standards.json: move its settings to \"structure\""
+  ],
+  "git": true
 }

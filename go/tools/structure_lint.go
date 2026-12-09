@@ -135,10 +135,12 @@ type StructureScanResult struct {
 	Findings int
 }
 
-// RunStructureLint executes a freshly extracted structure-lint binary in managed mode for lang
-// and validates its strict Schema v2 JSON output.
-func RunStructureLint(ctx context.Context, bin, dir, lang string) (StructureScanResult, error) {
-	cmd := exec.CommandContext(ctx, bin, dir, "--managed", "--lang", lang, "--json") // #nosec G204 G702 -- Freshly extracted binary from SHA-256-verified pinned archive.
+// RunStructureLint executes a freshly extracted structure-lint binary in managed mode for lang over
+// dir, with the managed config file whose paths are relative to configRoot, and validates its
+// strict Schema v2 JSON output.
+func RunStructureLint(ctx context.Context, bin, dir, lang, config, configRoot string) (StructureScanResult, error) {
+	args := []string{dir, "--managed", "--lang", lang, "--json", "--config", config, "--config-root", configRoot}
+	cmd := exec.CommandContext(ctx, bin, args...) // #nosec G204 G702 -- Freshly extracted binary from SHA-256-verified pinned archive.
 	cmd.Dir = dir
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
