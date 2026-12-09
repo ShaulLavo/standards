@@ -95,7 +95,7 @@ test(
     const result = runStructure(dir)
     expect(result).toMatchObject({ exitCode: 0 })
     expect(result.stdout).toContain(
-      'standards structure: structure-lint 0.1.5 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.6 checked 2 files, no findings.',
     )
     expect(existsSync(join(cache, 'standards'))).toBe(true)
   },
@@ -116,7 +116,7 @@ test(
     initGitRepo(dir)
     const result = runStructure(dir, ['pkg'])
     expect(result).toMatchObject({ exitCode: 0 })
-    expect(result.stdout).toContain('structure-lint 0.1.5 checked 1 file, no findings.')
+    expect(result.stdout).toContain('structure-lint 0.1.6 checked 1 file, no findings.')
   },
   DOWNLOAD_CAP_MS,
 )
@@ -266,7 +266,7 @@ test(
     expect(allowed.exitCode).toBe(0)
     expect(allowed.stdout).toContain('1 allowed by .baselines/structure.json')
     expect(allowed.stdout).toContain(
-      'standards structure: structure-lint 0.1.5 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.6 checked 2 files, no findings.',
     )
 
     // Pure line shift inside the cycle keeps the same key and edge measure -> still passes.
@@ -748,7 +748,7 @@ test(
   () => {
     const ready = join(scratch, 'preflight-ready')
     initGitRepo(ready)
-    expect(structurePreflight(ready)).toContain('structure-lint 0.1.5')
+    expect(structurePreflight(ready)).toContain('structure-lint 0.1.6')
     expect(structurePreflight(ready)).toContain('managed mode, default rules')
 
     const badProjects = join(scratch, 'preflight-bad-projects')
