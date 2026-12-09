@@ -17,8 +17,8 @@ Record the hosted job count per pull request and per `main` push before and afte
 3. Move the tool configs into one `standards.json` at the Git top-level ([gates](gates.md#standardsjson)):
    - Oxlint rules and overrides go in `oxlint`; nested `.oxlintrc.json` files become `overrides` entries. Drop `extends`: the gate picks the shared preset.
    - Keep formatting settings in `oxfmt` only where the repository's style really differs from the shared one.
-   - `knip.json[c]` becomes `knip`, `.jscpd.json` becomes `dupes`, and `cccc.toml` settings other than `exclude` become `codequality`.
-   - Merge `ignorePatterns`, `.oxfmtignore`, jscpd `ignore` and cccc `exclude` into the top-level `exclude`, scoping an entry with `{ "paths", "tools" }` where the tools disagreed. Compare each gate's scanned file count before and after.
+   - `knip.json[c]` becomes `knip`, `.jscpd.json` becomes `dupes`, `cccc.toml` settings other than `exclude` become `codequality`, and `structure-lint.toml` `projects` become `structure.projects`, rewritten relative to the Git top-level.
+   - Merge `ignorePatterns`, `.oxfmtignore`, jscpd `ignore`, cccc `exclude` and structure-lint `ignore` (rewritten relative to the Git top-level) into the top-level `exclude`, scoping an entry with `{ "paths", "tools" }` where the tools disagreed. Compare each gate's scanned file count before and after.
    - Add `/.oxlintrc.json` and `/.oxfmtrc.json` to `.gitignore`, delete the old files, and run `standards sync`. A leftover file fails the gates and names the key its settings belong in.
 4. Point `tsconfig.json` at a shared tsconfig preset with `extends`.
 5. Add `AGENTS.md` with a `## Verification map` section and symlink `CLAUDE.md` to `AGENTS.md`.

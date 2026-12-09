@@ -14,6 +14,7 @@ const SUPERSEDED: readonly (readonly [RegExp, string])[] = [
   [/^\.?knip\.jsonc?$/, 'knip'],
   [/^\.jscpd\.json$/, 'dupes'],
   [/^cccc\.toml$/, 'codequality'],
+  [/^structure-lint\.toml$/, 'structure'],
   [/^\.standards\.json$/, 'minVersion'],
   [/^standards\.json$/, 'the root standards.json'],
 ]

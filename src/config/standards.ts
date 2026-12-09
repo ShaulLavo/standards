@@ -16,6 +16,7 @@ export const SECTION = {
   knip: 'knip',
   dupes: 'dupes',
   codequality: 'codequality',
+  structure: 'structure',
 } as const
 
 export type Section = (typeof SECTION)[keyof typeof SECTION]
@@ -34,6 +35,7 @@ const EXCLUDING: ReadonlySet<Section> = new Set([
   SECTION.oxfmt,
   SECTION.dupes,
   SECTION.codequality,
+  SECTION.structure,
 ])
 
 /** One path segment of the portable subset: a literal, `**`, or `*` wildcards inside one segment. */

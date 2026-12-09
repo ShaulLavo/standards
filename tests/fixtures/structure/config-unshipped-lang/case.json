@@ -1,12 +1,7 @@
 {
-  "description": "unshipped language configuration in structure-lint.toml fails closed",
-  "command": [
-    "node",
-    "$STANDARDS_REPO/dist/cli.js",
-    "structure"
-  ],
+  "description": "language selection in the structure section fails closed",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "structure"],
   "exitCode": 2,
-  "stderr": [
-    "structure-lint.toml sets \"languages\""
-  ]
+  "stderr": ["standards.json \"structure\" sets \"languages\""],
+  "git": true
 }

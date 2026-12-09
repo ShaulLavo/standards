@@ -1,0 +1,3 @@
+{
+  "structure": { "rules": { "long-file": { "max": 10 } } }
+}

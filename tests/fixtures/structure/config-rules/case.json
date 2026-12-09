@@ -1,12 +1,7 @@
 {
-  "description": "rule settings in structure-lint.toml fail; they are allowances",
-  "command": [
-    "node",
-    "$STANDARDS_REPO/dist/cli.js",
-    "structure"
-  ],
+  "description": "rule settings in the structure section fail; they are allowances",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "structure"],
   "exitCode": 2,
-  "stderr": [
-    "structure-lint.toml sets \"rules\""
-  ]
+  "stderr": ["standards.json \"structure\" sets \"rules\""],
+  "git": true
 }

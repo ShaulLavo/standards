@@ -1,6 +1,10 @@
 {
+{%- if 'ts' in languages or 'rust' in languages %}
   "$schema": "./node_modules/@shaulavo/standards/config/standards.schema.json",
   "minVersion": "0.1.2"
+{%- else %}
+  // Shared tool config. checkgate structure reads "exclude" and "structure".
+{%- endif %}
 {%- if 'ts' in languages %},
   // Copier rewrites its answers file in its own style.
   "exclude": [{ "paths": [".copier-answers.yml"], "tools": ["oxfmt"] }],

@@ -639,7 +639,7 @@ describe('standards new', () => {
   })
 
   test(
-    'scaffolds --preset go-library without requiring standards.json or bun on PATH',
+    'scaffolds --preset go-library with a schema-free standards.json and no bun on PATH',
     () => {
       const target = join(scratch, 'my-go-lib')
       const baseEnv = envWithCopier()
@@ -670,7 +670,7 @@ describe('standards new', () => {
       expect(existsSync(join(target, 'lib.go'))).toBe(true)
       expect(existsSync(join(target, '.golangci.yml'))).toBe(true)
       expect(existsSync(join(target, 'package.json'))).toBe(false)
-      expect(existsSync(join(target, 'standards.json'))).toBe(false)
+      expect(Object.keys(readRecord(join(target, 'standards.json')))).toEqual([])
       expect(created.stdout).toContain('go mod tidy')
       expect(created.stdout).toContain('./scripts/check.sh')
       expect(created.stdout).not.toContain('bun install')

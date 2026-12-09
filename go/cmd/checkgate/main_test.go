@@ -276,7 +276,7 @@ func IsGet(req *http.Request) bool {
 }
 
 func TestCLICompareRelativeBaselineWithDefaultCwd(t *testing.T) {
-	repo := t.TempDir()
+	repo := standardsDir(t)
 	gitRun := func(args ...string) {
 		t.Helper()
 		cmd := exec.CommandContext(context.Background(), "git", args...) // #nosec G204 -- Test helper invokes git with fixed arguments.
@@ -342,7 +342,7 @@ func TestCLICompareRelativeBaselineWithDefaultCwd(t *testing.T) {
 }
 
 func TestCLICompareDotDotAfterSymlink(t *testing.T) {
-	repo := t.TempDir()
+	repo := standardsDir(t)
 	actualSub := filepath.Join(repo, "actual", "sub")
 	if err := os.MkdirAll(actualSub, 0o750); err != nil {
 		t.Fatal(err)
@@ -421,7 +421,7 @@ func TestCLIStructureEndToEnd(t *testing.T) {
 	t.Setenv("GITHUB_ACTIONS", "")
 
 	// 1. Clean Go module passes in zero mode.
-	cleanDir := t.TempDir()
+	cleanDir := standardsDir(t)
 	writeTestFiles(t, cleanDir, map[string]string{
 		"go.mod":  "module example.com/clean\n\ngo 1.26.0\n",
 		"main.go": "package main\n\nfunc main() {}\n",
@@ -432,8 +432,8 @@ func TestCLIStructureEndToEnd(t *testing.T) {
 		t.Fatalf("expected clean pass, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
-	// 2. Disallowed structure-lint.toml and .unknot.allow fail closed under --managed.
-	badCfgDir := t.TempDir()
+	// 2. A leftover structure-lint.toml is superseded by the structure section.
+	badCfgDir := standardsDir(t)
 	writeTestFiles(t, badCfgDir, map[string]string{
 		"go.mod":              "module example.com/badcfg\n\ngo 1.26.0\n",
 		"main.go":             "package main\n\nfunc main() {}\n",
@@ -441,8 +441,34 @@ func TestCLIStructureEndToEnd(t *testing.T) {
 	})
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"structure", "--cwd", badCfgDir}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitError {
-		t.Fatalf("expected exit 2 on disallowed structure-lint.toml, got code=%d stderr=%q", code, stderr.String())
+	if code := run([]string{"structure", "--cwd", badCfgDir}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitError || !strings.Contains(stderr.String(), "structure-lint.toml is superseded by standards.json") {
+		t.Fatalf("expected exit 2 on leftover structure-lint.toml, got code=%d stderr=%q", code, stderr.String())
+	}
+
+	// 2b. Root-relative excludes match repository paths when a subdirectory is scanned, and leave
+	// a sibling with a similar name in scope.
+	scoped := standardsDir(t)
+	writeTestFiles(t, scoped, map[string]string{
+		"standards.json":   `{"exclude": ["pkg/legacy/**"]}`,
+		"pkg/go.mod":       "module example.com/scoped\n\ngo 1.26.0\n",
+		"pkg/ok.go":        "package scoped\n\nconst OK = 1\n",
+		"pkg/legacy/x.go":  "package legacy\n\nconst X = 1\n",
+		"pkg/legacy2/y.go": "package legacy2\n\nconst Y = 1\n",
+	})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", filepath.Join(scoped, "pkg")}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitPass || !strings.Contains(stdout.String(), "checked 2 files, no findings.") {
+		t.Fatalf("expected the excluded subtree to drop out of scope, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 2c. Without standards.json the gate fails closed.
+	bare := t.TempDir()
+	testGit(t, bare, "init", "-q", "-b", "main")
+	writeTestFiles(t, bare, map[string]string{"main.go": "package main\n\nfunc main() {}\n"})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"structure", "--cwd", bare}, strings.NewReader(""), &stdout, &stderr); code != baseline.ExitError || !strings.Contains(stderr.String(), "missing standards.json") {
+		t.Fatalf("expected exit 2 without standards.json, got code=%d stderr=%q", code, stderr.String())
 	}
 
 	// 3. Reject unexpected positional args.
@@ -453,7 +479,7 @@ func TestCLIStructureEndToEnd(t *testing.T) {
 	}
 
 	// 4. Go scattered-string-domain finding, baseline allow, growth rejection, and --shrink.
-	repo := t.TempDir()
+	repo := standardsDir(t)
 	writeTestFiles(t, repo, map[string]string{
 		"go.mod": "module example.com/domains\n\ngo 1.26.0\n",
 		"a.go": `package domains
@@ -587,7 +613,7 @@ func verifyGoMagicNumericBranch(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 
 	// Threshold crossing (2 -> 3 unlisted) and over-allowance growth (3 -> 4).
-	growthDir := t.TempDir()
+	growthDir := standardsDir(t)
 	writeTestFiles(t, growthDir, map[string]string{
 		"go.mod":   "module example.com/state\n\ngo 1.26.0\n",
 		"state.go": renderNumericSwitchGo(2),
@@ -621,7 +647,7 @@ func verifyGoMagicNumericBranch(t *testing.T) {
 	}
 
 	// Partial shrink (4 -> 3) and threshold drop (3 -> absent).
-	shrinkDir := t.TempDir()
+	shrinkDir := standardsDir(t)
 	shrinkBaseline := filepath.Join(shrinkDir, ".baselines", "structure-go.json")
 	writeTestFiles(t, shrinkDir, map[string]string{
 		"go.mod":                       "module example.com/state\n\ngo 1.26.0\n",
@@ -695,27 +721,37 @@ func writeTestFiles(t *testing.T, root string, files map[string]string) {
 	}
 }
 
+// standardsDir is a fresh Git work tree holding a default standards.json, with nothing committed.
+func standardsDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{"standards.json": "{}\n"})
+	testGit(t, dir, "init", "-q", "-b", "main")
+	return dir
+}
+
 func initTestGitRepo(t *testing.T, dir string) {
 	t.Helper()
-	gitRun := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(context.Background(), "git", args...) // #nosec G204 -- Test helper invokes git with fixed arguments.
-		cmd.Dir = dir
-		cmd.Env = []string{
-			"PATH=" + os.Getenv("PATH"),
-			"GIT_CONFIG_NOSYSTEM=1",
-			"GIT_CONFIG_GLOBAL=/dev/null",
-			"GIT_AUTHOR_NAME=Test",
-			"GIT_AUTHOR_EMAIL=test@example.invalid",
-			"GIT_COMMITTER_NAME=Test",
-			"GIT_COMMITTER_EMAIL=test@example.invalid",
-		}
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
+	testGit(t, dir, "init", "-q", "-b", "main")
+	testGit(t, dir, "add", "-A")
+	testGit(t, dir, "commit", "-m", "init")
+	testGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+}
+
+func testGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.CommandContext(context.Background(), "git", args...) // #nosec G204 -- Test helper invokes git with fixed arguments.
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.invalid",
 	}
-	gitRun("init", "-q", "-b", "main")
-	gitRun("add", "-A")
-	gitRun("commit", "-m", "init")
-	gitRun("update-ref", "refs/remotes/origin/main", "HEAD")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, string(out))
+	}
 }

@@ -8,5 +8,6 @@
   "exitCode": 2,
   "stderr": [
     ".unknot.json is no longer read by structure-lint"
-  ]
+  ],
+  "git": true
 }

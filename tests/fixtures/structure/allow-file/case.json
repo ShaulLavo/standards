@@ -8,5 +8,6 @@
   "exitCode": 2,
   "stderr": [
     ".unknot.allow is an exemption file"
-  ]
+  ],
+  "git": true
 }

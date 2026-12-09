@@ -1,0 +1,7 @@
+{
+  "description": "structure fails closed without standards.json at the Git root",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "structure"],
+  "exitCode": 2,
+  "stderr": ["missing standards.json in"],
+  "git": true
+}

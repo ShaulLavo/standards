@@ -246,6 +246,16 @@ func runStructure(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
 		return baseline.ExitError
 	}
+	standards, err := tools.LoadStandards(context.Background(), realCwd)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
+		return baseline.ExitError
+	}
+	configText, err := tools.StructureConfig(standards)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
+		return baseline.ExitError
+	}
 	tool, err := tools.StructureLintToolForHost()
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
@@ -267,7 +277,12 @@ func runStructure(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
 		return baseline.ExitError
 	}
-	result, err := tools.RunStructureLint(context.Background(), bin, realCwd, "go")
+	configPath := filepath.Join(tmpDir, "structure-lint.toml")
+	if err := os.WriteFile(configPath, []byte(configText), 0o600); err != nil {
+		_, _ = fmt.Fprintf(stderr, "checkgate structure: cannot write structure-lint config: %v\n", err)
+		return baseline.ExitError
+	}
+	result, err := tools.RunStructureLint(context.Background(), bin, realCwd, "go", configPath, standards.Root)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "checkgate structure: %v\n", err)
 		return baseline.ExitError
