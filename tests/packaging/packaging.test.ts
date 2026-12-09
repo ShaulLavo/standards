@@ -317,6 +317,8 @@ function checkTypedOxlint(dir: string, standards: string): void {
   expectRun(command, dir, 0, 'checked 1 file, no findings')
   write(dir, { [path]: 'export const enabled = (flag: boolean) => flag === true\n' })
   expectRun(command, dir, 1, 'typescript(no-unnecessary-boolean-literal-compare)')
+  expectRun(command.concat('--fix'), dir, 0, 'checked 1 file, no findings')
+  expect(readFileSync(join(dir, path), 'utf8')).toMatch(/=>\s*flag\n$/)
   rmSync(join(dir, path))
 }
 

@@ -17,6 +17,13 @@ import { dependsOn, workspacePackages } from '../workspace.ts'
 
 /** Generated at the standards.json root, where oxlint anchors globs and editors look for it. */
 const OXLINT_CONFIG = '.oxlintrc.json'
+const FIX_FLAGS = new Set(['--fix', '--fix-suggestions', '--fix-dangerously'])
+// The pinned backend reports this prerequisite with the rule's ordinary diagnostic code.
+const STRICT_NULL_CHECKS_REQUIRED =
+  'This rule requires the `strictNullChecks` compiler option to be turned on to function correctly.'
+const TYPE_AWARE_OPTION = 'typeAware'
+const TYPE_AWARE_REMEDY =
+  'Use standards oxlint for type-aware rules. Direct Oxlint runs with the generated config only use non-type-aware rules'
 
 // Enforcement the gate owns; standards.json may not override it.
 const ENFORCED_OPTIONS = [
@@ -24,7 +31,7 @@ const ENFORCED_OPTIONS = [
   'maxWarnings',
   'reportUnusedDisableDirectives',
   'respectEslintDisableDirectives',
-  'typeAware',
+  TYPE_AWARE_OPTION,
 ]
 
 const OWNED_KEYS: Readonly<Record<string, string>> = {
@@ -38,7 +45,12 @@ export const oxlint: ToolAdapter = {
   rejected: [
     {
       flags: ['-c', '--config'],
-      reason: `the adapter generates ${OXLINT_CONFIG} from standards.json`,
+      reason: `the adapter generates ${OXLINT_CONFIG} from standards.json. ${TYPE_AWARE_REMEDY}`,
+    },
+    {
+      flags: ['--tsconfig'],
+      reason:
+        "the type-aware backend ignores --tsconfig. Use the project's tsconfig.json and extend shared settings from it",
     },
     {
       flags: ['-A', '--allow'],
@@ -90,12 +102,23 @@ export const oxlint: ToolAdapter = {
       '--deny-warnings',
       '--report-unused-disable-directives-severity=error',
     ]
-    const run = await runTool('oxlint', binPath(tool, 'oxlint'), enforced.concat(args), cwd, {
-      ...process.env,
-      OXLINT_TSGOLINT_PATH: tsgolintPath(),
-    })
-    return parseReport(run, `oxlint ${tool.version}`)
+    const bin = binPath(tool, 'oxlint')
+    const env = { ...process.env, OXLINT_TSGOLINT_PATH: tsgolintPath() }
+    const run = (flags: readonly string[]) =>
+      runTool('oxlint', bin, enforced.concat(flags), cwd, env)
+    const toolName = `oxlint ${tool.version}`
+    const checkArgs = withoutFixFlags(args)
+    if (checkArgs.length !== args.length) {
+      const check = parseReport(await run(checkArgs), toolName, { beforeFix: true })
+      if (check.inputs === 0) return check
+    }
+    return parseReport(await run(args), toolName)
   },
+}
+
+function withoutFixFlags(args: readonly string[]): string[] {
+  const separator = args.indexOf('--')
+  return args.filter((arg, index) => (separator !== -1 && index > separator) || !FIX_FLAGS.has(arg))
 }
 
 function tsgolintPath(): string {
@@ -119,10 +142,12 @@ export function oxlintSection(standards: Standards): Record<string, unknown> {
   checkKeys(standards, SECTION.oxlint, data)
   const options = data.options
   const key = isRecord(options) ? ENFORCED_OPTIONS.find((name) => name in options) : undefined
-  if (key !== undefined)
+  if (key !== undefined) {
+    const remedy = key === TYPE_AWARE_OPTION ? ` ${TYPE_AWARE_REMEDY}.` : ''
     throw new GateError(
-      `${standards.path}: "oxlint.options.${key}" is not allowed: the gate enforces it.`,
+      `${standards.path}: "oxlint.options.${key}" is not allowed: the gate enforces it.${remedy}`,
     )
+  }
   return data
 }
 
@@ -149,7 +174,7 @@ interface OxlintDiagnostic {
   readonly labels?: readonly { readonly span: { readonly line: number; readonly column: number } }[]
 }
 
-function parseReport(run: ToolRun, tool: string): Scan {
+function parseReport(run: ToolRun, tool: string, options?: { readonly beforeFix: true }): Scan {
   if (run.exitCode !== 0 && run.exitCode !== 1) {
     throw new GateError(
       `oxlint failed with exit code ${run.exitCode}:\n${(run.stderr + run.stdout).trim()}`,
@@ -167,10 +192,19 @@ function parseReport(run: ToolRun, tool: string): Scan {
     throw new GateError(
       'oxlint printed a malformed diagnostic: it needs a message, severity and file name, and well-formed code, help and labels.',
     )
-  const shown = diagnostics.map(render)
   // Warnings are denied, so the exit code must agree with the diagnostics list. A scan of zero files fails in verdict.
-  if (files > 0) agreeingExit('oxlint', run.exitCode, shown.length)
+  if (files > 0) agreeingExit('oxlint', run.exitCode, diagnostics.length)
+  if (options?.beforeFix) checkFixPrerequisites(diagnostics)
+  const shown = diagnostics.map(render)
   return { tool, inputs: files, unit: 'files', findings: shown.length, report: shown.join('\n') }
+}
+
+function checkFixPrerequisites(diagnostics: readonly OxlintDiagnostic[]): void {
+  const prerequisite = diagnostics.find(({ message }) => message === STRICT_NULL_CHECKS_REQUIRED)
+  if (!prerequisite) return
+  throw new GateError(
+    `cannot apply fixes: missing type-aware lint prerequisite.\n${render(prerequisite)}\nEnable strictNullChecks in the relevant tsconfig.json and retry with standards oxlint.`,
+  )
 }
 
 function parseJson(run: ToolRun): Record<string, unknown> {

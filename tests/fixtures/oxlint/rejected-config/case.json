@@ -9,7 +9,8 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "rejected argument -c"
+    "rejected argument -c",
+    "Use standards oxlint for type-aware rules. Direct Oxlint runs with the generated config only use non-type-aware rules"
   ],
   "links": {
     "node_modules/@shaulavo/standards": "$STANDARDS_REPO"

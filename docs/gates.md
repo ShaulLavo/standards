@@ -51,7 +51,7 @@ Oxlint and oxfmt find their config by location and resolve its globs against the
 /.oxfmtrc.json
 ```
 
-A gate fails when Git does not ignore them. Each gate rewrites its file before it runs. `standards sync` writes both without running a gate: run it after cloning or editing `standards.json` (a `prepare` script works) so editors and scripts that call the tools directly see the current config. Knip, jscpd, cccc and structure-lint get their config in a scratch file that is deleted after the run.
+A gate fails when Git does not ignore them. Each gate rewrites its file before it runs. `standards sync` writes both without running a gate. Run it after cloning or editing `standards.json` so editors and scripts that call the tools directly see the current config. Direct Oxlint runs with `-c .oxlintrc.json` use only the non-type-aware rules. Run `standards oxlint` for type-aware rules and the pinned TypeScript backend. Knip, jscpd, cccc and structure-lint get their config in a scratch file that is deleted after the run.
 
 ### Superseded files
 
@@ -66,7 +66,8 @@ Each adapter runs the binary from this package's own dependencies, at the versio
 - Config: the generated root `.oxlintrc.json`: the shared base or React preset, the `oxlint` section, and `exclude` as `ignorePatterns`. Nested configs are superseded; put per-directory settings in `overrides`.
 
 - Always on: type-aware linting with the pinned `oxlint-tsgolint` executable, `--deny-warnings`, stale disable directives as errors, and the JSON report the adapter counts files from.
-- Rejected: `-c`/`--config`, `-A`/`--allow`, `--quiet`, `--silent`, `--max-warnings`, `--report-unused-disable-directives[-severity]`, `--disable-{unicorn,oxc,typescript}-plugin`, `--no-error-on-unmatched-pattern`, `-f`/`--format`, and the modes that don't lint (`--print-config`, `--rules`, `--init`, `--lsp`, `--type-check-only`, `--debug`, `--help`, `--version`).
+- Fix modes: `--fix`, `--fix-suggestions` and `--fix-dangerously` first run a read-only check. If a typed rule reports that it requires `strictNullChecks`, the gate exits 2 before applying any fixes. Enable it in the relevant `tsconfig.json` and retry.
+- Rejected: `-c`/`--config`, `--tsconfig`, `-A`/`--allow`, `--quiet`, `--silent`, `--max-warnings`, `--report-unused-disable-directives[-severity]`, `--disable-{unicorn,oxc,typescript}-plugin`, `--no-error-on-unmatched-pattern`, `-f`/`--format`, and the modes that don't lint (`--print-config`, `--rules`, `--init`, `--lsp`, `--type-check-only`, `--debug`, `--help`, `--version`). The type-aware backend ignores `--tsconfig`. Use the project's `tsconfig.json` and extend shared settings from it.
 
 The base preset allows three levels of nesting counting the function body (`max-depth` 2, since oxlint does not count the body itself; each nested function starts its own count), no nested ternaries, no else after return, no `const enum` (`oxc/no-const-enum`, preferring `as const` objects or regular enums as preset policy), unused bindings, strict equality, import cycles and `ban-ts-comment` with descriptions. `eslint-disable` comments are ignored, so only `oxlint-disable` directives suppress anything. The React preset adds the hooks rules and the React Compiler rules. It loads the compiler plugin from this package, so the project needs no plugin dependency.
 
