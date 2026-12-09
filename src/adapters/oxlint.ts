@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto'
+import { closeSync, openSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
 import { agreeingExit, GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
@@ -18,6 +20,9 @@ import { dependsOn, workspacePackages } from '../workspace.ts'
 /** Generated at the standards.json root, where oxlint anchors globs and editors look for it. */
 const OXLINT_CONFIG = '.oxlintrc.json'
 const FIX_FLAGS = new Set(['--fix', '--fix-suggestions', '--fix-dangerously'])
+// The pinned fixer can insert a newline after return and change the returned value.
+// https://github.com/oxc-project/tsgolint/blob/v7.0.2008/internal/rules/no_unnecessary_boolean_literal_compare/no_unnecessary_boolean_literal_compare.go#L202
+const CHECK_ONLY_RULE = 'typescript/no-unnecessary-boolean-literal-compare'
 // The pinned backend reports this prerequisite with the rule's ordinary diagnostic code.
 const STRICT_NULL_CHECKS_REQUIRED =
   'This rule requires the `strictNullChecks` compiler option to be turned on to function correctly.'
@@ -93,32 +98,75 @@ export const oxlint: ToolAdapter = {
   },
   async scan(cwd, args) {
     const tool = ownDependency('oxlint')
-    const { path } = writeOxlintConfig(loadStandards(cwd))
-    const enforced = [
-      '-c',
-      path,
-      '--type-aware',
-      '--format=json',
-      '--deny-warnings',
-      '--report-unused-disable-directives-severity=error',
-    ]
+    const generated = writeOxlintConfig(loadStandards(cwd))
     const bin = binPath(tool, 'oxlint')
     const env = { ...process.env, OXLINT_TSGOLINT_PATH: tsgolintPath() }
-    const run = (flags: readonly string[]) =>
-      runTool('oxlint', bin, enforced.concat(flags), cwd, env)
+    const run = (flags: readonly string[], path = generated.path, unused = 'error') =>
+      runTool(
+        'oxlint',
+        bin,
+        [
+          '-c',
+          path,
+          '--type-aware',
+          '--format=json',
+          '--deny-warnings',
+          `--report-unused-disable-directives-severity=${unused}`,
+        ].concat(flags),
+        cwd,
+        env,
+      )
     const toolName = `oxlint ${tool.version}`
     const checkArgs = withoutFixFlags(args)
-    if (checkArgs.length !== args.length) {
-      const check = parseReport(await run(checkArgs), toolName, { beforeFix: true })
-      if (check.inputs === 0) return check
-    }
-    return parseReport(await run(args), toolName)
+    if (checkArgs.length === args.length) return parseReport(await run(args), toolName)
+    const check = parseReport(await run(checkArgs), toolName, { beforeFix: true })
+    if (check.inputs === 0) return check
+    await withFixConfig(generated, async (path) => {
+      parseReport(await run(fixPassArgs(args), path, 'off'), toolName)
+    })
+    return parseReport(await run(checkArgs), toolName)
   },
 }
 
 function withoutFixFlags(args: readonly string[]): string[] {
   const separator = args.indexOf('--')
   return args.filter((arg, index) => (separator !== -1 && index > separator) || !FIX_FLAGS.has(arg))
+}
+
+function fixPassArgs(args: readonly string[]): string[] {
+  const separator = args.indexOf('--')
+  const allow = ['--allow', CHECK_ONLY_RULE]
+  if (separator === -1) return args.concat(allow)
+  return args.slice(0, separator).concat(allow, args.slice(separator))
+}
+
+async function withFixConfig(
+  generated: GeneratedOxlintConfig,
+  run: (path: string) => Promise<void>,
+): Promise<void> {
+  // Keep the project's relative globs and plugin paths anchored at the generated config's directory.
+  const path = join(dirname(generated.path), `.standards-oxlint-fix-${randomUUID()}.json`)
+  const overrides = Array.isArray(generated.config.overrides) ? generated.config.overrides : []
+  // CLI filters only affect base rules. The last override also wins over consumer file overrides.
+  const config = {
+    ...generated.config,
+    overrides: overrides.concat({ files: ['**/*'], rules: { [CHECK_ONLY_RULE]: 'off' } }),
+  }
+  let file: number | undefined
+  try {
+    try {
+      file = openSync(path, 'wx')
+      writeFileSync(file, jsonText(config))
+    } catch (error) {
+      throw new GateError(`cannot write the temporary Oxlint fix config: ${String(error)}`)
+    }
+    await run(path)
+  } finally {
+    if (file !== undefined) {
+      closeSync(file)
+      rmSync(path, { force: true })
+    }
+  }
 }
 
 function tsgolintPath(): string {
@@ -151,18 +199,24 @@ export function oxlintSection(standards: Standards): Record<string, unknown> {
   return data
 }
 
+interface GeneratedOxlintConfig {
+  readonly path: string
+  readonly preset: string
+  readonly config: Record<string, unknown>
+}
+
 /**
  * Writes the root `.oxlintrc.json`: the shared preset, the `oxlint` section and the exclude list.
  * A workspace that depends on react gets the React preset, so every package is linted with it.
  */
-export function writeOxlintConfig(standards: Standards): { path: string; preset: string } {
+export function writeOxlintConfig(standards: Standards): GeneratedOxlintConfig {
   const data = oxlintSection(standards)
   const react = workspacePackages(standards.root).some((pkg) => dependsOn(pkg.manifest, 'react'))
   const preset = react ? 'react' : 'base'
   const config = Object.assign({ extends: [presetPath('oxlint', `${preset}.json`)] }, data, {
     ignorePatterns: anchoredExcludes(standards, SECTION.oxlint),
   })
-  return { path: writeRootGenerated(standards, OXLINT_CONFIG, jsonText(config)), preset }
+  return { path: writeRootGenerated(standards, OXLINT_CONFIG, jsonText(config)), preset, config }
 }
 
 interface OxlintDiagnostic {

@@ -27,6 +27,10 @@ let tarball = ''
 const TSGOLINT_PACKAGE = 'oxlint-tsgolint'
 const COMPETING_TOOLS = ['oxlint', TSGOLINT_PACKAGE, 'oxfmt', 'knip', 'jscpd', 'unknot']
 const COMPETITOR_MARKER = 'competing binary ran'
+const BOOLEAN_COMPARE_RULE = 'no-unnecessary-boolean-literal-compare'
+const BOOLEAN_COMPARE_DIAGNOSTIC = `typescript(${BOOLEAN_COMPARE_RULE})`
+const BOOLEAN_FIXTURE = 'src/flag.ts'
+const FIX_MODES = ['--fix', '--fix-suggestions', '--fix-dangerously']
 
 interface Consumer {
   readonly name: string
@@ -121,6 +125,11 @@ function consumerFiles(): Record<string, string> {
     '.gitignore': 'node_modules/\n/.oxlintrc.json\n/.oxfmtrc.json\n',
     'standards.json': json({
       exclude: ['generated/**'],
+      oxlint: {
+        overrides: [
+          { files: [BOOLEAN_FIXTURE], rules: { [`typescript/${BOOLEAN_COMPARE_RULE}`]: 'error' } },
+        ],
+      },
       knip: {
         entry: ['src/main.tsx', 'tools/run.ts'],
         project: ['src/**/*.{ts,tsx}', 'tools/**/*.ts'],
@@ -317,15 +326,51 @@ function checkOxlint(dir: string, standards: string): void {
 }
 
 function checkTypedOxlint(dir: string, standards: string): void {
-  const path = 'src/flag.ts'
+  const path = BOOLEAN_FIXTURE
   const command = [standards, 'oxlint', path]
   write(dir, { [path]: 'export const enabled = (flag: boolean | null) => flag === true\n' })
   expectRun(command, dir, 0, 'checked 1 file, no findings')
-  write(dir, { [path]: 'export const enabled = (flag: boolean) => flag === true\n' })
-  expectRun(command, dir, 1, 'typescript(no-unnecessary-boolean-literal-compare)')
+  const source = 'export function enabled(flag: boolean) {\n  return true ===\n    flag\n}\n'
+  write(dir, { [path]: source })
+  expectRun(command, dir, 1, BOOLEAN_COMPARE_DIAGNOSTIC)
+  const execute = [
+    'bun',
+    '-e',
+    [
+      `import { enabled } from './${path}'`,
+      'const on = enabled(true)',
+      'const off = enabled(false)',
+      'console.log(`enabled(true)=${on}, enabled(false)=${off}`)',
+      'if (on !== true || off !== false) process.exitCode = 1',
+    ].join('\n'),
+  ]
+  const outcomes = FIX_MODES.map((mode) => {
+    write(dir, { [path]: source })
+    const fix = run(
+      [standards, 'oxlint', mode, '--deny', `typescript/${BOOLEAN_COMPARE_RULE}`, '--', path],
+      dir,
+    )
+    const execution = run(execute, dir)
+    const check = run(command, dir)
+    return { mode, fix: ruleVerdict(fix), execution, check: ruleVerdict(check) }
+  })
+  const reportedRule = { exitCode: 1, reportedRule: true }
+  expect(outcomes).toEqual(
+    FIX_MODES.map((mode) => ({
+      mode,
+      fix: reportedRule,
+      execution: { exitCode: 0, output: 'enabled(true)=true, enabled(false)=false\n' },
+      check: reportedRule,
+    })),
+  )
+  write(dir, { [path]: "export const kind = 'text' as 'text'\n" })
   expectRun(command.concat('--fix'), dir, 0, 'checked 1 file, no findings')
-  expect(readFileSync(join(dir, path), 'utf8')).toMatch(/=>\s*flag\n$/)
+  expect(readFileSync(join(dir, path), 'utf8')).toBe("export const kind = 'text' as const\n")
   rmSync(join(dir, path))
+}
+
+function ruleVerdict(run: Run): { exitCode: number; reportedRule: boolean } {
+  return { exitCode: run.exitCode, reportedRule: run.output.includes(BOOLEAN_COMPARE_DIAGNOSTIC) }
 }
 
 /** An `exclude` glob must keep an unformatted file out of both the check and the write mode. */
