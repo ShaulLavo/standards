@@ -204,6 +204,41 @@ test('CLI applies exclude as the other gates do: root-anchored, segment-bound, c
   })
 })
 
+test('CLI splits a long file list across cccc runs and reports them as one scan', () => {
+  fixture((root) => {
+    const directory = 'd'.repeat(120)
+    mkdirSync(join(root, directory))
+    const count = 700
+    for (let index = 0; index < count; index++) {
+      writeFileSync(join(root, directory, `${'f'.repeat(100)}${index}.ts`), simpleSource)
+    }
+    const result = runCli(root, ['--json'])
+    expect(result.stderr).toBe('')
+    expect(result.exitCode).toBe(0)
+    const report: Report = JSON.parse(result.stdout)
+    expect(report.summary.file_count).toBe(count)
+    expect(report.summary.function_count).toBe(count)
+  })
+})
+
+test('CLI does not read a tracked file through a parent directory replaced by a symlink', () => {
+  fixture((root) => {
+    writeFileSync(join(root, 'standards.json'), '{ "exclude": ["external/**"] }\n')
+    for (const path of ['src/owned.ts', 'packages/app/moved.ts', 'external/moved.ts']) {
+      mkdirSync(dirname(join(root, path)), { recursive: true })
+      writeFileSync(join(root, path), simpleSource)
+    }
+    git(root, ['add', '-A'])
+    rmSync(join(root, 'packages', 'app'), { recursive: true })
+    symlinkSync('../external', join(root, 'packages', 'app'))
+    const result = runCli(root, ['--json'])
+    expect(result.stderr).toBe('')
+    expect(result.exitCode).toBe(0)
+    const report: Report = JSON.parse(result.stdout)
+    expect(report.files.map((file) => file.path)).toEqual(['src/owned.ts'])
+  })
+})
+
 test('CLI reports complexity above thirty without introducing a score gate', () => {
   fixture((root) => {
     const branches = Array.from(

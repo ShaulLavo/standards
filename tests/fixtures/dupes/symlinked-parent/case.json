@@ -1,0 +1,11 @@
+{
+  "description": "a tracked file whose parent directory became a symlink into an excluded directory is not read",
+  "command": [
+    "sh",
+    "-c",
+    "git add -A && rm -r packages/app && ln -s ../external packages/app && node \"$STANDARDS_REPO/dist/cli.js\" dupes"
+  ],
+  "exitCode": 0,
+  "stdout": ["checked 1 file, no findings"],
+  "git": true
+}

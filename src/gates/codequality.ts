@@ -24,7 +24,7 @@ import {
   renderCodequalitySummary,
   type Comparison,
 } from '../codequality/render.ts'
-import { parseReport, type Report } from '../codequality/report.ts'
+import { mergeReports, type Report } from '../codequality/report.ts'
 import {
   excludedFor,
   loadStandards,
@@ -51,6 +51,9 @@ const TIMEOUT_MS = 60_000
 const DEFAULT_LANGUAGES = ['es', 'rust', 'go']
 
 // cccc's own scope: generated, vendored and minified code is not hand-written complexity.
+/** Bytes of file names per cccc run: far below Linux's and macOS's argument limits. */
+const ARGUMENT_BYTES = 128 * 1024
+
 const BUILT_IN_EXCLUDE = [
   '**/dist/**',
   '**/build/**',
@@ -175,7 +178,7 @@ async function resolveAnalyzer(
 
 /**
  * cccc's config from the `codequality` section over the default languages, with cccc's own exclusions.
- * The shared `exclude` list is applied to the file list instead: cccc also matches each pattern
+ * The shared `exclude` list selects the files handed to cccc instead: cccc also matches each pattern
  * against the bare file name and doesn't extend a directory pattern to its contents.
  */
 function ccccConfig(standards: Standards): string {
@@ -201,19 +204,40 @@ async function scanDirectory(
   const files = listRegularFiles(directory).filter((file) => !excluded(file))
   if (files.length === 0)
     throw new GateError(`the top-level "exclude" leaves no files to analyze in ${directory}.`)
-  const { stdout, stderr } = await runCommand(
-    binary,
-    ['--config', config, '--no-cache', '--jobs', '4', '--'].concat(files),
-    directory,
-    signal,
-  )
-  // cccc can return success after skipping an unreadable file. Never publish that as a clean scan.
-  if (stderr.trim()) throw new GateError(`incomplete code quality analysis:\n${stderr.trim()}`)
+  const outputs: string[] = []
+  for (const chunk of argumentChunks(files)) {
+    const { stdout, stderr } = await runCommand(
+      binary,
+      ['--config', config, '--no-cache', '--jobs', '4', '--'].concat(chunk),
+      directory,
+      signal,
+    )
+    // cccc can return success after skipping an unreadable file. Never publish that as a clean scan.
+    if (stderr.trim()) throw new GateError(`incomplete code quality analysis:\n${stderr.trim()}`)
+    outputs.push(stdout)
+  }
   try {
-    return parseReport(stdout)
+    return mergeReports(outputs)
   } catch (error) {
     throw new GateError(error instanceof Error ? error.message : String(error))
   }
+}
+
+/** Splits `files` into argument lists well inside the operating system's limit for one process. */
+function argumentChunks(files: readonly string[]): string[][] {
+  const chunks: string[][] = [[]]
+  let size = 0
+  for (const file of files) {
+    const last = chunks[chunks.length - 1] ?? []
+    if (size + file.length + 1 > ARGUMENT_BYTES && last.length > 0) {
+      chunks.push([file])
+      size = file.length + 1
+      continue
+    }
+    last.push(file)
+    size += file.length + 1
+  }
+  return chunks
 }
 
 async function removeCheckout(root: string, checkout: string, temporary: string): Promise<void> {
