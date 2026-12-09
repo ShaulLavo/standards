@@ -166,7 +166,8 @@ jobs:
     needs: [pack, publish]
     if: ${{ !cancelled() && needs.pack.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # Covers two registry polls of up to 15 minutes each: the manifest, then its attestations.
+    timeout-minutes: 35
     permissions:
       contents: write
     steps:
@@ -183,15 +184,22 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$PACKAGE@$VERSION $1"; exit 1; }
+          # npm can take several minutes to serve a version published moments ago, so poll for up
+          # to 15 minutes before giving up. Each request is capped at 30 seconds, so a stalled
+          # connection can't outlast the deadline.
           fetch_with_retry() {
             local target="$1"
             local body=''
-            for delay in 0 10 20 30 60 120; do
-              sleep "$delay"
-              if body=$(curl --proto '=https' -fsS --retry 3 "$target") && [ -n "$body" ]; then
+            local deadline=$((SECONDS + 900))
+            local left=$((deadline - SECONDS))
+            while (( left > 0 )); do
+              if body=$(curl --proto '=https' -fsS --connect-timeout 10 --max-time "$(( left < 30 ? left : 30 ))" "$target") && [ -n "$body" ]; then
                 printf '%s' "$body"
                 return 0
               fi
+              left=$((deadline - SECONDS))
+              (( left > 0 )) && sleep "$(( left < 30 ? left : 30 ))"
+              left=$((deadline - SECONDS))
             done
             return 1
           }

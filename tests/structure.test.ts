@@ -153,6 +153,65 @@ test(
 )
 
 test(
+  'a scan skips untracked files Git ignores, by rules from any .gitignore, and fails on a wholly ignored scan root',
+  () => {
+    const dir = join(scratch, 'git-ignored')
+    writeFiles(dir, {
+      '.gitignore': '/pkg/staged/\n/pkg/keep/\n',
+      'pkg/.gitignore': '!/keep/\n',
+      'pkg/tsconfig.json': TS_CONFIG,
+      'pkg/src/a.ts': 'export const a = 1\n',
+      ':(route)/tsconfig.json': TS_CONFIG,
+      ':(route)/r.ts': 'export const r = 1\n',
+    })
+    initGitRepo(dir)
+    // Written after the commit, so Git never tracked them: a copy a build staged under an ignored
+    // directory, and a file a nested .gitignore takes back out of an ignored one.
+    writeFiles(dir, {
+      'pkg/staged/copy.ts': 'export const copy = 1\n',
+      'pkg/keep/needed.ts': 'export const needed = 1\n',
+    })
+    const scoped = runStructure(dir, ['pkg'])
+    expect(scoped).toMatchObject({ exitCode: 0 })
+    expect(scoped.stdout).toContain('checked 2 files, no findings.')
+    // A directory name that looks like pathspec magic is still a literal path.
+    expect(runStructure(dir, [':(route)']).stdout).toContain('checked 1 file, no findings.')
+
+    // Git keeps tracked files under an ignore rule, so they stay in scope; untracked ones drop out.
+    writeFiles(dir, {
+      '.gitignore': '/pkg/\n/gen/\n',
+      'gen/tsconfig.json': TS_CONFIG,
+      'gen/g.ts': 'export const g = 1\n',
+    })
+    expect(runStructure(dir, ['pkg']).stdout).toContain('checked 1 file, no findings.')
+    const ignoredRoot = runStructure(dir, ['gen'])
+    expect(ignoredRoot.exitCode).toBe(2)
+    expect(ignoredRoot.stderr).toContain('structure-lint failed with exit code 2')
+    expect(ignoredRoot.stderr).toContain('"files": 0')
+
+    // An ignored name that isn't UTF-8 can't be excluded exactly, so the scan fails closed.
+    writeFileSync(Buffer.concat([Buffer.from(join(dir, 'pkg', 'bad')), Buffer.from([0xff])]), '')
+    const undecodable = runStructure(dir, ['pkg'])
+    expect(undecodable.exitCode).toBe(2)
+    expect(undecodable.stderr).toContain("isn't valid UTF-8")
+
+    // A name that starts with U+FEFF is a different file; decoding keeps the mark, so ignoring it
+    // can't hide the tracked file without it.
+    const bom = join(scratch, 'git-ignored-bom')
+    writeFiles(bom, { 'tsconfig.json': TS_CONFIG, 'drop.ts': renderNumericSwitchTs(3) })
+    initGitRepo(bom)
+    writeFiles(bom, {
+      '\uFEFFdrop.ts': '',
+      '.git/info/exclude': '# Git drops a BOM that starts the file\n\uFEFFdrop.ts\n',
+    })
+    const marked = runStructure(bom)
+    expect(marked.exitCode).toBe(1)
+    expect(marked.stdout).toContain('magic-numeric-branch')
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
   'a directory with zero TypeScript sources fails closed with exit 2 and leaves baseline untouched',
   () => {
     const dir = join(scratch, 'zero-inputs')
