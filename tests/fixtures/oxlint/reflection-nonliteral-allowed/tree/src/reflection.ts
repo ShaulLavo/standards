@@ -5,6 +5,7 @@ export function inspect(state: object, other: typeof Reflect & typeof Object, se
   other.defineProperty(state, 'label', { value: true })
   other.defineProperties(state, { label: { value: true } })
   Reflect[set](state, 'label', true)
+  Reflect[set as 'set'](state, 'label', true)
 }
 
 export function patchDynamic(

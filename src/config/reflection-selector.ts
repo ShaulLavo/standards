@@ -44,12 +44,18 @@ function identifier(prefix: string, name: string): string {
 
 function staticMember(prefix: string, name: string): string {
   const dot = `[${prefix}computed=false]${identifier(`${prefix}property.`, name)}`
-  const quoted = `[${prefix}property.type='Literal'][${prefix}property.value=${name}]`
-  const template = `[${prefix}property.type='TemplateLiteral'][${prefix}property.expressions.length=0][${prefix}property.quasis.0.value.cooked=${name}]`
-  return (
-    `[${prefix}type='MemberExpression']` +
-    matches(dot, `[${prefix}computed=true]` + matches(quoted, template))
+  const key = matches(
+    `Literal[value=${name}]`,
+    `TemplateLiteral[expressions.length=0][quasis.0.value.cooked=${name}]`,
   )
+  const computed = atPath(prefix, hasUnwrapped('.property', key))
+  return `[${prefix}type='MemberExpression']` + matches(dot, `[${prefix}computed=true]` + computed)
+}
+
+function atPath(prefix: string, selector: string): string {
+  if (prefix === '') return selector
+  const fields = prefix.slice(0, -1).replaceAll('.', ' > .')
+  return `:has(:not(* *) > .${fields}${selector})`
 }
 
 function hostMember(prefix: string, name: string): string {

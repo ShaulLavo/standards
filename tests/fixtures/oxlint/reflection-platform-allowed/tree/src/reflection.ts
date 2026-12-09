@@ -27,9 +27,12 @@ export function fakePrototypes(descriptor: PropertyDescriptor) {
   Object.defineProperty(Object.prototype, 'value', descriptor)
   Object.defineProperties(Map.prototype, { get: descriptor, set: descriptor })
   Object.defineProperty(Map[`prototype`], 'size', descriptor)
+  Object.defineProperty(Map['prototype' as const], 'label', descriptor)
   Object.defineProperty(Map.prototype!, 'label', descriptor)
+  Object.defineProperty((Map.prototype as object satisfies object)!, 'label', descriptor)
   Reflect.defineProperty(ReadableStream['prototype'], 'values', descriptor)
   Reflect.set(Object.prototype, 'label', 1)
   Reflect.set(Object.prototype, 'label', 1, globalThis)
   Reflect.set(Object.prototype, 'label', 1, globalThis!)
+  Reflect.set(Object.prototype, 'label', 1, (<object>(globalThis satisfies object))!)
 }

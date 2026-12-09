@@ -35,11 +35,12 @@
     "src/review.ts:17:3: error eslint-js(no-restricted-syntax)",
     "src/review.ts:18:3: error eslint-js(no-restricted-syntax)",
     "src/review.ts:19:3: error eslint-js(no-restricted-syntax)",
+    "src/review.ts:20:3: error eslint-js(no-restricted-syntax)",
     "spyOn(obj, \"method\").mockImplementation(...)",
     "clean up with mockRestore()"
   ],
   "stderr": [
-    "checked 2 files and found 28 problems"
+    "checked 2 files and found 29 problems"
   ],
   "git": true
 }
