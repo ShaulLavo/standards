@@ -193,7 +193,7 @@ fn extract_with_closure(
             else {
                 continue;
             };
-            plan.ensure_file_context(&abs)?;
+            plan.ensure_file_context(&abs, root, filter)?;
             let pkg = workspace.package_rel_dir(&abs);
             wave.push((abs, rel, pkg));
         }
@@ -285,7 +285,6 @@ fn resolve_specifier(
         return Ok(None);
     }
 
-    // Use `resolve_file` so `TsconfigDiscovery::Auto` discovers per-file tsconfigs properly.
     let primary_hit =
         map_resolver_result(plan.resolver_for(from_file).resolve_file(from_file, spec))?;
 

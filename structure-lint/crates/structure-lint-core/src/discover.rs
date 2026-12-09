@@ -120,6 +120,7 @@ const TEST_INFIXES: &[&str] = &[
 const GENERATED_INFIXES: &[&str] = &[".generated.", ".gen.", ".pb.", "_pb.", "_generated."];
 
 const HEADER_BYTES: usize = 500;
+const RECURSIVE_GLOB_SUFFIX: &str = "/**";
 
 #[derive(Debug, Error)]
 pub enum DiscoverError {
@@ -142,6 +143,7 @@ pub enum DiscoverError {
 #[derive(Debug, Clone)]
 pub struct IgnoreFilter {
     globs: GlobSet,
+    subtree_roots: GlobSet,
     /// The scan root relative to the config root when the config lives elsewhere (`--config-root`):
     /// globs then match config-root-relative paths, so this prefix is joined before matching.
     base: Option<PathBuf>,
@@ -159,23 +161,33 @@ impl IgnoreFilter {
     /// `segment_bound` makes `*` stop at `/`, so only `**` crosses directories.
     fn build_globs(patterns: &[String], segment_bound: bool) -> Result<Self, DiscoverError> {
         let mut builder = GlobSetBuilder::new();
-        for pattern in patterns {
-            let trimmed = pattern.trim_end_matches('/');
-            let glob = GlobBuilder::new(trimmed)
+        let mut subtree_roots = GlobSetBuilder::new();
+        let compile = |pattern| {
+            GlobBuilder::new(pattern)
                 .literal_separator(segment_bound)
                 .build()
-                .map_err(|source| DiscoverError::Glob {
-                    pattern: pattern.clone(),
-                    source,
-                })?;
+        };
+        for pattern in patterns {
+            let trimmed = pattern.trim_end_matches('/');
+            let glob = compile(trimmed).map_err(|source| DiscoverError::Glob {
+                pattern: pattern.clone(),
+                source,
+            })?;
             builder.add(glob);
+            // `dir/**` matches descendants, not `dir`. Also match its prefix for pruning.
+            if let Some(prefix) = trimmed.strip_suffix(RECURSIVE_GLOB_SUFFIX)
+                && let Ok(subtree_root) = compile(prefix)
+            {
+                subtree_roots.add(subtree_root);
+            }
         }
-        let globs = builder.build().map_err(|source| DiscoverError::Glob {
+        let set_error = |source| DiscoverError::Glob {
             pattern: "<globset>".to_string(),
             source,
-        })?;
+        };
         Ok(Self {
-            globs,
+            globs: builder.build().map_err(set_error)?,
+            subtree_roots: subtree_roots.build().map_err(set_error)?,
             base: None,
             root: None,
             gitignores: Vec::new(),
@@ -235,7 +247,7 @@ impl IgnoreFilter {
             }
             None => rel,
         };
-        if self.globs.is_match(matched) {
+        if self.globs.is_match(matched) || (is_dir && self.subtree_roots.is_match(matched)) {
             return true;
         }
         let mut cur = matched.parent();
@@ -359,6 +371,11 @@ pub fn normalize_rel_path(root: &Path, path: &Path) -> Result<Option<String>, Di
 
 pub fn is_skip_dir_name(name: &str) -> bool {
     SKIP_DIRS.contains(&name) || (name.starts_with('.') && name != ".")
+}
+
+pub fn is_excluded_rel_dir(rel_posix: &str) -> bool {
+    let dirs: Vec<&str> = rel_posix.split('/').collect();
+    is_excluded_dir_chain(&dirs, "")
 }
 
 pub fn is_excluded_rel_path(rel_posix: &str, filter: &IgnoreFilter) -> bool {
@@ -577,7 +594,8 @@ where
         let Ok(rel_path) = entry.path().strip_prefix(&root_owned) else {
             return false;
         };
-        if filter_clone.is_ignored_path(rel_path) {
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        if filter_clone.is_ignored_path_with_kind(rel_path, is_dir) {
             return false;
         }
         let rel = match normalize_rel_path(&root_owned, entry.path()) {
@@ -585,11 +603,7 @@ where
             Ok(None) => return false,
             Err(_) => return true,
         };
-        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-            let dirs: Vec<&str> = rel.split('/').collect();
-            return !is_excluded_dir_chain(&dirs, "");
-        }
-        true
+        !is_dir || !is_excluded_rel_dir(&rel)
     });
 
     let mut out = Vec::new();
@@ -643,6 +657,23 @@ mod tests {
         assert!(!has_generated_header_str(
             "// Normal helper for generating reports\nexport function run() {}"
         ));
+    }
+
+    #[test]
+    fn directory_matching_prunes_only_directory_and_subtree_ignores() {
+        let filter = IgnoreFilter::build_globs(
+            &[
+                "pkg/one/x.ts".to_string(),
+                "pkg/two/".to_string(),
+                "pkg/three/**".to_string(),
+            ],
+            true,
+        )
+        .unwrap();
+        assert!(!filter.is_ignored_path_with_kind(Path::new("pkg/one"), true));
+        assert!(filter.is_ignored_path_with_kind(Path::new("pkg/two"), true));
+        assert!(filter.is_ignored_path_with_kind(Path::new("pkg/three"), true));
+        assert!(!filter.is_ignored_path(Path::new("pkg/three")));
     }
 
     #[test]

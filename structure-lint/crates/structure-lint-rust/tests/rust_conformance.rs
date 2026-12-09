@@ -97,6 +97,46 @@ path = "src/runtime_main.rs"
 }
 
 #[test]
+fn file_ignore_preserves_nested_cargo_manifest_discovery() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("pkg/sub/Cargo.toml", "[package]\nname = 'nested'\n"),
+            ("pkg/sub/src/lib.rs", "pub fn nested() {}\n"),
+        ],
+    );
+    let config = Config {
+        ignore: vec!["pkg/sub/lib.rs".to_string()],
+        ..Config::default()
+    };
+    let (_, outcome) = scan_rust(dir.path(), &config);
+    assert_eq!(outcome.exit_code, EXIT_CLEAN);
+    assert_eq!(outcome.report.files, 1);
+}
+
+#[test]
+fn file_ignore_does_not_hide_a_missing_workspace_manifest() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = ['pkg/missing']\n"),
+            ("pkg/missing/src/lib.rs", "pub fn missing() {}\n"),
+        ],
+    );
+    let config = Config {
+        ignore: vec!["pkg/missing/Cargo.toml".to_string()],
+        ..Config::default()
+    };
+    let err = run_rust(dir.path(), &config).unwrap_err();
+    assert!(
+        err.contains("missing Cargo.toml"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn cfg_profile_resolves_mutually_exclusive_platform_modules_and_three_mount_pipe_os() {
     let dir = tempdir().unwrap();
     write_file(

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use structure_lint_core::config::Config;
 use structure_lint_core::discover::{
-    IgnoreFilter, is_excluded_rel_path, is_skip_dir_name, normalize_rel_path,
+    IgnoreFilter, is_excluded_rel_dir, is_excluded_rel_path, is_skip_dir_name, normalize_rel_path,
 };
 use structure_lint_core::engine::ScanError;
 use toml::Value;
@@ -245,7 +245,7 @@ fn should_skip_manifest_dir(
     else {
         return Ok(false);
     };
-    Ok(is_excluded_rel_path(&format!("{rel}/lib.rs"), filter))
+    Ok(is_excluded_rel_dir(&rel))
 }
 
 /// Returns true when an explicit `structure-lint.toml` `projects` entry belongs to the Rust frontend.
@@ -575,7 +575,7 @@ fn is_dir_filtered(
     else {
         return Ok(false);
     };
-    Ok(is_excluded_rel_path(&format!("{rel}/Cargo.toml"), filter))
+    Ok(is_excluded_rel_dir(&rel))
 }
 
 fn is_manifest_filtered(
