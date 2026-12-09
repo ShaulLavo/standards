@@ -206,7 +206,7 @@ impl IgnoreFilter {
                 .cmp(&a.0.components().count())
                 .then_with(|| a.0.cmp(&b.0))
         });
-        filter.base = base.filter(|prefix| !prefix.is_empty()).map(PathBuf::from);
+        filter.base = base.map(PathBuf::from);
         filter.root = Some(root.to_path_buf());
         filter.gitignores = gitignores;
         Ok(filter)
@@ -229,13 +229,20 @@ impl IgnoreFilter {
     pub fn is_ignored_path_with_kind(&self, rel: &Path, is_dir: bool) -> bool {
         let based;
         let matched = match &self.base {
-            Some(base) => {
+            Some(base) if !base.as_os_str().is_empty() => {
                 based = base.join(rel);
                 based.as_path()
             }
-            None => rel,
+            _ => rel,
         };
         self.matches_config_globs(matched) || self.matches_repo_gitignore(rel, is_dir)
+    }
+
+    /// The explicit `--config-root`, when configured, even if it equals the scan root.
+    pub fn configured_glob_root(&self) -> Option<&Path> {
+        let root = self.root.as_deref()?;
+        let base = self.base.as_deref()?;
+        root.ancestors().nth(base.components().count())
     }
 
     /// A discovered file can be outside the scan root but inside the configured glob root.
@@ -247,11 +254,7 @@ impl IgnoreFilter {
         if let Ok(rel) = path.strip_prefix(root) {
             return self.is_ignored_path(rel);
         }
-        let Some(base) = &self.base else {
-            return false;
-        };
-        root.ancestors()
-            .nth(base.components().count())
+        self.configured_glob_root()
             .and_then(|glob_root| path.strip_prefix(glob_root).ok())
             .is_some_and(|rel| self.matches_config_globs(rel))
     }

@@ -331,6 +331,7 @@ impl ProjectPlan {
         if let Some(cached) = self.enclosing_configs_by_dir.get(start_dir) {
             return Ok(cached.clone());
         }
+        let glob_root = filter.configured_glob_root();
         let mut found: Vec<PathBuf> = Vec::new();
         let mut cur = Some(start_dir);
         while let Some(dir) = cur {
@@ -341,7 +342,11 @@ impl ProjectPlan {
             if let Some(cfg) = read_dir_tsconfig(dir, filter)? {
                 found.push(cfg);
             }
-            if dir.join(".git").exists() {
+            let at_boundary = match glob_root {
+                Some(root) => dir == root,
+                None => dir.join(".git").exists(),
+            };
+            if at_boundary {
                 break;
             }
             cur = dir.parent();
