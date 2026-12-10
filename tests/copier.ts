@@ -12,8 +12,9 @@ interface RunResult {
   readonly output: string
 }
 
-/** Variables that make `bun test` detect an AI agent session and drop its per-test lines. */
+/** Variables that make bun (`bun test`, oxlint) detect an AI agent session and change its output. */
 const AGENT_ENV_KEYS: ReadonlySet<string> = new Set([
+  'AGENT',
   'AI_AGENT',
   'CLAUDECODE',
   'CLAUDE_CODE',
@@ -24,6 +25,7 @@ const AGENT_ENV_KEYS: ReadonlySet<string> = new Set([
   'GEMINI_CLI',
   'JUNIE_DATA',
   'JUNIE_SHIM_PATH',
+  'OPENCODE',
   'REPL_ID',
 ])
 
