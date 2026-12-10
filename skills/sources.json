@@ -10,6 +10,15 @@
       "licensePath": "pstack/LICENSE",
       "skillsPath": "pstack/skills",
       "allowedFrontmatterExtensions": ["disable-model-invocation", "icon", "color", "paths"]
+    },
+    "rewrite-rs": {
+      "repository": "https://github.com/rewrite-rs/skills.git",
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "license": "BSD-3-Clause",
+      "author": "rewrite.rs",
+      "licensePath": "LICENSE",
+      "skillsPath": "skills/rust",
+      "allowedFrontmatterExtensions": []
     }
   },
   "skills": [
@@ -895,6 +904,84 @@
       },
       "capabilities": [],
       "siblingSkills": [],
+      "helperScripts": []
+    },
+    {
+      "name": "unsafe-rust",
+      "origin": "upstream",
+      "source": "rewrite-rs",
+      "path": "skills/rust/unsafe-rust",
+      "harnesses": {
+        "loads": ["claude-code", "codex", "cursor", "antigravity"],
+        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+      },
+      "capabilities": [],
+      "siblingSkills": ["ownership-not-clone", "rust-errors", "rust-performance"],
+      "helperScripts": []
+    },
+    {
+      "name": "ownership-not-clone",
+      "origin": "upstream",
+      "source": "rewrite-rs",
+      "path": "skills/rust/ownership-not-clone",
+      "harnesses": {
+        "loads": ["claude-code", "codex", "cursor", "antigravity"],
+        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+      },
+      "capabilities": [],
+      "siblingSkills": ["idiomatic-rust", "rust-errors", "type-driven-design"],
+      "helperScripts": []
+    },
+    {
+      "name": "rust-errors",
+      "origin": "upstream",
+      "source": "rewrite-rs",
+      "path": "skills/rust/rust-errors",
+      "harnesses": {
+        "loads": ["claude-code", "codex", "cursor", "antigravity"],
+        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+      },
+      "capabilities": [],
+      "siblingSkills": ["idiomatic-rust", "type-driven-design", "unsafe-rust"],
+      "helperScripts": []
+    },
+    {
+      "name": "type-driven-design",
+      "origin": "upstream",
+      "source": "rewrite-rs",
+      "path": "skills/rust/type-driven-design",
+      "harnesses": {
+        "loads": ["claude-code", "codex", "cursor", "antigravity"],
+        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+      },
+      "capabilities": [],
+      "siblingSkills": ["idiomatic-rust", "ownership-not-clone", "rust-errors"],
+      "helperScripts": []
+    },
+    {
+      "name": "rust-performance",
+      "origin": "upstream",
+      "source": "rewrite-rs",
+      "path": "skills/rust/rust-performance",
+      "harnesses": {
+        "loads": ["claude-code", "codex", "cursor", "antigravity"],
+        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+      },
+      "capabilities": [],
+      "siblingSkills": ["ownership-not-clone", "unsafe-rust"],
+      "helperScripts": []
+    },
+    {
+      "name": "idiomatic-rust",
+      "origin": "upstream",
+      "source": "rewrite-rs",
+      "path": "skills/rust/idiomatic-rust",
+      "harnesses": {
+        "loads": ["claude-code", "codex", "cursor", "antigravity"],
+        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+      },
+      "capabilities": [],
+      "siblingSkills": ["ownership-not-clone", "rust-errors", "type-driven-design"],
       "helperScripts": []
     }
   ]

@@ -345,7 +345,7 @@ describe('Format gate (skills-ref and standards skills validate)', () => {
   test('standards skills validate passes on this repository', () => {
     const result = runSkills(['validate'])
     expect({ exitCode: result.exitCode, output: result.output }).toMatchObject({ exitCode: 0 })
-    expect(result.stdout).toContain('3 local skills validated (49 upstream entries pinned)')
+    expect(result.stdout).toContain('3 local skills validated (55 upstream entries pinned)')
   })
 
   test(
