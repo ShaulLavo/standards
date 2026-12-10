@@ -95,7 +95,7 @@ test(
     const result = runStructure(dir)
     expect(result).toMatchObject({ exitCode: 0 })
     expect(result.stdout).toContain(
-      'standards structure: structure-lint 0.1.6 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.7 checked 2 files, no findings.',
     )
     expect(existsSync(join(cache, 'standards'))).toBe(true)
   },
@@ -116,7 +116,7 @@ test(
     initGitRepo(dir)
     const result = runStructure(dir, ['pkg'])
     expect(result).toMatchObject({ exitCode: 0 })
-    expect(result.stdout).toContain('structure-lint 0.1.6 checked 1 file, no findings.')
+    expect(result.stdout).toContain('structure-lint 0.1.7 checked 1 file, no findings.')
   },
   DOWNLOAD_CAP_MS,
 )
@@ -266,7 +266,7 @@ test(
     expect(allowed.exitCode).toBe(0)
     expect(allowed.stdout).toContain('1 allowed by .baselines/structure.json')
     expect(allowed.stdout).toContain(
-      'standards structure: structure-lint 0.1.6 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.7 checked 2 files, no findings.',
     )
 
     // Pure line shift inside the cycle keeps the same key and edge measure -> still passes.
@@ -426,22 +426,31 @@ function renderAtomicsSitesTs(count: number): string {
   return ['export function signal(buf: Int32Array): void {'].concat(ops, ['}', '']).join('\n')
 }
 
+function renderByteWidthSitesTs(count: number): string {
+  const views = Array.from({ length: count }, () => '  new Int32Array(buf, 0, size / 4)')
+  return ['export function map(buf: ArrayBuffer, size: number): void {']
+    .concat(views, ['}', ''])
+    .join('\n')
+}
+
 test(
-  'magic-atomic-literal and magic-numeric-branch enforce threshold crossing, over-allowance growth, partial shrink, and threshold drop',
+  'magic-atomic-literal, magic-byte-width and magic-numeric-branch enforce threshold crossing, over-allowance growth, partial shrink, and threshold drop',
   () => {
     const growthDir = join(scratch, 'magic-numbers-growth')
     writeFiles(growthDir, {
       'tsconfig.json': TS_CONFIG,
       'src/state.ts': renderNumericSwitchTs(2),
       'src/atomics.ts': renderAtomicsSitesTs(0),
+      'src/views.ts': renderByteWidthSitesTs(0),
     })
     startRepo(growthDir)
     expect(runStructure(growthDir).exitCode).toBe(0)
 
-    // Crossing the 3-literal numeric branch threshold (2 -> 3) and adding raw Atomics literals fails unbaselined.
+    // Crossing the 3-literal numeric branch threshold (2 -> 3) and adding raw Atomics or byte-width literals fails unbaselined.
     writeFiles(growthDir, {
       'src/state.ts': renderNumericSwitchTs(3),
       'src/atomics.ts': renderAtomicsSitesTs(2),
+      'src/views.ts': renderByteWidthSitesTs(2),
     })
     const unbaselined = runStructure(growthDir)
     expect(unbaselined.exitCode).toBe(1)
@@ -450,6 +459,9 @@ test(
     )
     expect(unbaselined.stdout).toContain(
       'magic-atomic-literal src/atomics.ts: measures 2 and has no baseline entry',
+    )
+    expect(unbaselined.stdout).toContain(
+      'magic-byte-width src/views.ts: measures 2 and has no baseline entry',
     )
 
     writeFiles(growthDir, {
@@ -460,6 +472,11 @@ test(
               key: 'magic-atomic-literal src/atomics.ts',
               allowance: 2,
               reason: 'replace raw Atomics literals with named state constants',
+            },
+            {
+              key: 'magic-byte-width src/views.ts',
+              allowance: 2,
+              reason: 'replace raw byte widths with BYTES_PER_ELEMENT',
             },
             {
               key: 'magic-numeric-branch src/state.ts',
@@ -475,10 +492,11 @@ test(
     initGitRepo(growthDir)
     expect(runStructure(growthDir).exitCode).toBe(0)
 
-    // Growing above allowance (3 -> 4 for branch, 2 -> 3 for Atomics) fails.
+    // Growing above allowance (3 -> 4 for branch, 2 -> 3 for Atomics and byte widths) fails.
     writeFiles(growthDir, {
       'src/state.ts': renderNumericSwitchTs(4),
       'src/atomics.ts': renderAtomicsSitesTs(3),
+      'src/views.ts': renderByteWidthSitesTs(3),
     })
     const grown = runStructure(growthDir)
     expect(grown.exitCode).toBe(1)
@@ -488,6 +506,9 @@ test(
     expect(grown.stdout).toContain(
       'magic-atomic-literal src/atomics.ts: measures 3, above its allowance of 2',
     )
+    expect(grown.stdout).toContain(
+      'magic-byte-width src/views.ts: measures 3, above its allowance of 2',
+    )
 
     // Partial shrink (4 -> 3, 3 -> 2) and threshold drop (3 -> absent, 2 -> absent) ratchet cleanly.
     const shrinkDir = join(scratch, 'magic-numbers-shrink')
@@ -495,6 +516,7 @@ test(
       'tsconfig.json': TS_CONFIG,
       'src/state.ts': renderNumericSwitchTs(4),
       'src/atomics.ts': renderAtomicsSitesTs(3),
+      'src/views.ts': renderByteWidthSitesTs(3),
       '.baselines/structure.json': `${JSON.stringify(
         {
           entries: [
@@ -502,6 +524,11 @@ test(
               key: 'magic-atomic-literal src/atomics.ts',
               allowance: 3,
               reason: 'replace raw Atomics literals with named state constants',
+            },
+            {
+              key: 'magic-byte-width src/views.ts',
+              allowance: 3,
+              reason: 'replace raw byte widths with BYTES_PER_ELEMENT',
             },
             {
               key: 'magic-numeric-branch src/state.ts',
@@ -520,6 +547,7 @@ test(
     writeFiles(shrinkDir, {
       'src/state.ts': renderNumericSwitchTs(3),
       'src/atomics.ts': renderAtomicsSitesTs(2),
+      'src/views.ts': renderByteWidthSitesTs(2),
     })
     expect(runStructure(shrinkDir, ['--shrink']).exitCode).toBe(0)
     const partial = JSON.parse(readFileSync(join(shrinkDir, '.baselines/structure.json'), 'utf8'))
@@ -528,6 +556,11 @@ test(
         key: 'magic-atomic-literal src/atomics.ts',
         allowance: 2,
         reason: 'replace raw Atomics literals with named state constants',
+      },
+      {
+        key: 'magic-byte-width src/views.ts',
+        allowance: 2,
+        reason: 'replace raw byte widths with BYTES_PER_ELEMENT',
       },
       {
         key: 'magic-numeric-branch src/state.ts',
@@ -539,6 +572,7 @@ test(
     writeFiles(shrinkDir, {
       'src/state.ts': renderNumericSwitchTs(2),
       'src/atomics.ts': renderAtomicsSitesTs(0),
+      'src/views.ts': renderByteWidthSitesTs(0),
     })
     expect(runStructure(shrinkDir, ['--shrink']).exitCode).toBe(0)
     const cleared = JSON.parse(readFileSync(join(shrinkDir, '.baselines/structure.json'), 'utf8'))
@@ -748,7 +782,7 @@ test(
   () => {
     const ready = join(scratch, 'preflight-ready')
     initGitRepo(ready)
-    expect(structurePreflight(ready)).toContain('structure-lint 0.1.6')
+    expect(structurePreflight(ready)).toContain('structure-lint 0.1.7')
     expect(structurePreflight(ready)).toContain('managed mode, default rules')
 
     const badProjects = join(scratch, 'preflight-bad-projects')
