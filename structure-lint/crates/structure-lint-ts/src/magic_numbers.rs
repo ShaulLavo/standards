@@ -1,9 +1,10 @@
+use crate::byte_widths::{collect_width_operands, is_width_select};
 use crate::extract::{LineIndex, unwrap_ts_expr};
 use crate::string_domains::{is_eq_op, span_key};
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Semantic, SymbolId};
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
@@ -12,6 +13,10 @@ const ATOMICS_INDEX_ARG: usize = 1;
 const ATOMICS_CANDIDATE_VALUE_ARGS: &[usize] = &[2, 3];
 const ATOMICS_VALUE_ARG_2: &[usize] = &[2];
 const ATOMICS_VALUE_ARGS_2_3: &[usize] = &[2, 3];
+const VIEW_OFFSET_ARG: usize = 1;
+const VIEW_LENGTH_ARG: usize = 2;
+const STORAGE_SIZE_ARG: usize = 0;
+const MAX_BUFFER_CTOR_ARGS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AtomicsMethod {
@@ -84,16 +89,55 @@ impl AtomicsMethod {
     }
 }
 
+/// A typed-array, `DataView` or `(Shared)ArrayBuffer` constructor whose byte-unit arguments
+/// `magic-byte-width` inspects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BufferCtor {
+    /// Typed arrays and `DataView`: `(buffer, byteOffset, length)`.
+    View,
+    /// `ArrayBuffer` and `SharedArrayBuffer`: `(byteLength)`.
+    Storage,
+}
+
+impl BufferCtor {
+    pub fn from_global_name(name: &str) -> Option<Self> {
+        match name {
+            "Int8Array" | "Uint8Array" | "Uint8ClampedArray" | "Int16Array" | "Uint16Array"
+            | "Int32Array" | "Uint32Array" | "Float16Array" | "Float32Array" | "Float64Array"
+            | "BigInt64Array" | "BigUint64Array" | "DataView" => Some(Self::View),
+            "ArrayBuffer" | "SharedArrayBuffer" => Some(Self::Storage),
+            _ => None,
+        }
+    }
+
+    /// Names the constructor argument at `arg_index` when it is a byte offset, length or size.
+    pub fn byte_arg_label(self, arg_index: usize) -> Option<&'static str> {
+        match (self, arg_index) {
+            (Self::View, VIEW_OFFSET_ARG) => Some("view byte offset"),
+            (Self::View, VIEW_LENGTH_ARG) => Some("view length"),
+            (Self::Storage, STORAGE_SIZE_ARG) => Some("buffer size"),
+            _ => None,
+        }
+    }
+}
+
+/// A global intrinsic the magic-number rules recognize, directly or through a captured alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Intrinsic {
+    Atomics(AtomicsMethod),
+    Buffer(BufferCtor),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LocalAtomicsAlias {
-    Direct(AtomicsMethod),
+pub enum LocalIntrinsicAlias {
+    Direct(Intrinsic),
     RootIdent(String),
     NamespaceMember { local_ns: String, member: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AtomicsCalleeRef {
-    Direct(AtomicsMethod),
+pub enum IntrinsicRef {
+    Direct(Intrinsic),
     RootIdent(String),
     NamespaceMember { local_ns: String, member: String },
 }
@@ -107,8 +151,28 @@ pub enum AtomicsSiteKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtomicsCandidateSite {
-    pub callee: AtomicsCalleeRef,
+    pub callee: IntrinsicRef,
     pub kind: AtomicsSiteKind,
+    pub span: (u32, u32),
+    pub line: u32,
+    pub raw: String,
+}
+
+/// Where a `magic-byte-width` literal sits. Callee-bound contexts are confirmed against the
+/// resolved intrinsic in the analyzer, exactly like `magic-atomic-literal` candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ByteWidthContext {
+    AtomicsIndex(IntrinsicRef),
+    ConstructorArg {
+        callee: IntrinsicRef,
+        arg_index: usize,
+    },
+    WidthSelect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteWidthCandidateSite {
+    pub context: ByteWidthContext,
     pub span: (u32, u32),
     pub line: u32,
     pub raw: String,
@@ -123,8 +187,9 @@ pub struct NumericBranchSite {
 
 #[derive(Debug, Clone, Default)]
 pub struct TsMagicNumberFacts {
-    pub root_aliases: FxHashMap<String, LocalAtomicsAlias>,
+    pub root_aliases: FxHashMap<String, LocalIntrinsicAlias>,
     pub atomic_candidates: Vec<AtomicsCandidateSite>,
+    pub byte_width_candidates: Vec<ByteWidthCandidateSite>,
     pub branch_sites: BTreeMap<(u32, u32), NumericBranchSite>,
 }
 
@@ -165,20 +230,22 @@ pub fn extract_atomics_facts(
         semantic,
         const_aliases: alias_collector.by_symbol,
         atomic_candidates: Vec::new(),
+        byte_width_candidates: Vec::new(),
     };
     visitor.visit_program(program);
 
     TsMagicNumberFacts {
         root_aliases: alias_collector.root_aliases,
         atomic_candidates: visitor.atomic_candidates,
+        byte_width_candidates: visitor.byte_width_candidates,
         branch_sites,
     }
 }
 
 struct ConstAliasCollector<'a, 's> {
     semantic: &'s Semantic<'a>,
-    by_symbol: FxHashMap<SymbolId, LocalAtomicsAlias>,
-    root_aliases: FxHashMap<String, LocalAtomicsAlias>,
+    by_symbol: FxHashMap<SymbolId, LocalIntrinsicAlias>,
+    root_aliases: FxHashMap<String, LocalIntrinsicAlias>,
 }
 
 impl<'a> Visit<'a> for ConstAliasCollector<'a, '_> {
@@ -218,7 +285,10 @@ impl<'a> ConstAliasCollector<'a, '_> {
                         continue;
                     };
                     if let BindingPattern::BindingIdentifier(ident) = &prop.value {
-                        self.insert_alias(ident, LocalAtomicsAlias::Direct(method));
+                        self.insert_alias(
+                            ident,
+                            LocalIntrinsicAlias::Direct(Intrinsic::Atomics(method)),
+                        );
                     }
                 }
             }
@@ -226,7 +296,7 @@ impl<'a> ConstAliasCollector<'a, '_> {
         }
     }
 
-    fn insert_alias(&mut self, ident: &BindingIdentifier<'a>, alias: LocalAtomicsAlias) {
+    fn insert_alias(&mut self, ident: &BindingIdentifier<'a>, alias: LocalIntrinsicAlias) {
         let Some(sym_id) = ident.symbol_id.get() else {
             return;
         };
@@ -238,10 +308,10 @@ impl<'a> ConstAliasCollector<'a, '_> {
         self.by_symbol.insert(sym_id, alias);
     }
 
-    fn resolve_alias_expr(&self, expr: &Expression<'a>) -> Option<LocalAtomicsAlias> {
+    fn resolve_alias_expr(&self, expr: &Expression<'a>) -> Option<LocalIntrinsicAlias> {
         let inner = unwrap_ts_expr(expr);
-        if let Some(method) = direct_atomics_member(inner, self.semantic) {
-            return Some(LocalAtomicsAlias::Direct(method));
+        if let Some(intrinsic) = direct_intrinsic(inner, self.semantic) {
+            return Some(LocalIntrinsicAlias::Direct(intrinsic));
         }
         let scoping = self.semantic.scoping();
         match inner {
@@ -251,7 +321,7 @@ impl<'a> ConstAliasCollector<'a, '_> {
                     return Some(existing.clone());
                 }
                 if scoping.symbol_scope_id(sym_id) == scoping.root_scope_id() {
-                    return Some(LocalAtomicsAlias::RootIdent(ident.name.to_string()));
+                    return Some(LocalIntrinsicAlias::RootIdent(ident.name.to_string()));
                 }
                 None
             }
@@ -263,7 +333,7 @@ impl<'a> ConstAliasCollector<'a, '_> {
                 if scoping.symbol_scope_id(sym_id) != scoping.root_scope_id() {
                     return None;
                 }
-                Some(LocalAtomicsAlias::NamespaceMember {
+                Some(LocalIntrinsicAlias::NamespaceMember {
                     local_ns: ns_ident.name.to_string(),
                     member: member.property.name.to_string(),
                 })
@@ -277,8 +347,9 @@ struct AtomicsVisitor<'a, 's> {
     source: &'a str,
     lines: &'a LineIndex,
     semantic: &'s Semantic<'a>,
-    const_aliases: FxHashMap<SymbolId, LocalAtomicsAlias>,
+    const_aliases: FxHashMap<SymbolId, LocalIntrinsicAlias>,
     atomic_candidates: Vec<AtomicsCandidateSite>,
+    byte_width_candidates: Vec<ByteWidthCandidateSite>,
 }
 
 impl<'a> Visit<'a> for AtomicsVisitor<'a, '_> {
@@ -298,10 +369,24 @@ impl<'a> Visit<'a> for AtomicsVisitor<'a, '_> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Some(callee) = self.resolve_atomics_callee(call) {
+        if let Some(callee) = self.resolve_intrinsic_ref(&call.callee) {
             self.inspect_atomics_call(call, &callee);
         }
         walk::walk_call_expression(self, call);
+    }
+
+    fn visit_new_expression(&mut self, new_expr: &NewExpression<'a>) {
+        if let Some(callee) = self.resolve_intrinsic_ref(&new_expr.callee) {
+            self.inspect_buffer_ctor(new_expr, &callee);
+        }
+        walk::walk_new_expression(self, new_expr);
+    }
+
+    fn visit_conditional_expression(&mut self, cond: &ConditionalExpression<'a>) {
+        if is_width_select(cond) {
+            self.push_byte_width(ByteWidthContext::WidthSelect, cond.span);
+        }
+        walk::walk_conditional_expression(self, cond);
     }
 
     fn visit_binary_expression(&mut self, bin: &BinaryExpression<'a>) {
@@ -313,10 +398,10 @@ impl<'a> Visit<'a> for AtomicsVisitor<'a, '_> {
 }
 
 impl<'a> AtomicsVisitor<'a, '_> {
-    fn resolve_atomics_callee(&self, call: &CallExpression<'a>) -> Option<AtomicsCalleeRef> {
-        let callee = unwrap_ts_expr(&call.callee);
-        if let Some(method) = direct_atomics_member(callee, self.semantic) {
-            return Some(AtomicsCalleeRef::Direct(method));
+    fn resolve_intrinsic_ref(&self, callee: &Expression<'a>) -> Option<IntrinsicRef> {
+        let callee = unwrap_ts_expr(callee);
+        if let Some(intrinsic) = direct_intrinsic(callee, self.semantic) {
+            return Some(IntrinsicRef::Direct(intrinsic));
         }
         let scoping = self.semantic.scoping();
         match callee {
@@ -326,7 +411,7 @@ impl<'a> AtomicsVisitor<'a, '_> {
                     return Some(alias_to_callee_ref(alias));
                 }
                 if scoping.symbol_scope_id(sym_id) == scoping.root_scope_id() {
-                    return Some(AtomicsCalleeRef::RootIdent(ident.name.to_string()));
+                    return Some(IntrinsicRef::RootIdent(ident.name.to_string()));
                 }
                 None
             }
@@ -338,7 +423,7 @@ impl<'a> AtomicsVisitor<'a, '_> {
                 if scoping.symbol_scope_id(sym_id) != scoping.root_scope_id() {
                     return None;
                 }
-                Some(AtomicsCalleeRef::NamespaceMember {
+                Some(IntrinsicRef::NamespaceMember {
                     local_ns: ns_ident.name.to_string(),
                     member: member.property.name.to_string(),
                 })
@@ -347,7 +432,10 @@ impl<'a> AtomicsVisitor<'a, '_> {
         }
     }
 
-    fn inspect_atomics_call(&mut self, call: &CallExpression<'a>, callee: &AtomicsCalleeRef) {
+    fn inspect_atomics_call(&mut self, call: &CallExpression<'a>, callee: &IntrinsicRef) {
+        if matches!(callee, IntrinsicRef::Direct(Intrinsic::Buffer(_))) {
+            return;
+        }
         let safe_len = call
             .arguments
             .iter()
@@ -357,8 +445,9 @@ impl<'a> AtomicsVisitor<'a, '_> {
         if ATOMICS_INDEX_ARG < safe_len
             && let Some(expr) = call.arguments[ATOMICS_INDEX_ARG].as_expression()
         {
+            self.collect_byte_widths(expr, ByteWidthContext::AtomicsIndex(callee.clone()));
             let mut leaves = Vec::new();
-            collect_numeric_leaves(expr, self.source, self.lines, &mut leaves);
+            collect_index_leaves(expr, self.source, self.lines, &mut leaves);
             for leaf in leaves {
                 if !leaf.is_zero {
                     self.atomic_candidates.push(AtomicsCandidateSite {
@@ -373,8 +462,9 @@ impl<'a> AtomicsVisitor<'a, '_> {
         }
 
         let value_positions = match callee {
-            AtomicsCalleeRef::Direct(method) => method.value_arg_positions(),
-            AtomicsCalleeRef::RootIdent(_) | AtomicsCalleeRef::NamespaceMember { .. } => {
+            IntrinsicRef::Direct(Intrinsic::Atomics(method)) => method.value_arg_positions(),
+            IntrinsicRef::Direct(Intrinsic::Buffer(_)) => return,
+            IntrinsicRef::RootIdent(_) | IntrinsicRef::NamespaceMember { .. } => {
                 ATOMICS_CANDIDATE_VALUE_ARGS
             }
         };
@@ -425,26 +515,74 @@ impl<'a> AtomicsVisitor<'a, '_> {
         }
     }
 
-    fn resolve_call_operand(&self, expr: &Expression<'a>) -> Option<AtomicsCalleeRef> {
+    fn resolve_call_operand(&self, expr: &Expression<'a>) -> Option<IntrinsicRef> {
         let Expression::CallExpression(call) = unwrap_ts_expr(expr) else {
             return None;
         };
-        let callee = self.resolve_atomics_callee(call)?;
-        if let AtomicsCalleeRef::Direct(method) = callee
-            && !method.is_return_cmp_eligible()
-        {
-            return None;
+        let callee = self.resolve_intrinsic_ref(&call.callee)?;
+        match callee {
+            IntrinsicRef::Direct(Intrinsic::Atomics(method))
+                if !method.is_return_cmp_eligible() =>
+            {
+                None
+            }
+            IntrinsicRef::Direct(Intrinsic::Buffer(_)) => None,
+            _ => Some(callee),
         }
-        Some(callee)
+    }
+
+    fn inspect_buffer_ctor(&mut self, new_expr: &NewExpression<'a>, callee: &IntrinsicRef) {
+        if matches!(callee, IntrinsicRef::Direct(Intrinsic::Atomics(_))) {
+            return;
+        }
+        for (arg_index, arg) in new_expr
+            .arguments
+            .iter()
+            .enumerate()
+            .take(MAX_BUFFER_CTOR_ARGS)
+        {
+            let Some(expr) = arg.as_expression() else {
+                return;
+            };
+            let context = ByteWidthContext::ConstructorArg {
+                callee: callee.clone(),
+                arg_index,
+            };
+            self.collect_byte_widths(expr, context);
+        }
+    }
+
+    fn collect_byte_widths(&mut self, expr: &Expression<'a>, context: ByteWidthContext) {
+        let mut spans = Vec::new();
+        collect_width_operands(expr, self.semantic, &mut spans);
+        for span in spans {
+            self.push_byte_width(context.clone(), span);
+        }
+    }
+
+    fn push_byte_width(&mut self, context: ByteWidthContext, span: Span) {
+        let raw = self
+            .source
+            .get(span.start as usize..span.end as usize)
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.byte_width_candidates.push(ByteWidthCandidateSite {
+            context,
+            span: span_key(span),
+            line: self.lines.line_of(span.start),
+            raw,
+        });
     }
 }
 
-fn alias_to_callee_ref(alias: &LocalAtomicsAlias) -> AtomicsCalleeRef {
+fn alias_to_callee_ref(alias: &LocalIntrinsicAlias) -> IntrinsicRef {
     match alias {
-        LocalAtomicsAlias::Direct(m) => AtomicsCalleeRef::Direct(*m),
-        LocalAtomicsAlias::RootIdent(name) => AtomicsCalleeRef::RootIdent(name.clone()),
-        LocalAtomicsAlias::NamespaceMember { local_ns, member } => {
-            AtomicsCalleeRef::NamespaceMember {
+        LocalIntrinsicAlias::Direct(intrinsic) => IntrinsicRef::Direct(*intrinsic),
+        LocalIntrinsicAlias::RootIdent(name) => IntrinsicRef::RootIdent(name.clone()),
+        LocalIntrinsicAlias::NamespaceMember { local_ns, member } => {
+            IntrinsicRef::NamespaceMember {
                 local_ns: local_ns.clone(),
                 member: member.clone(),
             }
@@ -452,7 +590,11 @@ fn alias_to_callee_ref(alias: &LocalAtomicsAlias) -> AtomicsCalleeRef {
     }
 }
 
-fn is_unbound_ident(ident: &IdentifierReference<'_>, name: &str, semantic: &Semantic<'_>) -> bool {
+pub(crate) fn is_unbound_ident(
+    ident: &IdentifierReference<'_>,
+    name: &str,
+    semantic: &Semantic<'_>,
+) -> bool {
     if ident.name.as_str() != name {
         return false;
     }
@@ -477,6 +619,33 @@ fn is_unbound_atomics_expr(expr: &Expression<'_>, semantic: &Semantic<'_>) -> bo
     }
 }
 
+fn direct_intrinsic(expr: &Expression<'_>, semantic: &Semantic<'_>) -> Option<Intrinsic> {
+    if let Some(method) = direct_atomics_member(expr, semantic) {
+        return Some(Intrinsic::Atomics(method));
+    }
+    direct_buffer_ctor(expr, semantic).map(Intrinsic::Buffer)
+}
+
+fn direct_buffer_ctor(expr: &Expression<'_>, semantic: &Semantic<'_>) -> Option<BufferCtor> {
+    match unwrap_ts_expr(expr) {
+        Expression::Identifier(ident) => {
+            let ctor = BufferCtor::from_global_name(ident.name.as_str())?;
+            is_unbound_ident(ident, ident.name.as_str(), semantic).then_some(ctor)
+        }
+        Expression::StaticMemberExpression(member) => {
+            let is_global_this = matches!(
+                unwrap_ts_expr(&member.object),
+                Expression::Identifier(ident) if is_unbound_ident(ident, "globalThis", semantic)
+            );
+            if !is_global_this {
+                return None;
+            }
+            BufferCtor::from_global_name(member.property.name.as_str())
+        }
+        _ => None,
+    }
+}
+
 fn direct_atomics_member(expr: &Expression<'_>, semantic: &Semantic<'_>) -> Option<AtomicsMethod> {
     let Expression::StaticMemberExpression(member) = unwrap_ts_expr(expr) else {
         return None;
@@ -497,6 +666,35 @@ fn collect_numeric_leaves(
     if let Expression::ConditionalExpression(cond) = inner {
         collect_numeric_leaves(&cond.consequent, source, lines, out);
         collect_numeric_leaves(&cond.alternate, source, lines, out);
+        return;
+    }
+    if let Some(num) = extract_numeric_lit(inner, source, lines) {
+        out.push(num);
+    }
+}
+
+/// Leaves of an Atomics index: literals reached through conditional arms and `+`/`-` operands, so
+/// the field index in `base + 1` counts like a bare `1`.
+fn collect_index_leaves(
+    expr: &Expression<'_>,
+    source: &str,
+    lines: &LineIndex,
+    out: &mut Vec<ExtractedNum>,
+) {
+    let inner = unwrap_ts_expr(expr);
+    if let Expression::BinaryExpression(bin) = inner
+        && matches!(
+            bin.operator,
+            BinaryOperator::Addition | BinaryOperator::Subtraction
+        )
+    {
+        collect_index_leaves(&bin.left, source, lines, out);
+        collect_index_leaves(&bin.right, source, lines, out);
+        return;
+    }
+    if let Expression::ConditionalExpression(cond) = inner {
+        collect_index_leaves(&cond.consequent, source, lines, out);
+        collect_index_leaves(&cond.alternate, source, lines, out);
         return;
     }
     if let Some(num) = extract_numeric_lit(inner, source, lines) {

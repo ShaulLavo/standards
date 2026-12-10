@@ -220,8 +220,16 @@ pub const RULES: &[RuleSpec] = &[
         unit: "sites",
         languages: TS_ONLY,
         options: &[],
-        summary: "A raw integer or BigInt literal is used as a state, sentinel, bitmask, non-zero slot index, or return-value equality check in an Atomics operation.",
+        summary: "A raw integer or BigInt literal is used as a state, sentinel, bitmask, non-zero slot index (including a `+` or `-` offset such as the `1` in `base + 1`), or return-value equality check in an Atomics operation.",
         fix: "Define SharedArrayBuffer states, sentinels, bitmasks, and word offsets once in an `as const` object or named `const` and reference that symbol in Atomics calls and comparisons.",
+    },
+    RuleSpec {
+        id: "magic-byte-width",
+        unit: "sites",
+        languages: TS_ONLY,
+        options: &[],
+        summary: "A raw 2, 4 or 8 converts between bytes and elements (`*`, `/`, or a shift of 1 to 3) in an Atomics index, a typed-array or DataView byte offset or length, or an ArrayBuffer or SharedArrayBuffer size, or a conditional selects between raw widths 4 and 8.",
+        fix: "Use `T.BYTES_PER_ELEMENT` or the layout's named word stride or offset.",
     },
     RuleSpec {
         id: "magic-numeric-branch",

@@ -3060,6 +3060,7 @@ export type { atomicsStore as TypeReexportStore } from "./core";
   Atomics.store(a, flag ? 1 : 0, next); // +1 (only non-zero idx 1)
   Atomics.load(a, 2); // +1 (non-zero idx 2)
   Atomics.add(a, 3, 1); // +1 (non-zero idx 3; add val 1 ignored)
+  Atomics.load(a, next * 4 + 1); // +1 (field offset 1 under +)
   if (Atomics.load(a, 0) === 1) {} // +1 (return cmp)
   if (2 !== Atomics.exchange(a, 0, next)) {} // +1 (return cmp)
   // Exclusions (0 sites):
@@ -3069,6 +3070,7 @@ export type { atomicsStore as TypeReexportStore } from "./core";
   if (Atomics.load(a, 0) > 0) {}
   Atomics.store(a, 0, next);
   Atomics.store(a, ...rest, 1);
+  Atomics.load(a, (next - 1) * 4);
 }
 "#,
             ),
@@ -3160,7 +3162,7 @@ export function cleanNamed(a: Int32Array) {
         got,
         vec![
             ("src/aliases.ts".to_string(), 12),
-            ("src/direct.ts".to_string(), 17),
+            ("src/direct.ts".to_string(), 18),
         ]
     );
 
@@ -3170,6 +3172,116 @@ export function cleanNamed(a: Int32Array) {
         structure_lint_core::report::render_json(&outcome.report),
         structure_lint_core::report::render_json(&outcome2.report)
     );
+}
+
+#[test]
+fn magic_byte_width_flags_element_conversions_and_skips_byte_counts() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("package.json", r#"{"name":"byte-width-app"}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/intrinsics.ts",
+                r#"export const atomicsLoad = Atomics.load;
+export const Int32ArrayConstructor = Int32Array;
+export const SharedArrayBufferConstructor = SharedArrayBuffer;
+"#,
+            ),
+            (
+                "src/positive.ts",
+                r#"import { atomicsLoad, Int32ArrayConstructor, SharedArrayBufferConstructor } from "./intrinsics";
+
+const FIELD = 1;
+
+export function positives(
+  v: Int32Array,
+  b: BigInt64Array,
+  buf: SharedArrayBuffer,
+  addr: number,
+  index: number,
+  count: number,
+  wide: boolean,
+) {
+  Atomics.load(v, addr / 4); // +1
+  Atomics.store(v, index * 4 + FIELD, 0); // +1
+  atomicsLoad(v, 1 + (addr >>> 2)); // +1 (aliased Atomics.load)
+  Atomics.wait(b, Math.floor(addr / 8), 0n); // +1
+  Atomics.notify(v, wide ? addr / 8 : addr / 4); // +2
+  new Int32Array(buf, index * 8, count); // +1 (byte offset)
+  new DataView(buf, 0, count * 4); // +1 (length)
+  new Int32ArrayConstructor(buf, 0, count / 2); // +1 (aliased constructor)
+  new SharedArrayBuffer(count * 8); // +1 (size)
+  new SharedArrayBufferConstructor(count << 3); // +1 (aliased size)
+  new globalThis.ArrayBuffer(count * 2); // +1
+  return wide ? 8 : 4; // +1 (width selection)
+}
+"#,
+            ),
+            (
+                "src/skips.ts",
+                r#"const WORD_BYTES = 4;
+const layout = { slotBytes: 8 };
+
+export function skips(v: Int32Array, buf: SharedArrayBuffer, n: number, flag: boolean) {
+  new SharedArrayBuffer(n * WORD_BYTES);
+  new SharedArrayBuffer(4 * WORD_BYTES);
+  new SharedArrayBuffer(2 * layout.slotBytes);
+  new SharedArrayBuffer(65 * 4);
+  new SharedArrayBuffer(8);
+  new Int32Array(n * 4);
+  new Int32Array(buf, 0, n * 16);
+  new Int32Array(buf, 0, n >>> 4);
+  Atomics.load(v, n % 4);
+  Atomics.load(v, String(n * 4).length);
+  Atomics.add(v, 0, n * 4);
+  const reserve = flag ? 4n : 2n;
+  const pair = flag ? 4n : 8n;
+  const same = flag ? 4 : 4;
+  const narrow = flag ? 2 : 4;
+  const mask = (n >>> 2) & 3;
+  const bytes = n * 4;
+  return [reserve, pair, same, narrow, mask, bytes];
+}
+
+export function shadowed(buf: SharedArrayBuffer, n: number) {
+  const DataView = class {
+    constructor(_buffer: SharedArrayBuffer, _offset: number) {}
+  };
+  return new DataView(buf, n * 4);
+}
+"#,
+            ),
+        ],
+    );
+
+    let (_model, outcome) = run_ts(dir.path()).unwrap();
+    assert!(outcome.report.complete);
+    let findings: Vec<_> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "magic-byte-width")
+        .collect();
+    assert_eq!(findings.len(), 1, "only positive.ts has byte-width sites");
+    let finding = findings[0];
+    assert_eq!(finding.key, "src/positive.ts");
+    assert_eq!(finding.unit, "sites");
+    assert_eq!(finding.measure, 13);
+    assert_eq!(finding.at, "src/positive.ts:14");
+    assert_eq!(
+        finding.notes[..3],
+        [
+            "src/positive.ts:14: raw literal in Atomics.load index: 4",
+            "src/positive.ts:15: raw literal in Atomics.store index: 4",
+            "src/positive.ts:16: raw literal in Atomics.load index: 2",
+        ]
+    );
+    assert_eq!(finding.body, vec!["and 5 more sites"]);
 }
 
 #[test]

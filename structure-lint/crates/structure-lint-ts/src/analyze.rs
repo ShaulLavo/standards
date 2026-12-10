@@ -1,6 +1,8 @@
 use crate::extract::extract_file;
 use crate::facts::*;
-use crate::magic_numbers::{AtomicsCalleeRef, AtomicsMethod, AtomicsSiteKind, LocalAtomicsAlias};
+use crate::magic_numbers::{
+    AtomicsSiteKind, ByteWidthContext, Intrinsic, IntrinsicRef, LocalIntrinsicAlias,
+};
 use crate::projects::{ProjectPlan, accept_project_file};
 use crate::sfc::is_admittable_ts_file;
 use crate::workspace::{Workspace, WorkspaceResolve};
@@ -164,6 +166,7 @@ pub fn collect_ts(
     lang_findings.extend(rule_duplicate_types(&facts, config));
     lang_findings.extend(rule_scattered_string_domains(&facts));
     lang_findings.extend(rule_magic_atomic_literals(&facts, &sym_index));
+    lang_findings.extend(rule_magic_byte_widths(&facts, &sym_index));
     lang_findings.extend(rule_magic_numeric_branches(&facts));
 
     model.language_findings.extend(lang_findings);
@@ -653,29 +656,25 @@ impl<'a> SymbolIndex<'a> {
         TypeBinding::Unbound
     }
 
-    fn resolve_atomics_callee(
-        &self,
-        file_idx: usize,
-        callee: &AtomicsCalleeRef,
-    ) -> Option<AtomicsMethod> {
+    fn resolve_intrinsic(&self, file_idx: usize, callee: &IntrinsicRef) -> Option<Intrinsic> {
         let mut visited: FxHashSet<(usize, bool, String)> = FxHashSet::default();
         match callee {
-            AtomicsCalleeRef::Direct(method) => Some(*method),
-            AtomicsCalleeRef::RootIdent(name) => {
-                self.resolve_atomics_local(file_idx, name, &mut visited)
+            IntrinsicRef::Direct(intrinsic) => Some(*intrinsic),
+            IntrinsicRef::RootIdent(name) => {
+                self.resolve_intrinsic_local(file_idx, name, &mut visited)
             }
-            AtomicsCalleeRef::NamespaceMember { local_ns, member } => {
-                self.resolve_atomics_namespace_member(file_idx, local_ns, member, &mut visited)
+            IntrinsicRef::NamespaceMember { local_ns, member } => {
+                self.resolve_intrinsic_namespace_member(file_idx, local_ns, member, &mut visited)
             }
         }
     }
 
-    fn resolve_atomics_local(
+    fn resolve_intrinsic_local(
         &self,
         file_idx: usize,
         local_name: &str,
         visited: &mut FxHashSet<(usize, bool, String)>,
-    ) -> Option<AtomicsMethod> {
+    ) -> Option<Intrinsic> {
         if !visited.insert((file_idx, false, local_name.to_string())) {
             return None;
         }
@@ -685,12 +684,12 @@ impl<'a> SymbolIndex<'a> {
             .get(local_name)
         {
             return match alias {
-                LocalAtomicsAlias::Direct(method) => Some(*method),
-                LocalAtomicsAlias::RootIdent(rhs) => {
-                    self.resolve_atomics_local(file_idx, rhs, visited)
+                LocalIntrinsicAlias::Direct(intrinsic) => Some(*intrinsic),
+                LocalIntrinsicAlias::RootIdent(rhs) => {
+                    self.resolve_intrinsic_local(file_idx, rhs, visited)
                 }
-                LocalAtomicsAlias::NamespaceMember { local_ns, member } => {
-                    self.resolve_atomics_namespace_member(file_idx, local_ns, member, visited)
+                LocalIntrinsicAlias::NamespaceMember { local_ns, member } => {
+                    self.resolve_intrinsic_namespace_member(file_idx, local_ns, member, visited)
                 }
             };
         }
@@ -698,29 +697,29 @@ impl<'a> SymbolIndex<'a> {
         if edge.is_type_only || edge.kind != BindingKind::Named || edge.imported_name == "default" {
             return None;
         }
-        self.resolve_atomics_named_export(edge.target_file, &edge.imported_name, visited)
+        self.resolve_intrinsic_named_export(edge.target_file, &edge.imported_name, visited)
     }
 
-    fn resolve_atomics_namespace_member(
+    fn resolve_intrinsic_namespace_member(
         &self,
         file_idx: usize,
         local_ns: &str,
         member: &str,
         visited: &mut FxHashSet<(usize, bool, String)>,
-    ) -> Option<AtomicsMethod> {
+    ) -> Option<Intrinsic> {
         let edge = self.import_map[file_idx].get(local_ns)?;
         if edge.is_type_only || edge.kind != BindingKind::Namespace {
             return None;
         }
-        self.resolve_atomics_named_export(edge.target_file, member, visited)
+        self.resolve_intrinsic_named_export(edge.target_file, member, visited)
     }
 
-    fn resolve_atomics_named_export(
+    fn resolve_intrinsic_named_export(
         &self,
         file_idx: usize,
         export_name: &str,
         visited: &mut FxHashSet<(usize, bool, String)>,
-    ) -> Option<AtomicsMethod> {
+    ) -> Option<Intrinsic> {
         if export_name == "default" {
             return None;
         }
@@ -732,13 +731,13 @@ impl<'a> SymbolIndex<'a> {
             return None;
         }
         if let Some(local) = f.local_exports.get(export_name) {
-            return self.resolve_atomics_local(file_idx, local, visited);
+            return self.resolve_intrinsic_local(file_idx, local, visited);
         }
         let edge = self.reexport_map[file_idx].get(export_name)?;
         if edge.is_type_only || edge.kind != BindingKind::Named || edge.imported_name == "default" {
             return None;
         }
-        self.resolve_atomics_named_export(edge.target_file, &edge.imported_name, visited)
+        self.resolve_intrinsic_named_export(edge.target_file, &edge.imported_name, visited)
     }
 
     fn resolve_export(&self, file_idx: usize, export_name: &str) -> Option<(usize, String)> {
@@ -1956,12 +1955,13 @@ fn rule_scattered_string_domains(facts: &[FileFacts]) -> Vec<Finding> {
 }
 
 fn rule_magic_atomic_literals(facts: &[FileFacts], sym_index: &SymbolIndex<'_>) -> Vec<Finding> {
-    const MAX_NOTES: usize = 8;
     let mut out = Vec::new();
     for (file_idx, file) in facts.iter().enumerate() {
-        let mut by_span: BTreeMap<(u32, u32), (u32, String)> = BTreeMap::new();
+        let mut by_span: SitesBySpan = BTreeMap::new();
         for cand in &file.magic_numbers.atomic_candidates {
-            let Some(method) = sym_index.resolve_atomics_callee(file_idx, &cand.callee) else {
+            let Some(Intrinsic::Atomics(method)) =
+                sym_index.resolve_intrinsic(file_idx, &cand.callee)
+            else {
                 continue;
             };
             let eligible = match cand.kind {
@@ -1987,40 +1987,104 @@ fn rule_magic_atomic_literals(facts: &[FileFacts], sym_index: &SymbolIndex<'_>) 
             };
             by_span.entry(cand.span).or_insert((cand.line, detail));
         }
-        if by_span.is_empty() {
-            continue;
-        }
-        let total = u32::try_from(by_span.len()).expect("site count fits in u32");
-        let first_line = by_span.values().map(|(l, _)| *l).min().unwrap_or(1);
-        let mut sorted: Vec<(u32, &str)> =
-            by_span.values().map(|(l, d)| (*l, d.as_str())).collect();
-        sorted.sort_by_key(|(l, _)| *l);
-        let notes: Vec<String> = sorted
-            .iter()
-            .take(MAX_NOTES)
-            .map(|(line, detail)| format!("{}:{line}: raw literal in {detail}", file.rel_path))
-            .collect();
-        let mut body = Vec::new();
-        if sorted.len() > MAX_NOTES {
-            body.push(format!("and {} more sites", sorted.len() - MAX_NOTES));
-        }
-        out.push(Finding {
-            rule: "magic-atomic-literal".to_string(),
-            language: Language::Ts,
-            key: scoped_key(Language::Ts, "", file.rel_path.clone()),
-            measure: total,
-            unit: "sites".to_string(),
-            title: format!(
-                "`{}` uses raw numeric literals in Atomics operations ({})",
-                file.rel_path,
-                plural(by_span.len(), "site", "sites")
-            ),
-            at: format!("{}:{first_line}", file.rel_path),
-            notes,
-            body,
-        });
+        out.extend(per_file_sites_finding(
+            "magic-atomic-literal",
+            &file.rel_path,
+            &by_span,
+            "uses raw numeric literals in Atomics operations",
+        ));
     }
     out
+}
+
+/// A literal site's line and note detail, keyed by its span so a literal reached from two
+/// contexts counts once.
+type SitesBySpan = BTreeMap<(u32, u32), (u32, String)>;
+
+fn per_file_sites_finding(
+    rule: &str,
+    rel_path: &str,
+    by_span: &SitesBySpan,
+    what: &str,
+) -> Option<Finding> {
+    const MAX_NOTES: usize = 8;
+    if by_span.is_empty() {
+        return None;
+    }
+    let total = u32::try_from(by_span.len()).expect("site count fits in u32");
+    let mut sorted: Vec<(u32, &str)> = by_span.values().map(|(l, d)| (*l, d.as_str())).collect();
+    sorted.sort_by_key(|(l, _)| *l);
+    let first_line = sorted.first().map_or(1, |(l, _)| *l);
+    let notes: Vec<String> = sorted
+        .iter()
+        .take(MAX_NOTES)
+        .map(|(line, detail)| format!("{rel_path}:{line}: raw literal in {detail}"))
+        .collect();
+    let mut body = Vec::new();
+    if sorted.len() > MAX_NOTES {
+        body.push(format!("and {} more sites", sorted.len() - MAX_NOTES));
+    }
+    Some(Finding {
+        rule: rule.to_string(),
+        language: Language::Ts,
+        key: scoped_key(Language::Ts, "", rel_path.to_string()),
+        measure: total,
+        unit: "sites".to_string(),
+        title: format!(
+            "`{rel_path}` {what} ({})",
+            plural(by_span.len(), "site", "sites")
+        ),
+        at: format!("{rel_path}:{first_line}"),
+        notes,
+        body,
+    })
+}
+
+fn rule_magic_byte_widths(facts: &[FileFacts], sym_index: &SymbolIndex<'_>) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (file_idx, file) in facts.iter().enumerate() {
+        let mut by_span: SitesBySpan = BTreeMap::new();
+        for cand in &file.magic_numbers.byte_width_candidates {
+            let Some(context) = byte_width_context_detail(file_idx, &cand.context, sym_index)
+            else {
+                continue;
+            };
+            by_span
+                .entry(cand.span)
+                .or_insert((cand.line, format!("{context}: {}", cand.raw)));
+        }
+        out.extend(per_file_sites_finding(
+            "magic-byte-width",
+            &file.rel_path,
+            &by_span,
+            "hard-codes element byte widths in shared-memory index or size math",
+        ));
+    }
+    out
+}
+
+fn byte_width_context_detail(
+    file_idx: usize,
+    context: &ByteWidthContext,
+    sym_index: &SymbolIndex<'_>,
+) -> Option<String> {
+    match context {
+        ByteWidthContext::WidthSelect => Some("width selection".to_string()),
+        ByteWidthContext::AtomicsIndex(callee) => {
+            let Some(Intrinsic::Atomics(method)) = sym_index.resolve_intrinsic(file_idx, callee)
+            else {
+                return None;
+            };
+            Some(format!("Atomics.{} index", method.as_str()))
+        }
+        ByteWidthContext::ConstructorArg { callee, arg_index } => {
+            let Some(Intrinsic::Buffer(ctor)) = sym_index.resolve_intrinsic(file_idx, callee)
+            else {
+                return None;
+            };
+            ctor.byte_arg_label(*arg_index).map(str::to_string)
+        }
+    }
 }
 
 fn rule_magic_numeric_branches(facts: &[FileFacts]) -> Vec<Finding> {

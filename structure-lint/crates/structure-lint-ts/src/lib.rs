@@ -1,4 +1,5 @@
 pub mod analyze;
+mod byte_widths;
 pub mod extract;
 pub mod extract_body;
 pub mod facts;
