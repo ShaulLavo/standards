@@ -913,11 +913,32 @@
       "path": "skills/rust/unsafe-rust",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": []
       },
       "capabilities": [],
       "siblingSkills": ["ownership-not-clone", "rust-errors", "rust-performance"],
-      "helperScripts": []
+      "helperScripts": [],
+      "externalSkills": [
+        "async-rust",
+        "port-from-c",
+        "port-from-cpp",
+        "rust-api-design",
+        "rust-ffi"
+      ],
+      "unsupported": {
+        "claude-code": [
+          "points to the unpinned upstream skill(s) async-rust, port-from-c, port-from-cpp, rust-api-design, rust-ffi, which this repository does not ship"
+        ],
+        "codex": [
+          "points to the unpinned upstream skill(s) async-rust, port-from-c, port-from-cpp, rust-api-design, rust-ffi, which this repository does not ship"
+        ],
+        "cursor": [
+          "points to the unpinned upstream skill(s) async-rust, port-from-c, port-from-cpp, rust-api-design, rust-ffi, which this repository does not ship"
+        ],
+        "antigravity": [
+          "points to the unpinned upstream skill(s) async-rust, port-from-c, port-from-cpp, rust-api-design, rust-ffi, which this repository does not ship"
+        ]
+      }
     },
     {
       "name": "ownership-not-clone",
@@ -926,11 +947,26 @@
       "path": "skills/rust/ownership-not-clone",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": []
       },
       "capabilities": [],
       "siblingSkills": ["idiomatic-rust", "rust-errors", "type-driven-design"],
-      "helperScripts": []
+      "helperScripts": [],
+      "externalSkills": ["async-rust"],
+      "unsupported": {
+        "claude-code": [
+          "points to the unpinned upstream skill(s) async-rust, which this repository does not ship"
+        ],
+        "codex": [
+          "points to the unpinned upstream skill(s) async-rust, which this repository does not ship"
+        ],
+        "cursor": [
+          "points to the unpinned upstream skill(s) async-rust, which this repository does not ship"
+        ],
+        "antigravity": [
+          "points to the unpinned upstream skill(s) async-rust, which this repository does not ship"
+        ]
+      }
     },
     {
       "name": "rust-errors",
@@ -939,11 +975,26 @@
       "path": "skills/rust/rust-errors",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": []
       },
       "capabilities": [],
       "siblingSkills": ["idiomatic-rust", "type-driven-design", "unsafe-rust"],
-      "helperScripts": []
+      "helperScripts": [],
+      "externalSkills": ["async-rust", "rust-api-design"],
+      "unsupported": {
+        "claude-code": [
+          "points to the unpinned upstream skill(s) async-rust, rust-api-design, which this repository does not ship"
+        ],
+        "codex": [
+          "points to the unpinned upstream skill(s) async-rust, rust-api-design, which this repository does not ship"
+        ],
+        "cursor": [
+          "points to the unpinned upstream skill(s) async-rust, rust-api-design, which this repository does not ship"
+        ],
+        "antigravity": [
+          "points to the unpinned upstream skill(s) async-rust, rust-api-design, which this repository does not ship"
+        ]
+      }
     },
     {
       "name": "type-driven-design",
@@ -952,11 +1003,26 @@
       "path": "skills/rust/type-driven-design",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": []
       },
       "capabilities": [],
       "siblingSkills": ["idiomatic-rust", "ownership-not-clone", "rust-errors"],
-      "helperScripts": []
+      "helperScripts": [],
+      "externalSkills": ["rust-api-design"],
+      "unsupported": {
+        "claude-code": [
+          "points to the unpinned upstream skill(s) rust-api-design, which this repository does not ship"
+        ],
+        "codex": [
+          "points to the unpinned upstream skill(s) rust-api-design, which this repository does not ship"
+        ],
+        "cursor": [
+          "points to the unpinned upstream skill(s) rust-api-design, which this repository does not ship"
+        ],
+        "antigravity": [
+          "points to the unpinned upstream skill(s) rust-api-design, which this repository does not ship"
+        ]
+      }
     },
     {
       "name": "rust-performance",
@@ -965,11 +1031,26 @@
       "path": "skills/rust/rust-performance",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": []
       },
       "capabilities": [],
       "siblingSkills": ["ownership-not-clone", "unsafe-rust"],
-      "helperScripts": []
+      "helperScripts": [],
+      "externalSkills": ["async-rust"],
+      "unsupported": {
+        "claude-code": [
+          "points to the unpinned upstream skill(s) async-rust, which this repository does not ship"
+        ],
+        "codex": [
+          "points to the unpinned upstream skill(s) async-rust, which this repository does not ship"
+        ],
+        "cursor": [
+          "points to the unpinned upstream skill(s) async-rust, which this repository does not ship"
+        ],
+        "antigravity": [
+          "points to the unpinned upstream skill(s) async-rust, which this repository does not ship"
+        ]
+      }
     },
     {
       "name": "idiomatic-rust",
@@ -978,11 +1059,26 @@
       "path": "skills/rust/idiomatic-rust",
       "harnesses": {
         "loads": ["claude-code", "codex", "cursor", "antigravity"],
-        "runs": ["claude-code", "codex", "cursor", "antigravity"]
+        "runs": []
       },
       "capabilities": [],
       "siblingSkills": ["ownership-not-clone", "rust-errors", "type-driven-design"],
-      "helperScripts": []
+      "helperScripts": [],
+      "externalSkills": ["port-to-rust", "rust-api-design"],
+      "unsupported": {
+        "claude-code": [
+          "points to the unpinned upstream skill(s) port-to-rust, rust-api-design, which this repository does not ship"
+        ],
+        "codex": [
+          "points to the unpinned upstream skill(s) port-to-rust, rust-api-design, which this repository does not ship"
+        ],
+        "cursor": [
+          "points to the unpinned upstream skill(s) port-to-rust, rust-api-design, which this repository does not ship"
+        ],
+        "antigravity": [
+          "points to the unpinned upstream skill(s) port-to-rust, rust-api-design, which this repository does not ship"
+        ]
+      }
     }
   ]
 }
