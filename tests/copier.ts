@@ -12,10 +12,27 @@ interface RunResult {
   readonly output: string
 }
 
+/** Variables that make bun (`bun test`, oxlint) detect an AI agent session and change its output. */
+const AGENT_ENV_KEYS: ReadonlySet<string> = new Set([
+  'AGENT',
+  'AI_AGENT',
+  'CLAUDECODE',
+  'CLAUDE_CODE',
+  'CODEX_SANDBOX',
+  'CODEX_THREAD_ID',
+  'COPILOT_CLI',
+  'CURSOR_AGENT',
+  'GEMINI_CLI',
+  'JUNIE_DATA',
+  'JUNIE_SHIM_PATH',
+  'OPENCODE',
+  'REPL_ID',
+])
+
 function cleanEnvWithoutReport(base: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(base)) {
-    if (key === 'STANDARDS_REPORT_DIR' || value === undefined) continue
+    if (key === 'STANDARDS_REPORT_DIR' || AGENT_ENV_KEYS.has(key) || value === undefined) continue
     env[key] = value
   }
   return env
