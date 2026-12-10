@@ -1,6 +1,6 @@
 # Skills
 
-`ShaulLavo/standards` ships portable engineering skills in `skills/` and pins unmodified upstream skills from `cursor/plugins` (`pstack/`) in [`skills/sources.json`](../skills/sources.json).
+`ShaulLavo/standards` ships portable engineering skills in `skills/` and pins unmodified upstream skills from `cursor/plugins` (`pstack/`) and `rewrite-rs/skills` (`skills/rust/`) in [`skills/sources.json`](../skills/sources.json).
 
 Skills install from this repository into your agent home directory. They are not synced into consumer repositories.
 
@@ -17,6 +17,8 @@ Skills install from this repository into your agent home directory. They are not
 ### Pinned upstream skills (`skills/sources.json`)
 
 Unmodified upstream skills from `cursor/plugins` (`pstack/`, MIT, Lauren Tan) are pinned by full 40-character commit SHA in [`skills/sources.json`](../skills/sources.json) rather than copied into `skills/`. That covers `architect`, `arena`, `benchmark-checklist`, `blast-radius`, `bro`, `correct`, `create-verification-skill`, `figure-it-out`, `how`, `in-your-own-words`, `interrogate`, `ketchup`, `maintain-verification-skill`, `no-comments`, `no-prose`, `poteto-mode`, the 24 `principle-*` skills, `reflect`, `show-me-your-work`, `swarm`, `tdd`, `teach`, `technical-writing`, `typescript-best-practices`, `unslop`, and `why`.
+
+Six Rust skills from `rewrite-rs/skills` (`skills/rust/`, BSD-3-Clause, rewrite.rs) are pinned the same way: `idiomatic-rust`, `ownership-not-clone`, `rust-errors`, `rust-performance`, `type-driven-design`, and `unsafe-rust`. Their text also points to upstream skills this repository does not pin (`rust-api-design`, `async-rust`, `rust-ffi`, `port-to-rust`, `port-from-c`, `port-from-cpp`). Each entry declares those in `externalSkills`, so it claims `loads` but not `runs` on any harness. The sibling scanner only matches "the `name` skill" phrasing and relative links, so plain `/name` pointers like these are declared by hand rather than discovered.
 
 If a future skill requires a local adaptation over upstream, copy it into `skills/<name>/`, preserve the upstream `LICENSE`, set `"adapted": true` in `skills/sources.json`, and add `skills/<name>/PROVENANCE.md` naming the upstream 40-hex base commit and exact local diff.
 
