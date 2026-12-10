@@ -3218,6 +3218,10 @@ export function positives(
   new SharedArrayBuffer(count * 8); // +1 (size)
   new SharedArrayBufferConstructor(count << 3); // +1 (aliased size)
   new globalThis.ArrayBuffer(count * 2); // +1
+  new ArrayBuffer(Math.ceil(count / 4)); // +1
+  new Int32Array(buf, Math.trunc(addr / 8), count); // +1
+  new Int32Array(buf, index << 2, count); // +1
+  new Int32Array(buf, 0, count >> 1); // +1
   return wide ? 8 : 4; // +1 (width selection)
 }
 "#,
@@ -3225,12 +3229,14 @@ export function positives(
             (
                 "src/skips.ts",
                 r#"const WORD_BYTES = 4;
-const layout = { slotBytes: 8 };
+const layout = { slotBytes: 8, bytes: 16 };
 
 export function skips(v: Int32Array, buf: SharedArrayBuffer, n: number, flag: boolean) {
   new SharedArrayBuffer(n * WORD_BYTES);
   new SharedArrayBuffer(4 * WORD_BYTES);
   new SharedArrayBuffer(2 * layout.slotBytes);
+  new SharedArrayBuffer(4 * buf.byteLength);
+  new SharedArrayBuffer(8 * layout.bytes);
   new SharedArrayBuffer(65 * 4);
   new SharedArrayBuffer(8);
   new Int32Array(n * 4);
@@ -3271,7 +3277,7 @@ export function shadowed(buf: SharedArrayBuffer, n: number) {
     let finding = findings[0];
     assert_eq!(finding.key, "src/positive.ts");
     assert_eq!(finding.unit, "sites");
-    assert_eq!(finding.measure, 13);
+    assert_eq!(finding.measure, 17);
     assert_eq!(finding.at, "src/positive.ts:14");
     assert_eq!(
         finding.notes[..3],
@@ -3281,7 +3287,57 @@ export function shadowed(buf: SharedArrayBuffer, n: number) {
             "src/positive.ts:16: raw literal in Atomics.load index: 2",
         ]
     );
-    assert_eq!(finding.body, vec!["and 5 more sites"]);
+    assert_eq!(finding.body, vec!["and 9 more sites"]);
+}
+
+#[test]
+fn width_selection_in_an_atomics_argument_is_reported_once() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("package.json", r#"{"name":"width-owner-app"}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/cell.ts",
+                r#"export function publish(cell: Int32Array, big: boolean, next: number) {
+  Atomics.store(cell, 3, big ? 8 : 4);
+  Atomics.load(cell, next + (big ? 8 : 4));
+}
+"#,
+            ),
+        ],
+    );
+
+    let (_model, outcome) = run_ts(dir.path()).unwrap();
+    assert!(outcome.report.complete);
+    let measures: Vec<(&str, u32, &[String])> = outcome
+        .report
+        .findings
+        .iter()
+        .map(|f| (f.rule.as_str(), f.measure, f.notes.as_slice()))
+        .collect();
+    assert_eq!(
+        measures,
+        vec![
+            (
+                "magic-atomic-literal",
+                1,
+                &["src/cell.ts:2: raw literal in Atomics.store index 3".to_string()][..],
+            ),
+            (
+                "magic-byte-width",
+                2,
+                &[
+                    "src/cell.ts:2: raw literal in width selection: big ? 8 : 4".to_string(),
+                    "src/cell.ts:3: raw literal in width selection: big ? 8 : 4".to_string(),
+                ][..],
+            ),
+        ]
+    );
 }
 
 #[test]

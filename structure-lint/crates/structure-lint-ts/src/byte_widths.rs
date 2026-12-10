@@ -108,7 +108,7 @@ fn is_width_operand(operand: &Expression<'_>, other: &Expression<'_>, scale: Sca
 /// (`count * 4` stays flagged, `4 * WORD_BYTES` and `65 * 4` do not).
 fn is_byte_count(expr: &Expression<'_>) -> bool {
     let name = match unwrap_ts_expr(expr) {
-        Expression::NumericLiteral(_) | Expression::BigIntLiteral(_) => return true,
+        Expression::NumericLiteral(_) => return true,
         Expression::Identifier(ident) => ident.name.as_str(),
         Expression::StaticMemberExpression(member) => member.property.name.as_str(),
         _ => return false,
@@ -118,14 +118,12 @@ fn is_byte_count(expr: &Expression<'_>) -> bool {
         .any(|suffix| name.ends_with(suffix))
 }
 
+/// Number literals only: Atomics indexes, view offsets and lengths, and buffer sizes reject BigInt.
 fn small_uint_literal(expr: &Expression<'_>) -> Option<u64> {
-    match unwrap_ts_expr(expr) {
-        Expression::NumericLiteral(lit) if lit.value.fract() == 0.0 && lit.value >= 0.0 => {
-            Some(lit.value as u64)
-        }
-        Expression::BigIntLiteral(lit) => lit.value.as_str().parse().ok(),
-        _ => None,
-    }
+    let Expression::NumericLiteral(lit) = unwrap_ts_expr(expr) else {
+        return None;
+    };
+    (lit.value.fract() == 0.0 && lit.value >= 0.0).then_some(lit.value as u64)
 }
 
 fn is_rounding_math_call(call: &CallExpression<'_>, semantic: &Semantic<'_>) -> bool {
@@ -139,7 +137,8 @@ fn is_rounding_math_call(call: &CallExpression<'_>, semantic: &Semantic<'_>) -> 
         && ROUNDING_MATH_FNS.contains(&member.property.name.as_str())
 }
 
-/// `width === 8 ? 8 : 4`-style selection between the two common element widths.
+/// `width === 8 ? 8 : 4`-style selection between the two common element widths. It belongs to
+/// `magic-byte-width` wherever it appears, so `magic-atomic-literal` skips its arms.
 pub(crate) fn is_width_select(cond: &ConditionalExpression<'_>) -> bool {
     let (Expression::NumericLiteral(yes), Expression::NumericLiteral(no)) = (
         unwrap_ts_expr(&cond.consequent),

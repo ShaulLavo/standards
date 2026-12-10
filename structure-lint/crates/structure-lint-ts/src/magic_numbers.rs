@@ -664,6 +664,9 @@ fn collect_numeric_leaves(
 ) {
     let inner = unwrap_ts_expr(expr);
     if let Expression::ConditionalExpression(cond) = inner {
+        if is_width_select(cond) {
+            return;
+        }
         collect_numeric_leaves(&cond.consequent, source, lines, out);
         collect_numeric_leaves(&cond.alternate, source, lines, out);
         return;
@@ -693,6 +696,9 @@ fn collect_index_leaves(
         return;
     }
     if let Expression::ConditionalExpression(cond) = inner {
+        if is_width_select(cond) {
+            return;
+        }
         collect_index_leaves(&cond.consequent, source, lines, out);
         collect_index_leaves(&cond.alternate, source, lines, out);
         return;
