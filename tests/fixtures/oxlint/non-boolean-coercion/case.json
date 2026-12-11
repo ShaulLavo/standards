@@ -1,0 +1,7 @@
+{
+  "description": "number and string coercion shorthands pass, only the boolean form is restricted",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 0,
+  "stdout": ["checked 1 file, no findings"],
+  "git": true
+}
