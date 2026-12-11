@@ -298,7 +298,7 @@ function groupClones(clones: readonly Clone[]): { record: ScanRecord; detail: st
   for (const clone of clones) {
     counts.set(clone.fingerprint, (counts.get(clone.fingerprint) ?? 0) + 1)
     const seen = groups.get(clone.fingerprint) ?? new Set<string>()
-    clone.locations.forEach((location) => seen.add(location))
+    for (const location of clone.locations) seen.add(location)
     groups.set(clone.fingerprint, seen)
   }
   return Array.from(groups, ([key, locations]) => ({

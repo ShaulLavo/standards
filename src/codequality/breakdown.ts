@@ -208,11 +208,11 @@ export function summarizeHotspots(
   const all = flattenFunctions(report).flatMap((entry) => toHotspot(entry, platform))
   const production = all
     .filter((entry) => entry.area === 'production')
-    .sort(compareHotspots)
+    .toSorted(compareHotspots)
     .slice(0, MAX_PRODUCTION_HOTSPOTS)
   const nonProduction = all
     .filter((entry) => entry.area !== 'production')
-    .sort(compareHotspots)
+    .toSorted(compareHotspots)
     .slice(0, MAX_NON_PRODUCTION_HOTSPOTS)
   return production.concat(nonProduction)
 }

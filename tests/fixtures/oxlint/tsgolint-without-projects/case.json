@@ -1,0 +1,15 @@
+{
+  "description": "oxlint fails closed when tsgolint runs but does not report which project each file joined",
+  "command": [
+    "sh",
+    "-c",
+    "native=pkg/node_modules/@oxlint-tsgolint/$(node -p 'process.platform + \"-\" + process.arch') && mkdir -p \"$native\" && printf '#!/bin/sh\\necho \"2026/01/01 00:00:00.000000 Starting tsgolint\" >&2\\ncat > /dev/null\\n' > \"$native/tsgolint\" && chmod +x \"$native/tsgolint\" && cp -R \"$STANDARDS_REPO/dist\" \"$STANDARDS_REPO/config\" \"$STANDARDS_REPO/package.json\" pkg/ && cd project && node ../pkg/dist/cli.js oxlint"
+  ],
+  "exitCode": 2,
+  "stderr": ["tsgolint did not report which tsconfig.json project each file belongs to"],
+  "links": {
+    "pkg/node_modules/oxlint": "$STANDARDS_REPO/node_modules/oxlint",
+    "pkg/node_modules/oxlint-plugin-eslint": "$STANDARDS_REPO/node_modules/oxlint-plugin-eslint"
+  },
+  "git": true
+}

@@ -1,6 +1,7 @@
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import { envSetting } from '../src/env.ts'
 
 export const REPO_ROOT = resolve(import.meta.dir, '..')
 const PINNED_COPIER = '9.19.1'
@@ -89,7 +90,7 @@ export function ensureCopierBin(): string {
       return dirname(located.stdout.trim())
     }
   }
-  const cacheRoot = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'standards')
+  const cacheRoot = join(envSetting('XDG_CACHE_HOME') ?? join(homedir(), '.cache'), 'standards')
   const venvDir = join(cacheRoot, `copier-${PINNED_COPIER}`)
   const binDir = join(venvDir, 'bin')
   const copierBin = join(binDir, 'copier')

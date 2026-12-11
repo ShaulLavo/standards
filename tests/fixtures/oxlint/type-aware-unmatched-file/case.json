@@ -1,0 +1,11 @@
+{
+  "description": "a linted file outside every tsconfig.json project fails instead of being checked with default compiler options",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 2,
+  "stderr": [
+    "1 linted file(s) belong to no tsconfig.json project",
+    "\n  scripts/tool.ts\n",
+    "in a solution tsconfig.json above it"
+  ],
+  "git": true
+}

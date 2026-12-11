@@ -68,6 +68,7 @@ Each adapter runs the binary from this package's own dependencies, at the versio
 - Config: the generated root `.oxlintrc.json`: the shared base or React preset, the `oxlint` section, and `exclude` as `ignorePatterns`. Nested configs are superseded; put per-directory settings in `overrides`.
 
 - Always on: type-aware linting with the pinned `oxlint-tsgolint` executable, `--deny-warnings`, stale disable directives as errors, and the JSON report the adapter counts files from.
+- TypeScript projects: every linted file must belong to a real TypeScript project, or the gate exits 2 and lists the files. tsgolint finds a file's project the way editors do: the `tsconfig.json` nearest to it, a project that config lists in `references`, or a solution `tsconfig.json` higher up. A file in none of them would be checked with default compiler options, and its unresolved imports would silently become `any`. Include the file in a project, or exclude it from Oxlint. A config named anything other than `tsconfig.json`, such as `tsconfig.tooling.json`, is found only through `references`. Either move it to a `tsconfig.json` in the directory it covers, or reference it from a solution `tsconfig.json` (`"files": []`) at the root. Don't add `references` to a project that `tsc -p` checks: `tsc` then requires each referenced project to be `composite`.
 - Fix modes: `--fix`, `--fix-suggestions` and `--fix-dangerously` first run a read-only check. If a typed rule reports that it requires `strictNullChecks`, the gate exits 2 before applying any fixes. Enable it in the relevant `tsconfig.json` and retry. The boolean literal comparison rule is check-only. The fix pass skips it, and the final check still reports it.
 - Rejected: `-c`/`--config`, `--tsconfig`, `-A`/`--allow`, `--quiet`, `--silent`, `--max-warnings`, `--report-unused-disable-directives[-severity]`, `--disable-{unicorn,oxc,typescript}-plugin`, `--no-error-on-unmatched-pattern`, `-f`/`--format`, and the modes that don't lint (`--print-config`, `--rules`, `--init`, `--lsp`, `--type-check-only`, `--debug`, `--help`, `--version`). The type-aware backend ignores `--tsconfig`. Use the project's `tsconfig.json` and extend shared settings from it.
 
@@ -77,7 +78,17 @@ Create collections with their owner. The preset rejects `??=` on object or class
 
 Write `Boolean(x)`, not `!!x`. The base preset enables `no-implicit-coercion` for booleans only, so number and string shorthands such as `+x` and `'' + x` pass. It also rejects `~list.indexOf(item)` as a test; use `list.includes(item)`. `--fix` rewrites `!!x` to `Boolean(x)`. In a condition, `no-extra-boolean-cast` then asks for plain `x`. Run `standards tsc` after fixing: TypeScript narrows through `!!x` but not through `Boolean(x)`, so code that relies on the narrowing needs an explicit check such as `x !== undefined`.
 
-Use a boolean directly instead of comparing it with `true` or `false`. The base preset enables `typescript/no-unnecessary-boolean-literal-compare` with Oxlint's defaults, which still allow comparisons on nullable booleans. Other type-aware rules are opt-in.
+Use a boolean directly instead of comparing it with `true` or `false`. The base preset enables `typescript/no-unnecessary-boolean-literal-compare` with Oxlint's defaults, which still allow comparisons on nullable booleans.
+
+The base preset also enables these type-aware rules with Oxlint's defaults:
+
+- `typescript/no-floating-promises`: await a promise, handle it with `.catch(handler)`, or mark fire-and-forget work with `void` and a comment that says why.
+- `typescript/no-misused-promises`: no promise where a condition, spread or `void`-returning callback expects a plain value.
+- `typescript/switch-exhaustiveness-check`: a `switch` over a union handles every member.
+- `typescript/prefer-nullish-coalescing`: `??` and `??=` instead of `||` and `||=` on nullable values. To treat an empty string as missing, test for it explicitly.
+- `typescript/no-base-to-string`: no `String(x)` or template interpolation of a value that would print `[object Object]`.
+
+Other type-aware rules are opt-in. The preset also enables `typescript/consistent-type-imports` (fixable to `import type`), `typescript/no-explicit-any`, `import/no-duplicates`, `no-lonely-if`, `oxc/no-accumulating-spread` and `unicorn/no-array-for-each`. `unicorn/no-array-sort` and `unicorn/no-array-reverse` allow `list.sort()` and `list.reverse()` as statements on an array you own. Use `toSorted()` and `toReversed()` when the result is used as a value or the array is borrowed.
 
 Set `"oxlint": { "optIn": ["string-keyed-reflection"] }` to reject string-keyed reflection on project objects. It is off by default. Standards adds it to the default collection restriction using the same rule array. Oxlint replaces that array as a unit, so while opted in, neither `oxlint.rules` nor a file override may set `eslint-js/no-restricted-syntax`. Without the opt-in, an explicit definition still replaces the preset array. Use a reasoned inline suppression for an exception when opted in.
 

@@ -108,7 +108,12 @@ function pinDrift(recorded: unknown): string | undefined {
     ([dep, pin]) => lockedDeps[dep] !== pin,
   )?.[0]
   if (!name) return undefined
-  return `${name} ${String(lockedDeps[name] ?? 'missing')} for ${PACKAGE_NAME}, but it pins ${String(pinnedDependencies()[name])}`
+  return `${name} ${shown(lockedDeps[name] ?? 'missing')} for ${PACKAGE_NAME}, but it pins ${shown(pinnedDependencies()[name])}`
+}
+
+/** A version from a lockfile or manifest: strings as written, anything else as JSON. */
+function shown(version: unknown): string {
+  return typeof version === 'string' ? version : JSON.stringify(version)
 }
 
 function lockedPackage(cwd: string): LockedPackage {

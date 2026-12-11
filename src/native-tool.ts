@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
+import { envSetting } from './env.ts'
 import { GateError } from './gate.ts'
 import { NATIVE_TOOLS, type NativeTool } from './gates/tools.ts'
 
@@ -16,7 +17,7 @@ export function platformTool(name: string): NativeTool {
 
 /** Returns the cached archive path, downloading it first if needed and verifying sha256 either way. */
 export async function verifiedArchive(tool: NativeTool): Promise<string> {
-  const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'standards')
+  const cache = join(envSetting('XDG_CACHE_HOME') ?? join(homedir(), '.cache'), 'standards')
   const path = join(cache, basename(tool.url))
   if (existsSync(path)) {
     if (sha256(readFileSync(path)) === tool.sha256) return path

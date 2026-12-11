@@ -127,7 +127,7 @@ function showConfigOptions(text: string): Record<string, unknown> | undefined {
  * Both belong in the tsconfig, where they are reviewed.
  */
 function rejectLooseArgs(args: readonly string[]): void {
-  args.forEach((arg, index) => {
+  for (const [index, arg] of args.entries()) {
     if (arg.startsWith('-') && arg.includes('='))
       throw new GateError(
         `rejected argument ${arg}: tsc has no --option=value form. Pass the value as the next argument.`,
@@ -147,7 +147,7 @@ function rejectLooseArgs(args: readonly string[]): void {
         `rejected argument ${arg}: file arguments make tsc ignore the tsconfig. Use -p <tsconfig>.`,
       )
     }
-  })
+  }
 }
 
 function projectConfig(cwd: string, project: string): string {

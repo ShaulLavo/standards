@@ -37,10 +37,10 @@ export async function publint(cwd: string, args: readonly string[]): Promise<num
   if (!Array.isArray(result.messages) || !result.messages.every(isMessage)) {
     throw new GateError('publint returned messages without a code and type.')
   }
-  const lines = result.messages.map(
-    (message) =>
-      `${message.type}: ${String(api.formatMessage(message, result.pkg, { color: false }) ?? message.code)}`,
-  )
+  const lines = result.messages.map((message) => {
+    const text = api.formatMessage(message, result.pkg, { color: false })
+    return `${message.type}: ${typeof text === 'string' ? text : message.code}`
+  })
   return verdict('publint', {
     tool: `publint ${tool.version}`,
     inputs: unpacked.files.length,

@@ -1,5 +1,5 @@
 {
-  "description": "the rule keeps its nullable boolean allowance without enabling other type-aware correctness rules",
+  "description": "the rule keeps its nullable boolean allowance",
   "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
   "exitCode": 0,
   "stdout": ["checked 1 file, no findings"],

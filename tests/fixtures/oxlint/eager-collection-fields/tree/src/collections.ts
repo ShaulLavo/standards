@@ -15,11 +15,11 @@ export function adapt(state: { cache?: Map<string, string> }) {
 }
 
 export function update(
-  state: { keys?: string[]; date?: Date; timestamp?: Date },
+  state: { keys?: string[]; list: string[] | false; date?: Date; timestamp?: Date },
   normalize: (keys: string[]) => string[],
 ) {
-  state.keys ||= []
-  state.keys &&= []
+  state.list ||= []
+  state.list &&= []
   state.date ??= new Date()
   state.timestamp ??= new globalThis.Date()
   state.timestamp ??= new globalThis['Date']()

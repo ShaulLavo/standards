@@ -1,0 +1,11 @@
+{
+  "description": "a type-only value import fails and the fix rewrites it to import type",
+  "command": [
+    "sh",
+    "-c",
+    "node \"$STANDARDS_REPO/dist/cli.js\" oxlint; code=$?; node \"$STANDARDS_REPO/dist/cli.js\" oxlint --fix || exit 99; grep -F \"import type { Point } from './point'\" src/origin.ts || exit 99; exit $code"
+  ],
+  "exitCode": 1,
+  "stdout": ["typescript(consistent-type-imports)", "import type { Point } from './point'"],
+  "git": true
+}

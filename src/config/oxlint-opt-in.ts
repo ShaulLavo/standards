@@ -25,10 +25,10 @@ export function reflectionOptIn(
   if (value.length === 0) return false
   checkRestrictedSyntaxOverride(path, 'oxlint.rules', config.rules)
   const overrides = Array.isArray(config.overrides) ? config.overrides : []
-  overrides.forEach((override, index) => {
+  for (const [index, override] of overrides.entries()) {
     if (isRecord(override))
       checkRestrictedSyntaxOverride(path, `oxlint.overrides[${index}].rules`, override.rules)
-  })
+  }
   return true
 }
 

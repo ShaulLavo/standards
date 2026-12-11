@@ -363,7 +363,7 @@ function parseConflictMergeTreeStdout(
       `git merge-tree --write-tree conflict output had malformed tree OID for ${firstParent} and ${secondParent}.`,
     )
   }
-  return Array.from(new Set(parts.slice(1))).sort()
+  return Array.from(new Set(parts.slice(1))).toSorted()
 }
 
 async function assertCommitExists(gitDir: string, sha: string, label: string): Promise<void> {
