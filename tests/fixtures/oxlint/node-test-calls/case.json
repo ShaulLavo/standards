@@ -1,0 +1,8 @@
+{
+  "description": "top-level node:test calls may float because the runner tracks them, but an unawaited promise inside a test still fails",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "oxlint"],
+  "exitCode": 1,
+  "stdout": ["src/suite.test.ts:12:3: error typescript(no-floating-promises)"],
+  "stderr": ["checked 2 files and found 1 problem"],
+  "git": true
+}

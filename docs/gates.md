@@ -82,7 +82,7 @@ Use a boolean directly instead of comparing it with `true` or `false`. The base 
 
 The base preset also enables these type-aware rules with Oxlint's defaults:
 
-- `typescript/no-floating-promises`: await a promise, handle it with `.catch(handler)`, or mark fire-and-forget work with `void` and a comment that says why.
+- `typescript/no-floating-promises`: await a promise, handle it with `.catch(handler)`, or mark fire-and-forget work with `void` and a comment that says why. Top-level `test`, `it`, `describe` and `suite` calls from `node:test` are allowed, because the runner tracks the promises they return.
 - `typescript/no-misused-promises`: no promise where a condition, spread or `void`-returning callback expects a plain value.
 - `typescript/switch-exhaustiveness-check`: a `switch` over a union handles every member.
 - `typescript/prefer-nullish-coalescing`: `??` and `??=` instead of `||` and `||=` on nullable values. To treat an empty string as missing, test for it explicitly.
