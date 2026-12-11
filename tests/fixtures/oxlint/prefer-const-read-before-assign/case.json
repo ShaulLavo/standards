@@ -1,0 +1,11 @@
+{
+  "description": "prefer-const leaves a binding a callback can read before its assignment, and fixes the rest",
+  "command": [
+    "sh",
+    "-c",
+    "out=$(node \"$STANDARDS_REPO/dist/cli.js\" oxlint); code=$?; printf '%s\\n' \"$out\"; printf '%s' \"$out\" | grep -F '`started`' && exit 98; node \"$STANDARDS_REPO/dist/cli.js\" oxlint --fix || exit 99; grep -F 'let started' src/startup.ts || exit 99; grep -F 'const total' src/startup.ts || exit 99; exit $code"
+  ],
+  "exitCode": 1,
+  "stdout": ["eslint(prefer-const)", "`total`", "let started", "const total"],
+  "git": true
+}
