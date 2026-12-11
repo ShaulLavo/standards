@@ -1,6 +1,6 @@
 /**
  * Consumer-agnostic artifact size measurement and merge-base delta table renderer.
- * Unified from ShaulLavo/waffle (`packages/waffle/tooling/artifact-sizes.ts`).
+ * Unified from waffle-computer/kernel (`packages/waffle/tooling/artifact-sizes.ts`).
  */
 import { createReadStream, lstatSync, readFileSync } from 'node:fs'
 import { relative, resolve } from 'node:path'

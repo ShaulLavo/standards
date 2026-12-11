@@ -1,6 +1,6 @@
 /**
  * Syntax-only TypeScript/JavaScript function-owner extraction powered by oxc-parser.
- * Ported from ShaulLavo/waffle (`scripts/codequality-owners.ts`, commit `03b5e11`).
+ * Ported from waffle-computer/kernel (`scripts/codequality-owners.ts`, commit `03b5e11`).
  */
 import { createRequire } from 'node:module'
 import type { parseSync as ParseSyncFn } from 'oxc-parser'

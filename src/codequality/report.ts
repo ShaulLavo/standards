@@ -1,6 +1,6 @@
 /**
  * Strict parser and validator for cccc JSON reports.
- * Ported from ShaulLavo/waffle (`scripts/codequality-report.ts`, commits `bae48ee` and `03b5e11`).
+ * Ported from waffle-computer/kernel (`scripts/codequality-report.ts`, commits `bae48ee` and `03b5e11`).
  */
 export interface FunctionReport {
   readonly name: string
