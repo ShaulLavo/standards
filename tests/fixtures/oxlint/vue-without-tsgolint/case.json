@@ -1,0 +1,16 @@
+{
+  "description": "a run with only Vue files passes without a tsconfig.json, because Oxlint never starts tsgolint for them",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 0,
+  "stdout": [
+    "standards oxlint: oxlint 1.96.0 checked 1 file, no findings."
+  ],
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO"
+  },
+  "git": true
+}

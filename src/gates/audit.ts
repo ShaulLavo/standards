@@ -364,7 +364,7 @@ function parseBunPackageAdvisories(pkg: string, items: unknown): ParseAdvisories
     if (!isRecord(item)) {
       return { ok: false, reason: `malformed bun audit advisory for "${pkg}"` }
     }
-    const id = item.id !== undefined ? String(item.id) : ''
+    const id = typeof item.id === 'string' || typeof item.id === 'number' ? String(item.id) : ''
     const title = typeof item.title === 'string' ? item.title.trim() : ''
     const severity = normalizeSeverity(item.severity)
     if (id === '' || title === '') {

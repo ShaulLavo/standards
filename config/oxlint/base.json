@@ -28,7 +28,7 @@
     "eqeqeq": ["error", "always"],
     "no-var": "error",
     "prefer-const": "error",
-    "no-duplicate-imports": "error",
+    "import/no-duplicates": "error",
     "import/no-cycle": "error",
     "oxc/no-const-enum": "error",
     "eslint-js/no-restricted-syntax": [
@@ -39,13 +39,33 @@
         "message": "Create the collection with its owner in a field initializer or constructor instead of on first use."
       }
     ],
+    "no-lonely-if": "error",
+    "oxc/no-accumulating-spread": "error",
+    "unicorn/no-array-for-each": "error",
+    // Sorting or reversing an owned array in place is fine; a borrowed or used-as-value array uses toSorted/toReversed.
+    "unicorn/no-array-sort": ["error", { "allowExpressionStatement": true }],
+    "unicorn/no-array-reverse": ["error", { "allowExpressionStatement": true }],
+    // Inline import("m").T types stay allowed: an import type statement would add an edge that import/no-cycle counts.
+    "typescript/consistent-type-imports": ["error", { "disallowTypeAnnotations": false }],
+    "typescript/no-explicit-any": "error",
     "typescript/no-unnecessary-boolean-literal-compare": "error",
-    // Keep the correctness category as it ran without type information. Projects can opt into these rules.
+    // node:test tracks the promise a top-level test or suite returns.
+    "typescript/no-floating-promises": [
+      "error",
+      {
+        "allowForKnownSafeCalls": [
+          { "from": "package", "package": "node:test", "name": ["test", "it", "describe", "suite"] }
+        ]
+      }
+    ],
+    "typescript/no-misused-promises": "error",
+    "typescript/switch-exhaustiveness-check": "error",
+    "typescript/prefer-nullish-coalescing": "error",
+    "typescript/no-base-to-string": "error",
+    // These correctness rules stay off until they are reviewed for the shared preset. Projects can opt into them.
     "typescript/await-thenable": "off",
     "typescript/no-array-delete": "off",
-    "typescript/no-base-to-string": "off",
     "typescript/no-duplicate-type-constituents": "off",
-    "typescript/no-floating-promises": "off",
     "typescript/no-for-in-array": "off",
     "typescript/no-implied-eval": "off",
     "typescript/no-meaningless-void-operator": "off",

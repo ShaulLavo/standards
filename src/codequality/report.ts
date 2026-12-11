@@ -84,7 +84,8 @@ function requireString(value: unknown, label: string): void {
 
 function optionalStrings(value: unknown, label: string): void {
   if (value === undefined) return
-  requireArray(value, label).forEach((entry, index) => requireString(entry, `${label}[${index}]`))
+  for (const [index, entry] of requireArray(value, label).entries())
+    requireString(entry, `${label}[${index}]`)
 }
 
 function validateFunction(value: unknown, label: string): void {
@@ -94,11 +95,9 @@ function validateFunction(value: unknown, label: string): void {
   requireInteger(entry.line, `${label}.line`, 1)
   requireInteger(entry.cognitive, `${label}.cognitive`)
   requireInteger(entry.cyclomatic, `${label}.cyclomatic`)
-  if (entry.children !== undefined) {
-    requireArray(entry.children, `${label}.children`).forEach((child, index) =>
-      validateFunction(child, `${label}.children[${index}]`),
-    )
-  }
+  if (entry.children === undefined) return
+  for (const [index, child] of requireArray(entry.children, `${label}.children`).entries())
+    validateFunction(child, `${label}.children[${index}]`)
 }
 
 function validateFile(value: unknown, label: string): void {
@@ -106,9 +105,8 @@ function validateFile(value: unknown, label: string): void {
   requireString(file.path, `${label}.path`)
   requireInteger(file.cognitive, `${label}.cognitive`)
   requireInteger(file.cyclomatic, `${label}.cyclomatic`)
-  requireArray(file.functions, `${label}.functions`).forEach((entry, index) =>
-    validateFunction(entry, `${label}.functions[${index}]`),
-  )
+  for (const [index, entry] of requireArray(file.functions, `${label}.functions`).entries())
+    validateFunction(entry, `${label}.functions[${index}]`)
   optionalStrings(file.parse_errors, `${label}.parse_errors`)
 }
 
@@ -121,9 +119,8 @@ function validateMetric(value: unknown, label: string): void {
 
 function assertReport(value: unknown): asserts value is Report {
   const report = requireObject(value, 'report')
-  requireArray(report.files, 'files').forEach((file, index) =>
-    validateFile(file, `files[${index}]`),
-  )
+  for (const [index, file] of requireArray(report.files, 'files').entries())
+    validateFile(file, `files[${index}]`)
   const summary = requireObject(report.summary, 'summary')
   for (const key of [
     'file_count',

@@ -29,9 +29,9 @@ export function checkKeys(standards: Standards, tool: SchemaTool, data: Schema):
   checkBuiltInSettings(data.settings, schema, `${where}.settings`)
   const override = definition(schema, 'OxlintOverride')
   const overrides = Array.isArray(data.overrides) ? data.overrides : []
-  overrides.forEach((entry, index) => {
+  for (const [index, entry] of overrides.entries()) {
     if (isRecord(entry)) checkObject(entry, override, schema, `${where}.overrides[${index}]`, false)
-  })
+  }
 }
 
 /** Checks `settings.<plugin>` deeply for each plugin the pinned schema defines; others pass through. */
@@ -48,8 +48,8 @@ function checkValue(value: unknown, node: Schema, root: Schema, where: string): 
   const resolved = resolve(node, root)
   if (Array.isArray(value)) {
     const items = resolved.items
-    if (isRecord(items))
-      value.forEach((item, index) => checkValue(item, items, root, `${where}[${index}]`))
+    if (!isRecord(items)) return
+    for (const [index, item] of value.entries()) checkValue(item, items, root, `${where}[${index}]`)
     return
   }
   if (isRecord(value)) checkObject(value, resolved, root, where, true)

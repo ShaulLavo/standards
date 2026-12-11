@@ -137,8 +137,8 @@ function repositoryState(root: string) {
   return {
     status: git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
     worktrees: git(root, ['worktree', 'list', '--porcelain']),
-    metadata: existsSync(metadata) ? readdirSync(metadata).sort() : [],
-    temporary: readdirSync(join(root, 'temporary')).sort(),
+    metadata: existsSync(metadata) ? readdirSync(metadata).toSorted() : [],
+    temporary: readdirSync(join(root, 'temporary')).toSorted(),
   }
 }
 
@@ -160,12 +160,12 @@ test('CLI analyzes actual TypeScript, Rust and Go and excludes broken upstream s
     expect(report.summary.file_count).toBe(3)
     expect(report.summary.function_count).toBe(3)
     expect(report.summary.parse_error_count).toBe(0)
-    expect(report.files.map((file) => basename(file.path)).sort()).toEqual([
+    expect(report.files.map((file) => basename(file.path)).toSorted()).toEqual([
       'example.go',
       'example.rs',
       'example.ts',
     ])
-    expect(report.files.map((file) => file.functions[0]?.name).sort()).toEqual([
+    expect(report.files.map((file) => file.functions[0]?.name).toSorted()).toEqual([
       'GoValue',
       'rust_value',
       'score',
@@ -196,7 +196,7 @@ test('CLI applies exclude as the other gates do: root-anchored, segment-bound, c
     expect(result.stderr).toBe('')
     expect(result.exitCode).toBe(0)
     const report: Report = JSON.parse(result.stdout)
-    expect(report.files.map((file) => file.path).sort()).toEqual([
+    expect(report.files.map((file) => file.path).toSorted()).toEqual([
       'packages/app/src/app.ts',
       'src/keep.ts',
       'src/other/kept.ts',
@@ -478,7 +478,7 @@ test('CLI includes staged, unstaged and untracked source without treating moveme
     expect(comparison.changes.matched.every(({ before: entry }) => entry.cognitive === 0)).toBe(
       true,
     )
-    expect(comparison.changes.currentOnly.map(({ entry }) => entry.name).sort()).toEqual([
+    expect(comparison.changes.currentOnly.map(({ entry }) => entry.name).toSorted()).toEqual([
       'GoValue',
       'added',
       'afterRename',
@@ -486,7 +486,7 @@ test('CLI includes staged, unstaged and untracked source without treating moveme
       'rust_value',
       'testValue',
     ])
-    expect(comparison.changes.baseOnly.map(({ entry }) => entry.name).sort()).toEqual([
+    expect(comparison.changes.baseOnly.map(({ entry }) => entry.name).toSorted()).toEqual([
       'beforeRename',
       'moved',
       'removed',
@@ -494,12 +494,12 @@ test('CLI includes staged, unstaged and untracked source without treating moveme
     expect(comparison.sources.repositoryUrl).toBe('https://github.com/quality-fixture/fixture')
     expect(comparison.sources.baseRevision).toBe(base)
     expect(comparison.sources.currentRevision).toBeUndefined()
-    expect(comparison.breakdowns.current.areas.map(({ label }) => label).sort()).toEqual([
+    expect(comparison.breakdowns.current.areas.map(({ label }) => label).toSorted()).toEqual([
       'production',
       'tests',
       'tooling',
     ])
-    expect(comparison.breakdowns.current.languages.map(({ label }) => label).sort()).toEqual([
+    expect(comparison.breakdowns.current.languages.map(({ label }) => label).toSorted()).toEqual([
       'Go',
       'Rust',
       'TypeScript',

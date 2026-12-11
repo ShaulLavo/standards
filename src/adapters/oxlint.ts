@@ -15,8 +15,21 @@ import {
   type Standards,
 } from '../config/standards.ts'
 import { checkKeys } from '../config/tool-schema.ts'
-import { binPath, ownDependency, presetPath, runTool, type ToolRun } from '../package.ts'
+import {
+  binPath,
+  ownDependency,
+  presetPath,
+  runTool,
+  type InstalledPackage,
+  type ToolRun,
+} from '../package.ts'
 import { dependsOn, workspacePackages } from '../workspace.ts'
+import {
+  checkTsgolintProjects,
+  createTsgolintLog,
+  tsgolintErrors,
+  type TsgolintLog,
+} from './tsgolint.ts'
 
 /** Generated at the standards.json root, where oxlint anchors globs and editors look for it. */
 const OXLINT_CONFIG = '.oxlintrc.json'
@@ -99,34 +112,65 @@ export const oxlint: ToolAdapter = {
   },
   async scan(cwd, args) {
     const tool = ownDependency('oxlint')
+    // Configuration errors come before any launcher is written.
     const generated = writeOxlintConfig(loadStandards(cwd))
-    const bin = binPath(tool, 'oxlint')
-    const env = { ...process.env, OXLINT_TSGOLINT_PATH: tsgolintPath() }
-    const run = (flags: readonly string[], path = generated.path, unused = 'error') =>
-      runTool(
-        'oxlint',
-        bin,
-        [
-          '-c',
-          path,
-          '--type-aware',
-          '--format=json',
-          '--deny-warnings',
-          `--report-unused-disable-directives-severity=${unused}`,
-        ].concat(flags),
-        cwd,
-        env,
-      )
-    const toolName = `oxlint ${tool.version}`
-    const checkArgs = withoutFixFlags(args)
-    if (checkArgs.length === args.length) return parseReport(await run(args), toolName)
-    const check = parseReport(await run(checkArgs), toolName, { beforeFix: true })
-    if (check.inputs === 0) return check
-    await withFixConfig(generated, async (path) => {
-      parseReport(await run(fixPassArgs(args), path, 'off'), toolName)
-    })
-    return parseReport(await run(checkArgs), toolName)
+    const tsgolint = createTsgolintLog(tsgolintPath())
+    try {
+      return await lint(tool, generated, cwd, args, tsgolint)
+    } finally {
+      tsgolint.dispose()
+    }
   },
+}
+
+interface OxlintRun {
+  readonly run: ToolRun
+  /** What tsgolint wrote to its own log during this run. */
+  readonly tsgolint: string
+}
+
+async function lint(
+  tool: InstalledPackage,
+  generated: GeneratedOxlintConfig,
+  cwd: string,
+  args: readonly string[],
+  tsgolint: TsgolintLog,
+): Promise<Scan> {
+  const bin = binPath(tool, 'oxlint')
+  const env = { ...process.env, OXLINT_TSGOLINT_PATH: tsgolint.launcher }
+  const run = async (
+    flags: readonly string[],
+    path = generated.path,
+    unused = 'error',
+  ): Promise<OxlintRun> => {
+    tsgolint.reset()
+    const result = await runTool(
+      'oxlint',
+      bin,
+      [
+        '-c',
+        path,
+        '--type-aware',
+        '--format=json',
+        '--deny-warnings',
+        `--report-unused-disable-directives-severity=${unused}`,
+      ].concat(flags),
+      cwd,
+      env,
+    )
+    return { run: result, tsgolint: tsgolint.read() }
+  }
+  const toolName = `oxlint ${tool.version}`
+  const checkArgs = withoutFixFlags(args)
+  const report = (lint: OxlintRun, options?: { readonly beforeFix: true }) =>
+    parseReport(lint, toolName, cwd, options)
+  if (checkArgs.length === args.length) return report(await run(args))
+  const check = report(await run(checkArgs), { beforeFix: true })
+  if (check.inputs === 0) return check
+  await withFixConfig(generated, async (path) => {
+    report(await run(fixPassArgs(args), path, 'off'))
+  })
+  return report(await run(checkArgs))
 }
 
 function withoutFixFlags(args: readonly string[]): string[] {
@@ -235,13 +279,18 @@ interface OxlintDiagnostic {
   readonly labels?: readonly { readonly span: { readonly line: number; readonly column: number } }[]
 }
 
-function parseReport(run: ToolRun, tool: string, options?: { readonly beforeFix: true }): Scan {
+function parseReport(
+  { run, tsgolint }: OxlintRun,
+  tool: string,
+  cwd: string,
+  options?: { readonly beforeFix: true },
+): Scan {
   if (run.exitCode !== 0 && run.exitCode !== 1) {
     throw new GateError(
-      `oxlint failed with exit code ${run.exitCode}:\n${(run.stderr + run.stdout).trim()}`,
+      `oxlint failed with exit code ${run.exitCode}:\n${(run.stderr + run.stdout).trim()}${tsgolintErrors(tsgolint)}`,
     )
   }
-  const report = parseJson(run)
+  const report = parseJson(run, tsgolint)
   const diagnostics = report.diagnostics
   const files = report.number_of_files
   if (!Array.isArray(diagnostics) || !isCount(files)) {
@@ -255,6 +304,7 @@ function parseReport(run: ToolRun, tool: string, options?: { readonly beforeFix:
     )
   // Warnings are denied, so the exit code must agree with the diagnostics list. A scan of zero files fails in verdict.
   if (files > 0) agreeingExit('oxlint', run.exitCode, diagnostics.length)
+  if (files > 0) checkTsgolintProjects(tsgolint, cwd)
   if (options?.beforeFix) checkFixPrerequisites(diagnostics)
   const shown = diagnostics.map(render)
   return { tool, inputs: files, unit: 'files', findings: shown.length, report: shown.join('\n') }
@@ -268,11 +318,13 @@ function checkFixPrerequisites(diagnostics: readonly OxlintDiagnostic[]): void {
   )
 }
 
-function parseJson(run: ToolRun): Record<string, unknown> {
+function parseJson(run: ToolRun, tsgolint: string): Record<string, unknown> {
   // With no files to lint, oxlint prints a notice line before the report.
   const start = run.stdout.search(/^\{/m)
   if (start === -1) {
-    throw new GateError(`oxlint failed without a report:\n${(run.stderr + run.stdout).trim()}`)
+    throw new GateError(
+      `oxlint failed without a report:\n${(run.stderr + run.stdout).trim()}${tsgolintErrors(tsgolint)}`,
+    )
   }
   try {
     const value: unknown = JSON.parse(run.stdout.slice(start))

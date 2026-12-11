@@ -1,0 +1,16 @@
+{
+  "description": "a solution tsconfig.json reference gives a file its real project, whose noUncheckedIndexedAccess makes the index nullable",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "scripts/first.ts:1:63: error typescript(prefer-nullish-coalescing)"
+  ],
+  "stderr": [
+    "checked 1 file and found 1 problem"
+  ],
+  "git": true
+}

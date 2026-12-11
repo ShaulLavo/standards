@@ -563,9 +563,7 @@ export function createLogScanner(options: LogScannerOptions = {}): LogScanner {
     },
 
     markIncomplete(reason) {
-      if (forcedIncompleteReason === undefined) {
-        forcedIncompleteReason = reason
-      }
+      forcedIncompleteReason ??= reason
     },
 
     finalize() {

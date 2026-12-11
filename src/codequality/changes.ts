@@ -338,10 +338,7 @@ class FileMatcher {
   /** An unchanged line holds the same text, so its functions pair in source order. */
   private settle({ base, current, changed }: Bucket): void {
     if (!changed && base.length === current.length) {
-      base.forEach((before, index) => {
-        const after = current[index]
-        if (after) this.pairOwned(before, after)
-      })
+      this.pairInOrder(base, current)
       return
     }
     for (const entry of base) this.unmatchedBase(entry, unmatchedReason(entry, current, changed))
@@ -355,6 +352,13 @@ class FileMatcher {
    * prove the owner. A proven different owner never pairs; an unproven one pairs only a name that
    * appears once in the file on each side.
    */
+  private pairInOrder(base: readonly FunctionEntry[], current: readonly FunctionEntry[]): void {
+    for (const [index, before] of base.entries()) {
+      const after = current[index]
+      if (after) this.pairOwned(before, after)
+    }
+  }
+
   private pairOwned(before: FunctionEntry, after: FunctionEntry): void {
     const verdict = this.ownerVerdict(before, after)
     if (verdict === 'same' || (verdict === 'unproven' && !this.repeated.has(before.name))) {

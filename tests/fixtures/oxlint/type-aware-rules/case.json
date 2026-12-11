@@ -1,0 +1,28 @@
+{
+  "description": "the base preset's type-aware and array rules each report once, while in-place sorts, an explicit void and an inline import type pass",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "oxlint"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "src/rules.ts:1:23: error import(no-duplicates)",
+    "src/rules.ts:1:1: error typescript(consistent-type-imports)",
+    "src/rules.ts:8:3: error typescript(no-floating-promises)",
+    "src/rules.ts:14:38: error typescript(no-misused-promises)",
+    "src/rules.ts:18:11: error typescript(switch-exhaustiveness-check)",
+    "src/rules.ts:28:16: error typescript(prefer-nullish-coalescing)",
+    "src/rules.ts:32:35: error typescript(no-base-to-string)",
+    "error typescript(no-explicit-any)",
+    "src/rules.ts:44:32: error unicorn(no-array-sort)",
+    "src/rules.ts:45:35: error unicorn(no-array-reverse)",
+    "error unicorn(no-array-for-each)",
+    "error eslint(no-lonely-if)",
+    "error oxc(no-accumulating-spread)"
+  ],
+  "stderr": [
+    "checked 2 files and found 13 problems"
+  ],
+  "git": true
+}

@@ -13,6 +13,7 @@ import {
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { envSetting } from '../src/env.ts'
 import { installSkills } from '../src/skills/install.ts'
 import { readSkillsManifest } from '../src/skills/manifest.ts'
 import { REPO_ROOT, cleanGitEnv, mustRun, runCmd } from './copier.ts'
@@ -35,7 +36,7 @@ afterAll(() => {
 
 /** Ensures `skills-ref==0.1.1` (`agentskills`) is installed in the shared cache and returns its binary path. */
 function ensureAgentskillsBin(): string {
-  const cacheRoot = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'standards')
+  const cacheRoot = join(envSetting('XDG_CACHE_HOME') ?? join(homedir(), '.cache'), 'standards')
   const venvDir = join(cacheRoot, `skills-ref-${PINNED_SKILLS_REF}`)
   const bin = join(venvDir, 'bin', 'agentskills')
   const ready = join(venvDir, '.ready')

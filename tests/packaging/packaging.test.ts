@@ -11,6 +11,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { envSetting } from '../../src/env.ts'
 
 // The packed tarball, installed into clean consumers the way users install it. Each consumer also
 // depends on competing tool packages whose binaries fail with a marker, so a
@@ -21,7 +22,7 @@ const INSTALL_CAP_MS = 300_000
 const scratch = mkdtempSync(join(tmpdir(), 'standards-packaging-'))
 // The release workflow names an empty directory here to keep the tarball these tests checked, and
 // publishes exactly that file instead of packing again.
-const packDir = process.env.STANDARDS_PACK_DIR || join(scratch, 'pack')
+const packDir = envSetting('STANDARDS_PACK_DIR') ?? join(scratch, 'pack')
 let tarball = ''
 
 const TSGOLINT_PACKAGE = 'oxlint-tsgolint'
@@ -143,7 +144,8 @@ function consumerFiles(): Record<string, string> {
     'renovate.json': json({ extends: ['github>ShaulLavo/standards//renovate/default'] }),
     'tsconfig.json': json({ extends: preset('bun'), include: ['src'] }),
     'tsconfig.dom.json': json({ extends: preset('dom'), include: ['src'] }),
-    'tsconfig.node.json': json({ extends: preset('nodenext'), include: ['tools'] }),
+    // Type-aware lint finds a file's project through the tsconfig.json nearest to it.
+    'tools/tsconfig.json': json({ extends: preset('nodenext'), include: ['.'] }),
     'src/Counter.tsx':
       "import { useState } from 'react'\n\nexport function Counter() {\n  const [count, setCount] = useState(0)\n  return <button onClick={() => setCount(count + 1)}>{count}</button>\n}\n",
     'src/main.tsx': "import { Counter } from './Counter.tsx'\n\nexport const app = <Counter />\n",
@@ -180,7 +182,7 @@ beforeAll(() => {
   const name = readdirSync(packDir).find((file) => file.endsWith('.tgz'))
   if (!name) throw new Error(`npm pack wrote no tarball:\n${pack.output}`)
   tarball = join(packDir, name)
-  COMPETING_TOOLS.forEach(writeCompetitor)
+  for (const tool of COMPETING_TOOLS) writeCompetitor(tool)
 }, INSTALL_CAP_MS)
 
 afterAll(() => {
@@ -223,7 +225,7 @@ function checkConsumer(consumer: Consumer): void {
   checkOxlint(dir, standards)
   checkTypedOxlint(dir, standards)
   checkOxfmt(dir, standards)
-  for (const config of ['tsconfig.json', 'tsconfig.dom.json', 'tsconfig.node.json']) {
+  for (const config of ['tsconfig.json', 'tsconfig.dom.json', 'tools/tsconfig.json']) {
     expectRun([standards, 'tsc', '-p', config], dir, 0, 'tsc 7.0.2 checked')
   }
   expectRun([standards, 'knip'], dir, 0, 'knip 6.48.0 checked')

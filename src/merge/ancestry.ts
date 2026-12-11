@@ -203,13 +203,13 @@ function evaluateSingleStep(
     }
   }
   if (nonMarkdown.size > 0) {
-    const list = Array.from(nonMarkdown).sort().join(', ')
+    const list = Array.from(nonMarkdown).toSorted().join(', ')
     refusals.push(
       `commit ${step.sha} between approved SHA ${approvedSha} and head ${head} modifies non-Markdown file(s): ${list}`,
     )
   }
   if (badModes.size > 0) {
-    const list = Array.from(badModes).sort().join(', ')
+    const list = Array.from(badModes).toSorted().join(', ')
     refusals.push(
       `commit ${step.sha} between approved SHA ${approvedSha} and head ${head} uses non-regular file mode on Markdown path(s): ${list}`,
     )
