@@ -32,6 +32,8 @@ export function describe(shape: Shape, owner: object): string {
   return `${shape.kind}: ${String(owner)}`
 }
 
+export type Lazy = typeof import('./shape')
+
 export function loose(value: any): number {
   return Number(value)
 }

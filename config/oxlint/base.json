@@ -45,7 +45,8 @@
     // Sorting or reversing an owned array in place is fine; a borrowed or used-as-value array uses toSorted/toReversed.
     "unicorn/no-array-sort": ["error", { "allowExpressionStatement": true }],
     "unicorn/no-array-reverse": ["error", { "allowExpressionStatement": true }],
-    "typescript/consistent-type-imports": "error",
+    // Inline import("m").T types stay allowed: an import type statement would add an edge that import/no-cycle counts.
+    "typescript/consistent-type-imports": ["error", { "disallowTypeAnnotations": false }],
     "typescript/no-explicit-any": "error",
     "typescript/no-unnecessary-boolean-literal-compare": "error",
     // node:test tracks the promise a top-level test or suite returns.

@@ -1,5 +1,5 @@
 {
-  "description": "the base preset's type-aware and array rules each report once, while in-place sorts and an explicit void pass",
+  "description": "the base preset's type-aware and array rules each report once, while in-place sorts, an explicit void and an inline import type pass",
   "command": [
     "node",
     "$STANDARDS_REPO/dist/cli.js",
@@ -15,8 +15,8 @@
     "src/rules.ts:28:16: error typescript(prefer-nullish-coalescing)",
     "src/rules.ts:32:35: error typescript(no-base-to-string)",
     "error typescript(no-explicit-any)",
-    "src/rules.ts:42:32: error unicorn(no-array-sort)",
-    "src/rules.ts:43:35: error unicorn(no-array-reverse)",
+    "src/rules.ts:44:32: error unicorn(no-array-sort)",
+    "src/rules.ts:45:35: error unicorn(no-array-reverse)",
     "error unicorn(no-array-for-each)",
     "error eslint(no-lonely-if)",
     "error oxc(no-accumulating-spread)"
