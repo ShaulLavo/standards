@@ -14,6 +14,7 @@ type standardsCase struct {
 	Projects  []string `json:"projects"`
 	Ignore    []string `json:"ignore"`
 	Error     string   `json:"error"`
+	Rule      string   `json:"rule"`
 }
 
 // TestStandardsCorpus runs the corpus the npm wrapper's tests also run, so both accept and reject
@@ -51,7 +52,7 @@ func TestStandardsCorpus(t *testing.T) {
 
 // config is the structure-lint config an accepted case renders.
 func (tc standardsCase) config() string {
-	ignore := "ignore = " + tomlList(tc.Ignore) + "\n"
+	ignore := "ignore = " + tomlList(tc.Ignore) + "\n" + tc.Rule
 	if tc.Projects == nil {
 		return ignore
 	}

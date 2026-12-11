@@ -1,9 +1,9 @@
 {
-  "version": "0.1.7",
+  "version": "0.1.8",
   "archives": {
-    "linux-x64": "becbf170219e31cbe65389831cd983209503ade62499f7ac5edbe0838c87f146",
-    "linux-arm64": "7b3bc489e72409454d86d07b8b244e1403b8b5a411987aa7cb88c97bf1af6fc9",
-    "darwin-x64": "1282c25183e5968707630f409f06c6e1d769c2ffbbfae9c4c3b12519a9a9b149",
-    "darwin-arm64": "6e0b3e2fa444922ffe2ed7bfaa2538279307d4e17e7e9fdc81b93aa84330c063"
+    "linux-x64": "89ae4477d71b474212608f8f0ed2d63de73174a187459926aaf2aedb77e53419",
+    "linux-arm64": "8204d4f97674dd4525a2231572930cb0c90543fbb4cdc8697e25d072c0dc396f",
+    "darwin-x64": "24e02f8abcd4d323952adba7c295c20f173a59a8693bf4deff3d7b6595e3616b",
+    "darwin-arm64": "25ca5bc421bbab8f9eee6c57b8f3d2a1dae6ac42d00db417645622c4389c1580"
   }
 }

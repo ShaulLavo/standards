@@ -225,7 +225,7 @@
     {
       "name": "structure rules",
       "standards": "{\"structure\": {\"rules\": {}}}",
-      "error": "standards.json \"structure\" sets \"rules\": only \"projects\" selects its scope"
+      "error": "standards.json \"structure\" sets \"rules\": only \"projects\" and \"booleanChain\" are allowed"
     },
     {
       "name": "empty projects",
@@ -241,6 +241,54 @@
       "name": "projects that is not a list",
       "standards": "{\"structure\": {\"projects\": \"go\"}}",
       "error": "sets \"projects\" to something other than a non-empty list of paths"
+    },
+    {
+      "name": "booleanChain lowers the operand limit",
+      "standards": "{\"structure\": {\"projects\": [\"packages/app\"], \"booleanChain\": {\"maxOperands\": 6}}}",
+      "projects": ["packages/app"],
+      "ignore": ["**/node_modules/**", "**/.git/**"],
+      "rule": "[rules.long-boolean-chain]\nmax = 6\n"
+    },
+    {
+      "name": "booleanChain at the default limit",
+      "standards": "{\"structure\": {\"booleanChain\": {\"maxOperands\": 10}}}",
+      "ignore": ["**/node_modules/**", "**/.git/**"],
+      "rule": "[rules.long-boolean-chain]\nmax = 10\n"
+    },
+    {
+      "name": "booleanChain above the default",
+      "standards": "{\"structure\": {\"booleanChain\": {\"maxOperands\": 11}}}",
+      "error": "sets \"booleanChain\" to something other than { \"maxOperands\": <integer from 2 to 10> }"
+    },
+    {
+      "name": "booleanChain below two",
+      "standards": "{\"structure\": {\"booleanChain\": {\"maxOperands\": 1}}}",
+      "error": "sets \"booleanChain\" to something other than { \"maxOperands\": <integer from 2 to 10> }"
+    },
+    {
+      "name": "booleanChain fraction",
+      "standards": "{\"structure\": {\"booleanChain\": {\"maxOperands\": 6.5}}}",
+      "error": "sets \"booleanChain\" to something other than { \"maxOperands\": <integer from 2 to 10> }"
+    },
+    {
+      "name": "booleanChain string",
+      "standards": "{\"structure\": {\"booleanChain\": {\"maxOperands\": \"6\"}}}",
+      "error": "sets \"booleanChain\" to something other than { \"maxOperands\": <integer from 2 to 10> }"
+    },
+    {
+      "name": "booleanChain unknown key",
+      "standards": "{\"structure\": {\"booleanChain\": {\"maxOperands\": 6, \"max\": 6}}}",
+      "error": "sets \"booleanChain\" to something other than { \"maxOperands\": <integer from 2 to 10> }"
+    },
+    {
+      "name": "booleanChain empty",
+      "standards": "{\"structure\": {\"booleanChain\": {}}}",
+      "error": "sets \"booleanChain\" to something other than { \"maxOperands\": <integer from 2 to 10> }"
+    },
+    {
+      "name": "booleanChain number",
+      "standards": "{\"structure\": {\"booleanChain\": 6}}",
+      "error": "sets \"booleanChain\" to something other than { \"maxOperands\": <integer from 2 to 10> }"
     }
   ]
 }

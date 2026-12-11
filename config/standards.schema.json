@@ -123,7 +123,7 @@
       }
     },
     "structure": {
-      "description": "structure-lint scope. Ignored paths go in the top-level exclude; rules are fixed and findings are allowed in .baselines/structure.json.",
+      "description": "structure-lint scope and the long-boolean-chain limit. Ignored paths go in the top-level exclude; other rules are fixed and findings are allowed in .baselines/structure.json.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -134,6 +134,20 @@
           "items": {
             "type": "string",
             "pattern": "\\S"
+          }
+        },
+        "booleanChain": {
+          "description": "The long-boolean-chain rule: a single && / || expression, tests included, may join at most maxOperands operands. Defaults to 10; lower it step by step as the repository names its conditions.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["maxOperands"],
+          "properties": {
+            "maxOperands": {
+              "description": "The most operands one && / || chain may have. Parentheses and mixed && / || stay one chain. At most the default, 10.",
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 10
+            }
           }
         }
       }
