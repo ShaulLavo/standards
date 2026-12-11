@@ -1,0 +1,11 @@
+{
+  "description": "the base preset rejects !! and the fix rewrites it to Boolean()",
+  "command": [
+    "sh",
+    "-c",
+    "node \"$STANDARDS_REPO/dist/cli.js\" oxlint; code=$?; node \"$STANDARDS_REPO/dist/cli.js\" oxlint --fix || exit 99; grep -F 'return Boolean(value)' src/present.ts || exit 99; exit $code"
+  ],
+  "exitCode": 1,
+  "stdout": ["eslint(no-implicit-coercion)", "return Boolean(value)"],
+  "git": true
+}
