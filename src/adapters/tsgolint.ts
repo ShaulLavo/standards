@@ -9,7 +9,10 @@ import { GateError } from '../gate.ts'
 // https://github.com/oxc-project/tsgolint/blob/v7.0.2008/cmd/tsgolint/headless.go#L295-L310
 // Oxlint runs tsgolint with its own stderr, and the same variable would turn on Oxlint's tracing,
 // whose long lines interleave with tsgolint's. A launcher sets the variable for tsgolint alone and
-// sends its stderr to a separate log.
+// sends its stderr to a separate log. The launcher first writes STARTED, because Oxlint starts
+// tsgolint only when it lints a JavaScript or TypeScript file, never for Vue, Astro or Svelte
+// files alone.
+const STARTED = 'standards: tsgolint started'
 const LOG_LEVEL = 'debug'
 const LOG_LINE = /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}\.\d+ (.*)$/
 const ASSIGNED = /^Done assigning files to programs\. Total programs: \d+\. Unmatched files: (\d+)$/
@@ -57,41 +60,66 @@ export function createTsgolintLog(executable: string): TsgolintLog {
 
 function shLauncher(executable: string, log: string): string {
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
-  return `#!/bin/sh\nOXC_LOG=${LOG_LEVEL} exec ${quote(executable)} "$@" 2>>${quote(log)}\n`
+  return [
+    '#!/bin/sh',
+    `echo '${STARTED}' >>${quote(log)}`,
+    `OXC_LOG=${LOG_LEVEL} exec ${quote(executable)} "$@" 2>>${quote(log)}`,
+    '',
+  ].join('\n')
 }
 
 function cmdLauncher(executable: string, log: string): string {
-  return `@echo off\r\nset OXC_LOG=${LOG_LEVEL}\r\n"${executable}" %* 2>>"${log}"\r\n`
+  // cmd expands %name% even inside quotes, so a literal percent sign is doubled.
+  const quote = (value: string) => `"${value.replaceAll('%', '%%')}"`
+  return [
+    '@echo off',
+    'setlocal DisableDelayedExpansion',
+    `echo ${STARTED}>>${quote(log)}`,
+    `set OXC_LOG=${LOG_LEVEL}`,
+    `${quote(executable)} %* 2>>${quote(log)}`,
+    'exit /b %ERRORLEVEL%',
+    '',
+  ].join('\r\n')
+}
+
+function logLines(log: string): string[] {
+  return log.split(/\r?\n/)
 }
 
 /** tsgolint's own errors and any unformatted output such as a panic, for failure messages. */
 export function tsgolintErrors(log: string): string {
-  const lines = log.split('\n').filter((line) => {
-    if (line.trim() === '') return false
+  const lines = logLines(log).filter((line) => {
+    if (line.trim() === '' || line === STARTED) return false
     const record = LOG_LINE.exec(line)?.[1]
     return record === undefined || record.startsWith(ERROR)
   })
   return lines.length === 0 ? '' : `\ntsgolint:\n${lines.join('\n')}`
 }
 
-/** Fails unless tsgolint placed every linted file in a tsconfig.json project. */
+/**
+ * Fails unless tsgolint placed every linted file in a tsconfig.json project. A run where Oxlint
+ * never started tsgolint passes, since no type-aware rule ran.
+ */
 export function checkTsgolintProjects(log: string, cwd: string): void {
-  const records = log.split('\n').flatMap((line) => {
+  const lines = logLines(log)
+  if (!lines.includes(STARTED)) return
+  const records = lines.flatMap((line) => {
     const record = LOG_LINE.exec(line)?.[1]
     return record === undefined ? [] : [record]
   })
-  const summary = records.map((record) => ASSIGNED.exec(record)).find((match) => match !== null)
-  if (!summary)
+  const summaries = records.flatMap((record) => ASSIGNED.exec(record)?.[1] ?? [])
+  const summary = summaries.length === 1 ? summaries[0] : undefined
+  if (summary === undefined)
     throw new GateError(
-      `tsgolint did not report which tsconfig.json project each linted file belongs to, so the gate cannot confirm the type-aware rules saw real types.${tsgolintErrors(log)}`,
+      `tsgolint reported which tsconfig.json project each linted file belongs to ${summaries.length} time(s) instead of once, so the gate cannot confirm the type-aware rules saw real types.${tsgolintErrors(log)}`,
     )
-  const expected = Number(summary[1])
+  const expected = Number(summary)
   const unmatched = records
     .filter((record) => record.startsWith(UNMATCHED))
     .map((record) => relative(cwd, record.slice(UNMATCHED.length)))
   if (unmatched.length !== expected)
     throw new GateError(
-      `tsgolint counted ${expected} file(s) outside every tsconfig.json project but listed ${unmatched.length}.`,
+      `tsgolint counted ${expected} file(s) outside every tsconfig.json project but listed ${unmatched.length}.${tsgolintErrors(log)}`,
     )
   if (expected === 0) return
   unmatched.sort()

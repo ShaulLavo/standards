@@ -7,7 +7,7 @@
   ],
   "exitCode": 2,
   "stderr": [
-    "tsgolint did not report which tsconfig.json project each linted file belongs to"
+    "tsgolint reported which tsconfig.json project each linted file belongs to 0 time(s) instead of once"
   ],
   "links": {
     "pkg/node_modules/oxlint": "$STANDARDS_REPO/node_modules/oxlint",

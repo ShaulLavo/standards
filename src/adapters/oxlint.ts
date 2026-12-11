@@ -112,9 +112,11 @@ export const oxlint: ToolAdapter = {
   },
   async scan(cwd, args) {
     const tool = ownDependency('oxlint')
+    // Configuration errors come before any launcher is written.
+    const generated = writeOxlintConfig(loadStandards(cwd))
     const tsgolint = createTsgolintLog(tsgolintPath())
     try {
-      return await lint(tool, cwd, args, tsgolint)
+      return await lint(tool, generated, cwd, args, tsgolint)
     } finally {
       tsgolint.dispose()
     }
@@ -129,11 +131,11 @@ interface OxlintRun {
 
 async function lint(
   tool: InstalledPackage,
+  generated: GeneratedOxlintConfig,
   cwd: string,
   args: readonly string[],
   tsgolint: TsgolintLog,
 ): Promise<Scan> {
-  const generated = writeOxlintConfig(loadStandards(cwd))
   const bin = binPath(tool, 'oxlint')
   const env = { ...process.env, OXLINT_TSGOLINT_PATH: tsgolint.launcher }
   const run = async (
@@ -302,7 +304,6 @@ function parseReport(
     )
   // Warnings are denied, so the exit code must agree with the diagnostics list. A scan of zero files fails in verdict.
   if (files > 0) agreeingExit('oxlint', run.exitCode, diagnostics.length)
-  // Every Oxlint run that lints a JavaScript or TypeScript file starts tsgolint.
   if (files > 0) checkTsgolintProjects(tsgolint, cwd)
   if (options?.beforeFix) checkFixPrerequisites(diagnostics)
   const shown = diagnostics.map(render)
