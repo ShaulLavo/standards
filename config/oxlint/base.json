@@ -41,7 +41,6 @@
     ],
     "no-lonely-if": "error",
     "oxc/no-accumulating-spread": "error",
-    "unicorn/no-array-for-each": "error",
     // Sorting or reversing an owned array in place is fine; a borrowed or used-as-value array uses toSorted/toReversed.
     "unicorn/no-array-sort": ["error", { "allowExpressionStatement": true }],
     "unicorn/no-array-reverse": ["error", { "allowExpressionStatement": true }],

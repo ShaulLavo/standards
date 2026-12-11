@@ -45,10 +45,6 @@ export function ordered(sizes: readonly number[], owned: number[]): number[] {
   return sorted.concat([...owned].reverse())
 }
 
-export function each(sizes: readonly number[], seen: Set<number>): void {
-  sizes.forEach((size) => seen.add(size))
-}
-
 export function lonely(a: boolean, b: boolean): number {
   let total = 0
   if (a) {

@@ -17,12 +17,11 @@
     "error typescript(no-explicit-any)",
     "src/rules.ts:44:32: error unicorn(no-array-sort)",
     "src/rules.ts:45:35: error unicorn(no-array-reverse)",
-    "error unicorn(no-array-for-each)",
     "error eslint(no-lonely-if)",
     "error oxc(no-accumulating-spread)"
   ],
   "stderr": [
-    "checked 2 files and found 13 problems"
+    "checked 2 files and found 12 problems"
   ],
   "git": true
 }
