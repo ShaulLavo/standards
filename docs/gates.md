@@ -78,7 +78,7 @@ Create collections with their owner. The preset rejects `??=` on object or class
 
 Write `Boolean(x)`, not `!!x`. The base preset enables `no-implicit-coercion` for booleans only, so number and string shorthands such as `+x` and `'' + x` pass. It also rejects `~list.indexOf(item)` as a test; use `list.includes(item)`. `--fix` rewrites `!!x` to `Boolean(x)`. In a condition, `no-extra-boolean-cast` then asks for plain `x`. Run `standards tsc` after fixing: TypeScript narrows through `!!x` but not through `Boolean(x)`, so code that relies on the narrowing needs an explicit check such as `x !== undefined`.
 
-`prefer-const` sets `ignoreReadBeforeAssign`. A `let` that a callback can read before its single assignment stays a `let`: as a `const` declared at that assignment, the early read would throw in the temporal dead zone instead of seeing `undefined`. Every other binding that is never reassigned still has to be a `const`, and `--fix` rewrites the ones declared with an initializer.
+`prefer-const` sets `ignoreReadBeforeAssign`. A `let` that is read before its single assignment, directly or from a callback, stays a `let`: as a `const` declared at that assignment, the early read would throw in the temporal dead zone instead of seeing `undefined`. Every other binding that is never reassigned still has to be a `const`, and `--fix` rewrites the ones declared with an initializer.
 
 Use a boolean directly instead of comparing it with `true` or `false`. The base preset enables `typescript/no-unnecessary-boolean-literal-compare` with Oxlint's defaults, which still allow comparisons on nullable booleans.
 
