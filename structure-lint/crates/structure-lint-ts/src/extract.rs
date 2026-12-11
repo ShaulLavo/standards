@@ -76,8 +76,20 @@ impl LineIndex {
 
 /// Reads a TS/JS file, or the script of a `.vue`, `.svelte` or `.astro` file, with its source type.
 fn read_source(abs_path: &Path, rel_path: &str) -> Result<(String, SourceType), ScanError> {
-    let raw = fs::read_to_string(abs_path)
-        .map_err(|err| ScanError::Setup(format!("cannot read {rel_path}: {err}")))?;
+    let raw = read_raw(abs_path, rel_path)?;
+    script_source(abs_path, rel_path, raw)
+}
+
+fn read_raw(abs_path: &Path, rel_path: &str) -> Result<String, ScanError> {
+    fs::read_to_string(abs_path)
+        .map_err(|err| ScanError::Setup(format!("cannot read {rel_path}: {err}")))
+}
+
+fn script_source(
+    abs_path: &Path,
+    rel_path: &str,
+    raw: String,
+) -> Result<(String, SourceType), ScanError> {
     if is_sfc_path(rel_path) {
         let extracted = extract_sfc_script(rel_path, &raw)?;
         return Ok((extracted.code, extracted.source_type));
@@ -108,15 +120,21 @@ fn parse_source<'a>(
 }
 
 /// Extracts only the boolean chains of a file that the other rules don't read, such as a test.
+/// `None` when the file doesn't parse: test fixtures often hold invalid code on purpose.
 pub fn extract_boolean_chains(
     abs_path: &Path,
     rel_path: &str,
-) -> Result<Vec<BooleanChainSite>, ScanError> {
-    let (source_text, source_type) = read_source(abs_path, rel_path)?;
+) -> Result<Option<Vec<BooleanChainSite>>, ScanError> {
+    let raw = read_raw(abs_path, rel_path)?;
+    let Ok((source_text, source_type)) = script_source(abs_path, rel_path, raw) else {
+        return Ok(None);
+    };
     let allocator = Allocator::default();
-    let parsed = parse_source(&allocator, &source_text, source_type, rel_path)?;
+    let Ok(parsed) = parse_source(&allocator, &source_text, source_type, rel_path) else {
+        return Ok(None);
+    };
     let lines = LineIndex::new(&source_text);
-    Ok(collect_boolean_chains(&parsed.program, &lines))
+    Ok(Some(collect_boolean_chains(&parsed.program, &lines)))
 }
 
 pub fn extract_file(

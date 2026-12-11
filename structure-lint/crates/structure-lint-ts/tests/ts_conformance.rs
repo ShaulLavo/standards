@@ -3511,6 +3511,8 @@ export const twelve = a && b && c && d && e && f && g && h && i && j && k && a;
                 "tests/api.generated.ts",
                 "export const skip = (a: boolean) => a && a && a && a && a && a && a && a && a && a && a;\n",
             ),
+            // Fixtures may hold invalid code on purpose: skipped, the scan still completes.
+            ("tests/fixtures/invalid.ts", "export const = ;\n"),
         ],
     );
 
@@ -3554,5 +3556,46 @@ export const twelve = a && b && c && d && e && f && g && h && i && j && k && a;
             finding("src/guards.ts", 5, "src/guards.ts:3"),
             finding("tests/fixtures/case.ts", 1, "tests/fixtures/case.ts:1"),
         ]
+    );
+}
+
+#[test]
+fn long_boolean_chain_test_walk_stays_inside_explicit_projects_and_reads_each_file_once() {
+    let eleven = "export const long = (a: boolean) => a && a && a && a && a && a && a && a && a && a && a;\n";
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("package.json", r#"{"name":"chain-projects"}"#),
+            (
+                "structure-lint.toml",
+                "projects = [\"web/tsconfig.json\"]\n",
+            ),
+            (
+                "web/tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"},"include":["src","test-support"]}"#,
+            ),
+            ("web/src/app.ts", "export const app = 1;\n"),
+            ("web/src/app.test.ts", eleven),
+            // Listed by the project and walked as test support: read once.
+            ("web/test-support/helpers.ts", eleven),
+            // Outside the listed project.
+            ("server/src/server.test.ts", eleven),
+        ],
+    );
+
+    let (_model, outcome) = run_ts(dir.path()).unwrap();
+    assert!(outcome.report.complete);
+    let mut keys: Vec<&str> = outcome
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "long-boolean-chain")
+        .map(|f| f.key.as_str())
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec!["web/src/app.test.ts", "web/test-support/helpers.ts"]
     );
 }

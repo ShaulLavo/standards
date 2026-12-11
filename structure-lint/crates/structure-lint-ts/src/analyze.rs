@@ -173,7 +173,8 @@ pub fn collect_ts(
         let product = facts
             .iter()
             .map(|file| (file.rel_path.as_str(), file.boolean_chains.as_slice()));
-        let tests = extract_test_boolean_chains(root, &filter)?;
+        let tests =
+            extract_test_boolean_chains(root, &filter, &workspace, &plan, is_explicit, &facts)?;
         let tested = tests
             .iter()
             .map(|(rel, chains)| (rel.as_str(), chains.as_slice()));
@@ -187,17 +188,40 @@ pub fn collect_ts(
 
 const LONG_BOOLEAN_CHAIN: &str = "long-boolean-chain";
 
-/// Boolean chains of the test files under `root`, which the product scan leaves out.
+/// Boolean chains of the test files the product scan leaves out: under `root`, under a listed
+/// project's directory when `projects` is explicit, outside committed build output, and not
+/// already read as product files. A test file that doesn't parse is skipped.
 fn extract_test_boolean_chains(
     root: &Path,
     filter: &IgnoreFilter,
+    workspace: &Workspace,
+    plan: &ProjectPlan,
+    is_explicit: bool,
+    product: &[FileFacts],
 ) -> Result<Vec<(String, Vec<BooleanChainSite>)>, ScanError> {
-    let files = walk_test_files_matching(root, filter, is_admittable_ts_file)
+    let read: FxHashSet<&Path> = product.iter().map(|f| f.abs_path.as_path()).collect();
+    let project_dirs: Option<Vec<&Path>> =
+        is_explicit.then(|| plan.projects.iter().map(|p| p.dir.as_path()).collect());
+    let walked = walk_test_files_matching(root, filter, is_admittable_ts_file)
         .map_err(|err| ScanError::Setup(err.to_string()))?;
-    files
+    let mut files = Vec::with_capacity(walked.len());
+    for (rel, abs) in walked {
+        let canon = abs.canonicalize().unwrap_or(abs);
+        if read.contains(canon.as_path()) || workspace.is_committed_build_output(&canon) {
+            continue;
+        }
+        if let Some(dirs) = &project_dirs
+            && !dirs.iter().any(|dir| canon.starts_with(dir))
+        {
+            continue;
+        }
+        files.push((rel, canon));
+    }
+    let extracted: Result<Vec<_>, ScanError> = files
         .par_iter()
-        .map(|(rel, abs)| extract_boolean_chains(abs, rel).map(|chains| (rel.clone(), chains)))
-        .collect()
+        .map(|(rel, abs)| Ok(extract_boolean_chains(abs, rel)?.map(|chains| (rel.clone(), chains))))
+        .collect();
+    Ok(extracted?.into_iter().flatten().collect())
 }
 
 /// One finding per file with a chain of more than `max` operands; the measure counts those chains.
