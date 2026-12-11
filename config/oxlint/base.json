@@ -27,7 +27,7 @@
     "no-else-return": ["error", { "allowElseIf": false }],
     "eqeqeq": ["error", "always"],
     "no-var": "error",
-    "prefer-const": "error",
+    "prefer-const": ["error", { "ignoreReadBeforeAssign": true }],
     "import/no-duplicates": "error",
     "import/no-cycle": "error",
     "oxc/no-const-enum": "error",
