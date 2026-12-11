@@ -43,6 +43,8 @@ impl fmt::Display for Language {
 pub struct RuleOptionSpec {
     pub name: &'static str,
     pub default_value: u32,
+    /// A managed config may lower this option from its default, never raise it.
+    pub tunable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,10 +63,11 @@ impl RuleSpec {
     }
 
     pub fn default_option(&self, name: &str) -> Option<u32> {
-        self.options
-            .iter()
-            .find(|opt| opt.name == name)
-            .map(|opt| opt.default_value)
+        self.option(name).map(|opt| opt.default_value)
+    }
+
+    pub fn option(&self, name: &str) -> Option<&'static RuleOptionSpec> {
+        self.options.iter().find(|opt| opt.name == name)
     }
 }
 
@@ -110,6 +113,7 @@ pub const RULES: &[RuleSpec] = &[
         options: &[RuleOptionSpec {
             name: "minUsers",
             default_value: 1,
+            tunable: false,
         }],
         summary: "Other files mutate a class or behavior struct's public fields directly instead of calling a method.",
         fix: "Make the field private or readonly and expose domain methods on the owning type.",
@@ -121,6 +125,7 @@ pub const RULES: &[RuleSpec] = &[
         options: &[RuleOptionSpec {
             name: "minWriters",
             default_value: 2,
+            tunable: false,
         }],
         summary: "Module-level mutable state is written directly from multiple other files.",
         fix: "Encapsulate the state behind functions in the declaring module so invariants stay in one place.",
@@ -132,6 +137,7 @@ pub const RULES: &[RuleSpec] = &[
         options: &[RuleOptionSpec {
             name: "minForwards",
             default_value: 3,
+            tunable: false,
         }],
         summary: "A file, module, or type mostly forwards its arguments directly to another module without adding behavior.",
         fix: "Remove the pass-through layer and call the target directly, or give the wrapper a real abstraction.",
@@ -143,6 +149,7 @@ pub const RULES: &[RuleSpec] = &[
         options: &[RuleOptionSpec {
             name: "max",
             default_value: 9,
+            tunable: false,
         }],
         summary: "A class or struct injects too many collaborators through its constructor, inject() calls, or fields.",
         fix: "Split the type along the distinct jobs its collaborators serve.",
@@ -162,6 +169,7 @@ pub const RULES: &[RuleSpec] = &[
         options: &[RuleOptionSpec {
             name: "minComponents",
             default_value: 3,
+            tunable: false,
         }],
         summary: "A prop passes unchanged through several intermediate components that never read it.",
         fix: "Compose children directly or provide the shared state closer to the consumer.",
@@ -173,6 +181,7 @@ pub const RULES: &[RuleSpec] = &[
         options: &[RuleOptionSpec {
             name: "max",
             default_value: 15,
+            tunable: false,
         }],
         summary: "A component or custom hook declares too many state hooks and effects.",
         fix: "Extract cohesive groups of state and effects into focused hooks or child components.",
@@ -184,6 +193,7 @@ pub const RULES: &[RuleSpec] = &[
         options: &[RuleOptionSpec {
             name: "minMembers",
             default_value: 4,
+            tunable: false,
         }],
         summary: "An identical interface, struct, object type, union, or enum shape is declared in multiple files of the same package or crate.",
         fix: "Keep one canonical type definition and import it from the other files.",
@@ -203,6 +213,7 @@ pub const RULES: &[RuleSpec] = &[
         options: &[RuleOptionSpec {
             name: "max",
             default_value: 80,
+            tunable: false,
         }],
         summary: "A Go package holds too many non-test source files in the active build profile.",
         fix: "Split cohesive responsibilities into separate Go packages with narrow exported APIs.",
@@ -240,12 +251,25 @@ pub const RULES: &[RuleSpec] = &[
         fix: "Define discrete numeric states, opcodes, errnos, and protocol codes once in named constants or enums (TypeScript `as const` object or `enum`; Go typed `const` / `iota`) and branch on those symbols instead of raw numbers.",
     },
     RuleSpec {
+        id: "long-boolean-chain",
+        unit: "chains",
+        languages: TS_ONLY,
+        options: &[RuleOptionSpec {
+            name: "max",
+            default_value: 10,
+            tunable: true,
+        }],
+        summary: "A single `&&`/`||` expression has more operands than the maximum. Parentheses and mixed `&&`/`||` stay one chain; `??`, conditionals, calls and nested functions end it. Test files are checked too.",
+        fix: "Name the conditions: pull groups into named `const`s or small predicate functions, or use early returns.",
+    },
+    RuleSpec {
         id: "wide-directory",
         unit: "entries",
         languages: ALL_LANGS,
         options: &[RuleOptionSpec {
             name: "max",
             default_value: 40,
+            tunable: false,
         }],
         summary: "A directory holds too many source files and subdirectories (for Go, child sub-packages).",
         fix: "Group related files into cohesive subdirectories with narrow entry points.",
@@ -257,6 +281,7 @@ pub const RULES: &[RuleSpec] = &[
         options: &[RuleOptionSpec {
             name: "max",
             default_value: 1500,
+            tunable: false,
         }],
         summary: "A source file exceeds the maximum count of non-data, non-test code lines.",
         fix: "Extract distinct concepts behind small interfaces rather than splitting at arbitrary line numbers.",

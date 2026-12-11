@@ -383,12 +383,28 @@ pub fn is_skip_dir_name(name: &str) -> bool {
     SKIP_DIRS.contains(&name) || (name.starts_with('.') && name != ".")
 }
 
+/// Which source files a walk admits. Product scans leave out tests, test support and fixtures;
+/// rules that also hold for tests read them through [`walk_test_files_matching`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileScope {
+    Product,
+    ProductAndTests,
+}
+
 pub fn is_excluded_rel_dir(rel_posix: &str) -> bool {
+    is_excluded_rel_dir_in(rel_posix, FileScope::Product)
+}
+
+fn is_excluded_rel_dir_in(rel_posix: &str, scope: FileScope) -> bool {
     let dirs: Vec<&str> = rel_posix.split('/').collect();
-    is_excluded_dir_chain(&dirs, "")
+    is_excluded_dir_chain(&dirs, "", scope)
 }
 
 pub fn is_excluded_rel_path(rel_posix: &str, filter: &IgnoreFilter) -> bool {
+    is_excluded_rel_path_in(rel_posix, filter, FileScope::Product)
+}
+
+fn is_excluded_rel_path_in(rel_posix: &str, filter: &IgnoreFilter, scope: FileScope) -> bool {
     if filter.is_ignored(rel_posix) {
         return true;
     }
@@ -396,7 +412,7 @@ pub fn is_excluded_rel_path(rel_posix: &str, filter: &IgnoreFilter) -> bool {
     let Some((&file_name, dirs)) = parts.split_last() else {
         return true;
     };
-    if is_excluded_dir_chain(dirs, file_name) {
+    if is_excluded_dir_chain(dirs, file_name, scope) {
         return true;
     }
     if dirs.last().copied() == Some("gql")
@@ -404,7 +420,7 @@ pub fn is_excluded_rel_path(rel_posix: &str, filter: &IgnoreFilter) -> bool {
     {
         return true;
     }
-    is_excluded_file_name(file_name)
+    is_excluded_file_name(file_name, scope)
 }
 
 fn is_compiled_js_name(file_name: &str) -> bool {
@@ -414,12 +430,13 @@ fn is_compiled_js_name(file_name: &str) -> bool {
         || file_name.ends_with(".cjs")
 }
 
-fn is_excluded_dir_chain(dirs: &[&str], file_name: &str) -> bool {
+fn is_excluded_dir_chain(dirs: &[&str], file_name: &str, scope: FileScope) -> bool {
     let is_js = is_compiled_js_name(file_name);
+    let skips_tests = scope == FileScope::Product;
     for (idx, &dir) in dirs.iter().enumerate() {
         if HARD_SKIP_DIRS.contains(&dir)
             || NOT_PRODUCT_DIRS.contains(&dir)
-            || TEST_DIRS.contains(&dir)
+            || (skips_tests && TEST_DIRS.contains(&dir))
         {
             return true;
         }
@@ -470,7 +487,7 @@ fn is_beside_product_dir(dir: &str, depth: usize) -> bool {
         .any(|suffix| ends_with_ignore_ascii_case(dir, suffix))
 }
 
-fn is_excluded_file_name(name: &str) -> bool {
+fn is_excluded_file_name(name: &str, scope: FileScope) -> bool {
     if name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts") {
         return true;
     }
@@ -480,10 +497,14 @@ fn is_excluded_file_name(name: &str) -> bool {
     if name == "database.types.ts" || name.starts_with("stories.") {
         return true;
     }
-    if TEST_INFIXES.iter().any(|infix| name.contains(infix)) {
+    if GENERATED_INFIXES.iter().any(|infix| name.contains(infix)) {
         return true;
     }
-    if GENERATED_INFIXES.iter().any(|infix| name.contains(infix)) {
+    scope == FileScope::Product && is_test_file_name(name)
+}
+
+fn is_test_file_name(name: &str) -> bool {
+    if TEST_INFIXES.iter().any(|infix| name.contains(infix)) {
         return true;
     }
     let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
@@ -578,6 +599,34 @@ pub fn walk_product_files(
 pub fn walk_product_files_matching<F>(
     root: &Path,
     filter: &IgnoreFilter,
+    include_file: F,
+) -> Result<Vec<(String, PathBuf)>, DiscoverError>
+where
+    F: FnMut(&str) -> bool,
+{
+    walk_files_matching(root, filter, FileScope::Product, include_file)
+}
+
+/// Walks `root` like [`walk_product_files_matching`] but returns only the files a product walk
+/// leaves out for being tests, test support or fixtures. Ignores, generated files and build output
+/// stay out.
+pub fn walk_test_files_matching<F>(
+    root: &Path,
+    filter: &IgnoreFilter,
+    mut include_file: F,
+) -> Result<Vec<(String, PathBuf)>, DiscoverError>
+where
+    F: FnMut(&str) -> bool,
+{
+    walk_files_matching(root, filter, FileScope::ProductAndTests, |rel| {
+        include_file(rel) && is_excluded_rel_path(rel, filter)
+    })
+}
+
+fn walk_files_matching<F>(
+    root: &Path,
+    filter: &IgnoreFilter,
+    scope: FileScope,
     mut include_file: F,
 ) -> Result<Vec<(String, PathBuf)>, DiscoverError>
 where
@@ -613,7 +662,7 @@ where
             Ok(None) => return false,
             Err(_) => return true,
         };
-        !is_dir || !is_excluded_rel_dir(&rel)
+        !is_dir || !is_excluded_rel_dir_in(&rel, scope)
     });
 
     let mut out = Vec::new();
@@ -631,7 +680,7 @@ where
         if !include_file(&rel) {
             continue;
         }
-        if is_excluded_rel_path(&rel, filter) {
+        if is_excluded_rel_path_in(&rel, filter, scope) {
             continue;
         }
         if has_generated_header(entry.path()) {
@@ -795,6 +844,43 @@ mod tests {
         assert!(!is_test_support_stem("mytest-utils"));
         assert!(!is_test_support_stem("test-utility"));
         assert!(!is_test_support_stem("index"));
+    }
+
+    #[test]
+    fn test_walk_returns_only_files_the_product_walk_leaves_out_as_tests() {
+        let dir = tempdir().expect("tempdir");
+        for rel in [
+            "src/app.ts",
+            "src/app.test.ts",
+            "src/test-utils.ts",
+            "tests/fixtures/case.ts",
+            "tests/gen.ts",
+            "tests/api.generated.ts",
+            "tests/ignored/x.ts",
+            "node_modules/pkg/index.test.ts",
+            "dist/out.test.js",
+        ] {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "export const x = 1;\n").unwrap();
+        }
+        fs::write(
+            dir.path().join("tests/gen.ts"),
+            "// @generated\nexport const g = 1;\n",
+        )
+        .unwrap();
+
+        let filter = IgnoreFilter::build(&["tests/ignored/**".to_string()]).unwrap();
+        let files = walk_test_files_matching(dir.path(), &filter, |_| true).unwrap();
+        let names: Vec<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "src/app.test.ts",
+                "src/test-utils.ts",
+                "tests/fixtures/case.ts"
+            ]
+        );
     }
 
     #[test]

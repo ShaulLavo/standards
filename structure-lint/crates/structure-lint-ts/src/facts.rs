@@ -1,3 +1,4 @@
+use crate::boolean_chains::BooleanChainSite;
 use crate::magic_numbers::TsMagicNumberFacts;
 use crate::string_domains::TsStringDomainFacts;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -287,4 +288,5 @@ pub struct FileFacts {
     pub component_wrappers: FxHashMap<String, String>,
     pub string_domains: TsStringDomainFacts,
     pub magic_numbers: TsMagicNumberFacts,
+    pub boolean_chains: Vec<BooleanChainSite>,
 }

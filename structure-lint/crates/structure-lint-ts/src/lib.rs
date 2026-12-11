@@ -1,4 +1,5 @@
 pub mod analyze;
+pub mod boolean_chains;
 mod byte_widths;
 pub mod extract;
 pub mod extract_body;

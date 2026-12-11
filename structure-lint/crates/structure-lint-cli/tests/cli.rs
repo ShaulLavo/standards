@@ -541,10 +541,13 @@ fn managed_mode_enforces_scope_only_config_mixed_projects_and_per_lang_completen
         );
     }
 
-    // 6. Managed mode rejects non-scope config keys and empty `projects`.
+    // 6. Managed mode rejects non-scope config keys, empty `projects`, disabled rules and options
+    // that are fixed or raised above their default.
     for bad_toml in [
         "projects = []\n",
         "[rules]\nlong-file = false\n",
+        "[rules.long-file]\nmax = 900\n",
+        "[rules.long-boolean-chain]\nmax = 11\n",
         "languages = [\"go\"]\n",
         "go_target = \"darwin/arm64\"\n",
     ] {
@@ -592,6 +595,40 @@ fn managed_mode_enforces_scope_only_config_mixed_projects_and_per_lang_completen
         );
         std::fs::remove_file(path).unwrap();
     }
+
+    // 8. Managed mode applies a lowered `long-boolean-chain` limit.
+    std::fs::write(
+        dir.path().join("web/src/index.ts"),
+        "export const x = (a: boolean) => a && a && a;\n",
+    )
+    .unwrap();
+    let mut chain_findings = Vec::new();
+    for limit in ["", "[rules.long-boolean-chain]\nmax = 2\n"] {
+        std::fs::write(
+            dir.path().join("structure-lint.toml"),
+            format!("projects = [\"web/tsconfig.json\"]\n{limit}"),
+        )
+        .unwrap();
+        let out = bin()
+            .args([
+                dir.path().to_str().unwrap(),
+                "--managed",
+                "--lang",
+                "ts",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let count = json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule"] == "long-boolean-chain")
+            .count();
+        chain_findings.push((out.status.code(), count));
+    }
+    assert_eq!(chain_findings, vec![(Some(0), 0), (Some(1), 1)]);
 }
 
 #[test]

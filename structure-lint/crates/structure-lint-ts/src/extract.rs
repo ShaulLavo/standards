@@ -1,3 +1,4 @@
+use crate::boolean_chains::{BooleanChainSite, collect_boolean_chains};
 use crate::extract_body::{
     CallableBody, analyze_class_body, analyze_component, analyze_file_body, count_hooks_in_body,
     extract_forward_candidate, extract_inject_call, is_callable_expr, is_data_statement,
@@ -10,7 +11,7 @@ use crate::string_domains::{StripOptimizerMetadata, extract_domain_branches};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, VisitMut};
-use oxc_parser::Parser;
+use oxc_parser::{Parser, ParserReturn};
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -73,24 +74,38 @@ impl LineIndex {
     }
 }
 
-pub fn extract_file(
+/// Reads a TS/JS file, or the script of a `.vue`, `.svelte` or `.astro` file, with its source type.
+fn read_source(abs_path: &Path, rel_path: &str) -> Result<(String, SourceType), ScanError> {
+    let raw = read_raw(abs_path, rel_path)?;
+    script_source(abs_path, rel_path, raw)
+}
+
+fn read_raw(abs_path: &Path, rel_path: &str) -> Result<String, ScanError> {
+    fs::read_to_string(abs_path)
+        .map_err(|err| ScanError::Setup(format!("cannot read {rel_path}: {err}")))
+}
+
+fn script_source(
     abs_path: &Path,
     rel_path: &str,
-    package_dir: &str,
-) -> Result<FileFacts, ScanError> {
-    let raw = fs::read_to_string(abs_path)
-        .map_err(|err| ScanError::Setup(format!("cannot read {rel_path}: {err}")))?;
-    let sfc = is_sfc_path(rel_path);
-    let (source_text, source_type) = if sfc {
+    raw: String,
+) -> Result<(String, SourceType), ScanError> {
+    if is_sfc_path(rel_path) {
         let extracted = extract_sfc_script(rel_path, &raw)?;
-        (extracted.code, extracted.source_type)
-    } else {
-        let st = SourceType::from_path(abs_path).unwrap_or_else(|_| SourceType::ts());
-        (raw, st)
-    };
+        return Ok((extracted.code, extracted.source_type));
+    }
+    let st = SourceType::from_path(abs_path).unwrap_or_else(|_| SourceType::ts());
+    Ok((raw, st))
+}
 
-    let allocator = Allocator::default();
-    let mut parsed = Parser::new(&allocator, &source_text, source_type).parse();
+/// Parses `source_text`, failing closed on any diagnostic.
+fn parse_source<'a>(
+    allocator: &'a Allocator,
+    source_text: &'a str,
+    source_type: SourceType,
+    rel_path: &str,
+) -> Result<ParserReturn<'a>, ScanError> {
+    let parsed = Parser::new(allocator, source_text, source_type).parse();
     if parsed.fatal_error || !parsed.diagnostics.is_empty() {
         let first = parsed
             .diagnostics
@@ -101,6 +116,36 @@ pub fn extract_file(
             "parse error in {rel_path}: {first}"
         )));
     }
+    Ok(parsed)
+}
+
+/// Extracts only the boolean chains of a file that the other rules don't read, such as a test.
+/// `None` when the file doesn't parse: test fixtures often hold invalid code on purpose.
+pub fn extract_boolean_chains(
+    abs_path: &Path,
+    rel_path: &str,
+) -> Result<Option<Vec<BooleanChainSite>>, ScanError> {
+    let raw = read_raw(abs_path, rel_path)?;
+    let Ok((source_text, source_type)) = script_source(abs_path, rel_path, raw) else {
+        return Ok(None);
+    };
+    let allocator = Allocator::default();
+    let Ok(parsed) = parse_source(&allocator, &source_text, source_type, rel_path) else {
+        return Ok(None);
+    };
+    let lines = LineIndex::new(&source_text);
+    Ok(Some(collect_boolean_chains(&parsed.program, &lines)))
+}
+
+pub fn extract_file(
+    abs_path: &Path,
+    rel_path: &str,
+    package_dir: &str,
+) -> Result<FileFacts, ScanError> {
+    let sfc = is_sfc_path(rel_path);
+    let (source_text, source_type) = read_source(abs_path, rel_path)?;
+    let allocator = Allocator::default();
+    let mut parsed = parse_source(&allocator, &source_text, source_type, rel_path)?;
 
     StripOptimizerMetadata.visit_program(&mut parsed.program);
     let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
@@ -143,6 +188,7 @@ pub fn extract_file(
         component_wrappers: FxHashMap::default(),
         string_domains: Default::default(),
         magic_numbers: Default::default(),
+        boolean_chains: collect_boolean_chains(&parsed.program, &lines),
     };
 
     let literal_spans = collect_literal_spans(&parsed.program);

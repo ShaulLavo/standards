@@ -60,7 +60,8 @@ impl Config {
     }
 
     /// Loads `structure-lint.toml` under managed gate policy: rejects `.unknot.allow` and
-    /// `.unknot.json`, and allows only scope keys (`projects` non-empty, `ignore`).
+    /// `.unknot.json`, and allows only scope keys (`projects` non-empty, `ignore`) and `rules`
+    /// tables that lower tunable options.
     pub fn load_managed(root: &Path) -> Result<Self, ConfigError> {
         reject_managed_disallowed_files(root)?;
         let Some(raw) = read_optional_config(root)? else {
@@ -113,9 +114,10 @@ impl Config {
                     cfg.projects = Some(list);
                 }
                 "ignore" => cfg.ignore = parse_string_list(&key, &val)?,
+                "rules" if managed => cfg.rules = parse_managed_rules(&val)?,
                 other if managed => {
                     return Err(ConfigError::Invalid(format!(
-                        "{CONFIG_FILE} sets \"{other}\". It may only select scope (\"projects\", \"ignore\")."
+                        "{CONFIG_FILE} sets \"{other}\". It may only select scope (\"projects\", \"ignore\") and lower tunable rule options (\"rules\")."
                     )));
                 }
                 "languages" => cfg.languages = Some(parse_languages(&val)?),
@@ -286,6 +288,37 @@ fn parse_rules(val: &Value) -> Result<FxHashMap<String, RuleSetting>, ConfigErro
     Ok(out)
 }
 
+/// Managed rules: every entry is an options table, and every option is tunable and no looser
+/// than its default. Disabling a rule or raising a limit stays a baseline decision.
+fn parse_managed_rules(val: &Value) -> Result<FxHashMap<String, RuleSetting>, ConfigError> {
+    let rules = parse_rules(val)?;
+    for (rule_id, setting) in &rules {
+        let RuleSetting::Options(opts) = setting else {
+            return Err(ConfigError::Invalid(format!(
+                "{CONFIG_FILE} disables rule \"{rule_id}\". Managed mode runs every rule."
+            )));
+        };
+        let spec = find_rule(rule_id).expect("parse_rules accepts only registered rules");
+        for (name, &value) in opts {
+            let option = spec
+                .option(name)
+                .expect("parse_rules accepts only known options");
+            if !option.tunable {
+                return Err(ConfigError::Invalid(format!(
+                    "{CONFIG_FILE} sets \"{name}\" for rule \"{rule_id}\", which managed mode keeps at its default."
+                )));
+            }
+            if value > option.default_value {
+                return Err(ConfigError::Invalid(format!(
+                    "{CONFIG_FILE} raises \"{name}\" for rule \"{rule_id}\" to {value}. Managed mode allows at most the default, {}.",
+                    option.default_value
+                )));
+            }
+        }
+    }
+    Ok(rules)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +381,33 @@ mod tests {
             "structure-lint.toml",
         );
         assert!(dup_nested.is_err());
+    }
+
+    #[test]
+    fn managed_rules_only_lower_tunable_options() {
+        let cfg = Config::parse_managed_toml(
+            "[rules.long-boolean-chain]\nmax = 6\n",
+            "structure-lint.toml",
+        )
+        .expect("lowering a tunable option is allowed");
+        assert_eq!(cfg.rule_limit("long-boolean-chain", "max"), 6);
+        assert_eq!(
+            Config::parse_managed_toml("", "structure-lint.toml")
+                .unwrap()
+                .rule_limit("long-boolean-chain", "max"),
+            10
+        );
+        for (raw, message) in [
+            ("[rules.long-boolean-chain]\nmax = 11\n", "raises"),
+            ("[rules]\nlong-boolean-chain = false\n", "disables"),
+            ("[rules.long-file]\nmax = 900\n", "keeps at its default"),
+            ("[rules.long-boolean-chain]\nmax = 0\n", "positive integer"),
+        ] {
+            let err = Config::parse_managed_toml(raw, "structure-lint.toml")
+                .expect_err(raw)
+                .to_string();
+            assert!(err.contains(message), "{raw}: {err}");
+        }
     }
 
     #[cfg(unix)]
