@@ -137,7 +137,7 @@
           }
         },
         "booleanChain": {
-          "description": "The long-boolean-chain rule: a single && / || expression, tests included, may join at most maxOperands operands. Defaults to 10; lower it step by step as the repository names its conditions.",
+          "description": "The TypeScript long-boolean-chain rule: a single && / || expression, tests included, may join at most maxOperands operands. Defaults to 10; lower it step by step as the repository names its conditions.",
           "type": "object",
           "additionalProperties": false,
           "required": ["maxOperands"],

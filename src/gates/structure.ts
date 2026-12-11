@@ -41,15 +41,19 @@ export async function structure(cwd: string, args: readonly string[]): Promise<n
 
 /** Offline doctor readiness check: reports pinned version and host platform availability only. */
 export function structurePreflight(dir: string): string {
-  structureConfig(loadStandards(dir))
+  const config = structureConfig(loadStandards(dir))
   const tool = platformTool('structure-lint')
-  return `structure-lint ${tool.version} (${tool.platform}), managed mode, default rules`
+  const rules = config.includes('[rules.')
+    ? 'default rules, lowered long-boolean-chain limit'
+    : 'default rules'
+  return `structure-lint ${tool.version} (${tool.platform}), managed mode, ${rules}`
 }
 
 /**
  * structure-lint's managed config from the `structure` section: `projects` and the `exclude` list as
  * `ignore`, both relative to the root, plus `ignored`, the root-relative paths Git ignores. structure-lint reads it
- * with `--config-root`, so the globs match repository paths whichever directory is scanned.
+ * with `--config-root`, so the globs match repository paths whichever directory is scanned. A set
+ * `booleanChain` adds the `[rules.long-boolean-chain]` table last, after every top-level key.
  */
 export function structureConfig(standards: Standards, ignored: readonly string[] = []): string {
   const data = section(standards, SECTION.structure, OWNED_KEYS)

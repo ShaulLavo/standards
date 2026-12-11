@@ -438,34 +438,38 @@ function renderChainTs(operands: number): string {
   return `export const ok = (a: number) => ${chain}\n`
 }
 
-test('long-boolean-chain reads tests and applies structure.booleanChain.maxOperands', () => {
-  const dir = join(scratch, 'boolean-chain')
-  writeFiles(dir, {
-    'tsconfig.json': TS_CONFIG,
-    'src/guards.ts': renderChainTs(7),
-    'tests/guards.test.ts': renderChainTs(11),
-  })
-  startRepo(dir)
-  const atDefault = runStructure(dir)
-  expect(atDefault.exitCode).toBe(1)
-  expect(atDefault.stdout).toContain(
-    'long-boolean-chain tests/guards.test.ts: measures 1 and has no baseline entry',
-  )
-  expect(atDefault.stdout).not.toContain('long-boolean-chain src/guards.ts')
+test(
+  'long-boolean-chain reads tests and applies structure.booleanChain.maxOperands',
+  () => {
+    const dir = join(scratch, 'boolean-chain')
+    writeFiles(dir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/guards.ts': renderChainTs(7),
+      'tests/guards.test.ts': renderChainTs(11),
+    })
+    startRepo(dir)
+    const atDefault = runStructure(dir)
+    expect(atDefault.exitCode).toBe(1)
+    expect(atDefault.stdout).toContain(
+      'long-boolean-chain tests/guards.test.ts: measures 1 and has no baseline entry',
+    )
+    expect(atDefault.stdout).not.toContain('long-boolean-chain src/guards.ts')
 
-  writeFiles(dir, { 'standards.json': '{"structure": {"booleanChain": {"maxOperands": 6}}}\n' })
-  const lowered = runStructure(dir)
-  expect(lowered.exitCode).toBe(1)
-  expect(lowered.stdout).toContain(
-    'long-boolean-chain src/guards.ts: measures 1 and has no baseline entry',
-  )
-  expect(lowered.stdout).toContain('long-boolean-chain tests/guards.test.ts')
+    writeFiles(dir, { 'standards.json': '{"structure": {"booleanChain": {"maxOperands": 6}}}\n' })
+    const lowered = runStructure(dir)
+    expect(lowered.exitCode).toBe(1)
+    expect(lowered.stdout).toContain(
+      'long-boolean-chain src/guards.ts: measures 1 and has no baseline entry',
+    )
+    expect(lowered.stdout).toContain('long-boolean-chain tests/guards.test.ts')
 
-  writeFiles(dir, { 'standards.json': '{"structure": {"booleanChain": {"maxOperands": 11}}}\n' })
-  const raised = runStructure(dir)
-  expect(raised.exitCode).toBe(2)
-  expect(raised.stderr).toContain('sets "booleanChain" to something other than')
-})
+    writeFiles(dir, { 'standards.json': '{"structure": {"booleanChain": {"maxOperands": 11}}}\n' })
+    const raised = runStructure(dir)
+    expect(raised.exitCode).toBe(2)
+    expect(raised.stderr).toContain('sets "booleanChain" to something other than')
+  },
+  DOWNLOAD_CAP_MS,
+)
 
 test(
   'magic-atomic-literal, magic-byte-width and magic-numeric-branch enforce threshold crossing, over-allowance growth, partial shrink, and threshold drop',

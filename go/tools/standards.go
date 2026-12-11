@@ -153,7 +153,8 @@ func (s Standards) ExcludedFor(tool string) []string {
 // and the exclude list as "ignore", both relative to the root. structure-lint reads it with
 // --config-root, so the globs match repository paths whichever directory is scanned. "projects"
 // lists projects of every language; structure-lint keeps the ones under the scanned directory that
-// the requested language owns, and fails when none remain.
+// the requested language owns, and fails when none remain. A set "booleanChain" adds the
+// [rules.long-boolean-chain] table last, after every top-level key.
 func StructureConfig(s Standards, ignored []string) (string, error) {
 	data, _ := s.data[sectionStructure].(map[string]any)
 	keys := sortedKeys(data)
