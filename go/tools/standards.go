@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -152,7 +153,8 @@ func (s Standards) ExcludedFor(tool string) []string {
 // and the exclude list as "ignore", both relative to the root. structure-lint reads it with
 // --config-root, so the globs match repository paths whichever directory is scanned. "projects"
 // lists projects of every language; structure-lint keeps the ones under the scanned directory that
-// the requested language owns, and fails when none remain.
+// the requested language owns, and fails when none remain. A set "booleanChain" adds the
+// [rules.long-boolean-chain] table last, after every top-level key.
 func StructureConfig(s Standards, ignored []string) (string, error) {
 	data, _ := s.data[sectionStructure].(map[string]any)
 	keys := sortedKeys(data)
@@ -162,24 +164,67 @@ func StructureConfig(s Standards, ignored []string) (string, error) {
 		}
 	}
 	for _, key := range keys {
-		if key != "projects" {
-			return "", fmt.Errorf(`%s sets "%s": only "projects" selects its scope`, structureConfigLabel, key)
+		if key != "projects" && key != "booleanChain" {
+			return "", fmt.Errorf(`%s sets "%s": only "projects" and "booleanChain" are allowed`, structureConfigLabel, key)
 		}
 	}
 	globs := s.ExcludedFor(sectionStructure)
 	for _, path := range ignored {
 		globs = append(globs, ignoredGlob(path))
 	}
-	ignore := "ignore = " + tomlList(globs) + "\n"
-	raw, ok := data["projects"]
+	scope := "ignore = " + tomlList(globs) + "\n"
+	if raw, ok := data["projects"]; ok {
+		projects, valid := nonBlankStrings(raw)
+		if !valid {
+			return "", fmt.Errorf(`%s sets "projects" to something other than a non-empty list of paths`, structureConfigLabel)
+		}
+		scope = "projects = " + tomlList(projects) + "\n" + scope
+	}
+	rule, err := booleanChainRule(data)
+	if err != nil {
+		return "", err
+	}
+	return scope + rule, nil
+}
+
+// Bounds of structure.booleanChain.maxOperands. A repository may only lower the limit below
+// structure-lint's default.
+const (
+	booleanChainMinOperands = 2
+	booleanChainMaxOperands = 10
+)
+
+// booleanChainRule renders the long-boolean-chain options table for structure.booleanChain, or
+// nothing when it is unset and structure-lint's default applies.
+func booleanChainRule(data map[string]any) (string, error) {
+	raw, ok := data["booleanChain"]
 	if !ok {
-		return ignore, nil
+		return "", nil
 	}
-	projects, valid := nonBlankStrings(raw)
+	limit, valid := booleanChainMax(raw)
 	if !valid {
-		return "", fmt.Errorf(`%s sets "projects" to something other than a non-empty list of paths`, structureConfigLabel)
+		return "", fmt.Errorf(`%s sets "booleanChain" to something other than { "maxOperands": <integer from %d to %d> }`, structureConfigLabel, booleanChainMinOperands, booleanChainMaxOperands)
 	}
-	return "projects = " + tomlList(projects) + "\n" + ignore, nil
+	return fmt.Sprintf("[rules.long-boolean-chain]\nmax = %d\n", limit), nil
+}
+
+func booleanChainMax(raw any) (int, bool) {
+	obj, ok := raw.(map[string]any)
+	if !ok || len(obj) != 1 {
+		return 0, false
+	}
+	number, ok := obj["maxOperands"].(json.Number)
+	if !ok {
+		return 0, false
+	}
+	value, err := number.Float64()
+	if err != nil || value != math.Trunc(value) {
+		return 0, false
+	}
+	if value < booleanChainMinOperands || value > booleanChainMaxOperands {
+		return 0, false
+	}
+	return int(value), true
 }
 
 // globSpecial matches the characters a structure-lint glob reads as syntax.

@@ -95,7 +95,7 @@ test(
     const result = runStructure(dir)
     expect(result).toMatchObject({ exitCode: 0 })
     expect(result.stdout).toContain(
-      'standards structure: structure-lint 0.1.7 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.8 checked 2 files, no findings.',
     )
     expect(existsSync(join(cache, 'standards'))).toBe(true)
   },
@@ -116,7 +116,7 @@ test(
     initGitRepo(dir)
     const result = runStructure(dir, ['pkg'])
     expect(result).toMatchObject({ exitCode: 0 })
-    expect(result.stdout).toContain('structure-lint 0.1.7 checked 1 file, no findings.')
+    expect(result.stdout).toContain('structure-lint 0.1.8 checked 1 file, no findings.')
   },
   DOWNLOAD_CAP_MS,
 )
@@ -266,7 +266,7 @@ test(
     expect(allowed.exitCode).toBe(0)
     expect(allowed.stdout).toContain('1 allowed by .baselines/structure.json')
     expect(allowed.stdout).toContain(
-      'standards structure: structure-lint 0.1.7 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.8 checked 2 files, no findings.',
     )
 
     // Pure line shift inside the cycle keeps the same key and edge measure -> still passes.
@@ -432,6 +432,44 @@ function renderByteWidthSitesTs(count: number): string {
     .concat(views, ['}', ''])
     .join('\n')
 }
+
+function renderChainTs(operands: number): string {
+  const chain = Array.from({ length: operands }, (_, idx) => `a > ${idx}`).join(' && ')
+  return `export const ok = (a: number) => ${chain}\n`
+}
+
+test(
+  'long-boolean-chain reads tests and applies structure.booleanChain.maxOperands',
+  () => {
+    const dir = join(scratch, 'boolean-chain')
+    writeFiles(dir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/guards.ts': renderChainTs(7),
+      'tests/guards.test.ts': renderChainTs(11),
+    })
+    startRepo(dir)
+    const atDefault = runStructure(dir)
+    expect(atDefault.exitCode).toBe(1)
+    expect(atDefault.stdout).toContain(
+      'long-boolean-chain tests/guards.test.ts: measures 1 and has no baseline entry',
+    )
+    expect(atDefault.stdout).not.toContain('long-boolean-chain src/guards.ts')
+
+    writeFiles(dir, { 'standards.json': '{"structure": {"booleanChain": {"maxOperands": 6}}}\n' })
+    const lowered = runStructure(dir)
+    expect(lowered.exitCode).toBe(1)
+    expect(lowered.stdout).toContain(
+      'long-boolean-chain src/guards.ts: measures 1 and has no baseline entry',
+    )
+    expect(lowered.stdout).toContain('long-boolean-chain tests/guards.test.ts')
+
+    writeFiles(dir, { 'standards.json': '{"structure": {"booleanChain": {"maxOperands": 11}}}\n' })
+    const raised = runStructure(dir)
+    expect(raised.exitCode).toBe(2)
+    expect(raised.stderr).toContain('sets "booleanChain" to something other than')
+  },
+  DOWNLOAD_CAP_MS,
+)
 
 test(
   'magic-atomic-literal, magic-byte-width and magic-numeric-branch enforce threshold crossing, over-allowance growth, partial shrink, and threshold drop',
@@ -782,7 +820,7 @@ test(
   () => {
     const ready = join(scratch, 'preflight-ready')
     initGitRepo(ready)
-    expect(structurePreflight(ready)).toContain('structure-lint 0.1.7')
+    expect(structurePreflight(ready)).toContain('structure-lint 0.1.8')
     expect(structurePreflight(ready)).toContain('managed mode, default rules')
 
     const badProjects = join(scratch, 'preflight-bad-projects')
@@ -827,6 +865,7 @@ interface CorpusCase {
   readonly projects?: readonly string[]
   readonly ignore?: readonly string[]
   readonly error?: string
+  readonly rule?: string
 }
 
 function tomlList(items: readonly string[]): string {
@@ -851,6 +890,7 @@ test.each(CORPUS.cases.map((entry) => [entry.name, entry] as const))(
       return
     }
     const projects = entry.projects === undefined ? '' : `projects = ${tomlList(entry.projects)}\n`
-    expect(render()).toBe(`${projects}ignore = ${tomlList(entry.ignore ?? [])}\n`)
+    const ignore = `ignore = ${tomlList(entry.ignore ?? [])}\n`
+    expect(render()).toBe(projects + ignore + (entry.rule ?? ''))
   },
 )

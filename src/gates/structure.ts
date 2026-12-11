@@ -41,21 +41,27 @@ export async function structure(cwd: string, args: readonly string[]): Promise<n
 
 /** Offline doctor readiness check: reports pinned version and host platform availability only. */
 export function structurePreflight(dir: string): string {
-  structureConfig(loadStandards(dir))
+  const config = structureConfig(loadStandards(dir))
   const tool = platformTool('structure-lint')
-  return `structure-lint ${tool.version} (${tool.platform}), managed mode, default rules`
+  const rules = config.includes('[rules.')
+    ? 'default rules, lowered long-boolean-chain limit'
+    : 'default rules'
+  return `structure-lint ${tool.version} (${tool.platform}), managed mode, ${rules}`
 }
 
 /**
  * structure-lint's managed config from the `structure` section: `projects` and the `exclude` list as
  * `ignore`, both relative to the root, plus `ignored`, the root-relative paths Git ignores. structure-lint reads it
- * with `--config-root`, so the globs match repository paths whichever directory is scanned.
+ * with `--config-root`, so the globs match repository paths whichever directory is scanned. A set
+ * `booleanChain` adds the `[rules.long-boolean-chain]` table last, after every top-level key.
  */
 export function structureConfig(standards: Standards, ignored: readonly string[] = []): string {
   const data = section(standards, SECTION.structure, OWNED_KEYS)
-  const unknown = Object.keys(data).find((key) => key !== 'projects')
+  const unknown = Object.keys(data).find((key) => !STRUCTURE_KEYS.has(key))
   if (unknown !== undefined)
-    throw new GateError(`${CONFIG} sets "${unknown}": only "projects" selects its scope.`)
+    throw new GateError(
+      `${CONFIG} sets "${unknown}": only "projects" and "booleanChain" are allowed.`,
+    )
   const projects = data.projects
   if (projects !== undefined && !isPathList(projects))
     throw new GateError(
@@ -63,7 +69,33 @@ export function structureConfig(standards: Standards, ignored: readonly string[]
     )
   const globs = excludedFor(standards, SECTION.structure).concat(ignored.map(ignoredGlob))
   const ignore = `ignore = ${tomlList(globs)}\n`
-  return projects === undefined ? ignore : `projects = ${tomlList(projects)}\n${ignore}`
+  const scope = projects === undefined ? ignore : `projects = ${tomlList(projects)}\n${ignore}`
+  return scope + booleanChainRule(data.booleanChain)
+}
+
+const STRUCTURE_KEYS = new Set(['projects', 'booleanChain'])
+const BOOLEAN_CHAIN_OPERANDS = { min: 2, max: 10 } as const
+
+/**
+ * The `long-boolean-chain` options table for `structure.booleanChain`, or nothing when it is unset
+ * and structure-lint's default applies. A repository may only lower the limit below the default.
+ */
+function booleanChainRule(value: unknown): string {
+  if (value === undefined) return ''
+  if (!isBooleanChain(value))
+    throw new GateError(
+      `${CONFIG} sets "booleanChain" to something other than { "maxOperands": <integer from ${BOOLEAN_CHAIN_OPERANDS.min} to ${BOOLEAN_CHAIN_OPERANDS.max}> }.`,
+    )
+  return `[rules.long-boolean-chain]\nmax = ${value.maxOperands}\n`
+}
+
+function isBooleanChain(value: unknown): value is { maxOperands: number } {
+  if (!isRecord(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length !== 1 || keys[0] !== 'maxOperands') return false
+  const max = value.maxOperands
+  if (typeof max !== 'number' || !Number.isInteger(max)) return false
+  return max >= BOOLEAN_CHAIN_OPERANDS.min && max <= BOOLEAN_CHAIN_OPERANDS.max
 }
 
 function isPathList(value: unknown): value is string[] {
