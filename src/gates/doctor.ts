@@ -113,7 +113,8 @@ function pinDrift(recorded: unknown): string | undefined {
 
 /** A version from a lockfile or manifest: strings as written, anything else as JSON. */
 function shown(version: unknown): string {
-  return typeof version === 'string' ? version : JSON.stringify(version)
+  // JSON.stringify returns undefined for undefined and functions.
+  return typeof version === 'string' ? version : (JSON.stringify(version) ?? String(version))
 }
 
 function lockedPackage(cwd: string): LockedPackage {

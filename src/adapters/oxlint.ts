@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { closeSync, openSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join, relative } from 'node:path'
-import { stripVTControlCharacters } from 'node:util'
+import { dirname, join } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
 import { agreeingExit, GateError, isCount, type Scan } from '../gate.ts'
 import { isRecord } from '../files.ts'
@@ -16,8 +15,21 @@ import {
   type Standards,
 } from '../config/standards.ts'
 import { checkKeys } from '../config/tool-schema.ts'
-import { binPath, ownDependency, presetPath, runTool, type ToolRun } from '../package.ts'
+import {
+  binPath,
+  ownDependency,
+  presetPath,
+  runTool,
+  type InstalledPackage,
+  type ToolRun,
+} from '../package.ts'
 import { dependsOn, workspacePackages } from '../workspace.ts'
+import {
+  checkTsgolintProjects,
+  createTsgolintLog,
+  tsgolintErrors,
+  type TsgolintLog,
+} from './tsgolint.ts'
 
 /** Generated at the standards.json root, where oxlint anchors globs and editors look for it. */
 const OXLINT_CONFIG = '.oxlintrc.json'
@@ -28,19 +40,6 @@ const CHECK_ONLY_RULE = 'typescript/no-unnecessary-boolean-literal-compare'
 // The pinned backend reports this prerequisite with the rule's ordinary diagnostic code.
 const STRICT_NULL_CHECKS_REQUIRED =
   'This rule requires the `strictNullChecks` compiler option to be turned on to function correctly.'
-// tsgolint reports which tsconfig.json project each file joined only in its debug log. A file in no
-// project is checked with default compiler options, where unresolved imports silently become any.
-// https://github.com/oxc-project/tsgolint/blob/v7.0.2008/cmd/tsgolint/headless.go#L295-L310
-const TSGOLINT_LOG_ENV = { OXC_LOG: 'debug' } as const
-const TSGOLINT_LOG_LINE = /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}\.\d+ (.*)$/
-const TSGOLINT_RECORD = {
-  started: 'Starting tsgolint',
-  assigned: 'Done assigning files to programs.',
-  unmatched: '  Unmatched file: ',
-} as const
-// The same variable turns on Oxlint's own tracing, which the gate drops.
-const OXLINT_TRACE_LINE = /^\d{4}-\d{2}-\d{2}T\S+Z\s+(?:TRACE|DEBUG|INFO)\s/
-const UNMATCHED_SHOWN = 20
 const TYPE_AWARE_OPTION = 'typeAware'
 const TYPE_AWARE_REMEDY =
   'Use standards oxlint for type-aware rules. Direct Oxlint runs with the generated config only use non-type-aware rules'
@@ -113,37 +112,63 @@ export const oxlint: ToolAdapter = {
   },
   async scan(cwd, args) {
     const tool = ownDependency('oxlint')
-    const generated = writeOxlintConfig(loadStandards(cwd))
-    const bin = binPath(tool, 'oxlint')
-    const env = { ...process.env, ...TSGOLINT_LOG_ENV, OXLINT_TSGOLINT_PATH: tsgolintPath() }
-    const run = (flags: readonly string[], path = generated.path, unused = 'error') =>
-      runTool(
-        'oxlint',
-        bin,
-        [
-          '-c',
-          path,
-          '--type-aware',
-          '--format=json',
-          '--deny-warnings',
-          `--report-unused-disable-directives-severity=${unused}`,
-        ].concat(flags),
-        cwd,
-        env,
-        { keepStderrLine: keepOxlintStderr },
-      )
-    const toolName = `oxlint ${tool.version}`
-    const checkArgs = withoutFixFlags(args)
-    const report = (lint: ToolRun, options?: { readonly beforeFix: true }) =>
-      parseReport(lint, toolName, cwd, options)
-    if (checkArgs.length === args.length) return report(await run(args))
-    const check = report(await run(checkArgs), { beforeFix: true })
-    if (check.inputs === 0) return check
-    await withFixConfig(generated, async (path) => {
-      report(await run(fixPassArgs(args), path, 'off'))
-    })
-    return report(await run(checkArgs))
+    const tsgolint = createTsgolintLog(tsgolintPath())
+    try {
+      return await lint(tool, cwd, args, tsgolint)
+    } finally {
+      tsgolint.dispose()
+    }
   },
+}
+
+interface OxlintRun {
+  readonly run: ToolRun
+  /** What tsgolint wrote to its own log during this run. */
+  readonly tsgolint: string
+}
+
+async function lint(
+  tool: InstalledPackage,
+  cwd: string,
+  args: readonly string[],
+  tsgolint: TsgolintLog,
+): Promise<Scan> {
+  const generated = writeOxlintConfig(loadStandards(cwd))
+  const bin = binPath(tool, 'oxlint')
+  const env = { ...process.env, OXLINT_TSGOLINT_PATH: tsgolint.launcher }
+  const run = async (
+    flags: readonly string[],
+    path = generated.path,
+    unused = 'error',
+  ): Promise<OxlintRun> => {
+    tsgolint.reset()
+    const result = await runTool(
+      'oxlint',
+      bin,
+      [
+        '-c',
+        path,
+        '--type-aware',
+        '--format=json',
+        '--deny-warnings',
+        `--report-unused-disable-directives-severity=${unused}`,
+      ].concat(flags),
+      cwd,
+      env,
+    )
+    return { run: result, tsgolint: tsgolint.read() }
+  }
+  const toolName = `oxlint ${tool.version}`
+  const checkArgs = withoutFixFlags(args)
+  const report = (lint: OxlintRun, options?: { readonly beforeFix: true }) =>
+    parseReport(lint, toolName, cwd, options)
+  if (checkArgs.length === args.length) return report(await run(args))
+  const check = report(await run(checkArgs), { beforeFix: true })
+  if (check.inputs === 0) return check
+  await withFixConfig(generated, async (path) => {
+    report(await run(fixPassArgs(args), path, 'off'))
+  })
+  return report(await run(checkArgs))
 }
 
 function withoutFixFlags(args: readonly string[]): string[] {
@@ -253,17 +278,17 @@ interface OxlintDiagnostic {
 }
 
 function parseReport(
-  run: ToolRun,
+  { run, tsgolint }: OxlintRun,
   tool: string,
   cwd: string,
   options?: { readonly beforeFix: true },
 ): Scan {
   if (run.exitCode !== 0 && run.exitCode !== 1) {
     throw new GateError(
-      `oxlint failed with exit code ${run.exitCode}:\n${(run.stderr + run.stdout).trim()}`,
+      `oxlint failed with exit code ${run.exitCode}:\n${(run.stderr + run.stdout).trim()}${tsgolintErrors(tsgolint)}`,
     )
   }
-  const report = parseJson(run)
+  const report = parseJson(run, tsgolint)
   const diagnostics = report.diagnostics
   const files = report.number_of_files
   if (!Array.isArray(diagnostics) || !isCount(files)) {
@@ -277,50 +302,11 @@ function parseReport(
     )
   // Warnings are denied, so the exit code must agree with the diagnostics list. A scan of zero files fails in verdict.
   if (files > 0) agreeingExit('oxlint', run.exitCode, diagnostics.length)
-  checkTypeScriptProjects(run.stderr, cwd)
+  // Every Oxlint run that lints a JavaScript or TypeScript file starts tsgolint.
+  if (files > 0) checkTsgolintProjects(tsgolint, cwd)
   if (options?.beforeFix) checkFixPrerequisites(diagnostics)
   const shown = diagnostics.map(render)
   return { tool, inputs: files, unit: 'files', findings: shown.length, report: shown.join('\n') }
-}
-
-/** Keeps Oxlint's ordinary stderr and tsgolint's project assignment, and drops both debug logs. */
-function keepOxlintStderr(line: string): boolean {
-  const plain = stripVTControlCharacters(line)
-  const record = TSGOLINT_LOG_LINE.exec(plain)?.[1]
-  if (record === undefined) return !OXLINT_TRACE_LINE.test(plain)
-  return Object.values(TSGOLINT_RECORD).some((prefix) => record.startsWith(prefix))
-}
-
-function checkTypeScriptProjects(stderr: string, cwd: string): void {
-  const records = stderr.split('\n').flatMap((line) => {
-    const record = TSGOLINT_LOG_LINE.exec(stripVTControlCharacters(line))?.[1]
-    return record === undefined ? [] : [record]
-  })
-  if (!records.includes(TSGOLINT_RECORD.started)) return
-  if (!records.some((record) => record.startsWith(TSGOLINT_RECORD.assigned)))
-    throw new GateError(
-      'tsgolint did not report which tsconfig.json project each file belongs to, so the gate cannot confirm the type-aware rules saw real types.',
-    )
-  const unmatched = records
-    .filter((record) => record.startsWith(TSGOLINT_RECORD.unmatched))
-    .map((record) => relative(cwd, record.slice(TSGOLINT_RECORD.unmatched.length)))
-  if (unmatched.length === 0) return
-  unmatched.sort()
-  const hidden = unmatched.length - UNMATCHED_SHOWN
-  const more = hidden > 0 ? [`... and ${hidden} more`] : []
-  throw new GateError(
-    [
-      `${unmatched.length} linted file(s) belong to no tsconfig.json project. The type-aware rules would check them with default compiler options, where unresolved imports become any:`,
-    ]
-      .concat(
-        unmatched.slice(0, UNMATCHED_SHOWN).map((file) => `  ${file}`),
-        more,
-      )
-      .concat(
-        'Include each file in the tsconfig.json nearest to it, in a project that tsconfig.json references, or in a solution tsconfig.json above it. Otherwise list it in the top-level "exclude" of standards.json.',
-      )
-      .join('\n'),
-  )
 }
 
 function checkFixPrerequisites(diagnostics: readonly OxlintDiagnostic[]): void {
@@ -331,11 +317,13 @@ function checkFixPrerequisites(diagnostics: readonly OxlintDiagnostic[]): void {
   )
 }
 
-function parseJson(run: ToolRun): Record<string, unknown> {
+function parseJson(run: ToolRun, tsgolint: string): Record<string, unknown> {
   // With no files to lint, oxlint prints a notice line before the report.
   const start = run.stdout.search(/^\{/m)
   if (start === -1) {
-    throw new GateError(`oxlint failed without a report:\n${(run.stderr + run.stdout).trim()}`)
+    throw new GateError(
+      `oxlint failed without a report:\n${(run.stderr + run.stdout).trim()}${tsgolintErrors(tsgolint)}`,
+    )
   }
   try {
     const value: unknown = JSON.parse(run.stdout.slice(start))

@@ -1,8 +1,6 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { createInterface } from 'node:readline'
-import type { Readable } from 'node:stream'
 import { basename, dirname, extname, join } from 'node:path'
 import { text } from 'node:stream/consumers'
 import { fileURLToPath } from 'node:url'
@@ -111,17 +109,14 @@ export function runTool(
   args: readonly string[],
   cwd: string,
   env?: NodeJS.ProcessEnv,
-  options?: RunProcessOptions,
 ): Promise<ToolRun> {
-  return runProcess(tool, process.execPath, [bin].concat(args), cwd, env, options)
+  return runProcess(tool, process.execPath, [bin].concat(args), cwd, env)
 }
 
 export interface RunProcessOptions {
   readonly timeoutMs?: number
   readonly maxOutputBytes?: number
   readonly killGraceMs?: number
-  /** Keeps only the stderr lines it accepts, filtered while the tool runs so a verbose log is never buffered. */
-  readonly keepStderrLine?: (line: string) => boolean
 }
 
 const DEFAULT_KILL_GRACE_MS = 250
@@ -135,42 +130,25 @@ export async function runProcess(
   env?: NodeJS.ProcessEnv,
   options?: RunProcessOptions,
 ): Promise<ToolRun> {
-  const bounded = options?.timeoutMs !== undefined || options?.maxOutputBytes !== undefined
-  if (bounded && options?.keepStderrLine !== undefined)
-    throw new GateError(
-      `cannot run ${tool}: a stderr line filter does not combine with output limits.`,
-    )
   const child = spawn(command, args, {
     cwd,
     env: env ?? process.env,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  if (!bounded) {
+  if (options === undefined) {
     // Both pipes drain while the tool runs, so a large report can't block it. `once` rejects on a spawn error.
     const closed = once(child, 'close') as Promise<[number | null, NodeJS.Signals | null]>
     const [[code, signal], stdout, stderr] = await Promise.all([
       closed,
       text(child.stdout),
-      filteredText(child.stderr, options?.keepStderrLine),
+      text(child.stderr),
     ]).catch((error: unknown) => {
       throw new GateError(`cannot run ${tool}: ${error instanceof Error ? error.message : error}.`)
     })
     if (code === null) throw new GateError(`${tool} was killed by ${signal ?? 'a signal'}.`)
     return { exitCode: code, stdout, stderr }
   }
-  return runBoundedProcess(tool, child, options ?? {})
-}
-
-async function filteredText(
-  stream: Readable,
-  keep: ((line: string) => boolean) | undefined,
-): Promise<string> {
-  if (keep === undefined) return text(stream)
-  const kept: string[] = []
-  for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
-    if (keep(line)) kept.push(line)
-  }
-  return kept.join('\n')
+  return runBoundedProcess(tool, child, options)
 }
 
 function runBoundedProcess(
