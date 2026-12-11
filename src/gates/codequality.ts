@@ -1,7 +1,7 @@
 /**
  * `standards codequality`: runs pinned cccc 1.10.2 with optional Git base comparison and
  * diff-anchored function matching.
- * Ported from ShaulLavo/waffle (`scripts/codequality.ts`, commits `bae48ee` and `03b5e11`).
+ * Ported from waffle-computer/kernel (`scripts/codequality.ts`, commits `bae48ee` and `03b5e11`).
  */
 import { execFile } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'

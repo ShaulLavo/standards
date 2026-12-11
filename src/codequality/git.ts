@@ -1,6 +1,6 @@
 /**
  * Git comparison metadata and per-file zero-context diff reader for codequality comparisons.
- * Ported from ShaulLavo/waffle (`scripts/codequality-git.ts`, commit `03b5e11`).
+ * Ported from waffle-computer/kernel (`scripts/codequality-git.ts`, commit `03b5e11`).
  */
 import { CHANGED_FILE_STATUS, parseDiffHunks, type ChangedFile } from './changes.ts'
 import { ownerScriptKind } from './owners.ts'

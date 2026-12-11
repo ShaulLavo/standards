@@ -1,6 +1,6 @@
 /**
  * Consumer-agnostic area, language, and module breakdowns for cccc reports.
- * Ported from ShaulLavo/waffle (`scripts/codequality-breakdown.ts`, commit `bae48ee`).
+ * Ported from waffle-computer/kernel (`scripts/codequality-breakdown.ts`, commit `bae48ee`).
  */
 import {
   MAX_NON_PRODUCTION_HOTSPOTS,

@@ -1,6 +1,6 @@
 /**
  * Diff-anchored function matching and change classification for cccc comparisons.
- * Ported from ShaulLavo/waffle (`scripts/codequality-changes.ts`, commit `03b5e11`).
+ * Ported from waffle-computer/kernel (`scripts/codequality-changes.ts`, commit `03b5e11`).
  */
 import { compareOwners, ownerScriptKind, SourceOwners, type OwnerVerdict } from './owners.ts'
 import { flattenFunctions, type FunctionEntry, type Report } from './report.ts'

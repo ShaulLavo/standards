@@ -1,6 +1,6 @@
 /**
  * Markdown renderer for full and bounded codequality scorecards.
- * Ported from ShaulLavo/waffle (`scripts/codequality-render.ts`, commits `bae48ee` and `03b5e11`).
+ * Ported from waffle-computer/kernel (`scripts/codequality-render.ts`, commits `bae48ee` and `03b5e11`).
  */
 import { classifyPath, summarizeBreakdowns, type BreakdownGroup } from './breakdown.ts'
 import type { ChangeSummary, FunctionMatch, UnmatchedFunction } from './changes.ts'
