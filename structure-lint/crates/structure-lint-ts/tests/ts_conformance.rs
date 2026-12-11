@@ -3468,3 +3468,91 @@ export function classify(mode: number): boolean {
         ]
     );
 }
+
+#[test]
+fn long_boolean_chain_counts_operands_in_product_and_test_files_at_the_configured_limit() {
+    let dir = tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("package.json", r#"{"name":"chain-app"}"#),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler"}}"#,
+            ),
+            (
+                "src/guards.ts",
+                r#"export function guards(a: number, b: number, c: number, d: number, e: number, f: number) {
+  // Mixed `&&`/`||` and parentheses stay one chain: 11 operands.
+  const eleven = a > 0 && (b > 0 || c > 0) && d > 0 && e > 0 && f > 0 && (a < 9 || b < 9 || c < 9) && d < 9 && e < 9;
+  const six = a && b && c && d && e && f;
+  // `??` ends a chain: two chains of 6, never one of 12.
+  const split = (a && b && c && d && e && f) ?? (a || b || c || d || e || f);
+  // A call ends a chain: 4 outside, 6 inside the callback.
+  const nested = a && b && [c].some((x) => x && d && e && f && a && b) && c;
+  // A conditional ends a chain: 3 and 3.
+  const picked = (a && b && c) ? d : (e || f || a);
+  return [eleven, six, split, nested, picked];
+}
+"#,
+            ),
+            (
+                "src/guards.test.ts",
+                r#"import { guards } from "./guards";
+const [a, b, c, d, e, f, g, h, i, j, k] = guards(1, 2, 3, 4, 5, 6);
+export const twelve = a && b && c && d && e && f && g && h && i && j && k && a;
+"#,
+            ),
+            (
+                "tests/fixtures/case.ts",
+                "export const six = (a: boolean, b: boolean) => a && b && a && b && a && b;\n",
+            ),
+            (
+                "tests/api.generated.ts",
+                "export const skip = (a: boolean) => a && a && a && a && a && a && a && a && a && a && a;\n",
+            ),
+        ],
+    );
+
+    let chains = |root: &Path| -> Vec<(String, u32, String)> {
+        let (_model, outcome) = run_ts(root).unwrap();
+        assert!(outcome.report.complete);
+        let mut got: Vec<(String, u32, String)> = outcome
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "long-boolean-chain")
+            .map(|f| {
+                assert_eq!(f.unit, "chains");
+                (f.key.clone(), f.measure, f.at.clone())
+            })
+            .collect();
+        got.sort();
+        got
+    };
+    let finding = |key: &str, measure: u32, at: &str| (key.to_string(), measure, at.to_string());
+
+    assert_eq!(
+        chains(dir.path()),
+        vec![
+            finding("src/guards.test.ts", 1, "src/guards.test.ts:3"),
+            finding("src/guards.ts", 1, "src/guards.ts:3"),
+        ]
+    );
+
+    write_files(
+        dir.path(),
+        &[(
+            "structure-lint.toml",
+            "[rules.long-boolean-chain]\nmax = 5\n",
+        )],
+    );
+    assert_eq!(
+        chains(dir.path()),
+        vec![
+            finding("src/guards.test.ts", 1, "src/guards.test.ts:3"),
+            finding("src/guards.ts", 5, "src/guards.ts:3"),
+            finding("tests/fixtures/case.ts", 1, "tests/fixtures/case.ts:1"),
+        ]
+    );
+}

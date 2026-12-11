@@ -1,4 +1,5 @@
-use crate::extract::extract_file;
+use crate::boolean_chains::BooleanChainSite;
+use crate::extract::{extract_boolean_chains, extract_file};
 use crate::facts::*;
 use crate::magic_numbers::{
     AtomicsSiteKind, ByteWidthContext, Intrinsic, IntrinsicRef, LocalIntrinsicAlias,
@@ -11,7 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use structure_lint_core::config::Config;
-use structure_lint_core::discover::{IgnoreFilter, normalize_rel_path};
+use structure_lint_core::discover::{IgnoreFilter, normalize_rel_path, walk_test_files_matching};
 use structure_lint_core::engine::{CollectMode, ScanError};
 use structure_lint_core::model::{
     EdgeKind, Finding, ImportEdge, Model, NodeId, PackageId, UnresolvedImport, dir_of,
@@ -168,9 +169,79 @@ pub fn collect_ts(
     lang_findings.extend(rule_magic_atomic_literals(&facts, &sym_index));
     lang_findings.extend(rule_magic_byte_widths(&facts, &sym_index));
     lang_findings.extend(rule_magic_numeric_branches(&facts));
+    if config.is_rule_enabled(LONG_BOOLEAN_CHAIN) {
+        let product = facts
+            .iter()
+            .map(|file| (file.rel_path.as_str(), file.boolean_chains.as_slice()));
+        let tests = extract_test_boolean_chains(root, &filter)?;
+        let tested = tests
+            .iter()
+            .map(|(rel, chains)| (rel.as_str(), chains.as_slice()));
+        let max = config.rule_limit(LONG_BOOLEAN_CHAIN, "max");
+        lang_findings.extend(rule_long_boolean_chains(product.chain(tested), max));
+    }
 
     model.language_findings.extend(lang_findings);
     Ok(())
+}
+
+const LONG_BOOLEAN_CHAIN: &str = "long-boolean-chain";
+
+/// Boolean chains of the test files under `root`, which the product scan leaves out.
+fn extract_test_boolean_chains(
+    root: &Path,
+    filter: &IgnoreFilter,
+) -> Result<Vec<(String, Vec<BooleanChainSite>)>, ScanError> {
+    let files = walk_test_files_matching(root, filter, is_admittable_ts_file)
+        .map_err(|err| ScanError::Setup(err.to_string()))?;
+    files
+        .par_iter()
+        .map(|(rel, abs)| extract_boolean_chains(abs, rel).map(|chains| (rel.clone(), chains)))
+        .collect()
+}
+
+/// One finding per file with a chain of more than `max` operands; the measure counts those chains.
+fn rule_long_boolean_chains<'f>(
+    files: impl Iterator<Item = (&'f str, &'f [BooleanChainSite])>,
+    max: u32,
+) -> Vec<Finding> {
+    const MAX_NOTES: usize = 8;
+    let mut out = Vec::new();
+    for (rel_path, chains) in files {
+        let long: Vec<&BooleanChainSite> = chains.iter().filter(|c| c.operands > max).collect();
+        let Some(first) = long.first() else {
+            continue;
+        };
+        let longest = long
+            .iter()
+            .map(|c| c.operands)
+            .max()
+            .unwrap_or(first.operands);
+        let notes = long
+            .iter()
+            .take(MAX_NOTES)
+            .map(|c| format!("{rel_path}:{}: {} operands", c.line, c.operands))
+            .collect();
+        let mut body = Vec::new();
+        if long.len() > MAX_NOTES {
+            body.push(format!("and {} more chains", long.len() - MAX_NOTES));
+        }
+        out.push(Finding {
+            rule: LONG_BOOLEAN_CHAIN.to_string(),
+            language: Language::Ts,
+            key: scoped_key(Language::Ts, "", rel_path.to_string()),
+            measure: u32::try_from(long.len()).expect("chain count fits in u32"),
+            unit: "chains".to_string(),
+            title: format!(
+                "`{rel_path}` has {} over {max} operands (longest {longest})",
+                plural(long.len(), "boolean chain", "boolean chains")
+            ),
+            at: format!("{rel_path}:{}", first.line),
+            notes,
+            body,
+        });
+    }
+    out
 }
 
 fn extract_with_closure(
