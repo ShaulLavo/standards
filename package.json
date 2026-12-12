@@ -18,7 +18,7 @@
   ],
   "type": "module",
   "scripts": {
-    "build": "bun build src/cli.ts src/knip-reporter.ts src/react-compiler-plugin.ts --target node --format esm --external oxc-parser --external oxc-plugin-react-compiler --outdir dist",
+    "build": "bun build src/cli.ts src/knip-reporter.ts src/react-compiler-plugin.ts --target node --format esm --external oxc-parser --external oxc-plugin-react-compiler --outdir dist && tsc --ignoreConfig --module nodenext --target esnext --skipLibCheck --declaration --outDir dist src/fast-check.ts",
     "prepack": "bun run build",
     "test": "bun test ./tests",
     "size": "bun run scripts/size.ts",
@@ -28,6 +28,7 @@
   "dependencies": {
     "@tsconfig/bun": "1.0.12",
     "@tsconfig/node24": "24.0.6",
+    "fast-check": "4.11.0",
     "jscpd": "5.4.3",
     "knip": "6.48.0",
     "oxc-parser": "0.161.0",

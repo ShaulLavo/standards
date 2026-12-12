@@ -5,6 +5,7 @@
     // The build entries in package.json, plus the tests.
     "entry": [
       "src/cli.ts",
+      "src/fast-check.ts",
       "src/knip-reporter.ts",
       "src/react-compiler-plugin.ts",
       "tests/**/*.test.ts"

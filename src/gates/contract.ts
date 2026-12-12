@@ -24,6 +24,7 @@ const OWNED_TOOLS = [
   'publint',
   'oxc-plugin-react-compiler',
   'oxlint-plugin-eslint',
+  'fast-check',
 ] as const
 
 const RETIRED_TOOLS = ['unknot'] as const

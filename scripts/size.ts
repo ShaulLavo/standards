@@ -22,6 +22,7 @@ try {
       '--step-summary',
       `tarball=${join(packDir, tarballName)}`,
       'dist/cli.js',
+      'dist/fast-check.js',
       'dist/knip-reporter.js',
       'dist/react-compiler-plugin.js',
     ],
