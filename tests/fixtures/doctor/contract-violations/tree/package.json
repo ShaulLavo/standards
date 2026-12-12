@@ -3,7 +3,8 @@
   "private": true,
   "devDependencies": {
     "oxlint": "1.0.0",
-    "oxfmt": "0.1.0"
+    "oxfmt": "0.1.0",
+    "fast-check": "4.0.0"
   },
   "optionalDependencies": {
     "knip": "6.0.0"

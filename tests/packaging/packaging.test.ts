@@ -149,7 +149,10 @@ function consumerFiles(): Record<string, string> {
     'src/Counter.tsx':
       "import { useState } from 'react'\n\nexport function Counter() {\n  const [count, setCount] = useState(0)\n  return <button onClick={() => setCount(count + 1)}>{count}</button>\n}\n",
     'src/main.tsx': "import { Counter } from './Counter.tsx'\n\nexport const app = <Counter />\n",
-    'tools/run.ts': "export const tool = 'run'\n",
+    'tools/run.ts': `import * as fc from '@shaulavo/standards/dist/fast-check.js'
+
+fc.assert(fc.property(fc.integer(), (n) => Number.isInteger(n)))
+`,
   }
 }
 
@@ -222,6 +225,13 @@ function checkConsumer(consumer: Consumer): void {
       COMPETITOR_MARKER,
     )
   }
+  expectRun(['bun', 'tools/run.ts'], dir, 0, '')
+  expectRun(
+    ['node', '--input-type=module', '-e', readFileSync(join(dir, 'tools/run.ts'), 'utf8')],
+    dir,
+    0,
+    '',
+  )
   checkOxlint(dir, standards)
   checkTypedOxlint(dir, standards)
   checkOxfmt(dir, standards)
