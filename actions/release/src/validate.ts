@@ -8,7 +8,6 @@ const REPOSITORY_SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/
 const STABLE_SEMVER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/
 const SHA256_HEX = /^[0-9a-f]{64}$/
 const SHA512_HEX = /^[0-9a-f]{128}$/
-const POSITIVE_INTEGER_STRING = /^[1-9]\d*$/
 const WHITESPACE = /\s/
 const ASCII_CONTROL_MAX = 0x1f
 const ASCII_DEL = 0x7f
@@ -49,18 +48,6 @@ export function requirePositiveSafeInt(value: unknown, label: string): number {
     throw new Error(`${label} must be a positive safe integer.`)
   }
   return value
-}
-
-export function parseArtifactId(raw: string): number {
-  const trimmed = raw.trim()
-  if (!POSITIVE_INTEGER_STRING.test(trimmed)) {
-    throw new Error(`Invalid artifact-id "${raw}": expected a positive integer.`)
-  }
-  const parsed = Number(trimmed)
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new Error(`Invalid artifact-id "${raw}": exceeds safe integer range.`)
-  }
-  return parsed
 }
 
 export function assertValidCommitSha(value: unknown, label: string): string {

@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { ArtifactClient } from '@actions/artifact'
 import {
   runPublish,
   verifyNpmVersion,
@@ -31,36 +31,20 @@ import {
 const scratch = mkdtempSync(join(tmpdir(), 'standards-release-publish-'))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 
-const VALID_ARTIFACT_DIGEST = `sha256:${'1'.repeat(64)}`
-
-function makeArtifactClient(
-  packages: readonly BuiltPackageFixture[],
-  options: { readonly artifactId?: number; readonly digestMismatch?: boolean } = {},
-): Pick<ArtifactClient, 'listArtifacts' | 'downloadArtifact'> {
-  const artifactId = options.artifactId ?? 77
-  return {
-    listArtifacts: async () => ({
-      artifacts: [
-        {
-          id: artifactId,
-          name: 'release-pack',
-          size: 1024,
-          digest: VALID_ARTIFACT_DIGEST,
-        },
-      ],
-    }),
-    downloadArtifact: async (id, downloadOpts) => {
-      expect(id).toBe(artifactId)
-      expect(downloadOpts?.expectedHash).toBe(VALID_ARTIFACT_DIGEST)
-      const target = downloadOpts?.path
-      if (!target) throw new Error('Missing download path')
-      writeArtifactFixture(target, packages)
-      return { downloadPath: target, digestMismatch: options.digestMismatch ?? false }
-    },
-  }
+let artifactCounter = 0
+function createArtifactDir(packages: readonly BuiltPackageFixture[]): string {
+  artifactCounter += 1
+  const dir = join(scratch, `artifact-${artifactCounter}`)
+  writeArtifactFixture(dir, packages)
+  return dir
 }
 
-function countingRunner(onPublish?: (execution: CommandExecution) => void): {
+function countingRunner(
+  options: {
+    readonly onVersion?: (execution: CommandExecution) => void
+    readonly onPublish?: (execution: CommandExecution) => void
+  } = {},
+): {
   readonly runner: CommandRunner
   readonly count: () => number
 } {
@@ -68,10 +52,11 @@ function countingRunner(onPublish?: (execution: CommandExecution) => void): {
   return {
     runner: (execution) => {
       if (execution.args[0] === '--version') {
+        options.onVersion?.(execution)
         return { exitCode: 0, stdout: '11.9.0\n', stderr: '' }
       }
       publishes += 1
-      onPublish?.(execution)
+      options.onPublish?.(execution)
       return { exitCode: 0, stdout: '+ published\n', stderr: '' }
     },
     count: () => publishes,
@@ -90,14 +75,13 @@ function invokePublish(
 ) {
   return runPublish(
     {
-      artifactId: '77',
+      artifactDir: createArtifactDir(packages),
       expectedPackagesJson: JSON.stringify(toExpectedPackages(packages)),
       expectedCommit: TEST_COMMIT,
       expectedRepository: TEST_REPO,
       npmToken: options.npmToken,
     },
     {
-      artifactClient: makeArtifactClient(packages),
       registry: {
         registryOrigin: options.registryOrigin,
         retryPolicy: options.retryPolicy ?? FAST_RETRY_POLICY,
@@ -108,28 +92,53 @@ function invokePublish(
   )
 }
 
+interface PackageRegistryOptions {
+  readonly serveAttestations: boolean
+  readonly commit?: string
+  readonly lagOnce?: boolean
+  readonly counters?: { tarballHits: number; attestationHits: number }
+}
+
+function respondSinglePackageRegistry(
+  origin: string,
+  pkg: BuiltPackageFixture,
+  options: PackageRegistryOptions,
+  req: IncomingMessage,
+  res: ServerResponse,
+): void {
+  if (req.url === metadataPath(origin, pkg)) {
+    res.statusCode = 200
+    res.end(JSON.stringify(makeRegistryMetadata(origin, pkg)))
+    return
+  }
+  if (req.url === tarballPath(origin, pkg)) {
+    const hit = options.counters ? (options.counters.tarballHits += 1) : 2
+    const lagging = options.lagOnce === true && hit === 1
+    res.statusCode = lagging ? 404 : 200
+    res.end(lagging ? 'lagging' : pkg.bytes)
+    return
+  }
+  if (options.serveAttestations && req.url === attestationsPath(pkg)) {
+    const hit = options.counters ? (options.counters.attestationHits += 1) : 2
+    const lagging = options.lagOnce === true && hit === 1
+    res.statusCode = lagging ? 404 : 200
+    res.end(
+      lagging
+        ? 'lagging'
+        : JSON.stringify(makeSlsaAttestationResponse(pkg, { commit: options.commit })),
+    )
+    return
+  }
+  res.statusCode = 404
+  res.end('Not found')
+}
+
 async function startPackageRegistry(
   pkg: BuiltPackageFixture,
-  options: { readonly serveAttestations: boolean; readonly commit?: string },
+  options: PackageRegistryOptions,
 ): Promise<HttpTestServer> {
   const server = await startTestHttpServer((req, res) => {
-    if (req.url === metadataPath(server.origin, pkg)) {
-      res.statusCode = 200
-      res.end(JSON.stringify(makeRegistryMetadata(server.origin, pkg)))
-      return
-    }
-    if (req.url === tarballPath(server.origin, pkg)) {
-      res.statusCode = 200
-      res.end(pkg.bytes)
-      return
-    }
-    if (options.serveAttestations && req.url === attestationsPath(pkg)) {
-      res.statusCode = 200
-      res.end(JSON.stringify(makeSlsaAttestationResponse(pkg, { commit: options.commit })))
-      return
-    }
-    res.statusCode = 404
-    res.end('Not found')
+    respondSinglePackageRegistry(server.origin, pkg, options, req, res)
   })
   return server
 }
@@ -184,17 +193,23 @@ describe('release-publish', () => {
       res.statusCode = 404
       res.end('Not found')
     })
+    let versionCall: CommandExecution | undefined
     const publishCalls: CommandExecution[] = []
     let capturedUserConfigPath = ''
     let capturedUserConfigMode = 0
     let capturedUserConfigBody = ''
     let capturedCwdContents: string[] = []
-    const { runner } = countingRunner((execution) => {
-      publishCalls.push(execution)
-      capturedUserConfigPath = execution.env.NPM_CONFIG_USERCONFIG ?? ''
-      capturedUserConfigMode = statSync(capturedUserConfigPath).mode & 0o777
-      capturedUserConfigBody = readFileSync(capturedUserConfigPath, 'utf8')
-      capturedCwdContents = readdirSync(execution.cwd)
+    const { runner } = countingRunner({
+      onVersion: (execution) => {
+        versionCall = execution
+      },
+      onPublish: (execution) => {
+        publishCalls.push(execution)
+        capturedUserConfigPath = execution.env.NPM_CONFIG_USERCONFIG ?? ''
+        capturedUserConfigMode = statSync(capturedUserConfigPath).mode & 0o777
+        capturedUserConfigBody = readFileSync(capturedUserConfigPath, 'utf8')
+        capturedCwdContents = readdirSync(execution.cwd)
+      },
     })
 
     try {
@@ -209,6 +224,10 @@ describe('release-publish', () => {
         },
       })
 
+      expect(versionCall?.cwd).toBe(publishCalls[0]?.cwd)
+      expect(versionCall?.env.NODE_AUTH_TOKEN).toBeUndefined()
+      expect(versionCall?.env.npm_config_userconfig).toBeUndefined()
+      expect(versionCall?.env.NPM_CONFIG_USERCONFIG).toBe(capturedUserConfigPath)
       expect(publishCalls).toHaveLength(2)
       expect(publishCalls[0]?.args[0]).toBe('publish')
       expect(publishCalls[0]?.args[1]).toEndWith(pkgA.tarball)
@@ -256,18 +275,20 @@ describe('release-publish', () => {
     }
   })
 
-  test('writes 0600 temp registry-scoped npmrc only when npm-token is set and cleans it up even on failure', async () => {
+  test('defers writing 0600 registry-scoped npmrc token until publish and cleans it up on failure', async () => {
     const pkg = buildPackageFixture({ name: '@acme/pkg-a', version: '1.0.2' })
     const server = await startTestHttpServer((_req, res) => {
       res.statusCode = 404
       res.end('Not found')
     })
+    let versionConfigContent = 'unset'
     let observedConfigPath = ''
     let observedConfigContent = ''
     let observedMode = 0
     let publishAttempts = 0
     const runner: CommandRunner = (execution) => {
       if (execution.args[0] === '--version') {
+        versionConfigContent = readFileSync(execution.env.NPM_CONFIG_USERCONFIG ?? '', 'utf8')
         return { exitCode: 0, stdout: '11.8.0\n', stderr: '' }
       }
       publishAttempts += 1
@@ -284,7 +305,8 @@ describe('release-publish', () => {
           npmToken: 'npm_secret_value',
         }),
       ).rejects.toThrow(/npm publish failed/)
-      // Never retries or downgrades auth on failure.
+      // Token is not written during --version / validation, only right before publish.
+      expect(versionConfigContent).toBe('')
       expect(publishAttempts).toBe(1)
       expect(observedMode).toBe(0o600)
       expect(observedConfigContent).toBe(
@@ -315,42 +337,25 @@ describe('release-publish', () => {
       version: '2.0.1',
       requireGitHead: false,
     })
-    let tarballHits = 0
-    let attestationHits = 0
-    const server = await startTestHttpServer((req, res) => {
-      if (req.url === metadataPath(server.origin, pkgA)) {
-        res.statusCode = 200
-        res.end(JSON.stringify(makeRegistryMetadata(server.origin, pkgA)))
-        return
-      }
-      if (req.url === tarballPath(server.origin, pkgA)) {
-        tarballHits += 1
-        res.statusCode = tarballHits === 1 ? 404 : 200
-        res.end(tarballHits === 1 ? 'lagging' : pkgA.bytes)
-        return
-      }
-      if (req.url === attestationsPath(pkgA)) {
-        attestationHits += 1
-        res.statusCode = attestationHits === 1 ? 404 : 200
-        res.end(
-          attestationHits === 1 ? 'lagging' : JSON.stringify(makeSlsaAttestationResponse(pkgA)),
-        )
-        return
-      }
-      res.statusCode = 404
-      res.end('Not found')
+    const counters = { tarballHits: 0, attestationHits: 0 }
+    const server = await startPackageRegistry(pkgA, {
+      serveAttestations: true,
+      lagOnce: true,
+      counters,
     })
     const publishedArgs: string[][] = []
-    const { runner } = countingRunner((execution) => {
-      publishedArgs.push(execution.args.slice())
+    const { runner } = countingRunner({
+      onPublish: (execution) => {
+        publishedArgs.push(execution.args.slice())
+      },
     })
     try {
       const result = await invokePublish([pkgA, pkgB], {
         registryOrigin: server.origin,
         runCommand: runner,
       })
-      expect(tarballHits).toBe(3)
-      expect(attestationHits).toBe(2)
+      expect(counters.tarballHits).toBe(3)
+      expect(counters.attestationHits).toBe(2)
       expect(publishedArgs).toHaveLength(1)
       expect(publishedArgs[0]?.[1]).toEndWith(pkgB.tarball)
       expect(result.map((entry) => ({ name: entry.name, skipped: entry.skipped }))).toEqual([
@@ -370,6 +375,7 @@ describe('release-publish', () => {
       const result = await invokePublish([pkg], {
         registryOrigin: server.origin,
         runCommand: tracker.runner,
+        npmToken: 'unused-when-skipped',
       })
       expect(tracker.count()).toBe(0)
       expect(result).toHaveLength(1)
@@ -424,13 +430,9 @@ describe('release-publish', () => {
     }
 
     const errorServer = await startTestHttpServer((req, res) => {
-      if (req.url === metadataPath(errorServer.origin, pkgB)) {
-        res.statusCode = 500
-        res.end('internal error')
-        return
-      }
-      res.statusCode = 404
-      res.end('Not found')
+      const isPkgB = req.url === metadataPath(errorServer.origin, pkgB)
+      res.statusCode = isPkgB ? 500 : 404
+      res.end(isPkgB ? 'internal error' : 'Not found')
     })
     try {
       await expect(

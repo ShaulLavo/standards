@@ -21,3 +21,106 @@ jobs:
       toolchains: bun node go rust
       comment: true
       codequality: true
+
+  release-actions-smoke-pack:
+    name: release-actions-smoke-pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Write deliberate-mismatch smoke artifact
+        shell: bash
+        env:
+          PACK_DIR: ${{ runner.temp }}/release-actions-smoke
+        run: |
+          set -euo pipefail
+          mkdir -p "$PACK_DIR"
+          printf 'smoke\n' > "$PACK_DIR/acme-smoke-1.0.0.tgz"
+          sha256=$(sha256sum "$PACK_DIR/acme-smoke-1.0.0.tgz" | cut -d' ' -f1)
+          sha512=$(sha512sum "$PACK_DIR/acme-smoke-1.0.0.tgz" | cut -d' ' -f1)
+          size=$(wc -c < "$PACK_DIR/acme-smoke-1.0.0.tgz" | tr -d ' ')
+          printf '%s  acme-smoke-1.0.0.tgz\n' "$sha256" > "$PACK_DIR/SHA256SUMS"
+          cat <<JSON > "$PACK_DIR/release-manifest.json"
+          {
+            "version": 1,
+            "repository": "acme/smoke",
+            "commit": "1111111111111111111111111111111111111111",
+            "packages": [
+              {
+                "name": "@acme/smoke",
+                "version": "1.0.0",
+                "directory": ".",
+                "tarball": "acme-smoke-1.0.0.tgz",
+                "size": $size,
+                "sha256": "$sha256",
+                "sha512": "$sha512",
+                "requireGitHead": false,
+                "deferRelease": false
+              }
+            ]
+          }
+          JSON
+
+      - name: Upload smoke artifact
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-actions-smoke-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-actions-smoke
+          retention-days: 1
+          if-no-files-found: error
+
+  release-actions-smoke:
+    name: release-actions-smoke
+    needs: release-actions-smoke-pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Exercise release-publish download and pre-write fail-closed guard
+        id: publish
+        continue-on-error: true
+        uses: ./actions/release-publish
+        with:
+          artifact-id: ${{ needs.release-actions-smoke-pack.outputs.artifact-id }}
+          expected-packages: '[{"name":"@acme/smoke","version":"1.0.0","directory":".","requireGitHead":false}]'
+          expected-commit: '2222222222222222222222222222222222222222'
+          expected-repository: acme/smoke
+
+      - name: Verify release-publish downloaded artifact and failed closed cleanly
+        shell: bash
+        env:
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+        run: |
+          set -euo pipefail
+          [ "$PUBLISH_OUTCOME" = "failure" ] || { echo "::error::Expected release-publish smoke to fail closed on commit mismatch."; exit 1; }
+          node_version=$(node --version)
+          [ "$node_version" = "v24.23.0" ] || { echo "::error::Expected Node v24.23.0 from release-publish, got $node_version."; exit 1; }
+          leftover=$(find "${RUNNER_TEMP:-/tmp}" -maxdepth 1 -name 'release-publish-artifact-*')
+          [ -z "$leftover" ] || { echo "::error::Expected publish step cleanup trap to remove $leftover (download-artifact may have failed before publish.mjs ran)."; exit 1; }
+
+      - name: Exercise release-tag Node 24 runtime fail-closed guard
+        id: tag
+        continue-on-error: true
+        uses: ./actions/release-tag
+        with:
+          published-packages: '[{"name":"@acme/smoke","version":"1.0.0","tarball":"acme-smoke-1.0.0.tgz","sha256":"0000000000000000000000000000000000000000000000000000000000000000","sha512":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","integrity":"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==","skipped":true,"requireGitHead":false}]'
+          tag-plan: '[{"name":"@acme/smoke","version":"1.0.0","primaryTag":"v1.0.0","extraTags":[],"deferRelease":false,"requireGitHead":false}]'
+          expected-commit: 'not-a-sha'
+          expected-repository: acme/smoke
+          github-token: smoke-placeholder-token
+
+      - name: Verify release-tag failed closed
+        shell: bash
+        env:
+          TAG_OUTCOME: ${{ steps.tag.outcome }}
+        run: |
+          set -euo pipefail
+          [ "$TAG_OUTCOME" = "failure" ] || { echo "::error::Expected release-tag smoke to fail closed on invalid commit."; exit 1; }

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { runTag } from '../../actions/release/src/tag.ts'
 import type { TagPlanItem } from '../../actions/release/src/types.ts'
 import {
@@ -20,6 +21,10 @@ import {
 
 const TAG_OBJ_SHA_1 = '1111111111111111111111111111111111111111'
 const TAG_OBJ_SHA_2 = '2222222222222222222222222222222222222222'
+const REF_PREFIX = `/repos/${TEST_REPO}/git/ref/tags/`
+const TAG_OBJ_PREFIX = `/repos/${TEST_REPO}/git/tags/`
+const REFS_PATH = `/repos/${TEST_REPO}/git/refs`
+const RELEASES_PATH = `/repos/${TEST_REPO}/releases`
 
 interface CreatedReleasePayload {
   readonly tag_name: string
@@ -42,6 +47,7 @@ interface FakeGitHubState {
   readonly createdReleases: CreatedReleasePayload[]
   readonly requests: string[]
   readonly pageSize?: number
+  nextReleaseId: number
 }
 
 interface RegistryFailureScenario {
@@ -52,101 +58,129 @@ interface RegistryFailureScenario {
   readonly buildAttestations?: (pkg: BuiltPackageFixture) => Record<string, unknown>
 }
 
+function respondJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.statusCode = status
+  res.end(JSON.stringify(payload))
+}
+
+function handleGetTagRef(state: FakeGitHubState, pathname: string, res: ServerResponse): void {
+  const tag = pathname
+    .slice(REF_PREFIX.length)
+    .split('/')
+    .map((seg) => decodeURIComponent(seg))
+    .join('/')
+  const exact = state.refs.get(tag)
+  if (exact !== undefined) {
+    respondJson(res, 200, { ref: `refs/tags/${tag}`, object: exact })
+    return
+  }
+  const prefixMatches = Array.from(state.refs.entries())
+    .filter(([name]) => name.startsWith(tag))
+    .map(([name, object]) => ({ ref: `refs/tags/${name}`, object }))
+  if (prefixMatches.length > 0) {
+    respondJson(res, 200, prefixMatches)
+    return
+  }
+  respondJson(res, 404, { message: 'Not Found' })
+}
+
+function handleGetTagObject(state: FakeGitHubState, pathname: string, res: ServerResponse): void {
+  const sha = pathname.slice(TAG_OBJ_PREFIX.length)
+  const tagObj = state.tagObjects.get(sha)
+  if (!tagObj) {
+    respondJson(res, 404, { message: 'Not Found' })
+    return
+  }
+  respondJson(res, 200, { sha, object: tagObj })
+}
+
+function handleCreateRef(state: FakeGitHubState, body: string, res: ServerResponse): void {
+  const payload = JSON.parse(body) as { ref: string; sha: string }
+  const tag = payload.ref.replace(/^refs\/tags\//, '')
+  if (state.refs.has(tag)) {
+    respondJson(res, 422, { message: 'Reference already exists' })
+    return
+  }
+  state.refs.set(tag, { type: 'commit', sha: payload.sha })
+  state.createdRefs.push(payload)
+  respondJson(res, 201, { ref: payload.ref, object: { type: 'commit', sha: payload.sha } })
+}
+
+function handleListReleases(
+  state: FakeGitHubState,
+  origin: string,
+  parsedUrl: URL,
+  res: ServerResponse,
+): void {
+  const page = Number(parsedUrl.searchParams.get('page') ?? '1')
+  const perPage = state.pageSize ?? 100
+  const start = (page - 1) * perPage
+  const slice = state.releases.slice(start, start + perPage)
+  if (start + perPage < state.releases.length) {
+    res.setHeader(
+      'link',
+      `<${origin}${RELEASES_PATH}?per_page=${perPage}&page=${page + 1}>; rel="next"`,
+    )
+  }
+  respondJson(res, 200, slice)
+}
+
+function handleCreateRelease(state: FakeGitHubState, body: string, res: ServerResponse): void {
+  const payload = JSON.parse(body) as CreatedReleasePayload
+  state.nextReleaseId += 1
+  const created = {
+    id: state.nextReleaseId,
+    tag_name: payload.tag_name,
+    draft: payload.draft,
+    target_commitish: payload.target_commitish,
+  }
+  state.releases.push(created)
+  state.createdReleases.push(payload)
+  respondJson(res, 201, created)
+}
+
+function routeFakeGitHubRequest(
+  state: FakeGitHubState,
+  origin: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+  body: string,
+): void {
+  const method = req.method ?? 'GET'
+  const parsedUrl = new URL(req.url ?? '/', origin)
+  state.requests.push(`${method} ${parsedUrl.pathname}${parsedUrl.search}`)
+  if (req.headers.authorization !== 'Bearer gh-secret') {
+    res.statusCode = 401
+    res.end('unauthorized')
+    return
+  }
+  if (method === 'GET' && parsedUrl.pathname.startsWith(REF_PREFIX)) {
+    handleGetTagRef(state, parsedUrl.pathname, res)
+    return
+  }
+  if (method === 'GET' && parsedUrl.pathname.startsWith(TAG_OBJ_PREFIX)) {
+    handleGetTagObject(state, parsedUrl.pathname, res)
+    return
+  }
+  if (method === 'POST' && parsedUrl.pathname === REFS_PATH) {
+    handleCreateRef(state, body, res)
+    return
+  }
+  if (method === 'GET' && parsedUrl.pathname === RELEASES_PATH) {
+    handleListReleases(state, origin, parsedUrl, res)
+    return
+  }
+  if (method === 'POST' && parsedUrl.pathname === RELEASES_PATH) {
+    handleCreateRelease(state, body, res)
+    return
+  }
+  res.statusCode = 404
+  res.end('Not found')
+}
+
 async function startFakeGitHubServer(state: FakeGitHubState): Promise<HttpTestServer> {
-  let nextReleaseId = 100
   const server = await startTestHttpServer((req, res, body) => {
-    const method = req.method ?? 'GET'
-    const parsedUrl = new URL(req.url ?? '/', server.origin)
-    state.requests.push(`${method} ${parsedUrl.pathname}${parsedUrl.search}`)
-    if (req.headers.authorization !== 'Bearer gh-secret') {
-      res.statusCode = 401
-      res.end('unauthorized')
-      return
-    }
-    const refPrefix = `/repos/${TEST_REPO}/git/ref/tags/`
-    if (method === 'GET' && parsedUrl.pathname.startsWith(refPrefix)) {
-      const tag = parsedUrl.pathname
-        .slice(refPrefix.length)
-        .split('/')
-        .map((seg) => decodeURIComponent(seg))
-        .join('/')
-      const exact = state.refs.get(tag)
-      if (exact !== undefined) {
-        res.statusCode = 200
-        res.end(JSON.stringify({ ref: `refs/tags/${tag}`, object: exact }))
-        return
-      }
-      const prefixMatches = Array.from(state.refs.entries())
-        .filter(([name]) => name.startsWith(tag))
-        .map(([name, object]) => ({ ref: `refs/tags/${name}`, object }))
-      if (prefixMatches.length > 0) {
-        res.statusCode = 200
-        res.end(JSON.stringify(prefixMatches))
-        return
-      }
-      res.statusCode = 404
-      res.end(JSON.stringify({ message: 'Not Found' }))
-      return
-    }
-    const tagObjPrefix = `/repos/${TEST_REPO}/git/tags/`
-    if (method === 'GET' && parsedUrl.pathname.startsWith(tagObjPrefix)) {
-      const sha = parsedUrl.pathname.slice(tagObjPrefix.length)
-      const tagObj = state.tagObjects.get(sha)
-      if (!tagObj) {
-        res.statusCode = 404
-        res.end(JSON.stringify({ message: 'Not Found' }))
-        return
-      }
-      res.statusCode = 200
-      res.end(JSON.stringify({ sha, object: tagObj }))
-      return
-    }
-    if (method === 'POST' && parsedUrl.pathname === `/repos/${TEST_REPO}/git/refs`) {
-      const payload = JSON.parse(body) as { ref: string; sha: string }
-      const tag = payload.ref.replace(/^refs\/tags\//, '')
-      if (state.refs.has(tag)) {
-        res.statusCode = 422
-        res.end(JSON.stringify({ message: 'Reference already exists' }))
-        return
-      }
-      state.refs.set(tag, { type: 'commit', sha: payload.sha })
-      state.createdRefs.push(payload)
-      res.statusCode = 201
-      res.end(JSON.stringify({ ref: payload.ref, object: { type: 'commit', sha: payload.sha } }))
-      return
-    }
-    if (method === 'GET' && parsedUrl.pathname === `/repos/${TEST_REPO}/releases`) {
-      const page = Number(parsedUrl.searchParams.get('page') ?? '1')
-      const perPage = state.pageSize ?? 100
-      const start = (page - 1) * perPage
-      const slice = state.releases.slice(start, start + perPage)
-      if (start + perPage < state.releases.length) {
-        res.setHeader(
-          'link',
-          `<${server.origin}/repos/${TEST_REPO}/releases?per_page=${perPage}&page=${page + 1}>; rel="next"`,
-        )
-      }
-      res.statusCode = 200
-      res.end(JSON.stringify(slice))
-      return
-    }
-    if (method === 'POST' && parsedUrl.pathname === `/repos/${TEST_REPO}/releases`) {
-      const payload = JSON.parse(body) as CreatedReleasePayload
-      nextReleaseId += 1
-      const created = {
-        id: nextReleaseId,
-        tag_name: payload.tag_name,
-        draft: payload.draft,
-        target_commitish: payload.target_commitish,
-      }
-      state.releases.push(created)
-      state.createdReleases.push(payload)
-      res.statusCode = 201
-      res.end(JSON.stringify(created))
-      return
-    }
-    res.statusCode = 404
-    res.end('Not found')
+    routeFakeGitHubRequest(state, server.origin, req, res, body)
   })
   return server
 }
@@ -212,6 +246,7 @@ function emptyGitHubState(pageSize?: number): FakeGitHubState {
     createdReleases: [],
     requests: [],
     pageSize,
+    nextReleaseId: 100,
   }
 }
 

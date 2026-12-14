@@ -63,7 +63,6 @@ export const GIT_OBJECT_TYPE = {
 } as const
 
 export const DIGEST_PREFIX = {
-  sha256: 'sha256:',
   sha512: 'sha512-',
 } as const
 
@@ -73,7 +72,6 @@ export const HASH_ALGORITHM = {
 } as const
 
 export const ACTION_INPUT = {
-  artifactId: 'artifact-id',
   expectedPackages: 'expected-packages',
   expectedCommit: 'expected-commit',
   expectedRepository: 'expected-repository',

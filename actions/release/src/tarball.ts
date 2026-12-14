@@ -139,19 +139,19 @@ function validateAndTrackEntry(entry: EntryData, state: ScanState, tarballPath: 
   if (entry.linkpath !== undefined) {
     throw new Error(`Tarball "${tarballPath}" contains linkpath on "${entry.path}".`)
   }
-  const kind = classifyEntryType(entry.type, entry.path, tarballPath)
-  const canonical = canonicalizeTarPath(entry.path, kind === 'directory', tarballPath)
-  recordUniquePath(canonical, kind === 'directory', state, tarballPath)
-  trackManifestEntry(canonical, kind === 'directory', state, tarballPath)
+  const isDirectory = isDirectoryEntry(entry.type, entry.path, tarballPath)
+  const canonical = canonicalizeTarPath(entry.path, isDirectory, tarballPath)
+  recordUniquePath(canonical, isDirectory, state, tarballPath)
+  trackManifestEntry(canonical, isDirectory, state, tarballPath)
 }
 
-function classifyEntryType(
+function isDirectoryEntry(
   entryType: EntryData['type'],
   entryPath: string,
   tarballPath: string,
-): 'file' | 'directory' {
-  if (entryType === TAR_ENTRY_TYPE.file || entryType === TAR_ENTRY_TYPE.oldFile) return 'file'
-  if (entryType === TAR_ENTRY_TYPE.directory) return 'directory'
+): boolean {
+  if (entryType === TAR_ENTRY_TYPE.file || entryType === TAR_ENTRY_TYPE.oldFile) return false
+  if (entryType === TAR_ENTRY_TYPE.directory) return true
   throw new Error(
     `Tarball "${tarballPath}" contains disallowed entry type "${entryType}" at "${entryPath}".`,
   )

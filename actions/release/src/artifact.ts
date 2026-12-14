@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { ArtifactClient } from '@actions/artifact'
-import { ARTIFACT_FILES, DIGEST_PREFIX, HASH_ALGORITHM, MANIFEST_VERSION } from './constants.ts'
+import { ARTIFACT_FILES, HASH_ALGORITHM, MANIFEST_VERSION } from './constants.ts'
 import { isRecord, parseStrictJsonObject } from './json.ts'
 import { inspectTarball } from './tarball.ts'
 import type {
@@ -26,7 +25,6 @@ import {
   sha512HexToIntegrity,
 } from './validate.ts'
 
-const ARTIFACT_DIGEST = new RegExp(`^${DIGEST_PREFIX.sha256}[0-9a-f]{64}$`)
 const CHECKSUM_LINE = /^([0-9a-f]{64})  ([^\s/\\]+)$/
 const MANIFEST_ROOT_KEYS = new Set(['version', 'repository', 'commit', 'packages'])
 const MANIFEST_PACKAGE_KEYS = new Set([
@@ -47,38 +45,6 @@ export interface ArtifactExpectation {
   readonly expectedRepository: string
 }
 
-export async function downloadVerifiedArtifact(
-  artifactId: number,
-  destDir: string,
-  client: Pick<ArtifactClient, 'listArtifacts' | 'downloadArtifact'>,
-): Promise<string> {
-  const { artifacts } = await client.listArtifacts({ latest: false })
-  const matches = artifacts.filter((item) => item.id === artifactId)
-  if (matches.length !== 1) {
-    throw new Error(
-      `Expected exactly one artifact with ID ${artifactId} in this workflow run, found ${matches.length}.`,
-    )
-  }
-  const artifact = matches[0]
-  if (
-    artifact === undefined ||
-    typeof artifact.digest !== 'string' ||
-    !ARTIFACT_DIGEST.test(artifact.digest)
-  ) {
-    throw new Error(`Artifact ${artifactId} is missing a valid sha256 metadata digest.`)
-  }
-  const downloaded = await client.downloadArtifact(artifactId, {
-    path: destDir,
-    expectedHash: artifact.digest,
-  })
-  if (downloaded.digestMismatch !== false) {
-    throw new Error(
-      `Artifact ${artifactId} failed digest verification (digestMismatch=${String(downloaded.digestMismatch)}).`,
-    )
-  }
-  return downloaded.downloadPath ?? destDir
-}
-
 /**
  * Validates the complete downloaded artifact directory before any npm write:
  * directory membership, strict manifest, SHA256SUMS, exact file sizes and digests,
@@ -88,22 +54,31 @@ export async function validateArtifactDirectory(
   artifactDir: string,
   expected: ArtifactExpectation,
 ): Promise<readonly VerifiedArtifactPackage[]> {
+  assertRealDirectory(artifactDir)
   const entries = readFlatRegularFiles(artifactDir)
   assertRequiredControlFiles(entries, artifactDir)
   const manifestText = readFileSync(join(artifactDir, ARTIFACT_FILES.manifest), 'utf8')
   const manifest = parseReleaseManifest(manifestText)
-  assertManifestMatchesExpectation(manifest, expected)
-  assertExactDirectoryMembership(entries, manifest.packages, artifactDir)
+  const ordered = matchAndOrderManifestPackages(manifest, expected)
+  assertExactDirectoryMembership(entries, ordered, artifactDir)
   const checksums = parseChecksums(
     readFileSync(join(artifactDir, ARTIFACT_FILES.checksums), 'utf8'),
   )
-  assertChecksumsMatchManifest(checksums, manifest.packages)
-  const ordered = orderByExpectedPlan(manifest.packages, expected.expectedPackages)
+  assertChecksumsMatchManifest(checksums, ordered)
   const verified: VerifiedArtifactPackage[] = []
   for (const pkg of ordered) {
     verified.push(await verifySingleArchive(artifactDir, pkg, expected))
   }
   return verified
+}
+
+function assertRealDirectory(artifactDir: string): void {
+  const stat = lstatSync(artifactDir, { throwIfNoEntry: false })
+  if (stat === undefined || stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(
+      `Artifact directory "${artifactDir}" does not exist or is not a real directory.`,
+    )
+  }
 }
 
 function readFlatRegularFiles(artifactDir: string): Set<string> {
@@ -196,10 +171,10 @@ function assertUniqueManifestEntry(
   seenTarballs.add(pkg.tarball)
 }
 
-function assertManifestMatchesExpectation(
+function matchAndOrderManifestPackages(
   manifest: ReleaseManifest,
   expected: ArtifactExpectation,
-): void {
+): readonly ManifestPackage[] {
   if (manifest.repository !== expected.expectedRepository) {
     throw new Error(
       `${ARTIFACT_FILES.manifest} repository "${manifest.repository}" does not match expected "${expected.expectedRepository}".`,
@@ -216,15 +191,15 @@ function assertManifestMatchesExpectation(
     )
   }
   const byName = new Map(manifest.packages.map((pkg) => [pkg.name, pkg]))
-  for (const planPkg of expected.expectedPackages) {
-    assertPackageMatchesPlan(byName.get(planPkg.name), planPkg)
-  }
+  return expected.expectedPackages.map((planPkg) =>
+    requireMatchingManifestPackage(byName.get(planPkg.name), planPkg),
+  )
 }
 
-function assertPackageMatchesPlan(
+function requireMatchingManifestPackage(
   actual: ManifestPackage | undefined,
   planPkg: ExpectedPackage,
-): void {
+): ManifestPackage {
   if (actual === undefined) {
     throw new Error(`${ARTIFACT_FILES.manifest} is missing expected package "${planPkg.name}".`)
   }
@@ -243,6 +218,7 @@ function assertPackageMatchesPlan(
       `${ARTIFACT_FILES.manifest} requireGitHead for "${planPkg.name}" is ${String(actual.requireGitHead)}, expected ${String(planPkg.requireGitHead)}.`,
     )
   }
+  return actual
 }
 
 function assertExactDirectoryMembership(
@@ -307,20 +283,6 @@ function assertChecksumsMatchManifest(
       )
     }
   }
-}
-
-function orderByExpectedPlan(
-  manifestPackages: readonly ManifestPackage[],
-  expectedPackages: readonly ExpectedPackage[],
-): readonly ManifestPackage[] {
-  const byName = new Map(manifestPackages.map((pkg) => [pkg.name, pkg]))
-  return expectedPackages.map((expectedPkg) => {
-    const found = byName.get(expectedPkg.name)
-    if (found === undefined) {
-      throw new Error(`Missing manifest package "${expectedPkg.name}".`)
-    }
-    return found
-  })
 }
 
 async function verifySingleArchive(

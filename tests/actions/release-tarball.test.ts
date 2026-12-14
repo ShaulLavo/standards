@@ -2,10 +2,7 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
-  downloadVerifiedArtifact,
-  validateArtifactDirectory,
-} from '../../actions/release/src/artifact.ts'
+import { validateArtifactDirectory } from '../../actions/release/src/artifact.ts'
 import { ARTIFACT_FILES } from '../../actions/release/src/constants.ts'
 import { inspectTarball } from '../../actions/release/src/tarball.ts'
 import {
@@ -229,26 +226,26 @@ describe('tarball streaming inspection', () => {
   })
 })
 
-describe('artifact download & directory validation', () => {
-  test('fails closed when artifact metadata digest is absent or download reports digestMismatch', async () => {
-    const dest = nextDir('dl')
-    await expect(
-      downloadVerifiedArtifact(42, dest, {
-        listArtifacts: async () => ({
-          artifacts: [{ id: 42, name: 'pack', size: 10 }],
-        }),
-        downloadArtifact: async () => ({ downloadPath: dest, digestMismatch: false }),
-      }),
-    ).rejects.toThrow(/missing a valid sha256 metadata digest/)
+describe('artifact directory validation', () => {
+  test('fails closed when artifact directory is missing or a symlink', async () => {
+    const pkg = buildPackageFixture({ name: '@acme/pkg-a', version: '1.0.0' })
+    const expected = {
+      expectedPackages: toExpectedPackages([pkg]),
+      expectedCommit: TEST_COMMIT,
+      expectedRepository: TEST_REPO,
+    }
+    const missingDir = join(scratch, 'does-not-exist')
+    await expect(validateArtifactDirectory(missingDir, expected)).rejects.toThrow(
+      /does not exist or is not a real directory/,
+    )
 
-    await expect(
-      downloadVerifiedArtifact(42, dest, {
-        listArtifacts: async () => ({
-          artifacts: [{ id: 42, name: 'pack', size: 10, digest: `sha256:${'a'.repeat(64)}` }],
-        }),
-        downloadArtifact: async () => ({ downloadPath: dest, digestMismatch: true }),
-      }),
-    ).rejects.toThrow(/digest verification/)
+    const realDir = nextDir('real-artifact')
+    writeArtifactFixture(realDir, [pkg])
+    const linkDir = join(nextDir('link-parent'), 'artifact-link')
+    symlinkSync(realDir, linkDir)
+    await expect(validateArtifactDirectory(linkDir, expected)).rejects.toThrow(
+      /not a real directory/,
+    )
   })
 
   test('rejects extra files, symlinks, corrupt checksums, altered bytes, and plan mismatches', async () => {

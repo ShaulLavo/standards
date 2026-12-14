@@ -2,9 +2,8 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DefaultArtifactClient, type ArtifactClient } from '@actions/artifact'
 import semver from 'semver'
-import { downloadVerifiedArtifact, validateArtifactDirectory } from './artifact.ts'
+import { validateArtifactDirectory } from './artifact.ts'
 import {
   DEFAULT_WORKFLOW_PATH,
   DEFAULT_WORKFLOW_REF,
@@ -27,8 +26,8 @@ import {
   assertValidStableVersion,
   assertValidWorkflowInput,
   normalizePackageDirectory,
-  parseArtifactId,
   requireBoolean,
+  requireString,
 } from './validate.ts'
 
 const EXPECTED_PACKAGE_KEYS = new Set(['name', 'version', 'directory', 'requireGitHead'])
@@ -38,7 +37,7 @@ const AMBIENT_NPM_CONFIG_KEY = /^npm_config_/i
 const STRIPPED_ENV_KEYS: ReadonlySet<string> = new Set(['NODE_AUTH_TOKEN', 'NPM_TOKEN'])
 
 export interface PublishInput {
-  readonly artifactId: string
+  readonly artifactDir: string
   readonly expectedPackagesJson: string
   readonly expectedCommit: string
   readonly expectedRepository: string
@@ -63,7 +62,6 @@ interface CommandResult {
 export type CommandRunner = (execution: CommandExecution) => CommandResult
 
 export interface PublishDependencies {
-  readonly artifactClient?: Pick<ArtifactClient, 'listArtifacts' | 'downloadArtifact'>
   readonly registry?: RegistryClientConfig
   readonly runCommand?: CommandRunner
   readonly baseEnv?: Readonly<Record<string, string | undefined>>
@@ -72,7 +70,7 @@ export interface PublishDependencies {
 }
 
 interface ParsedPublishInput {
-  readonly artifactId: number
+  readonly artifactDir: string
   readonly expectedPackages: readonly ExpectedPackage[]
   readonly expectedCommit: string
   readonly expectedRepository: string
@@ -83,7 +81,6 @@ interface ParsedPublishInput {
 
 interface IsolatedWorkspace {
   readonly workRoot: string
-  readonly artifactDir: string
   readonly emptyCwd: string
   readonly npmCacheDir: string
   readonly userConfigPath: string
@@ -102,16 +99,13 @@ export async function runPublish(
   const registryUrl = `${registryOrigin}/`
   const log = deps.log ?? (() => {})
 
-  verifyNpmVersion(npmBin, runCommand, baseEnv)
-  const workspace = createIsolatedWorkspace(registryOrigin, parsed.npmToken)
+  let workRoot: string | undefined
   try {
-    const artifactClient = deps.artifactClient ?? new DefaultArtifactClient()
-    const downloadedDir = await downloadVerifiedArtifact(
-      parsed.artifactId,
-      workspace.artifactDir,
-      artifactClient,
-    )
-    const verified = await validateArtifactDirectory(downloadedDir, {
+    workRoot = mkdtempSync(join(tmpdir(), 'release-publish-'))
+    const workspace = initializeIsolatedWorkspace(workRoot)
+    const npmEnv = buildIsolatedNpmEnv(baseEnv, workspace, registryUrl)
+    verifyNpmVersion(npmBin, runCommand, npmEnv, workspace.emptyCwd)
+    const verified = await validateArtifactDirectory(parsed.artifactDir, {
       expectedPackages: parsed.expectedPackages,
       expectedCommit: parsed.expectedCommit,
       expectedRepository: parsed.expectedRepository,
@@ -125,7 +119,10 @@ export async function runPublish(
     const preflights = await Promise.all(
       verified.map((pkg) => preflightPackage(pkg, expectation, deps.registry)),
     )
-    const npmEnv = buildIsolatedNpmEnv(baseEnv, workspace, registryUrl)
+    const hasMissing = preflights.some((entry) => entry.kind === 'missing')
+    if (hasMissing && parsed.npmToken.length > 0) {
+      writeScopedTokenConfig(workspace.userConfigPath, registryOrigin, parsed.npmToken)
+    }
     return submitPackages(verified, preflights, {
       npmBin,
       registryUrl,
@@ -135,12 +132,14 @@ export async function runPublish(
       log,
     })
   } finally {
-    rmSync(workspace.workRoot, { recursive: true, force: true })
+    if (workRoot !== undefined) {
+      rmSync(workRoot, { recursive: true, force: true })
+    }
   }
 }
 
 function parsePublishInput(input: PublishInput): ParsedPublishInput {
-  const artifactId = parseArtifactId(input.artifactId)
+  const artifactDir = requireString(input.artifactDir, 'artifact-dir')
   const expectedPackages = parseExpectedPackages(input.expectedPackagesJson)
   const expectedCommit = assertValidCommitSha(input.expectedCommit, 'expected-commit')
   const expectedRepository = assertValidRepository(input.expectedRepository, 'expected-repository')
@@ -156,7 +155,7 @@ function parsePublishInput(input: PublishInput): ParsedPublishInput {
     'workflow-ref',
   )
   return {
-    artifactId,
+    artifactDir,
     expectedPackages,
     expectedCommit,
     expectedRepository,
@@ -208,11 +207,12 @@ export function verifyNpmVersion(
   npmBin: string,
   runCommand: CommandRunner,
   env: Readonly<Record<string, string | undefined>>,
+  cwd: string = tmpdir(),
 ): string {
   const result = runCommand({
     command: npmBin,
     args: ['--version'],
-    cwd: tmpdir(),
+    cwd,
     env,
   })
   if (result.exitCode !== 0) {
@@ -230,21 +230,27 @@ export function verifyNpmVersion(
   return version
 }
 
-function createIsolatedWorkspace(registryOrigin: string, npmToken: string): IsolatedWorkspace {
-  const workRoot = mkdtempSync(join(tmpdir(), 'release-publish-'))
-  const artifactDir = join(workRoot, 'artifact')
+function initializeIsolatedWorkspace(workRoot: string): IsolatedWorkspace {
   const emptyCwd = join(workRoot, 'cwd')
   const npmCacheDir = join(workRoot, 'npm-cache')
   const userConfigPath = join(workRoot, 'user-npmrc')
   const globalConfigPath = join(workRoot, 'global-npmrc')
-  mkdirSync(artifactDir, { mode: DIR_MODE })
   mkdirSync(emptyCwd, { mode: DIR_MODE })
   mkdirSync(npmCacheDir, { mode: DIR_MODE })
-  const registryHost = new URL(registryOrigin).host
-  const userConfigBody = npmToken.length > 0 ? `//${registryHost}/:_authToken=${npmToken}\n` : ''
-  writeFileSync(userConfigPath, userConfigBody, { mode: SECRET_FILE_MODE })
+  writeFileSync(userConfigPath, '', { mode: SECRET_FILE_MODE })
   writeFileSync(globalConfigPath, '', { mode: SECRET_FILE_MODE })
-  return { workRoot, artifactDir, emptyCwd, npmCacheDir, userConfigPath, globalConfigPath }
+  return { workRoot, emptyCwd, npmCacheDir, userConfigPath, globalConfigPath }
+}
+
+function writeScopedTokenConfig(
+  userConfigPath: string,
+  registryOrigin: string,
+  npmToken: string,
+): void {
+  const registryHost = new URL(registryOrigin).host
+  writeFileSync(userConfigPath, `//${registryHost}/:_authToken=${npmToken}\n`, {
+    mode: SECRET_FILE_MODE,
+  })
 }
 
 function buildIsolatedNpmEnv(

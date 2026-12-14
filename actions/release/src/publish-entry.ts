@@ -18,9 +18,13 @@ async function main(): Promise<void> {
   if (npmToken.length > 0) {
     maskSecret(npmToken)
   }
+  const artifactDir = process.env.ARTIFACT_DIR?.trim() ?? ''
+  if (artifactDir.length === 0) {
+    throw new Error('Missing required ARTIFACT_DIR environment variable.')
+  }
   const published = await runPublish(
     {
-      artifactId: readActionInput(ACTION_INPUT.artifactId, { required: true }),
+      artifactDir,
       expectedPackagesJson: readActionInput(ACTION_INPUT.expectedPackages, { required: true }),
       expectedCommit: readActionInput(ACTION_INPUT.expectedCommit, { required: true }),
       expectedRepository: readActionInput(ACTION_INPUT.expectedRepository, { required: true }),
