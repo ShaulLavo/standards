@@ -102,7 +102,7 @@ export function diff(root: string, base: Tree, from: string, to?: string) {
   const files = new Map(base.files)
   for (let i = 0; i < fields.length; i += 2) {
     const path = fields[i + 1]
-    const match = /^:(\d{6}) (\d{6}) [a-f0-9]{40} ([a-f0-9]{40}) [AMD]$/.exec(fields[i] ?? '')
+    const match = /^:(\d{6}) (\d{6}) [a-f0-9]{40} ([a-f0-9]{40}) [AMDT]$/.exec(fields[i] ?? '')
     if (!path || !match?.[2]) throw new GateError(`Unexpected Git change at ${path}.`)
     changed.add(path)
     if (match[2] === MODE.missing) files.delete(path)

@@ -1,4 +1,4 @@
-import { parseArgs } from 'node:util'
+import { parseArgs, type ParseArgsOptionsConfig } from 'node:util'
 import { GateError } from '../gate.ts'
 import { validateRepo } from '../merge/github.ts'
 import { commit, git, HEAD, parents } from './git.ts'
@@ -16,28 +16,34 @@ export function required(value: string | undefined, label: string) {
   return value
 }
 
-export function options(args: readonly string[]) {
-  const { values, tokens } = parseArgs({
-    tokens: true,
-    args,
-    options: {
-      base: STRING,
-      head: STRING,
-      'working-tree': BOOL,
-      json: BOOL,
-      'ci-proof': BOOL,
-      repo: STRING,
-      event: STRING,
-      'pr-head': STRING,
-      before: STRING,
-      'wait-ci': BOOL,
-      'timeout-seconds': STRING,
-    },
-  })
+function flags<const T extends ParseArgsOptionsConfig>(args: readonly string[], options: T) {
+  const { values, tokens } = parseArgs({ args, options, tokens: true })
   const keys = tokens.filter((t) => t.kind === 'option').map((t) => t.name)
-  if (new Set(keys).size !== keys.length)
-    throw new GateError('Duplicate release verification option.')
+  if (new Set(keys).size !== keys.length) throw new GateError('Duplicate release option.')
+  return values
+}
+
+export function manifestOptions(args: readonly string[]) {
+  return flags(args, { dir: STRING, out: STRING, repo: STRING, commit: STRING, json: BOOL })
+}
+
+export function options(args: readonly string[]) {
+  const values = flags(args, {
+    base: STRING,
+    head: STRING,
+    'working-tree': BOOL,
+    json: BOOL,
+    'ci-proof': BOOL,
+    repo: STRING,
+    event: STRING,
+    'pr-head': STRING,
+    before: STRING,
+    'wait-ci': BOOL,
+    'timeout-seconds': STRING,
+  })
   const wait = values['wait-ci'] ?? false
+  if (values.event === EVENT.pr && (wait || values.before !== undefined))
+    throw new GateError('--wait-ci and --before are invalid for pull_request.')
   const proof = wait || values['ci-proof'] === true
   const seconds = Number(values['timeout-seconds'] ?? (wait ? WAIT_SECONDS : PROOF_SECONDS))
   if (!Number.isSafeInteger(seconds) || seconds <= 0)
@@ -66,7 +72,7 @@ export function range(root: string, { values, proof, wait }: Options) {
   if (!base || history.length > 2 || (values.base && values.base !== base))
     throw new Finding('Expected the actual first parent.')
   if (event === EVENT.pr) {
-    if (wait || values.before || !second || second !== required(values['pr-head'], 'pr-head'))
+    if (!second || second !== required(values['pr-head'], 'pr-head'))
       throw new Finding('Expected a two-parent merge matching --pr-head.')
     return { base, head }
   }

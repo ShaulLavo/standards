@@ -6,7 +6,7 @@ import { commit, diff, git, parents, snapshot } from '../release/git.ts'
 import { github } from '../release/github.ts'
 import { manifests, policyFrom } from '../release/inputs.ts'
 import { writeManifest } from '../release/manifest.ts'
-import { options, range, required } from '../release/options.ts'
+import { manifestOptions, options, range, required } from '../release/options.ts'
 import { releasePlan, type Plan } from '../release/plan.ts'
 import { prepare } from '../release/prepare.ts'
 import { Finding, verify, versionChanged } from '../release/verify.ts'
@@ -54,15 +54,12 @@ async function check(root: string, args: readonly string[], result: Result) {
 }
 
 function manifest(root: string, cwd: string, args: readonly string[]) {
-  const string = { type: 'string' } as const
-  const { values } = parseArgs({
-    args,
-    options: { dir: string, out: string, repo: string, commit: string, json: { type: 'boolean' } },
-  })
+  const values = manifestOptions(args)
   const repository = validateRepo(required(values.repo, 'repo'))
   const sha = commit(root, required(values.commit, 'commit'))
-  const [parent] = parents(root, sha)
-  if (!parent) throw new GateError('Missing release parent.')
+  const history = parents(root, sha)
+  const [parent] = history
+  if (!parent || history.length > 2) throw new GateError('Expected one or two release parents.')
   const base = snapshot(root, parent)
   const plan = releasePlan(base, policyFrom(base))
   const { head, changed } = diff(root, base, parent, sha)

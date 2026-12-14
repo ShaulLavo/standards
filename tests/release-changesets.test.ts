@@ -62,6 +62,10 @@ test('the locked CLI agrees on fixed expansion, consumed empty changesets, ignor
 test('preparation rejects prereleases, forbidden intent and empty plans before calling the CLI', () => {
   const changes = [
     { extra: { '.changeset/pre.json': '{}' }, message: 'Prereleases' },
+    {
+      extra: { 'package.json': { workspaces: ['!p/ignored/'] } },
+      message: 'positive workspace pattern',
+    },
     { extra: { '.changeset/one.md': '---\nfirst: minor\n---\n' }, message: 'Forbidden minor' },
     { extra: { '.changeset/one.md': '---\n---\n' }, message: 'zero version bumps' },
     {
@@ -102,6 +106,8 @@ test('Bun lock permits matching workspace edits and preserves omitted root versi
   }
   const r = repo({
     ...files,
+    'package.json': { ...files['package.json'], workspaces: ['p/*/', '!p/excluded/'] },
+    'p/excluded/package.json': first,
     'standards.json': { release: { ...policy, lockfile: 'bun.lock' } },
     'bun.lock': lock,
   })

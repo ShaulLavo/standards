@@ -1,7 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
-import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs'
+import { chmodSync, readFileSync, symlinkSync, unlinkSync } from 'node:fs'
 import { parseRelease } from '../src/config/release.ts'
 import { options, range } from '../src/release/options.ts'
 import { pkg, policy, repo, cleanup } from './release-helpers.ts'
@@ -117,6 +116,9 @@ test('merge verification uses the actual main parent, checks the PR head and bin
   const args = ['--repo', 'org/project', '--ci-proof', '--head', head]
   const pr = args.concat('--event', 'pull_request', '--pr-head')
   expect(range(r.root, options(pr.concat(topic)))).toEqual({ base, head })
+  for (const flags of [['--wait-ci'], ['--before', base]]) {
+    expect(r.run(2, 'verify', ...pr.concat(topic, flags)).diagnostics[0]).toContain('pull_request')
+  }
   expect(() => range(r.root, options(pr.concat(base)))).toThrow('two-parent')
   expect(() => range(r.root, options(args.concat('--event', 'push', '--before', r.base)))).toThrow(
     'one first-parent',
@@ -132,12 +134,23 @@ test('merge verification uses the actual main parent, checks the PR head and bin
     headCommit: head,
     versionChanged: true,
   })
-  mkdirSync(r.path('pack'))
-  execFileSync('npm', ['pack', '--ignore-scripts', '--silent', '--pack-destination', 'pack'], {
-    cwd: r.root,
-    stdio: 'pipe',
-  })
-  r.run(0, 'manifest', '--dir', 'pack', '--commit', head, '--repo', 'org/project')
+  r.pack()
+  const pack = ['manifest', '--dir', 'pack', '--repo', 'org/project', '--commit']
+  const octopus = r.git(
+    'commit-tree',
+    'HEAD^{tree}',
+    '-p',
+    base,
+    '-p',
+    topic,
+    '-p',
+    r.base,
+    '-m',
+    'octopus',
+  )
+  expect(r.run(2, ...pack.concat(octopus)).diagnostics[0]).toContain('parent')
+  expect(r.run(2, ...pack.concat(head, '--commit', head)).diagnostics[0]).toContain('Duplicate')
+  r.run(0, ...pack.concat(head))
   const tarball = 'sample-0.2.21.tgz'
   const bytes = readFileSync(r.path('pack/' + tarball))
   const sha256 = createHash('sha256').update(bytes).digest('hex')
@@ -164,8 +177,9 @@ test('merge verification uses the actual main parent, checks the PR head and bin
 }, 30000)
 
 test('a push without a version change skips qualification before contacting GitHub', () => {
-  const r = repo(files)
-  r.write('other', 'ordinary edit')
+  const r = repo({ ...files, other: 'ordinary file' })
+  unlinkSync(r.path('other'))
+  symlinkSync('package.json', r.path('other'))
   const head = r.commit()
   const result = r.run(
     0,

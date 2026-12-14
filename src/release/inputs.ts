@@ -48,8 +48,12 @@ function matcher(workspaces: unknown) {
     !patterns.every((s): s is string => typeof s === 'string' && s.length > 0)
   )
     throw new GateError('Expected workspace patterns in package.json.')
-  const include = patterns.filter((s) => !s.startsWith('!'))
-  const ignore = patterns.filter((s) => s.startsWith('!')).map((s) => s.slice(1))
+  const normalized = patterns.map((pattern) => pattern.replace(/\/+$/, ''))
+  if (normalized.some((pattern) => !pattern || pattern === '!'))
+    throw new GateError('Empty workspace pattern in package.json.')
+  const include = normalized.filter((s) => !s.startsWith('!'))
+  if (!include.length) throw new GateError('Expected a positive workspace pattern in package.json.')
+  const ignore = normalized.filter((s) => s.startsWith('!')).map((s) => s.slice(1))
   return picomatch(include, { ignore })
 }
 

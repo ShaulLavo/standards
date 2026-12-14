@@ -30,21 +30,27 @@ function verifyManifest(head: Tree, path: string, plan: Plan, changed: Set<strin
   changed.delete(path)
 }
 
+function releaseOwned(path: string, plan: Plan) {
+  if (plan.inputs.has(path) || plan.synced.has(path) || plan.logs.has(path)) return true
+  return path === plan.policy.lockfile || path === STANDARDS_FILE || path.startsWith('.changeset/')
+}
+
 function verifyChangesets(head: Tree, plan: Plan, changed: Set<string>) {
   for (const path of plan.changes?.consumed ?? []) {
     if (head.files.has(path)) throw new Finding(`Expected deletion of ${path}.`)
     changed.delete(path)
   }
   for (const path of changed) {
-    if (path.startsWith('.changeset/') || path === STANDARDS_FILE || plan.inputs.has(path))
-      throw new Finding(`Unexpected change at ${path}.`)
+    if (releaseOwned(path, plan)) throw new Finding(`Unexpected change at ${path}.`)
   }
 }
 
 /** Remaining paths require full CI. They cannot relax the plan or its identity checks. */
 export function verify(base: Tree, head: Tree, paths: Set<string>, plan: Plan) {
   const changed = new Set(paths)
-  for (const path of changed) checkModes(base, head, path)
+  for (const path of changed) {
+    if (releaseOwned(path, plan)) checkModes(base, head, path)
+  }
   for (const path of plan.inputs.keys()) verifyManifest(head, path, plan, changed)
   if (plan.lock) {
     same(json(head.read(LOCK), LOCK), plan.lock, LOCK)

@@ -40,6 +40,13 @@ export function repo(files: Record<string, unknown>) {
     git('commit', '--quiet', '--no-gpg-sign', '-m', 'fixture')
     return git('rev-parse', 'HEAD')
   }
+  function pack() {
+    mkdirSync(path('pack'))
+    execFileSync('npm', ['pack', '--ignore-scripts', '--silent', '--pack-destination', 'pack'], {
+      cwd: root,
+      stdio: 'pipe',
+    })
+  }
   function run(exit: number, ...args: string[]) {
     const cmd = ['node', join(import.meta.dir, '../dist/cli.js'), 'release']
     const result = Bun.spawnSync(cmd.concat(args, '--json'), { cwd: root })
@@ -54,5 +61,5 @@ export function repo(files: Record<string, unknown>) {
   git('config', 'user.name', 'Fixture')
   for (const [name, data] of Object.entries(files)) write(name, data)
   const base = commit()
-  return { root, path, read, git, write, commit, run, base }
+  return { root, path, read, git, write, commit, pack, run, base }
 }

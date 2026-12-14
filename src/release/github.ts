@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { Policy } from '../config/release.ts'
+import { envSetting } from '../env.ts'
 import { isRecord } from '../files.ts'
 import { GateError, isCount } from '../gate.ts'
 import { json } from './inputs.ts'
@@ -19,7 +20,7 @@ type Row = Record<string, unknown>
 type CI = Policy['ci']
 
 async function request(url: URL, timeout: number) {
-  const token = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN
+  const token = envSetting('GH_TOKEN') ?? envSetting('GITHUB_TOKEN')
   const headers = new Headers({ accept: 'application/vnd.github+json' })
   if (token) headers.set('authorization', `Bearer ${token}`)
   const response = await fetch(url, {
@@ -53,17 +54,12 @@ function successful(row: Row) {
 }
 
 function checkJob(jobs: Row[], run: Row, ci: CI) {
-  const job = one(
-    jobs.filter((j) => j.name === ci.requiredJob),
-    'required job',
-  )
-  if (
-    job.run_id !== run.id ||
-    job.run_attempt !== run.run_attempt ||
-    job.head_sha !== run.head_sha ||
-    !successful(job)
-  )
-    throw new Finding('Required job did not succeed on the matching attempt.')
+  const matches = jobs.filter((j) => j.name === ci.requiredJob)
+  if (!matches.length) throw new Finding('Missing required job.')
+  const job = one(matches, 'required job')
+  if (job.run_id !== run.id || job.run_attempt !== run.run_attempt || job.head_sha !== run.head_sha)
+    throw new GateError('Required job does not belong to the matching attempt.')
+  if (!successful(job)) throw new Finding('Required job did not succeed on the matching attempt.')
   const markers = rows(job.steps, 'steps').filter((step) => step.name === ci.fullRunStep)
   if (markers.length === 0) return undefined
   const step = one(markers, 'full CI marker')
@@ -118,7 +114,12 @@ export function github(
       head_sha: sha,
     })
     if (!result.length) return
-    const run = one(result, 'main push run')
+    for (const run of result) checkIdentity(run, workflow, sha)
+    if (result.length > 1) throw new Finding('Expected exactly one GitHub main push run.')
+    return result[0]
+  }
+
+  function checkIdentity(run: Row, workflow: number, sha: string) {
     if (
       !isRecord(run.repository) ||
       run.repository.full_name !== repository ||
@@ -128,7 +129,6 @@ export function github(
       throw new GateError('GitHub workflow identity mismatch.')
     if (run.head_branch !== MAIN || run.event !== EVENT.push || run.head_sha !== sha)
       throw new GateError('GitHub push identity mismatch.')
-    return run
   }
 
   async function proof(workflow: number, sha: string, wait: boolean) {
@@ -154,6 +154,16 @@ export function github(
     return { workflow, sha, runId, attempt, full }
   }
 
+  // Only the initial parent lookup is optional. A shortcut recheck must prove it again.
+  async function initialParent(workflow: number, sha: string, wait: boolean) {
+    try {
+      return await proof(workflow, sha, false)
+    } catch (error) {
+      if (wait && error instanceof Finding) return undefined
+      throw error
+    }
+  }
+
   return async (base: string, head: string, structural: boolean, wait: boolean) => {
     const workflows = await list(PAGE.workflows, PAGE.workflows)
     const workflow = id(
@@ -163,7 +173,7 @@ export function github(
       ).id,
     )
     if (structural) {
-      const parent = await proof(workflow, base, false)
+      const parent = await initialParent(workflow, base, wait)
       if (parent?.full) return { eligible: true, ciProof: { parent } }
     }
     if (!wait) throw new Finding('No successful full main CI proof for the parent.')

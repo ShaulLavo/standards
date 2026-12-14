@@ -1,6 +1,11 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
+import { chmodSync, symlinkSync } from 'node:fs'
+import { join } from 'node:path'
 import { github } from '../src/release/github.ts'
-import { ci } from './release-helpers.ts'
+import { ci, cleanup, policy, repo } from './release-helpers.ts'
+
+afterEach(cleanup)
 
 const repository = 'org/project'
 const base = 'a'.repeat(40)
@@ -42,6 +47,7 @@ function pages(...responses: unknown[]) {
   async function get(url: URL) {
     calls.push(url.pathname + url.search)
     const next = responses.shift()
+    if (next instanceof Error) throw next
     if (!next) throw new Error('Unexpected request: ' + url.pathname)
     return next as Record<string, unknown>
   }
@@ -180,3 +186,113 @@ test('all workflow pages are checked before choosing a path', async () => {
   )
   expect(api.calls[1]).toContain('page=2')
 })
+
+test('unproven parent jobs, markers and ambiguous runs fall back only during qualification', async () => {
+  for (const responses of [
+    [parent, jobs()],
+    [parent, jobs({ ...job(base), conclusion: 'skipped' })],
+    [parent, jobs({ ...job(base), conclusion: 'failure' })],
+    [parent, jobs({ ...job(base), steps: [{ ...marker, conclusion: 'failure' }] })],
+    [parent, jobs({ ...job(base), steps: [{ ...marker, conclusion: 'skipped' }] }), parent],
+    [runs(run(base), { ...run(base), id: 999 })],
+  ]) {
+    const fast = pages(workflows, ...responses)
+    await expect(
+      github(repository, ci, timeout, fast.get)(base, head, true, false),
+    ).rejects.toThrow(/required job|full CI marker|full main CI|main push run/i)
+    const api = pages(workflows, ...responses, current, jobs(job(head)), current)
+    const result = await github(repository, ci, timeout, api.get)(base, head, true, true)
+    expect(result).toMatchObject({
+      eligible: false,
+      ciProof: { current: { sha: head, full: true } },
+    })
+  }
+})
+
+test('qualification cannot waive malformed evidence, mismatched identities or a failed shortcut recheck', async () => {
+  const forged = { ...run(base), workflow_id: 9 }
+  for (const [responses, reason] of [
+    [[new Error('transport failed')], 'transport failed'],
+    [[{}], 'Invalid GitHub'],
+    [[{ ...parent, total_count: 2 }], 'pagination'],
+    [[runs(forged)], 'workflow identity'],
+    [[runs(run(base), { ...forged, id: 999 })], 'workflow identity'],
+    [[parent, jobs({ ...job(base), run_attempt: 1 })], 'matching attempt'],
+    [[runs(), current, jobs()], 'required job'],
+    [
+      [
+        runs(),
+        current,
+        jobs({ ...job(head), steps: [{ ...marker, conclusion: 'skipped' }] }),
+        current,
+        parent,
+        jobs(),
+      ],
+      'required job',
+    ],
+  ] as const) {
+    const api = pages(workflows, ...responses, current, jobs(job(head)), current)
+    await expect(github(repository, ci, timeout, api.get)(base, head, true, true)).rejects.toThrow(
+      reason,
+    )
+  }
+})
+
+test('a release with an executable and symlink needs full head CI and can still produce a manifest', () => {
+  const r = repo({
+    'standards.json': { release: policy },
+    'package.json': { name: 'sample', version: '0.2.20' },
+    'version.txt': 'v0.2.20',
+  })
+  r.run(0, 'prepare')
+  r.write('tool', '#!/bin/sh\n')
+  chmodSync(r.path('tool'), 0o755)
+  expect(r.run(1, 'verify', '--working-tree').eligible).toBe(false)
+  symlinkSync('tool', r.path('link'))
+  const sha = r.commit()
+  const args = [
+    'verify',
+    '--repo',
+    repository,
+    '--event',
+    'push',
+    '--head',
+    sha,
+    '--before',
+    r.base,
+  ]
+  expect(r.run(1, ...args.concat('--ci-proof'))).toMatchObject({
+    eligible: false,
+    versionChanged: true,
+  })
+  const push = runs(run(sha))
+  const responses = [workflows, push, jobs(job(sha)), push]
+  r.write(
+    'api.mjs',
+    `const pages=${JSON.stringify(responses)}
+globalThis.fetch=async (url,{headers})=>{
+  if(headers.get('authorization')!=='Bearer fixture') throw Error('Wrong token')
+  if(url.pathname.endsWith('/runs') && url.searchParams.get('head_sha')!=='${sha}') throw Error('Wrong SHA')
+  return Response.json(pages.shift())
+}`,
+  )
+  const cmd = ['--import', './api.mjs', join(import.meta.dir, '../dist/cli.js'), 'release'].concat(
+    args,
+    '--wait-ci',
+    '--json',
+  )
+  const output = execFileSync('node', cmd, {
+    cwd: r.root,
+    encoding: 'utf8',
+    env: { ...process.env, GH_TOKEN: '', GITHUB_TOKEN: 'fixture' },
+  })
+  expect(JSON.parse(output)).toMatchObject({
+    verdict: 'pass',
+    eligible: false,
+    ciProof: { current: { sha, full: true } },
+  })
+  r.pack()
+  expect(r.run(0, 'manifest', '--dir', 'pack', '--commit', sha, '--repo', repository).commit).toBe(
+    sha,
+  )
+}, 30000)
