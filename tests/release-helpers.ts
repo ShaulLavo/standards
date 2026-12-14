@@ -1,4 +1,4 @@
-import { afterEach, expect } from 'bun:test'
+import { expect } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -17,9 +17,9 @@ export const policy = {
   tags: { format: 'v', extraPrefixes: ['go/v'] },
 }
 const scratch: string[] = []
-afterEach(() => {
+export function cleanup() {
   for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true })
-})
+}
 
 export function repo(files: Record<string, unknown>) {
   const root = mkdtempSync(join(tmpdir(), 'standards-release-'))

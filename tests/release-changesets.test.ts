@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, rmSync, symlinkSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { ci, repo } from './release-helpers.ts'
+import { ci, repo, cleanup } from './release-helpers.ts'
+
+afterEach(cleanup)
 
 const names = ['first', 'second']
 const packages = names.map((name) => ({

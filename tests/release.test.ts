@@ -1,10 +1,12 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs'
 import { parseRelease } from '../src/config/release.ts'
 import { options, range } from '../src/release/options.ts'
-import { pkg, policy, repo } from './release-helpers.ts'
+import { pkg, policy, repo, cleanup } from './release-helpers.ts'
+
+afterEach(cleanup)
 
 const manifest = {
   name: 'sample',
@@ -73,6 +75,12 @@ test('prepare audits a clean checkout and verifies exact sync bytes including CR
   const noToken = repo({ ...files, 'version.txt': '0.2.20+build' })
   expect(noToken.run(2, 'prepare').diagnostics[0]).toContain('No complete')
   expect(noToken.git('status', '--porcelain')).toBe('')
+  const missing = repo({
+    ...files,
+    'standards.json': { release: { ...policy, lockfile: 'bun.lock' } },
+  })
+  expect(missing.run(2, 'prepare').diagnostics[0]).toContain('Missing bun.lock')
+  expect(missing.git('status', '--porcelain')).toBe('')
 })
 
 test('working tree rejects script, dependency, version, key, mode, link and policy drift', () => {
@@ -154,3 +162,30 @@ test('merge verification uses the actual main parent, checks the PR head and bin
     ],
   })
 }, 30000)
+
+test('a push without a version change skips qualification before contacting GitHub', () => {
+  const r = repo(files)
+  r.write('other', 'ordinary edit')
+  const head = r.commit()
+  const result = r.run(
+    0,
+    'verify',
+    '--repo',
+    'org/project',
+    '--wait-ci',
+    '--event',
+    'push',
+    '--before',
+    r.base,
+    '--head',
+    head,
+  )
+  expect(result).toMatchObject({
+    verdict: 'pass',
+    eligible: false,
+    versionChanged: false,
+    packages: [],
+    ciProof: null,
+  })
+  expect(() => options(['--head', head, '--head', r.base])).toThrow('Duplicate')
+})

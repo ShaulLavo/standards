@@ -17,7 +17,8 @@ export function required(value: string | undefined, label: string) {
 }
 
 export function options(args: readonly string[]) {
-  const { values } = parseArgs({
+  const { values, tokens } = parseArgs({
+    tokens: true,
     args,
     options: {
       base: STRING,
@@ -33,6 +34,9 @@ export function options(args: readonly string[]) {
       'timeout-seconds': STRING,
     },
   })
+  const keys = tokens.filter((t) => t.kind === 'option').map((t) => t.name)
+  if (new Set(keys).size !== keys.length)
+    throw new GateError('Duplicate release verification option.')
   const wait = values['wait-ci'] ?? false
   const proof = wait || values['ci-proof'] === true
   const seconds = Number(values['timeout-seconds'] ?? (wait ? WAIT_SECONDS : PROOF_SECONDS))

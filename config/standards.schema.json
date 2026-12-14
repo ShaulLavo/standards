@@ -30,13 +30,13 @@
               "path": {
                 "type": "string",
                 "minLength": 1,
-                "pattern": "^([\\w.@+-]+/)*package\\.json$",
+                "pattern": "^(?!.*\\.(?:/|$))(?!(?:.*/)?\\.git(?:/|$))([\\w.@+-]+/)*package\\.json$",
                 "description": "Exact root-relative package.json path."
               },
               "changelog": {
                 "type": "string",
                 "minLength": 1,
-                "pattern": "^([\\w.@+-]+/)*[\\w.@+-]+\\.md$"
+                "pattern": "^(?!.*\\.(?:/|$))(?!(?:.*/)?\\.git(?:/|$))([\\w.@+-]+/)*[\\w.@+-]+\\.md$"
               },
               "versionSync": {
                 "type": "array",
@@ -44,7 +44,7 @@
                 "items": {
                   "type": "string",
                   "minLength": 1,
-                  "pattern": "^(?:(?!\\.{1,2}/)[\\w.@+-]+/)*[\\w.@+-]+$"
+                  "pattern": "^(?!.*\\.(?:/|$))(?!(?:.*/)?\\.git(?:/|$))(?:(?!\\.{1,2}/)[\\w.@+-]+/)*[\\w.@+-]+$"
                 }
               },
               "requireGitHead": { "type": "boolean" },
@@ -80,7 +80,7 @@
               "items": {
                 "type": "string",
                 "minLength": 1,
-                "pattern": "^(?:(?!\\.{1,2}/)[\\w.@+-]+/)*[\\w.@+-]+$"
+                "pattern": "^(?!.*\\.(?:/|$))(?!(?:.*/)?\\.git(?:/|$))(?:(?!\\.{1,2}/)[\\w.@+-]+/)*[\\w.@+-]+$"
               }
             }
           }

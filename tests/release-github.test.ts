@@ -134,9 +134,18 @@ test('fallback waits through creation and queueing, requires full CI for extra p
     github(repository, ci, timeout, failed.get)(base, head, false, true),
   ).rejects.toThrow('Main CI failed')
   const expired = pages(workflows, queued)
-  await expect(github(repository, ci, 1, expired.get)(base, head, false, true)).rejects.toThrow(
-    'Timed out',
+  let clock = 0
+  const deadline = github(
+    repository,
+    ci,
+    timeout,
+    expired.get,
+    async () => {
+      clock += timeout
+    },
+    () => clock,
   )
+  await expect(deadline(base, head, false, true)).rejects.toThrow('Timed out')
 })
 
 test('fallback rechecks the parent if selection saw it turn green and took the shortcut', async () => {
@@ -144,8 +153,30 @@ test('fallback rechecks the parent if selection saw it turn green and took the s
   const api = pages(workflows, runs(), current, fast, current, parent, jobs(job(base)), parent)
   const result = await github(repository, ci, timeout, api.get)(base, head, true, true)
   expect(result.ciProof).toMatchObject({ parent: { full: true }, current: { full: false } })
+  const absent = pages(workflows, runs(), current, jobs({ ...job(head), steps: [] }), current)
+  await expect(github(repository, ci, timeout, absent.get)(base, head, true, true)).rejects.toThrow(
+    'lacks a full-run marker',
+  )
   const missing = pages(workflows, current, fast, current)
   await expect(
     github(repository, ci, timeout, missing.get)(base, head, false, true),
   ).rejects.toThrow('Cannot establish')
+})
+
+test('all workflow pages are checked before choosing a path', async () => {
+  const rest = Array.from({ length: 100 }, (_, i) => ({
+    id: i + 100,
+    path: `.github/workflows/build-${i}.yml`,
+  }))
+  const api = pages(
+    { total_count: 101, workflows: rest },
+    { total_count: 101, workflows: [workflow] },
+    parent,
+    jobs(job(base)),
+    parent,
+  )
+  expect((await github(repository, ci, timeout, api.get)(base, head, true, false)).eligible).toBe(
+    true,
+  )
+  expect(api.calls[1]).toContain('page=2')
 })

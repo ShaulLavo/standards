@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -32,8 +32,12 @@ function changeset(root: string, bin: string, ...args: string[]) {
   }
 }
 
+const CLI = '@changesets/cli'
+
 function audit(root: string, plan: ReleasePlan) {
-  const cli = findInstalled('@changesets/cli', root)
+  const cli = existsSync(join(root, 'node_modules', CLI, 'package.json'))
+    ? findInstalled(CLI, root)
+    : undefined
   if (!cli) throw new GateError('Install the locked @changesets/cli in this workspace.')
   const bin = binPath(cli, 'changeset')
   const dir = mkdtempSync(join(tmpdir(), 'standards-changesets-'))

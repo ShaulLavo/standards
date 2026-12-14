@@ -6,9 +6,8 @@ import { GateError } from '../gate.ts'
 import { changesets, NONE, patchOnly, type Changes } from './changesets.ts'
 import type { Tree } from './git.ts'
 import { manifests, stable, type Manifests } from './inputs.ts'
+import { expectedLock, PEERS, RANGES } from './lock.ts'
 
-const PEERS = 'peerDependencies'
-export const RANGES = ['dependencies', 'devDependencies', 'optionalDependencies', PEERS]
 const WORKSPACE = 'workspace:'
 const RANGE = /^(workspace:)?(\^|~|>=|<=|>|<|=)?(\d+\.\d+\.\d+)$/
 
@@ -111,6 +110,8 @@ export function releasePlan(base: Tree, policy: Policy, inputs = manifests(base)
   const changes =
     policy.versioning === VERSIONING.changesets ? changesets(base, policy, inputs) : undefined
   const packages = releasePackages(policy, inputs, changes)
+  const overlap = policy.packages.flatMap((pkg) => pkg.versionSync).find((path) => inputs.has(path))
+  if (overlap) throw new GateError(`Sync path overlaps workspace manifest ${overlap}.`)
   const expected = structuredClone(inputs)
   const synced = new Map<string, string>()
   const logs = new Set<string>()
@@ -127,9 +128,11 @@ export function releasePlan(base: Tree, policy: Policy, inputs = manifests(base)
   for (const pkg of policy.packages) {
     const bump = packages.find((p) => p.name === pkg.name)
     if (!bump) continue
+    if (pkg.changelog && base.files.has(pkg.changelog)) base.read(pkg.changelog)
     if (pkg.changelog) logs.add(pkg.changelog)
     for (const path of pkg.versionSync) synced.set(path, sync(base.read(path), bump, path))
   }
-  return { policy, packages, inputs, expected, synced, logs, changes }
+  const lock = policy.lockfile ? expectedLock(base, inputs, expected) : undefined
+  return { policy, packages, inputs, expected, synced, logs, changes, lock }
 }
 export type Plan = ReturnType<typeof releasePlan>

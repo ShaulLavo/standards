@@ -54,6 +54,7 @@ export function changesets(base: Tree, policy: Policy, manifests: Manifests) {
   const packages = workspace(manifests)
   const parsed = validateConfig(json(base.read(CONFIG), CONFIG), packages)
   if (parsed.errors) throw new GateError(parsed.errors.join('\n'))
+  if (parsed.warnings.length) throw new GateError(parsed.warnings.join('\n'))
   const { config } = parsed
   if (config.commit)
     throw new GateError('Disable automatic Changesets commits before preparing a release.')

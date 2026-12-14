@@ -65,7 +65,7 @@ function checkJob(jobs: Row[], run: Row, ci: CI) {
   )
     throw new Finding('Required job did not succeed on the matching attempt.')
   const markers = rows(job.steps, 'steps').filter((step) => step.name === ci.fullRunStep)
-  if (markers.length === 0) return false
+  if (markers.length === 0) return undefined
   const step = one(markers, 'full CI marker')
   if (step.status === COMPLETE && step.conclusion === SKIPPED) return false
   if (!successful(step)) throw new Finding('Full CI marker did not succeed.')
@@ -78,10 +78,11 @@ export function github(
   timeoutMs: number,
   get = request,
   pause: (ms: number) => Promise<void> = sleep,
+  now = Date.now,
 ) {
-  const deadline = Date.now() + timeoutMs
+  const deadline = now() + timeoutMs
   function remaining() {
-    const left = deadline - Date.now()
+    const left = deadline - now()
     if (left <= 0) throw new GateError('Timed out waiting for main CI.')
     return left
   }
@@ -168,6 +169,7 @@ export function github(
     if (!wait) throw new Finding('No successful full main CI proof for the parent.')
     const current = await proof(workflow, head, true)
     if (!current) throw new Finding('Main CI failed at the release commit.')
+    if (current.full === undefined) throw new Finding('Main CI lacks a full-run marker step.')
     if (current.full) return { eligible: false, ciProof: { current } }
     const parent = structural ? await proof(workflow, base, false) : undefined
     if (!parent?.full) throw new Finding('Cannot establish full CI proof for the shortcut.')
