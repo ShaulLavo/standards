@@ -1,6 +1,14 @@
 {
   "$schema": "./config/standards.schema.json",
-  "exclude": ["tests/fixtures/**", "template/**", "structure-lint/**"],
+  "exclude": [
+    "tests/fixtures/**",
+    "template/**",
+    "structure-lint/**",
+    {
+      "paths": ["actions/release/dist/**"],
+      "tools": ["oxlint", "oxfmt", "dupes", "structure"]
+    }
+  ],
   "knip": {
     // The build entries in package.json, plus the tests.
     "entry": [
@@ -8,9 +16,17 @@
       "src/fast-check.ts",
       "src/knip-reporter.ts",
       "src/react-compiler-plugin.ts",
+      "actions/release/src/publish-entry.ts",
+      "actions/release/src/tag-entry.ts",
       "tests/**/*.test.ts"
     ],
-    "project": ["src/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts", "!tests/fixtures/**"],
+    "project": [
+      "src/**/*.ts",
+      "scripts/**/*.ts",
+      "actions/release/src/**/*.ts",
+      "tests/**/*.ts",
+      "!tests/fixtures/**"
+    ],
     // The CLI resolves and runs these from its own install, and the tsconfig presets extend the bases, so nothing imports them.
     "ignoreDependencies": [
       "@tsconfig/node24",

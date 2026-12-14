@@ -1,0 +1,35 @@
+name: Tag verified npm releases
+description: Verifies npm registry metadata, tarball digests, and SLSA v1 provenance before writing Git tags and GitHub releases.
+
+inputs:
+  published-packages:
+    description: JSON array produced by release-publish.
+    required: true
+  tag-plan:
+    description: JSON array of planned tags ({ name, version, primaryTag, extraTags, deferRelease, requireGitHead }).
+    required: true
+  expected-commit:
+    description: Expected 40-character hexadecimal Git commit SHA.
+    required: true
+  expected-repository:
+    description: Expected GitHub repository slug (owner/repo).
+    required: true
+  workflow-path:
+    description: Expected caller workflow path in SLSA v1 provenance.
+    required: false
+    default: .github/workflows/release.yml
+  workflow-ref:
+    description: Expected caller workflow Git ref in SLSA v1 provenance.
+    required: false
+    default: refs/heads/main
+  github-token:
+    description: GitHub token with contents:write for creating refs and releases.
+    required: true
+
+outputs:
+  releases:
+    description: JSON object keyed by package name with tag, releaseId, commit, draft, and extraTags.
+
+runs:
+  using: node24
+  main: ../release/dist/tag.mjs

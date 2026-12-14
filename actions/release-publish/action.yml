@@ -1,0 +1,55 @@
+name: Publish verified release packages
+description: Downloads a verified release artifact by ID, validates every archive before writing, and publishes missing versions to npm.
+
+inputs:
+  artifact-id:
+    description: Numeric GitHub Actions artifact ID from the pack job in this run.
+    required: true
+  expected-packages:
+    description: JSON array of expected packages ({ name, version, directory, requireGitHead }) from qualify.
+    required: true
+  expected-commit:
+    description: Expected 40-character hexadecimal Git commit SHA.
+    required: true
+  expected-repository:
+    description: Expected GitHub repository slug (owner/repo).
+    required: true
+  npm-token:
+    description: Optional npm token; omit to use npm trusted publishing (OIDC).
+    required: false
+    default: ''
+  workflow-path:
+    description: Expected caller workflow path for npm provenance verification.
+    required: false
+    default: .github/workflows/release.yml
+  workflow-ref:
+    description: Expected caller workflow Git ref for npm provenance verification.
+    required: false
+    default: refs/heads/main
+
+outputs:
+  published-packages:
+    description: JSON array of validated package identities, digests, and skip flags.
+    value: ${{ steps.publish.outputs.published-packages }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node.js 24.23.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24.23.0
+        package-manager-cache: false
+
+    - name: Publish verified release packages
+      id: publish
+      shell: bash
+      env:
+        INPUT_ARTIFACT_ID: ${{ inputs.artifact-id }}
+        INPUT_EXPECTED_PACKAGES: ${{ inputs.expected-packages }}
+        INPUT_EXPECTED_COMMIT: ${{ inputs.expected-commit }}
+        INPUT_EXPECTED_REPOSITORY: ${{ inputs.expected-repository }}
+        INPUT_NPM_TOKEN: ${{ inputs.npm-token }}
+        INPUT_WORKFLOW_PATH: ${{ inputs.workflow-path }}
+        INPUT_WORKFLOW_REF: ${{ inputs.workflow-ref }}
+      run: node "${{ github.action_path }}/../release/dist/publish.mjs"
