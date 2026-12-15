@@ -1,0 +1,19 @@
+{
+  "release": {
+    "packages": [
+      {
+        "name": "sample",
+        "path": "package.json"
+      }
+    ],
+    "versioning": "patch",
+    "ci": {
+      "workflow": ".github/workflows/ci.yml",
+      "requiredJob": "check",
+      "fullRunStep": "Full checks"
+    },
+    "tags": {
+      "format": "v"
+    }
+  }
+}

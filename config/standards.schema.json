@@ -12,6 +12,81 @@
       "type": "string",
       "description": "The oldest @shaulavo/standards version this config works with."
     },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["packages", "versioning", "ci", "tags"],
+      "properties": {
+        "packages": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "path"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?!.*\\.(?:/|$))(?!(?:.*/)?\\.git(?:/|$))([\\w.@+-]+/)*package\\.json$",
+                "description": "Exact root-relative package.json path."
+              },
+              "changelog": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?!.*\\.(?:/|$))(?!(?:.*/)?\\.git(?:/|$))([\\w.@+-]+/)*[\\w.@+-]+\\.md$"
+              },
+              "versionSync": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^(?!.*\\.(?:/|$))(?!(?:.*/)?\\.git(?:/|$))(?:(?!\\.{1,2}/)[\\w.@+-]+/)*[\\w.@+-]+$"
+                }
+              },
+              "requireGitHead": { "type": "boolean" },
+              "deferRelease": { "type": "boolean" }
+            }
+          }
+        },
+        "versioning": { "enum": ["patch", "changesets"] },
+        "patchOnly": {
+          "type": "boolean",
+          "description": "Defaults to true for versions below 1.0.0."
+        },
+        "lockfile": { "const": "bun.lock" },
+        "ci": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["workflow", "requiredJob", "fullRunStep"],
+          "properties": {
+            "workflow": { "type": "string", "pattern": "^\\.github/workflows/[\\w.@+-]+\\.ya?ml$" },
+            "requiredJob": { "type": "string", "minLength": 1 },
+            "fullRunStep": { "type": "string", "minLength": 1 }
+          }
+        },
+        "tags": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["format"],
+          "properties": {
+            "format": { "enum": ["v", "package"] },
+            "extraPrefixes": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?!.*\\.(?:/|$))(?!(?:.*/)?\\.git(?:/|$))(?:(?!\\.{1,2}/)[\\w.@+-]+/)*[\\w.@+-]+$"
+              }
+            }
+          }
+        }
+      }
+    },
     "exclude": {
       "type": "array",
       "description": "Paths excluded after the shared defaults (**/node_modules/**, **/.git/**). A string excludes from every tool that takes exclusions; an object limits the paths to the listed tools. Knip keeps its own native config.",

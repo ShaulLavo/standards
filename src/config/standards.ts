@@ -6,6 +6,7 @@ import { visit } from 'jsonc-parser/lib/esm/main.js'
 import { isRecord, readRecord } from '../files.ts'
 import { GateError } from '../gate.ts'
 import { PACKAGE_VERSION } from '../package.ts'
+import { parseRelease, RELEASE, type Policy } from './release.ts'
 import { rejectSuperseded } from './superseded.ts'
 
 export const STANDARDS_FILE = 'standards.json'
@@ -23,7 +24,7 @@ export const SECTION = {
 export type Section = (typeof SECTION)[keyof typeof SECTION]
 
 const TOP_LEVEL = new Set<string>(
-  ['$schema', 'minVersion', 'exclude'].concat(Object.values(SECTION)),
+  ['$schema', 'minVersion', 'exclude', RELEASE].concat(Object.values(SECTION)),
 )
 const EXCLUDE_ENTRY_KEYS = new Set(['paths', 'tools'])
 
@@ -53,6 +54,7 @@ export interface Standards {
   readonly root: string
   readonly path: string
   readonly data: Record<string, unknown>
+  readonly release?: Policy
   readonly excludes: readonly ExcludeEntry[]
 }
 
@@ -101,7 +103,7 @@ export function readStandardsFile(path: string): Record<string, unknown> {
   return data
 }
 
-function textProblem(text: string): string | undefined {
+export function textProblem(text: string): string | undefined {
   const objects: Set<string>[] = []
   let problem: string | undefined
   const note = (found: string) => {
@@ -147,7 +149,8 @@ export function parseStandards(
       throw new GateError(`${path}: "${name}" must be an object.`)
   }
   const root = path.slice(0, -STANDARDS_FILE.length - 1) || '/'
-  return { root, path, data, excludes: parseExclude(data.exclude, path) }
+  const release = data.release === undefined ? undefined : parseRelease(data.release)
+  return { root, path, data, release, excludes: parseExclude(data.exclude, path) }
 }
 
 function parseExclude(value: unknown, path: string): ExcludeEntry[] {

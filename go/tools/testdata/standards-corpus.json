@@ -289,6 +289,41 @@
       "name": "booleanChain number",
       "standards": "{\"structure\": {\"booleanChain\": 6}}",
       "error": "sets \"booleanChain\" to something other than { \"maxOperands\": <integer from 2 to 10> }"
+    },
+    {
+      "name": "release policy is outside tool sections",
+      "standards": "{\"release\":{\"packages\":[{\"name\":\"example\",\"path\":\"package.json\"}],\"versioning\":\"patch\",\"ci\":{\"workflow\":\".github/workflows/ci.yml\",\"requiredJob\":\"check\",\"fullRunStep\":\"Full checks\"},\"tags\":{\"format\":\"v\"}}}",
+      "ignore": ["**/node_modules/**", "**/.git/**"]
+    },
+    {
+      "name": "reject release null",
+      "standards": "{\"release\":null}",
+      "error": "\"release\" must be an object"
+    },
+    {
+      "name": "reject release []",
+      "standards": "{\"release\":[]}",
+      "error": "\"release\" must be an object"
+    },
+    {
+      "name": "reject release true",
+      "standards": "{\"release\":true}",
+      "error": "\"release\" must be an object"
+    },
+    {
+      "name": "reject release \"patch\"",
+      "standards": "{\"release\":\"patch\"}",
+      "error": "\"release\" must be an object"
+    },
+    {
+      "name": "reject release 1",
+      "standards": "{\"release\":1}",
+      "error": "\"release\" must be an object"
+    },
+    {
+      "name": "release cannot be excluded",
+      "standards": "{\"exclude\":[{\"paths\":[\"a\"],\"tools\":[\"release\"]}]}",
+      "error": "not \"release\""
     }
   ]
 }

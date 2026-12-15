@@ -11,6 +11,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { policy } from '../release-helpers.ts'
 import { envSetting } from '../../src/env.ts'
 
 // The packed tarball, installed into clean consumers the way users install it. Each consumer also
@@ -248,6 +249,42 @@ function checkConsumer(consumer: Consumer): void {
   stripCompetingDevDependencies(dir)
   expectRun([standards, 'doctor'], dir, 0, 'checks passed.')
   checkReport(dir, standards)
+  checkRelease(dir, standards)
+}
+
+function checkRelease(dir: string, standards: string) {
+  const project = join(dir, 'release-case')
+  write(project, {
+    'package.json': json({ name: 'sample', version: '0.2.20' }),
+    'standards.json': json({ release: policy }),
+    'version.txt': 'v0.2.20',
+  })
+  expectRun(['git', 'init', '-q'], project, 0, '')
+  expectRun(['git', 'add', '.'], project, 0, '')
+  expectRun(
+    [
+      'git',
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.org',
+      'commit',
+      '-qm',
+      'fixture',
+      '--no-gpg-sign',
+    ],
+    project,
+    0,
+    '',
+  )
+  expectRun([standards, 'release', 'prepare', '--dry-run'], project, 0, 'v0.2.21')
+  expectRun([standards, 'release', 'prepare'], project, 0, 'v0.2.21')
+  expectRun(
+    [standards, 'release', 'verify', '--working-tree', '--json'],
+    project,
+    0,
+    '"eligible":true',
+  )
 }
 
 function checkReport(dir: string, standards: string): void {

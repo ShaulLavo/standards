@@ -7,8 +7,12 @@ import { GateError } from './gate.ts'
 /** Reads a JSON or JSONC file. A missing or malformed file is a fail-closed error. */
 export function readJsonc(path: string): unknown {
   if (!existsSync(path)) throw new GateError(`${path} does not exist.`)
+  return parseJsonc(readFileSync(path, 'utf8'), path)
+}
+
+export function parseJsonc(text: string, path: string): unknown {
   const errors: ParseError[] = []
-  const value: unknown = parse(readFileSync(path, 'utf8'), errors, { allowTrailingComma: true })
+  const value: unknown = parse(text, errors, { allowTrailingComma: true })
   const first = errors[0]
   if (first)
     throw new GateError(

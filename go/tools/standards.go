@@ -38,7 +38,8 @@ var sections = []string{sectionOxlint, sectionOxfmt, sectionKnip, sectionDupes, 
 // excluding lists the sections that read "exclude"; knip's scope is its own entry and project.
 var excluding = []string{sectionOxlint, sectionOxfmt, sectionDupes, sectionCodequality, sectionStructure}
 
-var topLevel = append([]string{"$schema", "minVersion", "exclude"}, sections...)
+var objectKeys = append([]string{"release"}, sections...)
+var topLevel = append([]string{"$schema", "minVersion", "exclude"}, objectKeys...)
 
 var excludeEntryKeys = []string{"paths", "tools"}
 
@@ -123,7 +124,7 @@ func ParseStandards(file string, raw []byte) (Standards, error) {
 	if err := checkMinVersion(data, file); err != nil {
 		return Standards{}, err
 	}
-	for _, name := range sections {
+	for _, name := range objectKeys {
 		if _, ok := data[name]; !ok {
 			continue
 		}

@@ -1,0 +1,13 @@
+{
+  "description": "Cannot parse package.json",
+  "git": true,
+  "command": [
+    "sh",
+    "-c",
+    "git add . && git -c user.name=Test -c user.email=test@example.org commit -qm fixture && node \"$STANDARDS_REPO/dist/cli.js\" release prepare --dry-run"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "Cannot parse package.json"
+  ]
+}

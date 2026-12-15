@@ -1,0 +1,13 @@
+{
+  "description": "malformed GitHub API output cannot authorize a shortcut",
+  "git": true,
+  "command": [
+    "sh",
+    "-c",
+    "git config user.name Test && git config user.email test@example.org && git add . && git commit -qm base && before=$(git rev-parse HEAD) && node \"$STANDARDS_REPO/dist/cli.js\" release prepare >/dev/null && git commit -qam release && node --import ./fake.mjs \"$STANDARDS_REPO/dist/cli.js\" release verify --ci-proof --repo org/project --event push --before \"$before\""
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "Cannot parse GitHub API response"
+  ]
+}
