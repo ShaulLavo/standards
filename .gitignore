@@ -1,6 +1,7 @@
 node_modules/
 !tests/fixtures/**/node_modules/
 dist/
+!actions/release/dist/
 structure-lint/target/
 # Generated from standards.json by the standards gates.
 /.oxlintrc.json

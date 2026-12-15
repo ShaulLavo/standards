@@ -1,0 +1,84 @@
+name: Publish verified release packages
+description: Downloads a verified release artifact by ID, validates every archive before writing, and publishes missing versions to npm.
+
+inputs:
+  artifact-id:
+    description: Numeric GitHub Actions artifact ID from the pack job in this run.
+    required: true
+  expected-manifest-sha256:
+    description: Expected 64-character lowercase hexadecimal SHA-256 digest of release-manifest.json from pack.
+    required: true
+  expected-packages:
+    description: JSON array of expected packages ({ name, version, directory, requireGitHead }) from qualify.
+    required: true
+  expected-commit:
+    description: Expected 40-character hexadecimal Git commit SHA.
+    required: true
+  expected-repository:
+    description: Expected GitHub repository slug (owner/repo).
+    required: true
+  npm-token:
+    description: Optional npm token; omit to use npm trusted publishing (OIDC).
+    required: false
+    default: ''
+  workflow-path:
+    description: Expected caller workflow path for npm provenance verification.
+    required: false
+    default: .github/workflows/release.yml
+  workflow-ref:
+    description: Expected caller workflow Git ref for npm provenance verification.
+    required: false
+    default: refs/heads/main
+
+outputs:
+  published-packages:
+    description: JSON array of validated package identities, digests, and skip flags.
+    value: ${{ steps.publish.outputs.published-packages }}
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare isolated artifact directory
+      id: prepare
+      shell: bash
+      env:
+        ARTIFACT_ID: ${{ inputs.artifact-id }}
+      run: |
+        set -euo pipefail
+        if ! [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::Invalid artifact-id '$ARTIFACT_ID': expected a single positive integer."
+          exit 1
+        fi
+        dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/release-publish-artifact-XXXXXX")
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+        echo "artifact-id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Node.js 24.23.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24.23.0
+        package-manager-cache: false
+
+    - name: Download verified release artifact
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{ steps.prepare.outputs.artifact-id }}
+        path: ${{ steps.prepare.outputs.dir }}
+        digest-mismatch: error
+
+    - name: Publish verified release packages
+      id: publish
+      shell: bash
+      env:
+        ARTIFACT_DIR: ${{ steps.prepare.outputs.dir }}
+        INPUT_EXPECTED_MANIFEST_SHA256: ${{ inputs.expected-manifest-sha256 }}
+        INPUT_EXPECTED_PACKAGES: ${{ inputs.expected-packages }}
+        INPUT_EXPECTED_COMMIT: ${{ inputs.expected-commit }}
+        INPUT_EXPECTED_REPOSITORY: ${{ inputs.expected-repository }}
+        INPUT_NPM_TOKEN: ${{ inputs.npm-token }}
+        INPUT_WORKFLOW_PATH: ${{ inputs.workflow-path }}
+        INPUT_WORKFLOW_REF: ${{ inputs.workflow-ref }}
+      run: |
+        set -euo pipefail
+        trap 'rm -rf "$ARTIFACT_DIR"' EXIT
+        node "${{ github.action_path }}/../release/dist/publish.mjs"
