@@ -14,6 +14,7 @@ import { dupes } from './gates/dupes.ts'
 import { merge } from './gates/merge.ts'
 import { newProject } from './gates/new.ts'
 import { publint } from './gates/publint.ts'
+import { release } from './gates/release.ts'
 import { report } from './gates/report.ts'
 import { rust } from './gates/rust.ts'
 import { size } from './gates/size.ts'
@@ -46,6 +47,7 @@ const COMMANDS: Record<string, Command> = {
   doctor,
   merge,
   new: newProject,
+  release,
   report,
   skills,
   sync,
@@ -53,8 +55,8 @@ const COMMANDS: Record<string, Command> = {
 }
 
 // `structure` loads the standards.json of the directory it scans, which may be another checkout.
-const SKIP_STANDARDS_CHECK = new Set(['tools', 'new', 'report', 'structure'])
-const SKIP_REPORT_RECORD = new Set(['tools', 'merge', 'new', 'report', 'sync'])
+const SKIP_STANDARDS_CHECK = new Set(['release', 'tools', 'new', 'report', 'structure'])
+const SKIP_REPORT_RECORD = new Set(['release', 'tools', 'merge', 'new', 'report', 'sync'])
 
 const USAGE = `Usage: standards <command> [arguments]
 
@@ -79,6 +81,7 @@ Gates:
   sync          write every config generated from standards.json (for editors and hooks)
   merge         verify approval and checks, then squash-merge  <pr> [--repo [<host>/]<owner>/<repo>] [--dry-run]
   new           create a new project from the template  <dir> [--preset ts-library]
+  release       audit and prepare releases           <prepare|verify|manifest> [options]
   report        summarize recorded gates, run a wrapped command, or record custom rows  --status <success|failure|cancelled> [--comment] | run ... | record ...
   skills        validate skill manifests/frontmatter or install skills  <validate|install> [options]
   tools         native tools this package owns       [--json]

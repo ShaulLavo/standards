@@ -26,6 +26,7 @@ bunx @shaulavo/standards@<version> new my-lib --preset ts-library
 - [Gates and adapters](docs/gates.md)
 - [CI, required checks and releases](docs/ci.md)
 - [Baselines](docs/baselines.md)
+- [Prepare and verify a release](docs/release.md)
 - [Merge guard](docs/merge.md)
 - [Skills](docs/skills.md)
 - [Layout and fixture cases](docs/layout.md)
