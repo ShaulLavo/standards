@@ -23,6 +23,7 @@ import {
   assertValidCommitSha,
   assertValidPackageName,
   assertValidRepository,
+  assertValidSha256Hex,
   assertValidStableVersion,
   assertValidWorkflowInput,
   normalizePackageDirectory,
@@ -38,6 +39,7 @@ const STRIPPED_ENV_KEYS: ReadonlySet<string> = new Set(['NODE_AUTH_TOKEN', 'NPM_
 
 export interface PublishInput {
   readonly artifactDir: string
+  readonly expectedManifestSha256: string
   readonly expectedPackagesJson: string
   readonly expectedCommit: string
   readonly expectedRepository: string
@@ -71,6 +73,7 @@ export interface PublishDependencies {
 
 interface ParsedPublishInput {
   readonly artifactDir: string
+  readonly expectedManifestSha256: string
   readonly expectedPackages: readonly ExpectedPackage[]
   readonly expectedCommit: string
   readonly expectedRepository: string
@@ -106,6 +109,7 @@ export async function runPublish(
     const npmEnv = buildIsolatedNpmEnv(baseEnv, workspace, registryUrl)
     verifyNpmVersion(npmBin, runCommand, npmEnv, workspace.emptyCwd)
     const verified = await validateArtifactDirectory(parsed.artifactDir, {
+      expectedManifestSha256: parsed.expectedManifestSha256,
       expectedPackages: parsed.expectedPackages,
       expectedCommit: parsed.expectedCommit,
       expectedRepository: parsed.expectedRepository,
@@ -140,6 +144,10 @@ export async function runPublish(
 
 function parsePublishInput(input: PublishInput): ParsedPublishInput {
   const artifactDir = requireString(input.artifactDir, 'artifact-dir')
+  const expectedManifestSha256 = assertValidSha256Hex(
+    input.expectedManifestSha256,
+    'expected-manifest-sha256',
+  )
   const expectedPackages = parseExpectedPackages(input.expectedPackagesJson)
   const expectedCommit = assertValidCommitSha(input.expectedCommit, 'expected-commit')
   const expectedRepository = assertValidRepository(input.expectedRepository, 'expected-repository')
@@ -156,6 +164,7 @@ function parsePublishInput(input: PublishInput): ParsedPublishInput {
   )
   return {
     artifactDir,
+    expectedManifestSha256,
     expectedPackages,
     expectedCommit,
     expectedRepository,

@@ -71,8 +71,10 @@ test('actions/release-publish/action.yml pins setup-node and download-artifact a
   })
   expect(publishStep?.run).toContain('node "${{ github.action_path }}/../release/dist/publish.mjs"')
   expect(publishStep?.run).not.toContain('${{ inputs.')
+  expect(parsed.inputs['expected-manifest-sha256']?.required).toBe(true)
   expect(publishStep?.env).toEqual({
     ARTIFACT_DIR: '${{ steps.prepare.outputs.dir }}',
+    INPUT_EXPECTED_MANIFEST_SHA256: '${{ inputs.expected-manifest-sha256 }}',
     INPUT_EXPECTED_PACKAGES: '${{ inputs.expected-packages }}',
     INPUT_EXPECTED_COMMIT: '${{ inputs.expected-commit }}',
     INPUT_EXPECTED_REPOSITORY: '${{ inputs.expected-repository }}',

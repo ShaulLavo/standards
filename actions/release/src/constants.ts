@@ -72,6 +72,7 @@ export const HASH_ALGORITHM = {
 } as const
 
 export const ACTION_INPUT = {
+  expectedManifestSha256: 'expected-manifest-sha256',
   expectedPackages: 'expected-packages',
   expectedCommit: 'expected-commit',
   expectedRepository: 'expected-repository',

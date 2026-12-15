@@ -5,6 +5,9 @@ inputs:
   artifact-id:
     description: Numeric GitHub Actions artifact ID from the pack job in this run.
     required: true
+  expected-manifest-sha256:
+    description: Expected 64-character lowercase hexadecimal SHA-256 digest of release-manifest.json from pack.
+    required: true
   expected-packages:
     description: JSON array of expected packages ({ name, version, directory, requireGitHead }) from qualify.
     required: true
@@ -68,6 +71,7 @@ runs:
       shell: bash
       env:
         ARTIFACT_DIR: ${{ steps.prepare.outputs.dir }}
+        INPUT_EXPECTED_MANIFEST_SHA256: ${{ inputs.expected-manifest-sha256 }}
         INPUT_EXPECTED_PACKAGES: ${{ inputs.expected-packages }}
         INPUT_EXPECTED_COMMIT: ${{ inputs.expected-commit }}
         INPUT_EXPECTED_REPOSITORY: ${{ inputs.expected-repository }}

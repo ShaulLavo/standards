@@ -25,6 +25,9 @@ async function main(): Promise<void> {
   const published = await runPublish(
     {
       artifactDir,
+      expectedManifestSha256: readActionInput(ACTION_INPUT.expectedManifestSha256, {
+        required: true,
+      }),
       expectedPackagesJson: readActionInput(ACTION_INPUT.expectedPackages, { required: true }),
       expectedCommit: readActionInput(ACTION_INPUT.expectedCommit, { required: true }),
       expectedRepository: readActionInput(ACTION_INPUT.expectedRepository, { required: true }),

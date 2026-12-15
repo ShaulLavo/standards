@@ -32,11 +32,14 @@ const scratch = mkdtempSync(join(tmpdir(), 'standards-release-publish-'))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 
 let artifactCounter = 0
-function createArtifactDir(packages: readonly BuiltPackageFixture[]): string {
+function createArtifactDir(packages: readonly BuiltPackageFixture[]): {
+  readonly dir: string
+  readonly manifestSha256: string
+} {
   artifactCounter += 1
   const dir = join(scratch, `artifact-${artifactCounter}`)
-  writeArtifactFixture(dir, packages)
-  return dir
+  const { manifestSha256 } = writeArtifactFixture(dir, packages)
+  return { dir, manifestSha256 }
 }
 
 function countingRunner(
@@ -70,12 +73,15 @@ function invokePublish(
     readonly runCommand: CommandRunner
     readonly retryPolicy?: RetryPolicy
     readonly npmToken?: string
+    readonly expectedManifestSha256?: string
     readonly baseEnv?: Readonly<Record<string, string | undefined>>
   },
 ) {
+  const artifact = createArtifactDir(packages)
   return runPublish(
     {
-      artifactDir: createArtifactDir(packages),
+      artifactDir: artifact.dir,
+      expectedManifestSha256: options.expectedManifestSha256 ?? artifact.manifestSha256,
       expectedPackagesJson: JSON.stringify(toExpectedPackages(packages)),
       expectedCommit: TEST_COMMIT,
       expectedRepository: TEST_REPO,
@@ -457,6 +463,30 @@ describe('release-publish', () => {
         runCommand: tracker.runner,
       }),
     ).rejects.toThrow(/publishConfig/)
+    expect(tracker.count()).toBe(0)
+  })
+
+  test('rejects missing, malformed, or mismatched expected-manifest-sha256 with zero npm publishes', async () => {
+    const pkg = buildPackageFixture({ name: '@acme/pkg-a', version: '5.0.0' })
+    const tracker = countingRunner()
+
+    for (const badDigest of ['', 'not-a-sha256', 'A'.repeat(64)]) {
+      await expect(
+        invokePublish([pkg], {
+          registryOrigin: 'http://127.0.0.1:9',
+          runCommand: tracker.runner,
+          expectedManifestSha256: badDigest,
+        }),
+      ).rejects.toThrow(/expected-manifest-sha256/)
+    }
+
+    await expect(
+      invokePublish([pkg], {
+        registryOrigin: 'http://127.0.0.1:9',
+        runCommand: tracker.runner,
+        expectedManifestSha256: '0'.repeat(64),
+      }),
+    ).rejects.toThrow(/does not match expected-manifest-sha256/)
     expect(tracker.count()).toBe(0)
   })
 })

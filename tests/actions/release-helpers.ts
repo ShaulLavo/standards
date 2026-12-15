@@ -176,7 +176,7 @@ export function writeArtifactFixture(
   dir: string,
   packages: readonly BuiltPackageFixture[],
   overrides: { readonly repository?: string; readonly commit?: string } = {},
-): void {
+): { readonly manifestSha256: string } {
   mkdirSync(dir, { recursive: true })
   const manifest = {
     version: MANIFEST_VERSION,
@@ -197,9 +197,13 @@ export function writeArtifactFixture(
   for (const pkg of packages) {
     writeFileSync(join(dir, pkg.tarball), pkg.bytes)
   }
-  writeFileSync(join(dir, ARTIFACT_FILES.manifest), `${JSON.stringify(manifest, null, 2)}\n`)
+  const manifestText = `${JSON.stringify(manifest, null, 2)}\n`
+  writeFileSync(join(dir, ARTIFACT_FILES.manifest), manifestText)
   const checksumLines = packages.map((pkg) => `${pkg.sha256}  ${pkg.tarball}`).join('\n')
   writeFileSync(join(dir, ARTIFACT_FILES.checksums), `${checksumLines}\n`)
+  return {
+    manifestSha256: createHash('sha256').update(manifestText, 'utf8').digest('hex'),
+  }
 }
 
 export function toExpectedPackages(

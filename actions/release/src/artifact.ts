@@ -40,6 +40,7 @@ const MANIFEST_PACKAGE_KEYS = new Set([
 ])
 
 export interface ArtifactExpectation {
+  readonly expectedManifestSha256: string
   readonly expectedPackages: readonly ExpectedPackage[]
   readonly expectedCommit: string
   readonly expectedRepository: string
@@ -47,8 +48,8 @@ export interface ArtifactExpectation {
 
 /**
  * Validates the complete downloaded artifact directory before any npm write:
- * directory membership, strict manifest, SHA256SUMS, exact file sizes and digests,
- * plan parity, and streaming tar inspection for every archive.
+ * directory membership, raw manifest SHA-256 binding, strict manifest, SHA256SUMS,
+ * exact file sizes and digests, plan parity, and streaming tar inspection for every archive.
  */
 export async function validateArtifactDirectory(
   artifactDir: string,
@@ -57,8 +58,9 @@ export async function validateArtifactDirectory(
   assertRealDirectory(artifactDir)
   const entries = readFlatRegularFiles(artifactDir)
   assertRequiredControlFiles(entries, artifactDir)
-  const manifestText = readFileSync(join(artifactDir, ARTIFACT_FILES.manifest), 'utf8')
-  const manifest = parseReleaseManifest(manifestText)
+  const manifestBytes = readFileSync(join(artifactDir, ARTIFACT_FILES.manifest))
+  assertManifestDigestMatches(manifestBytes, expected.expectedManifestSha256)
+  const manifest = parseReleaseManifest(manifestBytes.toString('utf8'))
   const ordered = matchAndOrderManifestPackages(manifest, expected)
   assertExactDirectoryMembership(entries, ordered, artifactDir)
   const checksums = parseChecksums(
@@ -70,6 +72,15 @@ export async function validateArtifactDirectory(
     verified.push(await verifySingleArchive(artifactDir, pkg, expected))
   }
   return verified
+}
+
+function assertManifestDigestMatches(manifestBytes: Uint8Array, expectedSha256: string): void {
+  const actualSha256 = createHash(HASH_ALGORITHM.sha256).update(manifestBytes).digest('hex')
+  if (actualSha256 !== expectedSha256) {
+    throw new Error(
+      `${ARTIFACT_FILES.manifest} SHA-256 "${actualSha256}" does not match expected-manifest-sha256 "${expectedSha256}".`,
+    )
+  }
 }
 
 function assertRealDirectory(artifactDir: string): void {

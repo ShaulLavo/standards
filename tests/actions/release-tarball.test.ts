@@ -229,7 +229,10 @@ describe('tarball streaming inspection', () => {
 describe('artifact directory validation', () => {
   test('fails closed when artifact directory is missing or a symlink', async () => {
     const pkg = buildPackageFixture({ name: '@acme/pkg-a', version: '1.0.0' })
+    const realDir = nextDir('real-artifact')
+    const { manifestSha256 } = writeArtifactFixture(realDir, [pkg])
     const expected = {
+      expectedManifestSha256: manifestSha256,
       expectedPackages: toExpectedPackages([pkg]),
       expectedCommit: TEST_COMMIT,
       expectedRepository: TEST_REPO,
@@ -239,8 +242,6 @@ describe('artifact directory validation', () => {
       /does not exist or is not a real directory/,
     )
 
-    const realDir = nextDir('real-artifact')
-    writeArtifactFixture(realDir, [pkg])
     const linkDir = join(nextDir('link-parent'), 'artifact-link')
     symlinkSync(realDir, linkDir)
     await expect(validateArtifactDirectory(linkDir, expected)).rejects.toThrow(
@@ -248,42 +249,72 @@ describe('artifact directory validation', () => {
     )
   })
 
-  test('rejects extra files, symlinks, corrupt checksums, altered bytes, and plan mismatches', async () => {
+  test('rejects mismatched manifest SHA-256, extra files, symlinks, corrupt checksums, altered bytes, and plan mismatches', async () => {
     const pkg = buildPackageFixture({ name: '@acme/pkg-a', version: '1.0.0' })
-    const expected = {
+    const baseExpected = {
       expectedPackages: toExpectedPackages([pkg]),
       expectedCommit: TEST_COMMIT,
       expectedRepository: TEST_REPO,
     }
 
+    const digestMismatchDir = nextDir('digest-mismatch')
+    writeArtifactFixture(digestMismatchDir, [pkg])
+    await expect(
+      validateArtifactDirectory(digestMismatchDir, {
+        ...baseExpected,
+        expectedManifestSha256: '0'.repeat(64),
+      }),
+    ).rejects.toThrow(/does not match expected-manifest-sha256/)
+
     const extraDir = nextDir('extra')
-    writeArtifactFixture(extraDir, [pkg])
+    const extraMeta = writeArtifactFixture(extraDir, [pkg])
     writeFileSync(join(extraDir, 'stray.txt'), 'nope')
-    await expect(validateArtifactDirectory(extraDir, expected)).rejects.toThrow(/undeclared files/)
+    await expect(
+      validateArtifactDirectory(extraDir, {
+        ...baseExpected,
+        expectedManifestSha256: extraMeta.manifestSha256,
+      }),
+    ).rejects.toThrow(/undeclared files/)
 
     const symlinkDir = nextDir('symlink')
-    writeArtifactFixture(symlinkDir, [pkg])
+    const symlinkMeta = writeArtifactFixture(symlinkDir, [pkg])
     symlinkSync(join(symlinkDir, pkg.tarball), join(symlinkDir, 'link.tgz'))
-    await expect(validateArtifactDirectory(symlinkDir, expected)).rejects.toThrow(
-      /non-regular entry/,
-    )
+    await expect(
+      validateArtifactDirectory(symlinkDir, {
+        ...baseExpected,
+        expectedManifestSha256: symlinkMeta.manifestSha256,
+      }),
+    ).rejects.toThrow(/non-regular entry/)
 
     const badSumDir = nextDir('bad-sum')
-    writeArtifactFixture(badSumDir, [pkg])
+    const badSumMeta = writeArtifactFixture(badSumDir, [pkg])
     writeFileSync(join(badSumDir, ARTIFACT_FILES.checksums), `${'f'.repeat(64)}  ${pkg.tarball}\n`)
-    await expect(validateArtifactDirectory(badSumDir, expected)).rejects.toThrow(/SHA256SUMS/)
+    await expect(
+      validateArtifactDirectory(badSumDir, {
+        ...baseExpected,
+        expectedManifestSha256: badSumMeta.manifestSha256,
+      }),
+    ).rejects.toThrow(/SHA256SUMS/)
 
     const corruptBytesDir = nextDir('corrupt-bytes')
-    writeArtifactFixture(corruptBytesDir, [pkg])
+    const corruptMeta = writeArtifactFixture(corruptBytesDir, [pkg])
     const tampered = Buffer.from(pkg.bytes)
     tampered[tampered.byteLength - 1] = (tampered[tampered.byteLength - 1] ?? 0) ^ 0xff
     writeFileSync(join(corruptBytesDir, pkg.tarball), tampered)
-    await expect(validateArtifactDirectory(corruptBytesDir, expected)).rejects.toThrow(
-      /content hashes/,
-    )
+    await expect(
+      validateArtifactDirectory(corruptBytesDir, {
+        ...baseExpected,
+        expectedManifestSha256: corruptMeta.manifestSha256,
+      }),
+    ).rejects.toThrow(/content hashes/)
 
     const wrongCommitDir = nextDir('wrong-commit')
-    writeArtifactFixture(wrongCommitDir, [pkg], { commit: OTHER_COMMIT })
-    await expect(validateArtifactDirectory(wrongCommitDir, expected)).rejects.toThrow(/commit/)
+    const wrongCommitMeta = writeArtifactFixture(wrongCommitDir, [pkg], { commit: OTHER_COMMIT })
+    await expect(
+      validateArtifactDirectory(wrongCommitDir, {
+        ...baseExpected,
+        expectedManifestSha256: wrongCommitMeta.manifestSha256,
+      }),
+    ).rejects.toThrow(/commit/)
   })
 })
