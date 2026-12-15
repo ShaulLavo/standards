@@ -1,5 +1,26 @@
 {
   "$schema": "./config/standards.schema.json",
+  "release": {
+    "packages": [
+      {
+        "name": "@shaulavo/standards",
+        "path": "package.json",
+        "versionSync": [
+          "copier.yml",
+          "template/.github/workflows/ci.yml.jinja",
+          "tests/fixtures/compatibility/equal-version/tree/standards.json"
+        ]
+      }
+    ],
+    "versioning": "patch",
+    "patchOnly": true,
+    "ci": {
+      "workflow": ".github/workflows/ci.yml",
+      "requiredJob": "check / check",
+      "fullRunStep": "Full CI verified"
+    },
+    "tags": { "format": "v", "extraPrefixes": ["go/v"] }
+  },
   "exclude": [
     "tests/fixtures/**",
     "template/**",

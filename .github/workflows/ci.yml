@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
@@ -9,16 +10,26 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
-  id-token: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   check:
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      pull-requests: write
     uses: ./.github/workflows/check.yml
     with:
       toolchains: bun node go rust
+      fast-release: true
+      fast-command: |
+        bun run build
+        node dist/cli.js oxfmt --check
+        node dist/cli.js doctor
+        bun test ./tests/compatibility.test.ts ./tests/release.test.ts ./tests/release-workflows.test.ts
+        tarball=$(npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP")
+        node dist/cli.js publint "$RUNNER_TEMP/$tarball"
       comment: true
       codequality: true
 

@@ -94,12 +94,43 @@ The workflow emits one status context, `<caller job id> / check`. With the calle
 - **One run of the check.** The job runs the caller's `check` script once: one job, one `bun test` and one test marker in the log.
 - **Blocking.** `main` requires `quality / check` (app `github-actions`, admins included). A pull request whose `check` fails is blocked, and a merge attempt is refused even with admin rights ([#2](https://github.com/ShaulLavo/standards-caller-fixture/pull/2), left open on purpose).
 
+## Fast checks for patch releases
+
+`check.yml` runs `command` by default. To opt in, grant the caller job `actions: read` and `contents: read`, include Bun and Node in `toolchains`, set `fast-release: true` and supply a nonempty `fast-command`. Keep the caller job and the required check unconditional. Manual CI dispatch always runs the full command.
+
+Before installing candidate dependencies, the workflow sets up tools from a pinned action and checks out the first parent in a separate worktree. It installs that parent's frozen Bun dependencies with scripts disabled. It runs the parent's installed Standards CLI, or builds the CLI there when checking Standards itself.
+
+On a PR to `main`, the verifier compares the tested merge with its first parent and matches its second parent to the PR head. A push to `main` must advance one first-parent step from the event's `before` SHA. Only an exact release diff and a successful full CI run on that parent allow the shortcut. Missing history, an unavailable verifier, inconclusive GitHub evidence or an empty command leaves the ordinary checks in place.
+
+In this repository, the fast command builds the CLI, checks formatting and the repository contract, runs compatibility and release tests, then packs and lints a tarball. A failed smoke check fails the job. Only a successful full command reaches the **Full CI verified** step in **check / check**. A fast run skips that step, so the next patch needs a full run.
+
 ## Releasing
 
-`.github/workflows/release.yml` runs on a push to `main` that changes `package.json`, and on manual dispatch from `main`. Pull requests never trigger it. To release, bump `version` in `package.json` in its own pull request. Each job holds one permission:
+Start on a clean branch from green `main`. Run these commands at the repository root.
 
-1. **pack** (`contents: read`) does nothing more when npm already has the version. Otherwise it installs from the lockfile and runs `bun run check` with `STANDARDS_PACK_DIR` set, so the packaging tests keep the tarball they checked. It uploads that tarball and its `SHA256SUMS` as an artifact named for the run attempt.
-2. **publish** (`id-token: write`) downloads that artifact by ID, checks it holds only the tarball and its checksum, verifies the checksum, inspects the packed `package/package.json` without executing anything (requiring `@shaulavo/standards`, the recorded version and no `publishConfig`), and runs `npm publish <tarball> --registry https://registry.npmjs.org/ --provenance --access public --ignore-scripts`. It runs no repository code: it installs Node.js through the SHA-pinned `actions/setup-node` with caching disabled, and a tarball publish runs no lifecycle scripts. Authentication is npm trusted publishing through GitHub's OIDC token; there is no npm token.
-3. **tag** (`contents: write`) reads npm's SLSA provenance for the version and requires that it names this repository, `.github/workflows/release.yml` on `main`, and the published tarball's digest. It creates both the `v<version>` and `go/v<version>` tag refs at that commit with create-only API calls, verifies both tags point there (rejecting an existing tag on another commit), and creates the GitHub release against `v<version>` with `--verify-tag --target <commit>`. A version without provenance is never tagged automatically.
+```sh
+bun install --frozen-lockfile
+bun run build
+node dist/cli.js release prepare --dry-run
+node dist/cli.js release prepare
+node dist/cli.js release verify --working-tree --json
+```
 
-If `publish` fails before npm accepts the version, rerunning failed jobs reuses the checked artifact and retries the publish. If npm accepts a publish but the job still reports failure, rerun **all** jobs or dispatch the workflow from `main`: rerunning only failed jobs keeps `pack`'s earlier `publish=true` output and retries an already-published version. Once `pack` sees the version on npm, `publish` skips and `tag` derives the commit from npm's provenance. If GitHub rejects tagging an older, unreferenced commit that modified workflows, create the tag by hand at the commit SHA printed by the provenance step and retry `tag`.
+Review the patch in `package.json`, both Copier defaults, the CI template and the equal-version compatibility fixture. Commit the prepared files together and open a pull request.
+
+A push to `main` that changes `package.json` starts [release.yml](../.github/workflows/release.yml). Releases run one at a time. The workflow grants permissions separately to four jobs.
+
+1. **qualify** has read access to contents and Actions. It runs `release verify --ci-proof --wait-ci` at the event SHA. An unchanged version stops here. A proven patch can proceed immediately. Otherwise the verifier waits for the exact main push to pass full CI. If CI took the shortcut while qualification waited, the verifier checks the parent proof again. Both paths enforce the release plan.
+2. **pack** has read access to contents. It builds once and sets `STANDARDS_PACK_DIR` so the packaging tests keep the archive checked by publint, isolated and hoisted Bun installs, and npm. It uploads that archive, `SHA256SUMS` and `release-manifest.json` together and records the artifact ID and manifest digest.
+3. **publish** has only `id-token: write`. The pinned action downloads the artifact by ID, verifies the digest, archive contents and package identities against the qualified plan, and publishes missing versions through npm trusted publishing with provenance and scripts disabled. It needs no npm token.
+4. **tag** has only `contents: write`. The pinned action checks the registry bytes and provenance against the qualified commit and workflow. It creates missing `v<version>` and `go/v<version>` refs and the GitHub release for the primary tag. Conflicting refs fail the job.
+
+Neither privileged job checks out the repository.
+
+### Recovering a release
+
+Use **Re-run failed jobs** on the original push, even after `main` advances. A successful pack keeps its artifact ID. If npm accepted the version before a failure, the publisher verifies the existing bytes and provenance and skips the matching write. A tag retry repairs missing refs or releases.
+
+**Re-run all jobs** keeps the original commit but builds a fresh artifact with a new attempt number and ID. After a partial publish, prefer the retained artifact. A rebuild must match the published bytes. Never mix artifacts between attempts.
+
+Manual release dispatch on `main` qualifies the current tip against its parent. It can repair that release only while the tip is still the commit that introduced the version. For an older release, rerun the original push.
