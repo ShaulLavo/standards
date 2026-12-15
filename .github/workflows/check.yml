@@ -14,6 +14,14 @@ on:
         required: false
         type: string
         default: bun run check
+      fast-release:
+        description: Allow proven patch releases to run fast-command. Requires Bun, Node and actions read access.
+        type: boolean
+        default: false
+      fast-command:
+        description: Focused checks for verified releases. Empty always runs the normal command.
+        type: string
+        default: ''
       install:
         description: The dependency install command. Empty picks one from the lockfile.
         required: false
@@ -80,7 +88,61 @@ jobs:
             fetch --depth="$depth" origin "$GITHUB_SHA" || break
           done
 
-      - uses: $/actions/setup
+      # A local reusable workflow resolves $/ against the candidate commit. Pin setup before proof.
+      - if: inputs.fast-release
+        uses: ShaulLavo/standards/actions/setup@c4dfc8a1a8b8c6d2d948e37af93877ed60629fd8 # v0.2.20
+        with:
+          toolchains: ${{ inputs.toolchains }}
+
+      - name: Verify release against the trusted main parent
+        id: release-gate
+        if: >-
+          inputs.fast-release && inputs.fast-command != '' && github.event_name != 'workflow_dispatch' &&
+          ((github.event_name == 'pull_request' && github.base_ref == 'main') ||
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.forced))
+        continue-on-error: true
+        shell: bash
+        env:
+          FAST_COMMAND: ${{ inputs.fast-command }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fast_path=false
+          trusted="$RUNNER_TEMP/trusted-base"
+          finish() {
+            cd "$GITHUB_WORKSPACE"
+            if [[ -d "$trusted" ]]; then git worktree remove --force "$trusted"; fi
+            echo "fast_path=$fast_path" >> "$GITHUB_OUTPUT"
+          }
+          trap finish EXIT
+          [[ "$FAST_COMMAND" =~ [^[:space:]] ]] || exit 0
+          parent=$(git rev-parse --verify "$GITHUB_SHA^1")
+          [[ "$parent" == "$BASE_SHA" ]] || exit 0
+          args=(--base "$parent" --head "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --event "$GITHUB_EVENT_NAME")
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            args+=(--pr-head "$PR_HEAD")
+          else
+            args+=(--before "$BASE_SHA")
+          fi
+
+          git worktree add --detach "$trusted" "$parent"
+          cd "$trusted"
+          bun install --frozen-lockfile --ignore-scripts
+          verifier=(node_modules/.bin/standards)
+          if jq -e '.name == "@shaulavo/standards"' package.json > /dev/null; then
+            bun run build
+            verifier=(node dist/cli.js)
+          fi
+          proof="$RUNNER_TEMP/release-proof.json"
+          if "${verifier[@]}" release verify --ci-proof --json "${args[@]}" | tee "$proof" &&
+            jq -es 'length == 1 and .[0].eligible == true' "$proof" > /dev/null; then
+            fast_path=true
+          fi
+
+      - if: '!inputs.fast-release'
+        uses: $/actions/setup
         with:
           toolchains: ${{ inputs.toolchains }}
 
@@ -120,9 +182,14 @@ jobs:
         id: check
         shell: bash
         env:
-          COMMAND: ${{ inputs.command }}
+          COMMAND: ${{ steps.release-gate.outputs.fast_path == 'true' && inputs.fast-command || inputs.command }}
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
         run: bash -euo pipefail -c "$COMMAND"
+
+      - name: Full CI verified
+        if: steps.release-gate.outputs.fast_path != 'true' && success()
+        shell: bash
+        run: echo "Full CI passed for $GITHUB_SHA."
 
       - name: Code quality
         id: codequality

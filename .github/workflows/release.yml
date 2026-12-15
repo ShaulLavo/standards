@@ -1,11 +1,5 @@
 name: Release
 
-# Publishes the package when a push to main changes package.json to a version npm doesn't have yet,
-# then tags the commit npm's provenance names. Pull requests never trigger this workflow, so they
-# gain no job.
-#
-# Three jobs, one permission each: pack runs repository and dependency code with a read-only token;
-# publish holds the OIDC token and runs nothing from the repository; tag holds the write token.
 on:
   push:
     branches: [main]
@@ -18,278 +12,150 @@ concurrency:
   group: release
   cancel-in-progress: false
 
-env:
-  PACKAGE: '@shaulavo/standards'
-
 jobs:
-  pack:
-    name: pack
+  qualify:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    # The verifier allows an hour for the exact main push to finish CI.
+    timeout-minutes: 70
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      expected_packages: ${{ steps.plan.outputs.expected_packages }}
+      tag_plan: ${{ steps.plan.outputs.tag_plan }}
+      expected_commit: ${{ steps.plan.outputs.expected_commit }}
+      expected_repository: ${{ steps.plan.outputs.expected_repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Fetch the previous main commit if outside the shallow checkout
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "$BEFORE^{commit}"; then
+            auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+            git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --depth=1 origin "$BEFORE"
+          fi
+
+      - uses: ./actions/setup
+        with:
+          toolchains: bun node
+
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+
+      - name: Verify the release plan and CI evidence
+        id: plan
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$GITHUB_REPOSITORY" --event "$GITHUB_EVENT_NAME" --head "$GITHUB_SHA")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            args+=(--before "$BEFORE")
+          fi
+          node dist/cli.js release verify --ci-proof --wait-ci "${args[@]}" --json |
+            tee "$RUNNER_TEMP/plan.json"
+          jq -er '
+            if .verdict != "pass" then error("Release qualification failed")
+            elif .versionChanged == false then "publish=false"
+            elif .versionChanged == true and (.packages | length > 0) then
+              "expected_packages=\(.packages | map({name, version, directory, requireGitHead}) | tojson)",
+              "tag_plan=\(.packages | map({name, version, primaryTag, extraTags, deferRelease, requireGitHead}) | tojson)",
+              "expected_commit=\(.headCommit)",
+              "expected_repository=\(.repository)",
+              "publish=true"
+            else error("Incomplete release plan") end
+          ' "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
+
+  pack:
+    needs: qualify
+    if: needs.qualify.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      publish: ${{ steps.version.outputs.publish }}
+      manifest-sha256: ${{ steps.manifest.outputs.manifest-sha256 }}
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 2
 
-      - name: Check whether npm has this version
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-          version=$(jq -r .version package.json)
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::package.json version '$version' is not a release version."
-            exit 1
-          fi
-          status=$(curl --retry 3 --silent --show-error --output /dev/null --write-out '%{http_code}' \
-            "https://registry.npmjs.org/${PACKAGE/\//%2f}/$version")
-          case "$status" in
-            200) publish=false ;;
-            404) publish=true ;;
-            *) echo "::error::The npm registry returned HTTP $status for $version."; exit 1 ;;
-          esac
-          echo "$PACKAGE@$version: publish=$publish"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "publish=$publish" >> "$GITHUB_OUTPUT"
-
-      - if: steps.version.outputs.publish == 'true'
-        uses: ./actions/setup
+      - uses: ./actions/setup
         with:
-          toolchains: bun node go rust
+          toolchains: bun node
+      - run: bun install --frozen-lockfile
+      - run: bun run build
 
-      - if: steps.version.outputs.publish == 'true'
-        name: Install dependencies
-        shell: bash
-        run: bun install --frozen-lockfile
-
-      # The packaging tests pack the dist/ that check built, check that tarball and keep it here.
-      - if: steps.version.outputs.publish == 'true'
-        name: Check
-        shell: bash
+      - name: Test the archive in clean Bun and npm consumers
         env:
           STANDARDS_PACK_DIR: ${{ runner.temp }}/pack
-        run: bun run check
+        run: bun test ./tests/compatibility.test.ts ./tests/packaging/
 
-      - if: steps.version.outputs.publish == 'true'
-        name: Record the checked tarball's checksum
+      - name: Bind the checked archive to the release commit
+        id: manifest
         shell: bash
-        env:
-          PACK_DIR: ${{ runner.temp }}/pack
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          name="shaulavo-standards-$VERSION.tgz"
-          files=$(ls -A "$PACK_DIR")
-          if [ "$files" != "$name" ]; then
-            echo "::error::Expected only $name in $PACK_DIR, found: $files"
-            exit 1
-          fi
-          cd "$PACK_DIR"
-          sha256sum "$name" > SHA256SUMS
-          echo "Checked \`$name\`, SHA-256 \`$(cut -d' ' -f1 SHA256SUMS)\`." >> "$GITHUB_STEP_SUMMARY"
+          pack="$RUNNER_TEMP/pack"
+          node dist/cli.js release manifest --dir "$pack" --commit "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --out "$pack"
+          digest=$(sha256sum "$pack/release-manifest.json" | cut -d' ' -f1)
+          echo "manifest-sha256=$digest" >> "$GITHUB_OUTPUT"
 
-      # The attempt number keeps every upload's name unique, so rerunning this job never collides
-      # with an earlier upload. Publish downloads by ID, so rerunning only publish reuses this one.
-      - if: steps.version.outputs.publish == 'true'
-        id: upload
+      - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: standards-${{ steps.version.outputs.version }}-attempt-${{ github.run_attempt }}
+          name: standards-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pack
           if-no-files-found: error
 
   publish:
-    name: publish
-    needs: pack
-    if: needs.pack.outputs.publish == 'true'
+    needs: [qualify, pack]
+    if: needs.qualify.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 35
     permissions:
-      # npm trusted publishing exchanges this OIDC token for a one-time publish credential. There is
-      # no npm token secret.
       id-token: write
+    outputs:
+      published-packages: ${{ steps.publish.outputs.published-packages }}
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - id: publish
+        uses: ShaulLavo/standards/actions/release-publish@c4dfc8a1a8b8c6d2d948e37af93877ed60629fd8 # v0.2.20
         with:
-          artifact-ids: ${{ needs.pack.outputs.artifact-id }}
-          path: ${{ runner.temp }}/pack
-          digest-mismatch: error
-
-      # The repository's own setup action is repository code, so this job takes Node.js from the
-      # pinned setup-node instead. Trusted publishing needs the npm 11 that Node.js 24.23.0 ships.
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24.23.0
-          package-manager-cache: false
-
-      # A tarball publish runs no lifecycle scripts, so these are the bytes check verified. npm reads the
-      # packed package.json before the OIDC exchange, and its publishConfig could pick another registry,
-      # so the manifest is checked without running anything from the tarball. The working directory
-      # holds only the tarball and SHA256SUMS, so no .npmrc can steer npm either. The path stays
-      # absolute: npm reads a relative `dir/file.tgz` as a GitHub repository.
-      - name: Publish the checked tarball
-        shell: bash
-        env:
-          PACK_DIR: ${{ runner.temp }}/pack
-          VERSION: ${{ needs.pack.outputs.version }}
-        run: |
-          set -euo pipefail
-          fail() { echo "::error::$1"; exit 1; }
-          name="shaulavo-standards-$VERSION.tgz"
-          cd "$PACK_DIR"
-          [ "$(ls -A)" = "$(printf '%s\n' SHA256SUMS "$name")" ] && [ "$(cut -d' ' -f3 SHA256SUMS)" = "$name" ] \
-            || fail "The artifact must hold only $name and its SHA256SUMS."
-          sha256sum --check --strict SHA256SUMS
-          entries=$(tar -tzf "$name")
-          if grep -Evx 'package/([^/]+/)*[^/]+' <<< "$entries" || grep -Eq '(^|/)\.\.?(/|$)' <<< "$entries"; then
-            fail "$name has unexpected archive paths."
-          fi
-          [ "$(grep -cFx package/package.json <<< "$entries")" = 1 ] \
-            || fail "$name must hold exactly one package/package.json."
-          [[ "$(tar -tvzf "$name" package/package.json)" == -* ]] \
-            || fail "package/package.json in $name must be a regular file."
-          tar -xzOf "$name" package/package.json \
-            | jq -e --arg name "$PACKAGE" --arg version "$VERSION" \
-              'type == "object" and .name == $name and .version == $version and (has("publishConfig") | not)' > /dev/null \
-            || fail "$name must be $PACKAGE@$VERSION without publishConfig."
-          npm publish "$PACK_DIR/$name" --registry https://registry.npmjs.org/ --provenance --access public --ignore-scripts
+          artifact-id: ${{ needs.pack.outputs.artifact-id }}
+          expected-manifest-sha256: ${{ needs.pack.outputs.manifest-sha256 }}
+          expected-packages: ${{ needs.qualify.outputs.expected_packages }}
+          expected-commit: ${{ needs.qualify.outputs.expected_commit }}
+          expected-repository: ${{ needs.qualify.outputs.expected_repository }}
 
   tag:
-    name: tag
-    needs: [pack, publish]
-    if: ${{ !cancelled() && needs.pack.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
+    needs: [qualify, publish]
+    if: needs.qualify.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    # Covers two registry polls of up to 15 minutes each: the manifest, then its attestations.
     timeout-minutes: 35
     permissions:
       contents: write
     steps:
-      # npm's provenance names the commit that produced the published version, whichever commit this
-      # run started from. The registry verified that attestation's signature when it accepted the
-      # publish. A version without one is never tagged here.
-      - name: Find the commit that produced the published version
-        id: source
-        shell: bash
-        env:
-          VERSION: ${{ needs.pack.outputs.version }}
-          REPOSITORY_URL: https://github.com/${{ github.repository }}
-          WORKFLOW_PATH: .github/workflows/release.yml
-        run: |
-          set -euo pipefail
-          fail() { echo "::error::$PACKAGE@$VERSION $1"; exit 1; }
-          # npm can take several minutes to serve a version published moments ago, so poll for up
-          # to 15 minutes before giving up. Each request is capped at 30 seconds, so a stalled
-          # connection can't outlast the deadline.
-          fetch_with_retry() {
-            local target="$1"
-            local body=''
-            local deadline=$((SECONDS + 900))
-            local left=$((deadline - SECONDS))
-            while (( left > 0 )); do
-              if body=$(curl --proto '=https' -fsS --connect-timeout 10 --max-time "$(( left < 30 ? left : 30 ))" "$target") && [ -n "$body" ]; then
-                printf '%s' "$body"
-                return 0
-              fi
-              left=$((deadline - SECONDS))
-              (( left > 0 )) && sleep "$(( left < 30 ? left : 30 ))"
-              left=$((deadline - SECONDS))
-            done
-            return 1
-          }
-          registry="https://registry.npmjs.org/${PACKAGE/\//%2f}/$VERSION"
-          # A version published moments ago can take a while to appear, and its attestations
-          # endpoint can lag behind the version manifest.
-          manifest=$(fetch_with_retry "$registry") || fail "is not on the registry."
-          url=$(jq -r '.dist.attestations.url // empty' <<< "$manifest")
-          [ -n "$url" ] || fail "has no provenance attestation, so its source commit is unknown. Tag it by hand."
-          attestations=$(fetch_with_retry "$url") || fail "attestations endpoint did not become available."
-          statements=$(jq -r '.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1") | .bundle.dsseEnvelope.payload' <<< "$attestations")
-          [ "$(wc -l <<< "$statements")" = 1 ] && [ -n "$statements" ] || fail "needs exactly one SLSA provenance attestation."
-          statement=$(base64 -d <<< "$statements")
-          integrity=$(jq -r '.dist.integrity' <<< "$manifest")
-          [[ "$integrity" == sha512-* ]] || fail "has no sha512 integrity."
-          digest=$(base64 -d <<< "${integrity#sha512-}" | od -An -v -tx1 | tr -d ' \n')
-          purl="pkg:npm/${PACKAGE/@/%40}@$VERSION"
-          jq -e --arg purl "$purl" --arg digest "$digest" \
-            '.subject == [{name: $purl, digest: {sha512: $digest}}]' <<< "$statement" > /dev/null \
-            || fail "has provenance for a different package or tarball."
-          jq -e --arg repo "$REPOSITORY_URL" --arg path "$WORKFLOW_PATH" \
-            '.predicate.buildDefinition.externalParameters.workflow == {ref: "refs/heads/main", repository: $repo, path: $path}' \
-            <<< "$statement" > /dev/null || fail "was not published by $WORKFLOW_PATH on main of $REPOSITORY_URL."
-          commit=$(jq -r '.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit // empty' <<< "$statement")
-          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "has provenance without a source commit."
-          echo "$PACKAGE@$VERSION was published from $commit."
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-
-      # The tag is created first, create-only, at the attested commit, and every later step requires it
-      # to point there. The release is created against that existing tag (--verify-tag) and still
-      # names the commit (--target), so if the tag vanished in between, GitHub recreates it at the
-      # attested commit and never at the default branch tip. An existing tag is never moved.
-      - name: Tag that commit and create the GitHub release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: v${{ needs.pack.outputs.version }}
-          COMMIT: ${{ steps.source.outputs.commit }}
-        run: |
-          set -euo pipefail
-          repo="repos/$GITHUB_REPOSITORY"
-          fail() { echo "::error::$1"; exit 1; }
-          ensure_tag() {
-            local tag_name="$1"
-            gh api -X POST "$repo/git/refs" -f "ref=refs/tags/$tag_name" -f "sha=$COMMIT" > /dev/null \
-              || echo "Did not create $tag_name; checking the existing tag."
-            local found
-            found=$(tagged "$tag_name") || fail "Could not read $tag_name as a tag of a commit."
-            [ "$found" = "$COMMIT" ] || fail "$tag_name points to $found, but npm's provenance names $COMMIT."
-          }
-          tagged() {
-            local tag_name="$1"
-            local object type sha
-            object=$(gh api "$repo/git/ref/tags/$tag_name" \
-              | jq -er --arg ref "refs/tags/$tag_name" 'select(type == "object" and .ref == $ref) | "\(.object.type) \(.object.sha)"') || return 1
-            read -r type sha <<< "$object"
-            while [ "$type" = tag ]; do
-              object=$(gh api "$repo/git/tags/$sha" \
-                | jq -er '"\(.object.type) \(.object.sha)"') || return 1
-              read -r type sha <<< "$object"
-            done
-            [ "$type" = commit ] || return 1
-            echo "$sha"
-          }
-          check_go_module() {
-            local out status
-            out=$(gh api -i "$repo/contents/go/go.mod?ref=$COMMIT" 2>&1) || true
-            status=$(awk 'toupper($1) ~ /^HTTP\// { code = $2 } END { print code }' <<< "$out")
-            case "$status" in
-              200) echo "true" ;;
-              404) echo "false" ;;
-              *) fail "Could not check go/go.mod at $COMMIT (HTTP ${status:-unknown}): $out" ;;
-            esac
-          }
-          has_go_module=$(check_go_module)
-          ensure_tag "$TAG"
-          if [ "$has_go_module" = true ]; then
-            ensure_tag "go/$TAG"
-          else
-            echo "$COMMIT has no go/go.mod; skipping go/$TAG."
-          fi
-          releases=$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')
-          if ! grep -Fxq "$TAG" <<< "$releases"; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --target "$COMMIT" \
-              --title "$TAG" --generate-notes
-          fi
-          ensure_tag "$TAG"
-          if [ "$has_go_module" = true ]; then
-            ensure_tag "go/$TAG"
-            echo "$TAG and go/$TAG point to $COMMIT and have a release."
-          else
-            echo "$TAG points to $COMMIT and has a release (no go/go.mod at $COMMIT)."
-          fi
+      - uses: ShaulLavo/standards/actions/release-tag@c4dfc8a1a8b8c6d2d948e37af93877ed60629fd8 # v0.2.20
+        with:
+          published-packages: ${{ needs.publish.outputs.published-packages }}
+          tag-plan: ${{ needs.qualify.outputs.tag_plan }}
+          expected-commit: ${{ needs.qualify.outputs.expected_commit }}
+          expected-repository: ${{ needs.qualify.outputs.expected_repository }}
+          github-token: ${{ github.token }}

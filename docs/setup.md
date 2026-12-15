@@ -8,6 +8,7 @@ Follow these steps after cloning `ShaulLavo/standards` or any TypeScript reposit
 - **Node.js** 22.12 or later (used to run the `standards` CLI and npm packaging checks)
 - **Go** 1.26 or later (used to run `go/` module tests and `checkgate golangci`)
 - **Git**
+- **Bash** and **jq** for the release workflow tests in `ShaulLavo/standards`
 - **Copier** 9.19.1, only needed for `standards new` and template tests (`uv tool install copier==9.19.1` or `pipx install copier==9.19.1`)
 - **Lefthook**, optional for local git hooks (`lefthook install` after cloning)
 

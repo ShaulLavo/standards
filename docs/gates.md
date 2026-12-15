@@ -14,7 +14,7 @@ Every gate fails closed. Exit code 1 means the gate found problems. Exit code 2 
 
 ## `standards.json`
 
-One `standards.json` at the Git top-level configures the gates. It is JSONC (comments and trailing commas are fine), and every path in it is relative to that directory. `oxlint`, `oxfmt`, `knip`, `suppressions`, `dupes`, `codequality`, `structure`, `sync` and `checkgate structure` fail with exit 2 when it is missing, wherever in the repository they run. Every other command except `tools`, `new` and `report` validates it when it exists.
+One `standards.json` at the Git top-level configures the gates. It is JSONC (comments and trailing commas are fine), and every path in it is relative to that directory. `oxlint`, `oxfmt`, `knip`, `suppressions`, `dupes`, `codequality`, `structure`, `sync` and `checkgate structure` fail with exit 2 when it is missing, wherever in the repository they run. `release` reads its policy from the trusted Git snapshot. Every other command except `tools`, `new` and `report` validates the working copy when it exists.
 
 ```jsonc
 {
@@ -30,6 +30,8 @@ One `standards.json` at the Git top-level configures the gates. It is JSONC (com
   "structure": { "projects": ["packages/app/tsconfig.json"] },
 }
 ```
+
+The optional top-level `release` object declares package names, manifest paths, literal `versionSync` paths, versioning policy, CI evidence and tag formats. It cannot appear in `exclude[].tools`. Go accepts the object and leaves validation of its contents to the release CLI.
 
 Each tool section holds that tool's native config minus the keys its gate owns, so the tool's own docs apply. Unknown top-level keys fail.
 
@@ -134,6 +136,14 @@ To replace a method in a test, use `const spy = spyOn(obj, "method").mockImpleme
 - `standards merge <pr> [--repo <owner/repo>] [--dry-run]` verifies PR state, effective writer approval at `head` (or Markdown-only commits on top of it), merge-queue absence, and required status checks from branch protection, rulesets and GraphQL `statusCheckRollup` before running `gh pr merge <pr> --squash --match-head-commit <head>` ([merge guard](merge.md)).
 - `standards skills <validate|install>` validates `skills/sources.json`, Agent Skills frontmatter, `.claude-plugin/` manifests, and skill dependencies, or installs local and pinned upstream skills into a destination directory ([skills](skills.md)).
 - `standards tools --json` lists the native tools this package owns, one archive per platform with its pinned SHA-256.
+
+## Release commands
+
+- `standards release prepare [--dry-run]` audits the plan in a clean checkout. Direct mode computes the next patch. Changesets mode compares the plan with the locked Changesets CLI. Omit `--dry-run` to apply and verify the edits.
+- `standards release verify --base <sha> --head <sha> --json` checks the entire diff against the base policy. Use `--working-tree` instead of both SHAs for local edits. CI adds `--ci-proof`, the repository and event, plus `--pr-head` for pull requests or `--before` for pushes. Only exit zero with `eligible: true` permits fast checks. Release qualification adds `--wait-ci` to allow full CI at the release commit and checks `versionChanged` before packing.
+- `standards release manifest --dir <archives> --commit <sha> --repo <owner/repo> [--out <dir>]` matches the packed archives to the plan and writes `release-manifest.json` and `SHA256SUMS`. Output defaults to the archive directory.
+
+See [release configuration and examples](release.md) and [CI and recovery](ci.md#releasing).
 
 ## Go gates (`go tool checkgate`)
 

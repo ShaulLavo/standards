@@ -16,7 +16,7 @@ Add a `release` object to the root `standards.json`. This example bumps one pack
     "ci": {
       "workflow": ".github/workflows/ci.yml",
       "requiredJob": "check / check",
-      "fullRunStep": "Full checks passed"
+      "fullRunStep": "Full CI verified"
     },
     "tags": { "format": "v", "extraPrefixes": ["go/v"] }
   }
@@ -49,7 +49,7 @@ Run a trusted copy of Standards with the required Git history available. The str
 standards release verify --base "$BASE_SHA" --head "$GITHUB_SHA" --json
 ```
 
-Add `--ci-proof --repo "$GITHUB_REPOSITORY"` and the event arguments below to check GitHub Actions. Supply a token with Actions read permission in `GH_TOKEN` or `GITHUB_TOKEN`. Set `fullRunStep` to a distinct step in the required job that succeeds only after normal CI passes. A successful shortcut cannot qualify the next release.
+Add `--ci-proof --repo "$GITHUB_REPOSITORY"` and the event arguments below to check GitHub Actions. Supply a token with Actions read permission in `GH_TOKEN` or `GITHUB_TOKEN`. Set `fullRunStep` to a distinct step in the required job that succeeds only after normal CI passes. The [reusable workflow](ci.md#fast-checks-for-patch-releases) uses `Full CI verified`. A successful shortcut cannot qualify the next release.
 
 | Event arguments                             | Comparison                                                                            |
 | ------------------------------------------- | ------------------------------------------------------------------------------------- |
