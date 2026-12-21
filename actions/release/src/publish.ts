@@ -306,6 +306,21 @@ function submitPackages(
   return results
 }
 
+// The tarball listing can fill an Actions annotation before npm prints its error.
+// Forward only known codes and HTTP statuses, never registry messages or file names.
+function npmFailureSummary(result: CommandResult): string {
+  const output = result.stderr + '\n' + result.stdout
+  const code =
+    /^npm error code (E[45]\d{2}|ENEEDAUTH|EOTP|EINTEGRITY|EPUBLISHCONFLICT|EPRIVATE|EUSAGE|EACCES|ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT)$/m.exec(
+      output,
+    )?.[1]
+  const status =
+    /^E([45]\d{2})$/.exec(code ?? '')?.[1] ?? /^npm error ([45]\d{2})(?: |$)/m.exec(output)?.[1]
+  if (code && status) return `${code}, HTTP ${status}`
+  if (status) return `HTTP ${status}`
+  return code ?? 'no recognized npm error code or HTTP status'
+}
+
 function submitSinglePackage(
   pkg: VerifiedArtifactPackage,
   preflight: PreflightResult,
@@ -341,11 +356,8 @@ function submitSinglePackage(
     env: ctx.env,
   })
   if (result.exitCode !== 0) {
-    const details = [result.stdout.trim(), result.stderr.trim()]
-      .filter((part) => part !== '')
-      .join('\n')
     throw new Error(
-      `npm publish failed for ${pkg.name}@${pkg.version} (exit ${result.exitCode}): ${details}`,
+      `npm publish failed for ${pkg.name}@${pkg.version} (exit ${result.exitCode}): ${npmFailureSummary(result)}`,
     )
   }
   return {
