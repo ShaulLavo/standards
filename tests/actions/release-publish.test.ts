@@ -66,6 +66,14 @@ function countingRunner(
   }
 }
 
+function failingPublish(diagnostic: string): CommandRunner {
+  const notices = 'npm notice 1.0kB example-package-file.ts\n'.repeat(200)
+  return ({ args }) => {
+    if (args[0] === '--version') return { exitCode: 0, stdout: '11.21.3\n', stderr: '' }
+    return { exitCode: 1, stdout: 'private stdout', stderr: notices + diagnostic }
+  }
+}
+
 function invokePublish(
   packages: readonly BuiltPackageFixture[],
   options: {
@@ -148,6 +156,53 @@ async function startPackageRegistry(
   })
   return server
 }
+
+test.each([
+  [
+    'E403, HTTP 403',
+    'npm error code E403\nnpm error 403 Forbidden - PUT https://example.invalid/private',
+  ],
+  ['ENEEDAUTH', 'npm error code ENEEDAUTH\nnpm error need auth'],
+  [
+    'E503, HTTP 503',
+    'npm error code E503\nnpm error 503 Service Unavailable - PUT https://example.invalid/private',
+  ],
+  [
+    'CA_CREATE_SIGNING_CERTIFICATE_ERROR',
+    'npm error code CA_CREATE_SIGNING_CERTIFICATE_ERROR\nnpm error error creating signing certificate',
+  ],
+  ['FETCH_ERROR', 'npm error code FETCH_ERROR\nnpm error network timeout'],
+  [
+    'the version is lower than the published latest version',
+    'npm error Cannot implicitly apply the "latest" tag because previously published version 1.1.0 is higher than the new version 1.0.2.',
+  ],
+  [
+    'the version is already published',
+    'npm error You cannot publish over the previously published versions: 1.0.2.',
+  ],
+  [
+    'no recognized npm error code or HTTP status',
+    'npm error code EUNRECOGNIZED_PRIVATE_VALUE\nnpm error private details',
+  ],
+])('reports only %s after a long npm file listing', async (summary, diagnostic) => {
+  const pkg = buildPackageFixture({ name: '@acme/pkg-a', version: '1.0.2' })
+  const server = await startTestHttpServer((_req, res) => {
+    res.statusCode = 404
+    res.end('Not found')
+  })
+  try {
+    await expect(
+      invokePublish([pkg], {
+        registryOrigin: server.origin,
+        runCommand: failingPublish(diagnostic),
+      }),
+    ).rejects.toMatchObject({
+      message: `npm publish failed for @acme/pkg-a@1.0.2 (exit 1): ${summary}`,
+    })
+  } finally {
+    await server.close()
+  }
+})
 
 describe('release-publish', () => {
   test('rejects npm versions below 11.5.1 and malformed versions', () => {

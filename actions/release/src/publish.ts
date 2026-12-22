@@ -36,6 +36,30 @@ const DIR_MODE = 0o700
 const SECRET_FILE_MODE = 0o600
 const AMBIENT_NPM_CONFIG_KEY = /^npm_config_/i
 const STRIPPED_ENV_KEYS: ReadonlySet<string> = new Set(['NODE_AUTH_TOKEN', 'NPM_TOKEN'])
+const HTTP_ERROR_CODE = /^E([45]\d{2})$/
+const NPM_ERROR_CODES: ReadonlySet<string> = new Set([
+  'EACCES',
+  'EAI_AGAIN',
+  'EAUTHIP',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EINTEGRITY',
+  'ENEEDAUTH',
+  'ENOTFOUND',
+  'EOTP',
+  'EPRIVATE',
+  'EPUBLISHCONFLICT',
+  'ETIMEDOUT',
+  'EUSAGE',
+  'FETCH_ERROR',
+  // Provenance signing, from npm's bundled @sigstore/sign.
+  'CA_CREATE_SIGNING_CERTIFICATE_ERROR',
+  'IDENTITY_TOKEN_PARSE_ERROR',
+  'IDENTITY_TOKEN_READ_ERROR',
+  'TLOG_CREATE_ENTRY_ERROR',
+  'TLOG_FETCH_ENTRY_ERROR',
+  'TSA_CREATE_TIMESTAMP_ERROR',
+])
 
 export interface PublishInput {
   readonly artifactDir: string
@@ -306,6 +330,32 @@ function submitPackages(
   return results
 }
 
+// The tarball listing can fill an Actions annotation before npm prints its error.
+// Forward only known codes and HTTP statuses, never registry messages or file names.
+function npmFailureSummary(result: CommandResult): string {
+  const output = result.stderr + '\n' + result.stdout
+  const code = knownNpmErrorCode(output)
+  const status =
+    HTTP_ERROR_CODE.exec(code ?? '')?.[1] ?? /^npm error ([45]\d{2})(?: |$)/m.exec(output)?.[1]
+  if (code && status) return `${code}, HTTP ${status}`
+  if (status) return `HTTP ${status}`
+  if (code) return code
+  // npm prints no code when it refuses these versions itself.
+  if (/^npm error Cannot implicitly apply the "latest" tag /m.test(output)) {
+    return 'the version is lower than the published latest version'
+  }
+  if (/^npm error You cannot publish over the previously published versions/m.test(output)) {
+    return 'the version is already published'
+  }
+  return 'no recognized npm error code or HTTP status'
+}
+
+function knownNpmErrorCode(output: string): string | undefined {
+  const code = /^npm error code (\w+)$/m.exec(output)?.[1]
+  if (code === undefined) return undefined
+  return HTTP_ERROR_CODE.test(code) || NPM_ERROR_CODES.has(code) ? code : undefined
+}
+
 function submitSinglePackage(
   pkg: VerifiedArtifactPackage,
   preflight: PreflightResult,
@@ -341,11 +391,8 @@ function submitSinglePackage(
     env: ctx.env,
   })
   if (result.exitCode !== 0) {
-    const details = [result.stdout.trim(), result.stderr.trim()]
-      .filter((part) => part !== '')
-      .join('\n')
     throw new Error(
-      `npm publish failed for ${pkg.name}@${pkg.version} (exit ${result.exitCode}): ${details}`,
+      `npm publish failed for ${pkg.name}@${pkg.version} (exit ${result.exitCode}): ${npmFailureSummary(result)}`,
     )
   }
   return {
