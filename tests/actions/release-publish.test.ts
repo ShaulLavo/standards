@@ -163,7 +163,23 @@ test.each([
     'npm error code E403\nnpm error 403 Forbidden - PUT https://example.invalid/private',
   ],
   ['ENEEDAUTH', 'npm error code ENEEDAUTH\nnpm error need auth'],
-  ['HTTP 503', 'npm error 503 Service Unavailable'],
+  [
+    'E503, HTTP 503',
+    'npm error code E503\nnpm error 503 Service Unavailable - PUT https://example.invalid/private',
+  ],
+  [
+    'CA_CREATE_SIGNING_CERTIFICATE_ERROR',
+    'npm error code CA_CREATE_SIGNING_CERTIFICATE_ERROR\nnpm error error creating signing certificate',
+  ],
+  ['FETCH_ERROR', 'npm error code FETCH_ERROR\nnpm error network timeout'],
+  [
+    'the version is lower than the published latest version',
+    'npm error Cannot implicitly apply the "latest" tag because previously published version 1.1.0 is higher than the new version 1.0.2.',
+  ],
+  [
+    'the version is already published',
+    'npm error You cannot publish over the previously published versions: 1.0.2.',
+  ],
   [
     'no recognized npm error code or HTTP status',
     'npm error code EUNRECOGNIZED_PRIVATE_VALUE\nnpm error private details',
