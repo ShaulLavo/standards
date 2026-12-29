@@ -1,11 +1,11 @@
 import { existsSync, statSync } from 'node:fs'
-import { isAbsolute, join, sep } from 'node:path'
+import { dirname, isAbsolute, join, sep } from 'node:path'
 import type { ToolAdapter } from '../adapter.ts'
 import { optionNames } from '../args.ts'
 import { isRecord } from '../files.ts'
 import { agreeingExit, GateError, type Scan } from '../gate.ts'
 import { binPath, findInstalled, runTool, type InstalledPackage, type ToolRun } from '../package.ts'
-import { dependsOn, workspacePackages } from '../workspace.ts'
+import { dependsOn, tsconfigPaths, workspacePackages } from '../workspace.ts'
 
 const NATIVE_PREVIEW = '@typescript/native-preview'
 const PROJECT_FLAGS = ['p', 'project']
@@ -36,15 +36,15 @@ export const tsc: ToolAdapter = {
       reason: 'it does not type-check',
     },
   ],
-  preflight(cwd) {
-    const typescript = consumerTypeScript(cwd)
-    return `typescript ${typescript.version} (ts-go)`
+  preflight(cwd, args) {
+    rejectNativePreview(cwd)
+    const roots = compilerRoots(cwd, args)
+    const versions = new Set(roots.map((root) => consumerTypeScript(root).version))
+    return `typescript ${[...versions].join(', ')} (ts-go)`
   },
   async scan(cwd, args) {
-    const { project, rest } = splitProject(args)
-    rejectLooseArgs(rest)
-    const config = projectConfig(cwd, project)
-    const typescript = consumerTypeScript(cwd)
+    const { config, rest } = selectProject(cwd, args)
+    const typescript = consumerTypeScript(dirname(config))
     const bin = binPath(typescript, 'tsc')
     await rejectResolvedNoCheck(bin, ['-p', config].concat(rest), cwd)
     const enforced = ['-p', config, '--pretty', 'false', '--listFiles', '--diagnostics', '--noEmit']
@@ -53,15 +53,30 @@ export const tsc: ToolAdapter = {
   },
 }
 
-/** TypeScript stays a consumer devDependency so editors find it; the gate only accepts ts-go (7 or later). */
-function consumerTypeScript(cwd: string): InstalledPackage {
+function compilerRoots(cwd: string, args: readonly string[] | undefined): string[] {
+  if (args !== undefined) return [dirname(selectProject(cwd, args).config)]
+  const projects = tsconfigPaths(cwd)
+  return projects.length ? projects.map((file) => dirname(join(cwd, file))) : [cwd]
+}
+
+function selectProject(cwd: string, args: readonly string[]) {
+  const { project, rest } = splitProject(args)
+  rejectLooseArgs(rest)
+  return { config: projectConfig(cwd, project ?? defaultProject(cwd)), rest }
+}
+
+function rejectNativePreview(cwd: string): void {
   const preview = workspacePackages(cwd).find((pkg) => dependsOn(pkg.manifest, NATIVE_PREVIEW))
   if (preview) {
     throw new GateError(
       `${preview.name} depends on ${NATIVE_PREVIEW} (tsgo), which is superseded. Depend on typescript 7 or later instead.`,
     )
   }
-  const typescript = findInstalled('typescript', cwd)
+}
+
+/** Match an editor's project-local compiler, including an install hoisted to the root. */
+function consumerTypeScript(projectDir: string): InstalledPackage {
+  const typescript = findInstalled('typescript', projectDir)
   if (!typescript)
     throw new GateError(
       'typescript is not installed in this project. Add typescript 7 or later as a devDependency.',
@@ -75,11 +90,21 @@ function consumerTypeScript(cwd: string): InstalledPackage {
   return typescript
 }
 
-function splitProject(args: readonly string[]): { project: string; rest: string[] } {
+function defaultProject(cwd: string): string {
+  const configs = tsconfigPaths(cwd)
+  if (configs.length > 1) {
+    throw new GateError(
+      `multiple workspace tsconfigs. Run standards tsc -p <path> for each of ${configs.join(', ')}.`,
+    )
+  }
+  return configs[0] ?? 'tsconfig.json'
+}
+
+function splitProject(args: readonly string[]): { project?: string; rest: string[] } {
   const isProject = (arg: string): boolean =>
     optionNames(arg, 'tsc').some((name) => PROJECT_FLAGS.includes(name))
   const index = args.findIndex(isProject)
-  if (index === -1) return { project: 'tsconfig.json', rest: args.slice() }
+  if (index === -1) return { rest: args.slice() }
   const project = args[index + 1]
   if (project === undefined) throw new GateError(`${args[index]} needs a tsconfig path.`)
   const rest = args.slice(0, index).concat(args.slice(index + 2))
