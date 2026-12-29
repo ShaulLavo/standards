@@ -91,6 +91,7 @@ export function compareWithStats(
   scan: ValidScan,
   baseline: string | null,
   baseBaseline: string | null,
+  initialRule?: string,
 ): ComparisonWithStats {
   if (baseline === null) return { comparison: judge(scan.records.map(unlisted)), allowed: 0 }
   const current = parseBaseline(baseline, '')
@@ -99,7 +100,7 @@ export function compareWithStats(
   if ('invalid' in base) return { comparison: invalid(base.invalid), allowed: 0 }
   const allowances = new Map(current.baseline.entries.map((entry) => [entry.key, entry.allowance]))
   const measures = new Map(scan.records.map((record) => [record.key, record.measure]))
-  const baseAllowances = new Map(base.baseline.entries.map((entry) => [entry.key, entry.allowance]))
+  const baseAllowances = comparisonLimits(base.baseline.entries, scan, allowances, initialRule)
   const recordProblems = scan.records.flatMap((record) => checkRecord(record, allowances))
   const entryProblems = current.baseline.entries.flatMap((entry) =>
     checkGrowth(entry, baseAllowances).concat(
@@ -110,6 +111,23 @@ export function compareWithStats(
     isAllowedRecord(record, allowances, baseAllowances),
   ).length
   return { comparison: judge(recordProblems.concat(entryProblems)), allowed }
+}
+
+function comparisonLimits(
+  entries: readonly Entry[],
+  scan: ValidScan,
+  allowances: ReadonlyMap<string, number>,
+  initialRule?: string,
+) {
+  const limits = new Map(entries.map((entry) => [entry.key, entry.allowance]))
+  if (!initialRule || scan.coverage !== 'full') return limits
+  // Only newly listed files may start at their measured count. Existing limits still apply.
+  const prefix = initialRule + ' '
+  for (const { key, measure } of scan.records) {
+    if (!key.startsWith(prefix) || limits.has(key)) continue
+    if (allowances.get(key) === measure) limits.set(key, measure)
+  }
+  return limits
 }
 
 function isAllowedRecord(

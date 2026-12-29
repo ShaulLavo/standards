@@ -43,6 +43,12 @@ Baselines only shrink:
 - Run `standards dupes --shrink` or `standards structure --shrink` after fixing debt to delete stale entries and lower allowances while preserving consumer-owned extra fields and entry order.
 - Never add an entry or raise an allowance silently; edit by hand in a reviewed pull request only when justified.
 
+## Component and hook files
+
+Enable `structure.componentFiles` in `standards.json` for React or Solid. Run `standards structure` to check JSX and TSX files and hooks in TypeScript. Keep each component and each hook in its own file. A list can share a file with its item, and a private helper component of up to 15 lines can stay with its parent. Move other top-level functions to a nearby utils file.
+
+[Record existing findings](https://github.com/ShaulLavo/standards/blob/main/docs/baselines.md#enabling-component-files) in `.baselines/structure.json` in the pull request that enables the rule. Use the exact number of declarations to move for each `component-files <path>` entry. Split listed files when changing them substantially and run `standards structure --shrink`. A one-line fix can stand alone.
+
 ## Reading gate failures and CI reports
 
 Every gate distinguishes findings from untrustworthy runs:

@@ -2,7 +2,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { relative } from 'node:path'
 import { GateError, verdict } from '../gate.ts'
 import { isRecord } from '../files.ts'
-import { FS_ERROR_CODE, readAtBase } from './base.ts'
+import { comparisonBase, FS_ERROR_CODE } from './base.ts'
 import {
   compareWithStats,
   shrink,
@@ -37,6 +37,7 @@ export function judgeBaseline(
   cwd: string,
   baselinePath: string,
   shrinking: boolean,
+  initialRule?: (base: ReturnType<typeof comparisonBase>) => string | undefined,
 ): number {
   const display = relative(cwd, baselinePath) || baselinePath
   const checked = validateScan(produced.scan)
@@ -44,8 +45,10 @@ export function judgeBaseline(
   const { scan } = checked
   const text = readBaseline(baselinePath, display)
   const current = shrinking && text !== null ? shrunk(scan, text, display) : text
-  const base = current === null ? null : readAtBase(cwd, baselinePath)
-  const { comparison: result, allowed } = compareWithStats(scan, current, base)
+  const base = current === null ? undefined : comparisonBase(cwd)
+  const previous = base?.readBaseline(baselinePath) ?? null
+  const rule = base && initialRule?.(base)
+  const { comparison: result, allowed } = compareWithStats(scan, current, previous, rule)
   if (result.verdict === 'invalid') throw new GateError(invalidMessage(display, result.diagnostics))
   if (current !== null && current !== text) replaceFile(baselinePath, current, display)
   const note = current !== null && allowed > 0 ? `${allowed} allowed by ${display}` : ''

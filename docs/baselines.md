@@ -28,11 +28,17 @@ Keys depend on content or relative file path, not line numbers, so shifting line
 
 Every entry needs a non-empty `key`, a positive integer `allowance`, and a trimmed, single-line, non-empty `reason`. Other fields, on entries or at the top level, belong to the repository and are kept as they are, for local validators to read.
 
+## Enabling component files
+
+Set `structure.componentFiles` to `true` and run `standards structure`. In the same pull request, add one entry per affected file to `.baselines/structure.json`. Use a key such as `component-files src/panel.tsx`, the exact number of declarations to move and a reason for the split.
+
+Only a change from false or missing at the comparison base to true can add these entries. The gate still needs the comparison commit, rejects increases to existing allowances and applies the usual checks to every other rule. Review changes to this setting carefully because disabling it and enabling it again in separate pull requests can reset the list.
+
 ## What fails
 
 - a malformed file or a key listed twice (exit 2);
 - a finding with no entry, or a measure above its allowance;
-- an entry, or an allowance higher than the one, in the baseline at the comparison base. A baseline file that didn't exist at the base allows nothing, so a new baseline lands in its own data PR before the PR that relies on it;
+- a higher allowance or a new entry compared with the base, except for the initial component file entries described above. For other rules, follow the [baseline migration steps](adoption.md#3-migrate-scripts-and-baselines);
 - a stale entry: its finding is gone, or its measure dropped below the allowance.
 
 `--shrink` deletes stale entries and lowers allowances to the measure, keeping every other field and the entry order. It never adds or raises anything, and running it twice gives the same file. There is no command that adds an entry; write it by hand and have it reviewed.

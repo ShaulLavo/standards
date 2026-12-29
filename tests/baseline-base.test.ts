@@ -3,7 +3,11 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path, { join } from 'node:path'
-import { joinRawPath, readAtBase, requireWithinRepo } from '../src/baseline/base.ts'
+import { comparisonBase, joinRawPath, requireWithinRepo } from '../src/baseline/base.ts'
+
+function readAtBase(cwd: string, file: string, env: NodeJS.ProcessEnv) {
+  return comparisonBase(cwd, env).readBaseline(file)
+}
 
 function git(cwd: string, args: readonly string[]): void {
   execFileSync('git', args, {

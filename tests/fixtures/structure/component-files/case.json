@@ -1,0 +1,7 @@
+{
+  "description": "a Solid list can keep its row but not an unrelated component",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "structure"],
+  "exitCode": 1,
+  "git": true,
+  "stdout": ["component-files src/list.tsx: measures 1 and has no baseline entry"]
+}

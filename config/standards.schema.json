@@ -198,7 +198,7 @@
       }
     },
     "structure": {
-      "description": "structure-lint scope and the long-boolean-chain limit. Ignored paths go in the top-level exclude; other rules are fixed and findings are allowed in .baselines/structure.json.",
+      "description": "Configure project scope, component files and the boolean chain limit. Use exclude for ignored paths and .baselines/structure.json for existing findings.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -210,6 +210,11 @@
             "type": "string",
             "pattern": "\\S"
           }
+        },
+        "componentFiles": {
+          "description": "Require separate files for components and hooks. A list can keep its item and a component can keep private helpers of at most 15 lines.",
+          "type": "boolean",
+          "default": false
         },
         "booleanChain": {
           "description": "The TypeScript long-boolean-chain rule: a single && / || expression, tests included, may join at most maxOperands operands. Defaults to 10; lower it step by step as the repository names its conditions.",

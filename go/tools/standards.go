@@ -165,8 +165,8 @@ func StructureConfig(s Standards, ignored []string) (string, error) {
 		}
 	}
 	for _, key := range keys {
-		if key != "projects" && key != "booleanChain" {
-			return "", fmt.Errorf(`%s sets "%s": only "projects" and "booleanChain" are allowed`, structureConfigLabel, key)
+		if key != "projects" && key != "booleanChain" && key != "componentFiles" {
+			return "", fmt.Errorf(`%s sets "%s": only "projects", "booleanChain" and "componentFiles" are allowed`, structureConfigLabel, key)
 		}
 	}
 	globs := s.ExcludedFor(sectionStructure)
@@ -180,6 +180,15 @@ func StructureConfig(s Standards, ignored []string) (string, error) {
 			return "", fmt.Errorf(`%s sets "projects" to something other than a non-empty list of paths`, structureConfigLabel)
 		}
 		scope = "projects = " + tomlList(projects) + "\n" + scope
+	}
+	if raw, ok := data["componentFiles"]; ok {
+		enabled, valid := raw.(bool)
+		if !valid {
+			return "", fmt.Errorf(`%s sets "componentFiles" to something other than a boolean`, structureConfigLabel)
+		}
+		if enabled {
+			scope += "[rules]\ncomponent-files = true\n"
+		}
 	}
 	rule, err := booleanChainRule(data)
 	if err != nil {
