@@ -2,7 +2,7 @@ use clap::{Parser, ValueEnum};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use structure_lint_core::config::Config;
+use structure_lint_core::config::{Config, RuleSetting};
 use structure_lint_core::engine::{
     CollectMode, EXIT_CLEAN, EXIT_ERROR, LanguageFrontend, evaluate, missing_required_languages,
 };
@@ -64,7 +64,7 @@ struct Cli {
     #[arg(long, value_name = "GOOS/GOARCH")]
     go_target: Option<String>,
 
-    /// Enforce managed gate policy (scope-only config, no exemptions, explicit --lang, default rules).
+    /// Enforce managed gate policy (explicit --lang, no exemptions or relaxed rules).
     #[arg(long)]
     managed: bool,
 
@@ -144,6 +144,14 @@ fn run(cli: Cli) -> Result<i32, String> {
     }
 
     let mut config = load_config(&cli, &root)?;
+    // Collection must see explicit selections too, including opt-in rules.
+    for id in &cli.rule {
+        if !config.is_rule_enabled(id) {
+            config
+                .rules
+                .insert(id.clone(), RuleSetting::Options(Default::default()));
+        }
+    }
     if let Some(target) = cli.rust_target {
         if target.trim().is_empty() {
             return Err("--rust-target must not be empty".to_string());

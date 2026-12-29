@@ -289,4 +289,5 @@ pub struct FileFacts {
     pub string_domains: TsStringDomainFacts,
     pub magic_numbers: TsMagicNumberFacts,
     pub boolean_chains: Vec<BooleanChainSite>,
+    pub component_file: Option<Box<structure_lint_core::model::Finding>>,
 }

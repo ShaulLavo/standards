@@ -71,6 +71,8 @@ impl RuleSpec {
     }
 }
 
+pub const COMPONENT_FILES: &str = "component-files";
+
 const TS_ONLY: &[Language] = &[Language::Ts];
 const RUST_ONLY: &[Language] = &[Language::Rust];
 const GO_ONLY: &[Language] = &[Language::Go];
@@ -249,6 +251,14 @@ pub const RULES: &[RuleSpec] = &[
         options: &[],
         summary: "A switch, if/else-if chain, or logical equality chain branches on three or more distinct raw integer or BigInt literals for the same target.",
         fix: "Define discrete numeric states, opcodes, errnos, and protocol codes once in named constants or enums (TypeScript `as const` object or `enum`; Go typed `const` / `iota`) and branch on those symbols instead of raw numbers.",
+    },
+    RuleSpec {
+        id: COMPONENT_FILES,
+        unit: "declarations",
+        languages: TS_ONLY,
+        options: &[],
+        summary: "Opt in with [rules] component-files = true. Count extra components, hooks and utilities per file. A list may keep its item and a component may keep private helper components of at most 15 lines.",
+        fix: "Give each component and hook its own file. Move other top-level functions to a nearby utils file.",
     },
     RuleSpec {
         id: "long-boolean-chain",
