@@ -17,6 +17,8 @@ import { runProcess, type ToolRun } from '../package.ts'
 const STRUCTURE_BASELINE = join('.baselines', 'structure.json')
 const DEFAULT_LANGUAGES = ['ts'] as const
 const SHIPPED_LANGUAGES = new Set<string>(DEFAULT_LANGUAGES)
+const COMPONENT_RULE = 'component-files'
+const COMPONENT_SETTING = `[rules]\n${COMPONENT_RULE} = true\n`
 const CONFIG = 'standards.json "structure"'
 const OWNED_KEYS: Readonly<Record<string, string>> = {
   ignore: 'list ignored paths in the top-level "exclude"',
@@ -35,32 +37,37 @@ export async function structure(cwd: string, args: readonly string[]): Promise<n
     cwd,
     args.filter((arg) => arg !== '--shrink'),
   )
-  const produced = await scanStructure(dir, loadStandards(dir))
-  return judgeBaseline(produced, dir, join(dir, STRUCTURE_BASELINE), shrinking)
+  const standards = loadStandards(dir)
+  // The native walk sees only ignore files under dir. Git also applies parent rules.
+  const ignored = listIgnored(standards.root, relative(standards.root, dir) || '.')
+  const config = structureConfig(standards, ignored)
+  const produced = await scanStructure(dir, standards.root, config.text)
+  const inactive = config.componentFiles ? [] : [COMPONENT_RULE]
+  return judgeBaseline(produced, dir, join(dir, STRUCTURE_BASELINE), shrinking, inactive)
 }
 
 /** Offline doctor readiness check: reports pinned version and host platform availability only. */
 export function structurePreflight(dir: string): string {
   const config = structureConfig(loadStandards(dir))
   const tool = platformTool('structure-lint')
-  const rules = config.includes('[rules.')
-    ? 'default rules, lowered long-boolean-chain limit'
-    : 'default rules'
-  return `structure-lint ${tool.version} (${tool.platform}), managed mode, ${rules}`
+  const rules = ['default rules']
+  if (config.componentFiles) rules.push(COMPONENT_RULE)
+  if (config.booleanChain) rules.push('configured long-boolean-chain limit')
+  return `structure-lint ${tool.version} (${tool.platform}), managed mode, ${rules.join(', ')}`
 }
 
 /**
  * structure-lint's managed config from the `structure` section: `projects` and the `exclude` list as
  * `ignore`, both relative to the root, plus `ignored`, the root-relative paths Git ignores. structure-lint reads it
- * with `--config-root`, so the globs match repository paths whichever directory is scanned. A set
- * `booleanChain` adds the `[rules.long-boolean-chain]` table last, after every top-level key.
+ * with `--config-root`, so the globs match repository paths whichever directory is scanned.
+ * Emit the rules table before any nested options, after all top-level keys.
  */
-export function structureConfig(standards: Standards, ignored: readonly string[] = []): string {
+export function structureConfig(standards: Standards, ignored: readonly string[] = []) {
   const data = section(standards, SECTION.structure, OWNED_KEYS)
   const unknown = Object.keys(data).find((key) => !STRUCTURE_KEYS.has(key))
   if (unknown !== undefined)
     throw new GateError(
-      `${CONFIG} sets "${unknown}": only "projects" and "booleanChain" are allowed.`,
+      `${CONFIG} sets "${unknown}": only "projects", "booleanChain" and "componentFiles" are allowed.`,
     )
   const projects = data.projects
   if (projects !== undefined && !isPathList(projects))
@@ -70,10 +77,15 @@ export function structureConfig(standards: Standards, ignored: readonly string[]
   const globs = excludedFor(standards, SECTION.structure).concat(ignored.map(ignoredGlob))
   const ignore = `ignore = ${tomlList(globs)}\n`
   const scope = projects === undefined ? ignore : `projects = ${tomlList(projects)}\n${ignore}`
-  return scope + booleanChainRule(data.booleanChain)
+  if (data.componentFiles !== undefined && typeof data.componentFiles !== 'boolean')
+    throw new GateError(`${CONFIG} sets "componentFiles" to something other than a boolean.`)
+  const componentFiles = data.componentFiles === true
+  const booleanChain = booleanChainRule(data.booleanChain)
+  const text = scope + (componentFiles ? COMPONENT_SETTING : '') + booleanChain
+  return { text, componentFiles, booleanChain }
 }
 
-const STRUCTURE_KEYS = new Set(['projects', 'booleanChain'])
+const STRUCTURE_KEYS = new Set(['projects', 'booleanChain', 'componentFiles'])
 const BOOLEAN_CHAIN_OPERANDS = { min: 2, max: 10 } as const
 
 /**
@@ -145,10 +157,7 @@ function scanDir(cwd: string, args: readonly string[]): string {
   return dir
 }
 
-async function scanStructure(dir: string, standards: Standards): Promise<Produced> {
-  // structure-lint applies only the .gitignore files under the scanned directory; Git applies them all.
-  const ignored = listIgnored(standards.root, relative(standards.root, dir) || '.')
-  const configText = structureConfig(standards, ignored)
+async function scanStructure(dir: string, root: string, configText: string): Promise<Produced> {
   const tool = platformTool('structure-lint')
   const archive = await verifiedArchive(tool)
   const tempDir = mkdtempSync(join(tmpdir(), 'standards-structure-lint-'))
@@ -157,7 +166,7 @@ async function scanStructure(dir: string, standards: Standards): Promise<Produce
     const config = join(tempDir, 'structure-lint.toml')
     writeFileSync(config, configText)
     const managed = ['--managed', '--lang', DEFAULT_LANGUAGES.join(','), '--json']
-    const scope = ['--config', config, '--config-root', standards.root]
+    const scope = ['--config', config, '--config-root', root]
     const run = await runProcess('structure-lint', bin, [dir].concat(managed, scope), dir)
     return parseReport(run, `structure-lint ${tool.version}`, DEFAULT_LANGUAGES)
   } finally {

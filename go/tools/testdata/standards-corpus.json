@@ -225,7 +225,7 @@
     {
       "name": "structure rules",
       "standards": "{\"structure\": {\"rules\": {}}}",
-      "error": "standards.json \"structure\" sets \"rules\": only \"projects\" and \"booleanChain\" are allowed"
+      "error": "standards.json \"structure\" sets \"rules\": only \"projects\", \"booleanChain\" and \"componentFiles\" are allowed"
     },
     {
       "name": "empty projects",
@@ -241,6 +241,27 @@
       "name": "projects that is not a list",
       "standards": "{\"structure\": {\"projects\": \"go\"}}",
       "error": "sets \"projects\" to something other than a non-empty list of paths"
+    },
+    {
+      "name": "componentFiles on",
+      "standards": "{\"structure\": {\"componentFiles\": true, \"booleanChain\": {\"maxOperands\": 5}}}",
+      "ignore": ["**/node_modules/**", "**/.git/**"],
+      "rule": "[rules]\ncomponent-files = true\n[rules.long-boolean-chain]\nmax = 5\n"
+    },
+    {
+      "name": "componentFiles off",
+      "standards": "{\"structure\": {\"componentFiles\": false}}",
+      "ignore": ["**/node_modules/**", "**/.git/**"]
+    },
+    {
+      "name": "componentFiles reject null",
+      "standards": "{\"structure\": {\"componentFiles\": null}}",
+      "error": "sets \"componentFiles\" to something other than a boolean"
+    },
+    {
+      "name": "componentFiles reject string",
+      "standards": "{\"structure\": {\"componentFiles\": \"true\"}}",
+      "error": "sets \"componentFiles\" to something other than a boolean"
     },
     {
       "name": "booleanChain lowers the operand limit",

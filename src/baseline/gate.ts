@@ -37,6 +37,7 @@ export function judgeBaseline(
   cwd: string,
   baselinePath: string,
   shrinking: boolean,
+  inactiveRules?: readonly string[],
 ): number {
   const display = relative(cwd, baselinePath) || baselinePath
   const checked = validateScan(produced.scan)
@@ -45,7 +46,7 @@ export function judgeBaseline(
   const text = readBaseline(baselinePath, display)
   const current = shrinking && text !== null ? shrunk(scan, text, display) : text
   const base = current === null ? null : readAtBase(cwd, baselinePath)
-  const { comparison: result, allowed } = compareWithStats(scan, current, base)
+  const { comparison: result, allowed } = compareWithStats(scan, current, base, inactiveRules)
   if (result.verdict === 'invalid') throw new GateError(invalidMessage(display, result.diagnostics))
   if (current !== null && current !== text) replaceFile(baselinePath, current, display)
   const note = current !== null && allowed > 0 ? `${allowed} allowed by ${display}` : ''

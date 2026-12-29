@@ -95,7 +95,7 @@ test(
     const result = runStructure(dir)
     expect(result).toMatchObject({ exitCode: 0 })
     expect(result.stdout).toContain(
-      'standards structure: structure-lint 0.1.8 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.9 checked 2 files, no findings.',
     )
     expect(existsSync(join(cache, 'standards'))).toBe(true)
   },
@@ -116,7 +116,7 @@ test(
     initGitRepo(dir)
     const result = runStructure(dir, ['pkg'])
     expect(result).toMatchObject({ exitCode: 0 })
-    expect(result.stdout).toContain('structure-lint 0.1.8 checked 1 file, no findings.')
+    expect(result.stdout).toContain('structure-lint 0.1.9 checked 1 file, no findings.')
   },
   DOWNLOAD_CAP_MS,
 )
@@ -266,7 +266,7 @@ test(
     expect(allowed.exitCode).toBe(0)
     expect(allowed.stdout).toContain('1 allowed by .baselines/structure.json')
     expect(allowed.stdout).toContain(
-      'standards structure: structure-lint 0.1.8 checked 2 files, no findings.',
+      'standards structure: structure-lint 0.1.9 checked 2 files, no findings.',
     )
 
     // Pure line shift inside the cycle keeps the same key and edge measure -> still passes.
@@ -437,6 +437,83 @@ function renderChainTs(operands: number): string {
   const chain = Array.from({ length: operands }, (_, idx) => `a > ${idx}`).join(' && ')
   return `export const ok = (a: number) => ${chain}\n`
 }
+
+test(
+  'component files opt in, count declarations and shrink against previously staged limits',
+  () => {
+    const dir = join(scratch, 'component-files')
+    const source = 'src/card.tsx'
+    const baseline = '.baselines/structure.json'
+    const card = 'export const Card = () => <section/>'
+    const pair = card + '\nexport const Icon = memo(() => <svg/>)'
+    const extra = pair + '\nfunction label() {return "name"}'
+    const entry = { key: 'component-files src/card.tsx', allowance: 2, reason: 'Split the card' }
+    const staged = JSON.stringify({ entries: [], staged: [entry] })
+    writeFiles(dir, { [source]: extra, [baseline]: staged })
+    initGitRepo(dir)
+    expect(runStructure(dir, ['--shrink']).exitCode).toBe(0)
+    expect(JSON.parse(readFileSync(join(dir, baseline), 'utf8')).staged).toEqual([entry])
+    writeFiles(dir, {
+      [baseline]: JSON.stringify({ entries: [], staged: [{ ...entry, allowance: 3 }] }),
+    })
+    expect(runStructure(dir).stdout).toContain('above 2 at the comparison base')
+    writeFiles(dir, {
+      [baseline]: staged,
+      'standards.json': '{"structure":{"componentFiles":true}}',
+    })
+    expect(structurePreflight(dir)).toContain('default rules, component-files')
+    expect(structurePreflight(dir)).not.toContain('long-boolean-chain')
+    expect(runStructure(dir).stderr).toContain('only inactive rules can be staged')
+    writeFiles(dir, { [baseline]: JSON.stringify({ entries: [entry] }) })
+    expect(runStructure(dir).exitCode).toBe(0)
+
+    const worse = extra + '\nconst useTheme = () => null'
+    writeFiles(dir, { [source]: worse })
+    expect(runStructure(dir).stdout).toContain('measures 3, above its allowance of 2')
+    writeFiles(dir, { [baseline]: JSON.stringify({ entries: [{ ...entry, allowance: 3 }] }) })
+    expect(runStructure(dir).stdout).toContain('above 2 at the comparison base')
+
+    writeFiles(dir, { [source]: pair, [baseline]: JSON.stringify({ entries: [entry] }) })
+    expect(runStructure(dir).stdout).toContain('below its allowance of 2')
+    expect(runStructure(dir, ['--shrink']).exitCode).toBe(0)
+    const reduced = readFileSync(join(dir, baseline), 'utf8')
+    expect(JSON.parse(reduced).entries).toEqual([{ ...entry, allowance: 1 }])
+    expect(runStructure(dir, ['--shrink']).exitCode).toBe(0)
+    expect(readFileSync(join(dir, baseline), 'utf8')).toBe(reduced)
+    writeFiles(dir, { [source]: card })
+    expect(runStructure(dir, ['--shrink']).exitCode).toBe(0)
+    expect(JSON.parse(readFileSync(join(dir, baseline), 'utf8')).entries).toEqual([])
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
+  'staging is data only and cannot add active allowances or relax unrelated rules',
+  () => {
+    const dir = join(scratch, 'component-stage')
+    const baseline = '.baselines/structure.json'
+    const entry = { key: 'component-files src/views.jsx', allowance: 1, reason: 'Split views' }
+    const active = { key: 'long-boolean-chain src/check.ts', allowance: 1, reason: 'Name guards' }
+    writeFiles(dir, {
+      'src/views.jsx': 'export const A = () => <a/>; export const B = () => <b/>',
+      'src/check.ts': 'export const check = a && b && c && d && e && f && g && h && i && j && k',
+      [baseline]: JSON.stringify({ entries: [active] }),
+    })
+    initGitRepo(dir)
+    writeFiles(dir, { [baseline]: JSON.stringify({ entries: [active], staged: [entry] }) })
+    expect(runStructure(dir).exitCode).toBe(0)
+    writeFiles(dir, { [baseline]: JSON.stringify({ entries: [], staged: [active] }) })
+    expect(runStructure(dir).stderr).toContain('only inactive rules can be staged')
+    writeFiles(dir, { [baseline]: JSON.stringify({ entries: [active], staged: [entry, entry] }) })
+    expect(runStructure(dir).stderr).toContain('listed more than once')
+    writeFiles(dir, {
+      'standards.json': '{"structure":{"componentFiles":true}}',
+      [baseline]: JSON.stringify({ entries: [active, entry] }),
+    })
+    expect(runStructure(dir).stdout).toContain('not in the baseline at the comparison base')
+  },
+  DOWNLOAD_CAP_MS,
+)
 
 test(
   'long-boolean-chain reads tests and applies structure.booleanChain.maxOperands',
@@ -820,7 +897,7 @@ test(
   () => {
     const ready = join(scratch, 'preflight-ready')
     initGitRepo(ready)
-    expect(structurePreflight(ready)).toContain('structure-lint 0.1.8')
+    expect(structurePreflight(ready)).toContain('structure-lint 0.1.9')
     expect(structurePreflight(ready)).toContain('managed mode, default rules')
 
     const badProjects = join(scratch, 'preflight-bad-projects')
@@ -884,7 +961,7 @@ test.each(CORPUS.cases.map((entry) => [entry.name, entry] as const))(
     const dir = mkdtempSync(join(scratch, 'corpus-'))
     const path = join(dir, 'standards.json')
     writeFileSync(path, entry.standards)
-    const render = () => structureConfig(parseStandards(path, readStandardsFile(path)))
+    const render = () => structureConfig(parseStandards(path, readStandardsFile(path))).text
     if (entry.error !== undefined) {
       expect(render).toThrow(entry.error)
       return

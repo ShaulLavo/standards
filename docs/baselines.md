@@ -26,7 +26,16 @@ Keys depend on content or relative file path, not line numbers, so shifting line
 }
 ```
 
-Every entry needs a non-empty `key`, a positive integer `allowance`, and a trimmed, single-line, non-empty `reason`. Other fields, on entries or at the top level, belong to the repository and are kept as they are, for local validators to read.
+Every entry needs a non-empty `key`, a positive integer `allowance`, and a trimmed, single-line, non-empty `reason`. Except for `staged` in the TypeScript structure baseline, other fields on entries or at the top level belong to the repository and are kept as they are, for local validators to read.
+
+## Adding a rule to an existing structure baseline
+
+If `standards structure` already runs, adding an allowance directly to `entries` fails because the comparison base has no record of it. To adopt `component-files` in two pull requests, first run with `structure.componentFiles` enabled locally to inspect the findings.
+
+1. Keep the rule off in the data PR. Leave `entries` alone and add a top-level `staged` array to `.baselines/structure.json`. Each record has the same shape as an entry. Use a key such as `component-files src/panel.tsx`, the number of declarations to move as the allowance and a reason for the split.
+2. After that PR merges, move the staged records into `entries`, remove `staged` and enable `structure.componentFiles`. The first active scan checks each key and count against the reviewed data on the base branch.
+
+Only an inactive rule can have staged records. They grant no allowance in the working tree. The gate validates them, rejects duplicate keys and preserves them during `--shrink`. Once the data PR merges, adding a key or raising an allowance for that rule fails, even before activation. Moving lines keeps the same key. A smaller count requires `--shrink`.
 
 ## What fails
 

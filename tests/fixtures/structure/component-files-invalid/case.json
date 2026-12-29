@@ -1,0 +1,7 @@
+{
+  "description": "componentFiles rejects a string instead of silently enabling the rule",
+  "command": ["node", "$STANDARDS_REPO/dist/cli.js", "structure"],
+  "exitCode": 2,
+  "git": true,
+  "stderr": ["sets \"componentFiles\" to something other than a boolean"]
+}

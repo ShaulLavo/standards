@@ -67,6 +67,7 @@ interface Entry {
 interface Baseline {
   readonly fields: Readonly<Record<string, unknown>>
   readonly entries: readonly Entry[]
+  readonly staged?: readonly Entry[]
 }
 
 type Parsed = { readonly baseline: Baseline } | { readonly invalid: readonly Diagnostic[] }
@@ -91,11 +92,13 @@ export function compareWithStats(
   scan: ValidScan,
   baseline: string | null,
   baseBaseline: string | null,
+  inactiveRules?: readonly string[],
 ): ComparisonWithStats {
   if (baseline === null) return { comparison: judge(scan.records.map(unlisted)), allowed: 0 }
-  const current = parseBaseline(baseline, '')
+  const current = parseBaseline(baseline, '', inactiveRules)
   if ('invalid' in current) return { comparison: invalid(current.invalid), allowed: 0 }
-  const base = baseBaseline === null ? emptyBaseline() : parseBaseline(baseBaseline, BASE)
+  const base =
+    baseBaseline === null ? emptyBaseline() : parseBaseline(baseBaseline, BASE, inactiveRules)
   if ('invalid' in base) return { comparison: invalid(base.invalid), allowed: 0 }
   const allowances = new Map(current.baseline.entries.map((entry) => [entry.key, entry.allowance]))
   const measures = new Map(scan.records.map((record) => [record.key, record.measure]))
@@ -106,10 +109,21 @@ export function compareWithStats(
       scan.coverage === 'full' ? checkStale(entry, measures) : [],
     ),
   )
+  // The first data PR can introduce an inactive rule. After that, even
+  // staged counts must stay within the reviewed limits for that rule.
+  if (current.baseline.staged) {
+    const known = new Set(base.baseline.entries.map(ruleName))
+    const reviewed = current.baseline.staged.filter((entry) => known.has(ruleName(entry)))
+    for (const entry of reviewed) entryProblems.push(...checkGrowth(entry, baseAllowances))
+  }
   const allowed = scan.records.filter((record) =>
     isAllowedRecord(record, allowances, baseAllowances),
   ).length
   return { comparison: judge(recordProblems.concat(entryProblems)), allowed }
+}
+
+function ruleName(entry: Entry): string {
+  return entry.key.split(' ', 1)[0]!
 }
 
 function isAllowedRecord(
@@ -277,15 +291,20 @@ function emptyBaseline(): Parsed {
 }
 
 /** Parses a baseline file and reports every problem in it, so one run lists everything to fix. */
-function parseBaseline(text: string, where: string): Parsed {
+function parseBaseline(text: string, where: string, inactiveRules?: readonly string[]): Parsed {
   const value = parseJson(text)
   if (value === NOT_JSON) return malformed(`the baseline${where} is not valid JSON`)
   if (!isRecord(value) || !Array.isArray(value.entries)) {
     return malformed(`the baseline${where} must be a JSON object with an "entries" list`)
   }
-  const problems = value.entries.flatMap((item, index) => entryProblems(item, index + 1, where))
+  // Only structure opts in. Staged data never grants an allowance in the
+  // working tree. At the comparison base it sets a ceiling for activation.
+  const staged = inactiveRules === undefined || value.staged === undefined ? [] : value.staged
+  if (!Array.isArray(staged)) return malformed(`the baseline${where} needs a "staged" list`)
+  const rows = staged.length ? value.entries.concat(staged) : value.entries
+  const problems = rows.flatMap((item, index) => entryProblems(item, index + 1, where))
   if (problems.length > 0) return { invalid: problems }
-  const entries = (value.entries as Record<string, unknown>[]).map((fields): Entry => ({
+  const entries = (rows as Record<string, unknown>[]).map((fields): Entry => ({
     key: fields.key as string,
     allowance: fields.allowance as number,
     fields,
@@ -296,7 +315,14 @@ function parseBaseline(text: string, where: string): Parsed {
     message: `${key}: listed more than once in the baseline${where}`,
   }))
   if (duplicates.length > 0) return { invalid: duplicates }
-  return { baseline: { fields: value, entries } }
+  if (!staged.length || where === BASE) return { baseline: { fields: value, entries } }
+  const pending = entries.splice(value.entries.length)
+  const active = pending.find((entry) => !inactiveRules?.includes(ruleName(entry)))
+  if (active)
+    return malformed(
+      `${active.key}: only inactive rules can be staged. Move active findings to entries.`,
+    )
+  return { baseline: { fields: value, entries, staged: pending } }
 }
 
 function isReason(value: unknown): boolean {

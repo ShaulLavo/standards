@@ -42,7 +42,7 @@ Each tool section holds that tool's native config minus the keys its gate owns, 
 - `knip`: Knip's config, passed through as is. Knip does not read `exclude`, and an `exclude` entry that names it fails: scope it with `entry`, `project` and `ignore` here.
 - `dupes`: jscpd scope and detection thresholds (listed under `standards dupes` below). `ignore` is rejected: use `exclude`.
 - `codequality`: `languages` only (default `es`, `rust`, `go`). `exclude` is rejected: use the top-level one.
-- `structure`: `projects` and `booleanChain`. `projects` is a non-empty list of root-relative projects in any language: a `tsconfig.json` or its directory, a `go.mod` or its directory. Without it, each scan discovers projects under its directory. With it, a scan uses only the listed projects under its directory that its language owns, and fails when there are none, so list every project `standards structure` and `checkgate structure` scan. `booleanChain.maxOperands` sets the TypeScript `long-boolean-chain` limit: an integer from 2 to 10, the default. Start at 10 and lower it a step at a time as the code names its conditions. Go scans accept the setting and ignore it. `ignore` is rejected: use `exclude`. Other rules are fixed; findings are allowed in a baseline. The Go module validates the whole file the same way, except that only the npm CLI compares `minVersion` with its installed version.
+- `structure` accepts `projects`, `booleanChain` and [`componentFiles`](#component-and-hook-files). `projects` is a non-empty list of root-relative projects in any language: a `tsconfig.json` or its directory, a `go.mod` or its directory. Without it, each scan discovers projects under its directory. With it, a scan uses only the listed projects under its directory that its language owns, and fails when there are none, so list every project `standards structure` and `checkgate structure` scan. `booleanChain.maxOperands` sets the TypeScript `long-boolean-chain` limit: an integer from 2 to 10, the default. Start at 10 and lower it a step at a time as the code names its conditions. Go scans accept both TypeScript settings and ignore them. `ignore` is rejected: use `exclude`. Other rules are fixed; findings are allowed in a baseline. The Go module validates the whole file the same way, except that only the npm CLI compares `minVersion` with its installed version.
 
 ### Generated files
 
@@ -136,6 +136,16 @@ To replace a method in a test, use `const spy = spyOn(obj, "method").mockImpleme
 - `standards merge <pr> [--repo <owner/repo>] [--dry-run]` verifies PR state, effective writer approval at `head` (or Markdown-only commits on top of it), merge-queue absence, and required status checks from branch protection, rulesets and GraphQL `statusCheckRollup` before running `gh pr merge <pr> --squash --match-head-commit <head>` ([merge guard](merge.md)).
 - `standards skills <validate|install>` validates `skills/sources.json`, Agent Skills frontmatter, `.claude-plugin/` manifests, and skill dependencies, or installs local and pinned upstream skills into a destination directory ([skills](skills.md)).
 - `standards tools --json` lists the native tools this package owns, one archive per platform with its pinned SHA-256.
+
+## Component and hook files
+
+Set `"structure": { "componentFiles": true }` in `standards.json` to check React and Solid files with `standards structure`. The check is off by default. Each component in JSX or TSX gets its own file. Each hook named like `useSelection` gets its own file, including in plain TypeScript.
+
+A list can keep the item it renders, such as a row, tab or option. The check looks for a component returned directly by an iteration callback, including `items.map(item => <Row item={item} />)` and Solid's `For` and `Index`. It follows local `memo` and `forwardRef` bindings and recognizes `lazy` components. A private helper component can stay with its parent if its declaration spans at most 15 lines, including the first and last lines.
+
+Move other top-level functions to a nearby `utils.ts` or `utils/`. Nested functions, props types and small constants can stay. The rule skips tests, stories and fixtures. A feature might have `components/`, `hooks/`, `utils.ts`, `consts.ts`, `types.ts`, `tests/` and an entry file with any name. The check leaves folder layout to the project.
+
+Each finding counts declarations to move in one file. [Stage existing findings](baselines.md#adding-a-rule-to-an-existing-structure-baseline) before enabling the rule. When a PR substantially changes a listed file, split it and run `standards structure --shrink` in the same PR. A one-line fix can stand alone. Keep public exports, behavior and performance intact and check React Compiler diagnostics in React projects.
 
 ## Release commands
 
