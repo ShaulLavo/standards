@@ -61,9 +61,9 @@ function changedFiles(tracked: string, untracked: string): ChangedFile[] {
     const status = files.get(path)?.status === 'deleted' ? 'replaced' : 'untracked'
     files.set(path, { path, status })
   }
-  return Array.from(files.values()).toSorted((left, right) =>
-    left.path < right.path ? -1 : Number(left.path > right.path),
-  )
+  const changes = Array.from(files.values())
+  changes.sort((left, right) => (left.path < right.path ? -1 : Number(left.path > right.path)))
+  return changes
 }
 
 /** Read before creating the temporary base checkout, which may live inside the caller's TMPDIR. */

@@ -122,15 +122,15 @@ function distribution(values: number[]): { max: number; median: number; p95: num
 }
 
 function summarizeGroups(groups: Map<string, GroupSamples>): BreakdownGroup[] {
-  return Array.from(groups.values())
-    .toSorted((left, right) => (left.label < right.label ? -1 : Number(left.label > right.label)))
-    .map((group) => ({
-      label: group.label,
-      fileCount: group.fileCount,
-      functionCount: group.cognitive.length,
-      cognitive: distribution(group.cognitive),
-      cyclomatic: distribution(group.cyclomatic),
-    }))
+  const ordered = Array.from(groups.values())
+  ordered.sort((left, right) => (left.label < right.label ? -1 : Number(left.label > right.label)))
+  return ordered.map((group) => ({
+    label: group.label,
+    fileCount: group.fileCount,
+    functionCount: group.cognitive.length,
+    cognitive: distribution(group.cognitive),
+    cyclomatic: distribution(group.cyclomatic),
+  }))
 }
 
 /** Each input file and nested function contributes once to every breakdown dimension. */

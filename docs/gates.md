@@ -92,7 +92,18 @@ The base preset also enables these type-aware rules with Oxlint's defaults:
 - `typescript/prefer-nullish-coalescing`: `??` and `??=` instead of `||` and `||=` on nullable values. To treat an empty string as missing, test for it explicitly.
 - `typescript/no-base-to-string`: no `String(x)` or template interpolation of a value that would print `[object Object]`.
 
-Other type-aware rules are opt-in. The preset also enables `typescript/consistent-type-imports` (fixable to `import type`; inline `import('m').T` types stay allowed, because an `import type` statement adds an edge that `import/no-cycle` counts), `typescript/no-explicit-any`, `import/no-duplicates`, `no-lonely-if` and `oxc/no-accumulating-spread`. `unicorn/no-array-sort` and `unicorn/no-array-reverse` allow `list.sort()` and `list.reverse()` as statements on an array you own. Use `toSorted()` and `toReversed()` when the result is used as a value or the array is borrowed.
+Other type-aware rules are opt-in. The preset also enables `typescript/consistent-type-imports` (fixable to `import type`; inline `import('m').T` types stay allowed, because an `import type` statement adds an edge that `import/no-cycle` counts), `typescript/no-explicit-any`, `import/no-duplicates`, `no-lonely-if` and `oxc/no-accumulating-spread`.
+
+Use `toSorted()` or `toReversed()` on a borrowed array. When you own the array, `unicorn/no-array-sort` and `unicorn/no-array-reverse` allow `sort()` and `reverse()` as separate statements.
+
+`standards/no-fresh-array-copy` flags a second copy when you call `toSorted()` or `toReversed()` directly on the result of the global `Array.from`, `Object.keys`, `Object.values` or `Object.entries`. It also checks `map`, `filter`, `flatMap`, `slice` and `concat` chains that start with one of those calls, an array literal without holes or a binding declared as `T[]` or `readonly T[]`. A method name alone does not identify an array.
+
+```ts
+const names = Array.from(users, (user) => user.name)
+names.sort()
+```
+
+`--fix` splits a simple local `const` declaration when the array comes directly from a global factory and the binding cannot be read during ordering. Other cases need review. Keep the original evaluation order and check for sparse arrays. Copying methods fill holes with `undefined`, while in-place methods preserve holes.
 
 Set `"oxlint": { "optIn": ["string-keyed-reflection"] }` to reject string-keyed reflection on project objects. It is off by default. Standards adds it to the default collection restriction using the same rule array. Oxlint replaces that array as a unit, so while opted in, neither `oxlint.rules` nor a file override may set `eslint-js/no-restricted-syntax`. Without the opt-in, an explicit definition still replaces the preset array. Use a reasoned inline suppression for an exception when opted in.
 

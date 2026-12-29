@@ -245,9 +245,8 @@ function breakdownTable(
 ): void {
   const currentGroups = new Map(current.map((group) => [group.label, group]))
   const baseGroups = new Map(base?.map((group) => [group.label, group]))
-  const labels = Array.from(
-    new Set(current.concat(base ?? []).map((group) => group.label)),
-  ).toSorted()
+  const labels = Array.from(new Set(current.concat(base ?? []).map((group) => group.label)))
+  labels.sort()
   lines.push(`### ${title}`)
   const rows = labels.map((label) => {
     const after = currentGroups.get(label)

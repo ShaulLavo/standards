@@ -36,6 +36,7 @@
       "src/cli.ts",
       "src/fast-check.ts",
       "src/knip-reporter.ts",
+      "src/oxlint-plugin.ts",
       "src/react-compiler-plugin.ts",
       "actions/release/src/publish-entry.ts",
       "actions/release/src/tag-entry.ts",
