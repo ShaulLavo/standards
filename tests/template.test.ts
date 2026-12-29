@@ -60,7 +60,7 @@ beforeAll(() => {
 afterAll(() => {
   runCmd(['chmod', '-R', 'u+w', scratch], REPO_ROOT, cleanGitEnv())
   rmSync(scratch, { recursive: true, force: true })
-})
+}, CAP_MS)
 
 function copierEnv(): Record<string, string> {
   return withPrependedPath(copierBinDir, cleanGitEnv())
