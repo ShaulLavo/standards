@@ -1,0 +1,15 @@
+{
+  "description": "tsc does not guess between multiple workspace projects",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "tsc"
+  ],
+  "exitCode": 2,
+  "stderr": [
+    "multiple workspace tsconfigs",
+    "-p",
+    "packages/a/tsconfig.json",
+    "packages/b/tsconfig.json"
+  ]
+}

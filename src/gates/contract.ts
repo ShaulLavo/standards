@@ -11,7 +11,7 @@ import { LineCounter, type YAMLMap, isMap, isScalar, isSeq, parseDocument } from
 import { isRecord, readRecord } from '../files.ts'
 import { GateError } from '../gate.ts'
 import { PACKAGE_ROOT } from '../package.ts'
-import { dependencyNames, workspacePackages } from '../workspace.ts'
+import { dependencyNames, tsconfigPaths, workspacePackages } from '../workspace.ts'
 
 const PACKAGE_NAME = '@shaulavo/standards'
 
@@ -147,18 +147,22 @@ function matchingPackages(
 }
 
 function tsconfigPreset(cwd: string): string {
-  const path = join(cwd, 'tsconfig.json')
-  if (!existsSync(path)) {
+  const configs = tsconfigPaths(cwd)
+  if (!configs.length) {
     throw new GateError('missing tsconfig.json (docs/repo-contract.md#shared-config).')
   }
   const self = isSelfCheckout(cwd)
-  const matched = findSharedTsconfig(path, self, new Set())
-  if (!matched) {
-    throw new GateError(
-      'tsconfig.json must extend a @shaulavo/standards/config/tsconfig/* preset (docs/repo-contract.md#shared-config).',
-    )
-  }
-  return `tsconfig.json extends ${matched}`
+  return configs
+    .map((file) => {
+      const matched = findSharedTsconfig(join(cwd, file), self, new Set())
+      if (!matched) {
+        throw new GateError(
+          `${file} must extend a @shaulavo/standards/config/tsconfig/* preset (docs/repo-contract.md#shared-config).`,
+        )
+      }
+      return `${file} extends ${matched}`
+    })
+    .join('; ')
 }
 
 function findSharedTsconfig(path: string, self: boolean, seen: Set<string>): string | undefined {

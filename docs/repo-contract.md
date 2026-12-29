@@ -12,7 +12,7 @@ This document defines the rules every repository built on `@shaulavo/standards` 
 ## Shared config
 
 - **One `standards.json`.** The Git top-level holds `standards.json`, the only config for the Oxlint, Oxfmt, Knip, jscpd and cccc gates. The gates generate `.oxlintrc.json` and `.oxfmtrc.json` from it at the root, and `.gitignore` lists both as `/.oxlintrc.json` and `/.oxfmtrc.json`. The tools' own config files are superseded and fail the gates ([gates](gates.md#standardsjson)).
-- **Shared presets, never copies.** The generated Oxlint config extends the shared base preset, or the React preset when any workspace package depends on `react`, and formatting starts from the shared Oxfmt style. `tsconfig.json` extends `@shaulavo/standards/config/tsconfig/{bun,dom,nodenext}.json`.
+- **Shared presets, never copies.** The generated Oxlint config extends the shared base preset, or the React preset when any workspace package depends on `react`, and formatting starts from the shared Oxfmt style. Extend `@shaulavo/standards/config/tsconfig/{bun,dom,nodenext}.json` in the root `tsconfig.json`. If TypeScript lives only in workspaces, omit the root config. The doctor checks the preset of every `tsconfig.json` in a declared workspace. At least one project is required.
 - **Reasoned local overrides.** Any rule override, style override or `exclude` entry in `standards.json`, and any override in a local tsconfig, carries a comment explaining why it exists.
 - **One owner per tool version.** Consumers install `@shaulavo/standards` as an exact `devDependency` and `typescript` 7 or later (ts-go) for editor and `tsc` support. Do not add direct dependencies on tools `@shaulavo/standards` owns (`oxlint`, `oxfmt`, `knip`, `jscpd`, `publint`, `oxc-plugin-react-compiler`, `oxlint-plugin-eslint`, `oxlint-tsgolint`, `fast-check`) or retired npm analyzers replaced by its native binaries (`unknot`).
 - **Property tests.** Use `import * as fc from '@shaulavo/standards/dist/fast-check.js'` in tests. This entry point re-exports the pinned library's named exports and types. Keep generators and assertions in the project that owns the behavior.
@@ -56,7 +56,7 @@ This document defines the rules every repository built on `@shaulavo/standards` 
 | `check-script`    | `#entry-points`    | `package.json` defines a non-empty `scripts.check`.                                                                  |
 | `agents-doc`      | `#entry-points`    | `AGENTS.md` contains `## Verification map` and `CLAUDE.md` symlinks to `AGENTS.md`.                                  |
 | `owned-tools`     | `#shared-config`   | No workspace package declares direct dependencies on tools owned by `@shaulavo/standards`.                           |
-| `tsconfig-preset` | `#shared-config`   | `tsconfig.json` extends a `@shaulavo/standards/config/tsconfig/*` preset.                                            |
+| `tsconfig-preset` | `#shared-config`   | The root project or each discovered workspace project extends a shared preset.                                       |
 | `workflow-pins`   | `#ci`              | Every external `uses:` in `.github/workflows/*.{yml,yaml}` uses a 40-hex commit SHA with a trailing version comment. |
 | `renovate`        | `#staying-current` | `renovate.json` exists and extends `github>ShaulLavo/standards//renovate/default`.                                   |
 

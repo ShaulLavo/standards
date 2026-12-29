@@ -1,0 +1,17 @@
+{
+  "description": "doctor checks every declared project without a root tsconfig",
+  "command": [
+    "node",
+    "$STANDARDS_REPO/dist/cli.js",
+    "doctor"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "FAIL  tsconfig-preset: packages/b/tsconfig.json must extend a @shaulavo/standards/config/tsconfig/* preset"
+  ],
+  "git": true,
+  "links": {
+    "node_modules/@shaulavo/standards": "$STANDARDS_REPO",
+    "node_modules/typescript": "$STANDARDS_REPO/node_modules/typescript"
+  }
+}

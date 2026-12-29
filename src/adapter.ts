@@ -10,8 +10,8 @@ export interface ToolAdapter {
   readonly rejected: readonly RejectedFlags[]
   /** How the tool parses option names; defaults to `getopt`. */
   readonly syntax?: FlagSyntax
-  /** Throws a GateError when the setup can't produce a trustworthy run. Returns a summary line for `doctor`. */
-  preflight(cwd: string): string
+  /** Validate a scan's target, or the overall installation when doctor omits arguments. */
+  preflight(cwd: string, args?: readonly string[]): string
   scan(cwd: string, args: readonly string[]): Promise<Scan>
 }
 
@@ -21,6 +21,6 @@ export async function runAdapter(
   args: readonly string[],
 ): Promise<number> {
   rejectArgs(args, adapter.rejected, adapter.syntax)
-  adapter.preflight(cwd)
+  adapter.preflight(cwd, args)
   return verdict(adapter.name, await adapter.scan(cwd, args))
 }

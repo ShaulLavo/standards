@@ -30,6 +30,16 @@ export function workspacePackages(cwd: string): WorkspacePackage[] {
   return [{ dir: '.', name: packageName(root, '.'), manifest: root }].concat(members)
 }
 
+/** A root project takes precedence. Otherwise only declared workspaces own projects. */
+export function tsconfigPaths(cwd: string): string[] {
+  const root = 'tsconfig.json'
+  if (existsSync(join(cwd, root))) return [root]
+  return workspacePackages(cwd)
+    .filter((pkg) => pkg.dir !== '.')
+    .map((pkg) => join(pkg.dir, root))
+    .filter((file) => existsSync(join(cwd, file)))
+}
+
 export function dependencyNames(manifest: Record<string, unknown>): string[] {
   return DEPENDENCY_FIELDS.flatMap((field) => {
     const deps = manifest[field]
