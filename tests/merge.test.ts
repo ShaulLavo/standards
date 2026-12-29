@@ -1006,7 +1006,12 @@ test('CLI fails closed (exit 2) when gh pr merge aborts on head mismatch', () =>
   expect(run.stderr).toContain('head commit did not match')
 })
 
-test('CLI refuses (exit 1) and never calls gh pr merge on code commit after approval', () => {
+// These cases build real Git histories and run the CLI against local bare remotes.
+function testGitCli(name: string, run: () => void) {
+  test(name, run, 60_000)
+}
+
+testGitCli('CLI refuses (exit 1) and never calls gh pr merge on code commit after approval', () => {
   const { repo, approved, baseTip } = setupBaseAndPr('cli-code-after')
   repo.write('src/change.ts', 'export const changed = true\n')
   const head = repo.commitAll('code after approval')
@@ -1033,7 +1038,7 @@ test('CLI refuses (exit 1) and never calls gh pr merge on code commit after appr
   expect(run.calls.some((call) => call[0] === 'pr' && call[1] === 'merge')).toBe(false)
 })
 
-test('CLI allows clean base merge on slash-named base branch and prints post-approval summary', () => {
+testGitCli('CLI reports a clean post-approval merge on a slash-named base branch', () => {
   const { repo, approved, baseTip } = setupBaseAndPr('cli-slash-base')
   repo.git(['branch', 'release/1.0', baseTip])
   repo.git(['merge', '-q', '--no-edit', 'release/1.0'])
@@ -1065,7 +1070,7 @@ test('CLI allows clean base merge on slash-named base branch and prints post-app
   )
 })
 
-test('CLI refuses (exit 1) evil base merge and never calls gh pr merge', () => {
+testGitCli('CLI refuses (exit 1) evil base merge and never calls gh pr merge', () => {
   const { repo, approved, baseTip } = setupBaseAndPr('cli-evil-merge')
   repo.git(['merge', '-q', '--no-commit', '--no-ff', 'main'])
   repo.write('src/evil.ts', 'export const evil = 1\n')
@@ -1092,7 +1097,7 @@ test('CLI refuses (exit 1) evil base merge and never calls gh pr merge', () => {
   expect(run.calls.some((call) => call[0] === 'pr' && call[1] === 'merge')).toBe(false)
 })
 
-test('CLI bare-fetch suppresses ambient XDG gitattributes and honors committed .gitattributes via --attr-source', () => {
+testGitCli('CLI bare-fetch honors committed .gitattributes and ignores XDG attributes', () => {
   // 1. Ambient XDG attributes must NOT turn a real conflict into a clean merge
   const ambientRepo = new TestGitRepo('cli-ambient-attrs')
   ambientRepo.write('normal.txt', 'base\n')
@@ -1181,7 +1186,7 @@ test('CLI bare-fetch suppresses ambient XDG gitattributes and honors committed .
   expect(committedRun.stdout).toContain(`approved @ ${approved2}, followed by clean base merge`)
 })
 
-test('CLI binds one Enterprise host and repo across API, Git fetch, and final gh pr merge', () => {
+testGitCli('CLI uses one Enterprise host and repo for API, fetch and merge', () => {
   const { repo, approved, baseTip } = setupBaseAndPr('cli-ghe-host')
   repo.git(['merge', '-q', '--no-edit', 'main'])
   const head = repo.revParse('HEAD')
@@ -1287,7 +1292,7 @@ test('CLI binds one Enterprise host and repo across API, Git fetch, and final gh
   expect(wwwViewRun.stderr).toContain('omit leading "www."')
 })
 
-test('CLI rechecks base target before merging: allows base fast-forward, refuses retarget/rewrite, rejects malformed identical', () => {
+testGitCli('CLI rechecks fast-forwards, retargets, rewrites and malformed identical bases', () => {
   const { repo, approved, baseTip } = setupBaseAndPr('cli-recheck')
   repo.git(['merge', '-q', '--no-edit', 'main'])
   const head = repo.revParse('HEAD')
