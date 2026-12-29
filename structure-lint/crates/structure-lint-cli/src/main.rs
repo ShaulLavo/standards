@@ -2,7 +2,7 @@ use clap::{Parser, ValueEnum};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use structure_lint_core::config::Config;
+use structure_lint_core::config::{Config, RuleSetting};
 use structure_lint_core::engine::{
     CollectMode, EXIT_CLEAN, EXIT_ERROR, LanguageFrontend, evaluate, missing_required_languages,
 };
@@ -11,7 +11,9 @@ use structure_lint_core::report::{
     OutputFormat, build_graph_report, format_incomplete_diagnostics, render_graph_json,
     render_json, render_text,
 };
-use structure_lint_core::rules::{Language, find_rule, format_rule_explanation, format_rule_list};
+use structure_lint_core::rules::{
+    COMPONENT_FILES, Language, find_rule, format_rule_explanation, format_rule_list,
+};
 use structure_lint_core::{TOOL_NAME, TOOL_VERSION};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -64,7 +66,7 @@ struct Cli {
     #[arg(long, value_name = "GOOS/GOARCH")]
     go_target: Option<String>,
 
-    /// Enforce managed gate policy (scope-only config, no exemptions, explicit --lang, default rules).
+    /// Enforce managed gate policy (explicit --lang, no exemptions or relaxed rules).
     #[arg(long)]
     managed: bool,
 
@@ -144,6 +146,13 @@ fn run(cli: Cli) -> Result<i32, String> {
     }
 
     let mut config = load_config(&cli, &root)?;
+    // Opt in before collection. Other rules keep their configured extraction policy.
+    if cli.rule.iter().any(|id| id == COMPONENT_FILES) {
+        config.rules.insert(
+            COMPONENT_FILES.to_owned(),
+            RuleSetting::Options(Default::default()),
+        );
+    }
     if let Some(target) = cli.rust_target {
         if target.trim().is_empty() {
             return Err("--rust-target must not be empty".to_string());

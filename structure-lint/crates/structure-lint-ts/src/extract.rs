@@ -141,6 +141,7 @@ pub fn extract_file(
     abs_path: &Path,
     rel_path: &str,
     package_dir: &str,
+    component_files: bool,
 ) -> Result<FileFacts, ScanError> {
     let sfc = is_sfc_path(rel_path);
     let (source_text, source_type) = read_source(abs_path, rel_path)?;
@@ -189,6 +190,7 @@ pub fn extract_file(
         string_domains: Default::default(),
         magic_numbers: Default::default(),
         boolean_chains: collect_boolean_chains(&parsed.program, &lines),
+        component_file: None,
     };
 
     let literal_spans = collect_literal_spans(&parsed.program);
@@ -200,6 +202,10 @@ pub fn extract_file(
         &literal_spans,
         &mut facts,
     );
+    if component_files {
+        facts.component_file =
+            crate::component_files::check(&parsed.program, &lines, &semantic, &facts).map(Box::new);
+    }
     analyze_file_body(&parsed.program, &source_text, &lines, &semantic, &mut facts);
     let (string_domains, branch_sites) =
         extract_domain_branches(&parsed.program, &source_text, &lines);

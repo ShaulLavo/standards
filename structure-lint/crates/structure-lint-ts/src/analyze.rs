@@ -18,7 +18,7 @@ use structure_lint_core::model::{
     EdgeKind, Finding, ImportEdge, Model, NodeId, PackageId, UnresolvedImport, dir_of,
     escape_key_atom, plural, scoped_key,
 };
-use structure_lint_core::rules::Language;
+use structure_lint_core::rules::{COMPONENT_FILES, Language};
 
 const ASSET_EXTS: &[&str] = &[
     ".css", ".scss", ".sass", ".less", ".styl", ".pcss", ".svg", ".png", ".jpg", ".jpeg", ".gif",
@@ -141,8 +141,16 @@ pub fn collect_ts(
     let mut plan = ProjectPlan::build(root, config, &filter, &workspace)?;
     let is_explicit = config.projects.is_some();
 
-    let (facts, resolved_imports) =
-        extract_with_closure(root, &mut plan, &workspace, &filter, is_explicit, model)?;
+    let component_files = mode == CollectMode::Full && config.is_rule_enabled(COMPONENT_FILES);
+    let (facts, resolved_imports) = extract_with_closure(
+        root,
+        &mut plan,
+        &workspace,
+        &filter,
+        is_explicit,
+        model,
+        component_files,
+    )?;
 
     if facts.is_empty() {
         return Ok(());
@@ -275,6 +283,7 @@ fn extract_with_closure(
     filter: &IgnoreFilter,
     is_explicit: bool,
     model: &mut Model,
+    component_files: bool,
 ) -> Result<(Vec<FileFacts>, Vec<Vec<ResolvedImport>>), ScanError> {
     let mut facts_by_path: BTreeMap<PathBuf, FileFacts> = BTreeMap::new();
     let mut pending: Vec<PathBuf> = plan.seeds.clone();
@@ -301,12 +310,15 @@ fn extract_with_closure(
 
         let extracted: Result<Vec<FileFacts>, ScanError> = wave
             .par_iter()
-            .map(|(abs, rel, pkg)| extract_file(abs, rel, pkg))
+            .map(|(abs, rel, pkg)| extract_file(abs, rel, pkg, component_files))
             .collect();
         let extracted = extracted?;
 
         let mut next_wave: BTreeSet<PathBuf> = BTreeSet::new();
-        for f in extracted {
+        for mut f in extracted {
+            if let Some(finding) = f.component_file.take() {
+                model.language_findings.push(*finding);
+            }
             for imp in &f.imports {
                 if let Some(target) =
                     resolve_specifier(&f.abs_path, &imp.specifier, plan, workspace)?

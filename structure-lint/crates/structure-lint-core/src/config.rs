@@ -1,4 +1,4 @@
-use crate::rules::{Language, find_rule};
+use crate::rules::{COMPONENT_FILES, Language, find_rule};
 use rustc_hash::FxHashMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -61,7 +61,7 @@ impl Config {
 
     /// Loads `structure-lint.toml` under managed gate policy: rejects `.unknot.allow` and
     /// `.unknot.json`, and allows only scope keys (`projects` non-empty, `ignore`) and `rules`
-    /// tables that lower tunable options.
+    /// tables that enable checks or lower tunable options.
     pub fn load_managed(root: &Path) -> Result<Self, ConfigError> {
         reject_managed_disallowed_files(root)?;
         let Some(raw) = read_optional_config(root)? else {
@@ -117,7 +117,7 @@ impl Config {
                 "rules" if managed => cfg.rules = parse_managed_rules(&val)?,
                 other if managed => {
                     return Err(ConfigError::Invalid(format!(
-                        "{CONFIG_FILE} sets \"{other}\". It may only select scope (\"projects\", \"ignore\") and lower tunable rule options (\"rules\")."
+                        "{CONFIG_FILE} sets \"{other}\". It may only select scope (\"projects\", \"ignore\") and enable rules or lower tunable options (\"rules\")."
                     )));
                 }
                 "languages" => cfg.languages = Some(parse_languages(&val)?),
@@ -137,7 +137,11 @@ impl Config {
     }
 
     pub fn is_rule_enabled(&self, rule_id: &str) -> bool {
-        !matches!(self.rules.get(rule_id), Some(RuleSetting::Disabled))
+        match self.rules.get(rule_id) {
+            Some(RuleSetting::Disabled) => false,
+            Some(RuleSetting::Options(_)) => true,
+            None => rule_id != COMPONENT_FILES,
+        }
     }
 
     pub fn rule_limit(&self, rule_id: &str, option_name: &str) -> u32 {
@@ -255,9 +259,12 @@ fn parse_rules(val: &Value) -> Result<FxHashMap<String, RuleSetting>, ConfigErro
         let spec = find_rule(rule_id)
             .ok_or_else(|| ConfigError::Invalid(format!("unknown rule \"{rule_id}\" in config")))?;
         if let Some(flag) = setting.as_bool() {
-            if !flag {
-                out.insert(rule_id.clone(), RuleSetting::Disabled);
-            }
+            let setting = if flag {
+                RuleSetting::Options(FxHashMap::default())
+            } else {
+                RuleSetting::Disabled
+            };
+            out.insert(rule_id.clone(), setting);
             continue;
         }
         let opts_table = setting.as_table().ok_or_else(|| {
@@ -295,7 +302,7 @@ fn parse_managed_rules(val: &Value) -> Result<FxHashMap<String, RuleSetting>, Co
     for (rule_id, setting) in &rules {
         let RuleSetting::Options(opts) = setting else {
             return Err(ConfigError::Invalid(format!(
-                "{CONFIG_FILE} disables rule \"{rule_id}\". Managed mode runs every rule."
+                "{CONFIG_FILE} disables rule \"{rule_id}\". Managed mode does not allow disabling rules."
             )));
         };
         let spec = find_rule(rule_id).expect("parse_rules accepts only registered rules");
