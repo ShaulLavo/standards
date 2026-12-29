@@ -1,0 +1,30 @@
+{
+  "description": "order fresh arrays in place, preserve borrowed and shadowed calls and fix only safe declarations",
+  "command": [
+    "sh",
+    "-c",
+    "cli=\"$STANDARDS_REPO/dist/cli.js\"; cp src/check.ts before || exit 99; node \"$cli\" oxlint --fix src/fix.ts || exit 99; cat src/fix.ts; node \"$cli\" oxlint --fix src/check.ts; code=$?; cmp before src/check.ts || exit 99; exit $code"
+  ],
+  "exitCode": 1,
+  "stdout": [
+    "const sorted = Array.from(items, String)\n  sorted.sort()",
+    "const reversed = Object.keys(record)\n  reversed.reverse()",
+    "const numeric = Array.from(items);\n  numeric.sort((a, b) => a - b);",
+    "src/check.ts:2:55: error standards(no-fresh-array-copy)",
+    "src/check.ts:3:38: error standards(no-fresh-array-copy)",
+    "src/check.ts:4:40: error standards(no-fresh-array-copy)",
+    "src/check.ts:5:41: error standards(no-fresh-array-copy)",
+    "src/check.ts:6:50: error standards(no-fresh-array-copy)",
+    "src/check.ts:7:38: error standards(no-fresh-array-copy)",
+    "src/check.ts:10:35: error standards(no-fresh-array-copy)",
+    "src/check.ts:11:28: error standards(no-fresh-array-copy)",
+    "src/check.ts:12:32: error standards(no-fresh-array-copy)",
+    "src/check.ts:13:34: error standards(no-fresh-array-copy)",
+    "src/check.ts:14:21: error standards(no-fresh-array-copy)",
+    "src/check.ts:28:37: error standards(no-fresh-array-copy)",
+    "src/check.ts:29:41: error standards(no-fresh-array-copy)",
+    "src/check.ts:30:37: error standards(no-fresh-array-copy)"
+  ],
+  "stderr": ["checked 1 file and found 14 problems"],
+  "git": true
+}

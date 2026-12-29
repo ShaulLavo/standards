@@ -223,7 +223,8 @@ async function resolveMemberManifests(
   }
   const members = parseWorkspaceMembers(run.stdout)
   const selected = await selectRequestedMembers(projectDir, options, members)
-  const manifests = Array.from(new Set(selected.map((member) => member.manifestPath))).toSorted()
+  const manifests = Array.from(new Set(selected.map((member) => member.manifestPath)))
+  manifests.sort()
   if (manifests.length === 0) {
     throw new GateError(`cargo metadata found no workspace members for ${options.manifestPath}.`)
   }

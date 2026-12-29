@@ -1,7 +1,10 @@
 {
   "$schema": "../../node_modules/oxlint/configuration_schema.json",
   "plugins": ["typescript", "unicorn", "oxc", "import"],
-  "jsPlugins": [{ "name": "eslint-js", "specifier": "oxlint-plugin-eslint" }],
+  "jsPlugins": [
+    { "name": "eslint-js", "specifier": "oxlint-plugin-eslint" },
+    { "name": "standards", "specifier": "../../dist/oxlint-plugin.js" }
+  ],
   "categories": {
     "correctness": "error"
   },
@@ -41,7 +44,8 @@
     ],
     "no-lonely-if": "error",
     "oxc/no-accumulating-spread": "error",
-    // Sorting or reversing an owned array in place is fine; a borrowed or used-as-value array uses toSorted/toReversed.
+    // Keep in-place ordering in a separate statement. Copy borrowed arrays only.
+    "standards/no-fresh-array-copy": "error",
     "unicorn/no-array-sort": ["error", { "allowExpressionStatement": true }],
     "unicorn/no-array-reverse": ["error", { "allowExpressionStatement": true }],
     // Inline import("m").T types stay allowed: an import type statement would add an edge that import/no-cycle counts.

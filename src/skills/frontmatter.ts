@@ -69,6 +69,12 @@ export function validateSkillFrontmatter(
   return { name, description, frontmatter, body: content.slice(match[0].length) }
 }
 
+function sortedNames(names: ReadonlySet<string>): string[] {
+  const result = Array.from(names)
+  result.sort()
+  return result
+}
+
 /** Extracts sibling-skill, named-agent, and helper-script references from Markdown files in a skill. */
 export function scanSkillReferences(skillDir: string, selfName: string): DiscoveredReferences {
   const markdownFiles = listMarkdownFiles(skillDir)
@@ -82,9 +88,9 @@ export function scanSkillReferences(skillDir: string, selfName: string): Discove
     collectScriptRefs(text, scripts)
   }
   return {
-    siblingSkills: Array.from(siblings).toSorted(),
-    namedAgents: Array.from(agents).toSorted(),
-    helperScripts: Array.from(scripts).toSorted(),
+    siblingSkills: sortedNames(siblings),
+    namedAgents: sortedNames(agents),
+    helperScripts: sortedNames(scripts),
   }
 }
 
@@ -151,7 +157,7 @@ function checkAllowedKeys(
   const unexpected = Object.keys(frontmatter).filter((key) => !allowed.has(key))
   if (unexpected.length === 0) return
   throw new GateError(
-    `${skillFile}: unexpected frontmatter field(s): ${unexpected.join(', ')}. Allowed: ${Array.from(allowed).toSorted().join(', ')}.`,
+    `${skillFile}: unexpected frontmatter field(s): ${unexpected.join(', ')}. Allowed: ${sortedNames(allowed).join(', ')}.`,
   )
 }
 

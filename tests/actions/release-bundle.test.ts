@@ -133,7 +133,9 @@ test('actions/release-tag/action.yml runs bundled Node 24 entrypoint with requir
     runs: { using: string; main: string }
   }
   expect(parsed.runs).toEqual({ using: 'node24', main: '../release/dist/tag.mjs' })
-  expect(Object.keys(parsed.inputs).toSorted()).toEqual([
+  const inputs = Object.keys(parsed.inputs)
+  inputs.sort()
+  expect(inputs).toEqual([
     'expected-commit',
     'expected-repository',
     'github-token',

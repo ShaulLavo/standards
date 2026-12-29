@@ -24,6 +24,7 @@ try {
       'dist/cli.js',
       'dist/fast-check.js',
       'dist/knip-reporter.js',
+      'dist/oxlint-plugin.js',
       'dist/react-compiler-plugin.js',
     ],
     { stdio: 'inherit' },
