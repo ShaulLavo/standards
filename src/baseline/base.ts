@@ -8,22 +8,32 @@ type Env = Readonly<Record<string, string | undefined>>
 type PathOps = Pick<typeof path, 'isAbsolute' | 'relative' | 'resolve' | 'sep'>
 
 /**
- * Reads a baseline file as it was at the comparison base, or null when it didn't exist there.
+ * Resolve once so the baseline and configuration come from the same commit.
  * The base is resolved for the scanned tree and never falls back to HEAD:
  * - a pull request's merge commit: its first parent;
  * - a push: the commit before the push, or HEAD^ for a new branch;
  * - anywhere else: the merge base of HEAD and origin's default branch (origin/HEAD or origin/main).
  */
-export function readAtBase(cwd: string, file: string, env: Env = process.env): string | null {
+export function comparisonBase(cwd: string, env: Env = process.env) {
   const top = git(cwd, ['rev-parse', '--show-toplevel'])
   if (top === undefined)
     throw new GateError(`baseline mode needs a Git repository; ${cwd} is not in one.`)
   const base = resolveBase(cwd, env)
   const realTop = realpathSync.native(top)
+  return {
+    readBaseline: (file: string) => readBlob(realTop, base, baselinePath(realTop, cwd, file)),
+    readRoot: (gitPath: string) => readBlob(realTop, base, gitPath),
+  }
+}
+
+function baselinePath(realTop: string, cwd: string, file: string) {
   const rawPath = joinRawPath(realpathSync.native(cwd), file)
   const resolved = resolvePathAllowMissing(rawPath)
   const rel = requireWithinRepo(realTop, resolved, file)
-  const gitPath = rel.split('\\').join('/')
+  return rel.split('\\').join('/')
+}
+
+function readBlob(realTop: string, base: string, gitPath: string): string | null {
   const listed = git(realTop, ['ls-tree', '--full-tree', '--name-only', base, '--', gitPath])
   if (listed === undefined)
     throw new GateError(`cannot list ${gitPath} at the comparison base ${base}.`)

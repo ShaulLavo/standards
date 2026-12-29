@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { validateMinVersion } from '../compatibility.ts'
 import { visit } from 'jsonc-parser/lib/esm/main.js'
-import { isRecord, readRecord } from '../files.ts'
+import { isRecord, parseJsonc } from '../files.ts'
 import { GateError } from '../gate.ts'
 import { PACKAGE_VERSION } from '../package.ts'
 import { parseRelease, RELEASE, type Policy } from './release.ts'
@@ -97,8 +97,13 @@ export function loadStandards(cwd: string, installedVersion = PACKAGE_VERSION): 
  * and a string with a lone surrogate, which no tool's matcher reads the same way.
  */
 export function readStandardsFile(path: string): Record<string, unknown> {
-  const data = readRecord(path)
-  const problem = textProblem(readFileSync(path, 'utf8'))
+  return parseStandardsText(readFileSync(path, 'utf8'), path)
+}
+
+export function parseStandardsText(text: string, path: string): Record<string, unknown> {
+  const data = parseJsonc(text, path)
+  if (!isRecord(data)) throw new GateError(`${path} must contain a JSON object.`)
+  const problem = textProblem(text)
   if (problem !== undefined) throw new GateError(`${path} ${problem}.`)
   return data
 }

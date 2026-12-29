@@ -26,22 +26,19 @@ Keys depend on content or relative file path, not line numbers, so shifting line
 }
 ```
 
-Every entry needs a non-empty `key`, a positive integer `allowance`, and a trimmed, single-line, non-empty `reason`. Except for `staged` in the TypeScript structure baseline, other fields on entries or at the top level belong to the repository and are kept as they are, for local validators to read.
+Every entry needs a non-empty `key`, a positive integer `allowance`, and a trimmed, single-line, non-empty `reason`. Other fields, on entries or at the top level, belong to the repository and are kept as they are, for local validators to read.
 
-## Adding a rule to an existing structure baseline
+## Enabling component files
 
-If `standards structure` already runs, adding an allowance directly to `entries` fails because the comparison base has no record of it. To adopt `component-files` in two pull requests, first run with `structure.componentFiles` enabled locally to inspect the findings.
+Set `structure.componentFiles` to `true` and run `standards structure`. In the same pull request, add one entry per affected file to `.baselines/structure.json`. Use a key such as `component-files src/panel.tsx`, the exact number of declarations to move and a reason for the split.
 
-1. Keep the rule off in the data PR. Leave `entries` alone and add a top-level `staged` array to `.baselines/structure.json`. Each record has the same shape as an entry. Use a key such as `component-files src/panel.tsx`, the number of declarations to move as the allowance and a reason for the split.
-2. After that PR merges, move the staged records into `entries`, remove `staged` and enable `structure.componentFiles`. The first active scan checks each key and count against the reviewed data on the base branch.
-
-Only an inactive rule can have staged records. They grant no allowance in the working tree. The gate validates them, rejects duplicate keys and preserves them during `--shrink`. Once the data PR merges, adding a key or raising an allowance for that rule fails, even before activation. Moving lines keeps the same key. A smaller count requires `--shrink`.
+Only a change from false or missing at the comparison base to true can add these entries. The gate still needs the comparison commit, rejects increases to existing allowances and applies the usual checks to every other rule. Review changes to this setting carefully because disabling it and enabling it again in separate pull requests can reset the list.
 
 ## What fails
 
 - a malformed file or a key listed twice (exit 2);
 - a finding with no entry, or a measure above its allowance;
-- an entry, or an allowance higher than the one, in the baseline at the comparison base. A baseline file that didn't exist at the base allows nothing, so a new baseline lands in its own data PR before the PR that relies on it;
+- a higher allowance or a new entry compared with the base, except for the initial component file entries described above. For other rules, follow the [baseline migration steps](adoption.md#3-migrate-scripts-and-baselines);
 - a stale entry: its finding is gone, or its measure dropped below the allowance.
 
 `--shrink` deletes stale entries and lowers allowances to the measure, keeping every other field and the entry order. It never adds or raises anything, and running it twice gives the same file. There is no command that adds an entry; write it by hand and have it reviewed.

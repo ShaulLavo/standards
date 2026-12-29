@@ -145,7 +145,7 @@ A list can keep the item it renders, such as a row, tab or option. The check loo
 
 Move other top-level functions to a nearby `utils.ts` or `utils/`. Nested functions, props types and small constants can stay. The rule skips tests, stories and fixtures. A feature might have `components/`, `hooks/`, `utils.ts`, `consts.ts`, `types.ts`, `tests/` and an entry file with any name. The check leaves folder layout to the project.
 
-Each finding counts declarations to move in one file. [Stage existing findings](baselines.md#adding-a-rule-to-an-existing-structure-baseline) before enabling the rule. When a PR substantially changes a listed file, split it and run `standards structure --shrink` in the same PR. A one-line fix can stand alone. Keep public exports, behavior and performance intact and check React Compiler diagnostics in React projects.
+Each finding counts declarations to move in one file. [Record existing findings](baselines.md#enabling-component-files) in the pull request that enables the rule. When a PR substantially changes a listed file, split it and run `standards structure --shrink` in the same PR. A one-line fix can stand alone. Keep public exports, behavior and performance intact and check React Compiler diagnostics in React projects.
 
 ## Release commands
 

@@ -439,7 +439,7 @@ function renderChainTs(operands: number): string {
 }
 
 test(
-  'component files opt in, count declarations and shrink against previously staged limits',
+  'component files require exact counts on activation and only shrink afterwards',
   () => {
     const dir = join(scratch, 'component-files')
     const source = 'src/card.tsx'
@@ -448,24 +448,22 @@ test(
     const pair = card + '\nexport const Icon = memo(() => <svg/>)'
     const extra = pair + '\nfunction label() {return "name"}'
     const entry = { key: 'component-files src/card.tsx', allowance: 2, reason: 'Split the card' }
-    const staged = JSON.stringify({ entries: [], staged: [entry] })
-    writeFiles(dir, { [source]: extra, [baseline]: staged })
+    writeFiles(dir, { [source]: extra })
     initGitRepo(dir)
-    expect(runStructure(dir, ['--shrink']).exitCode).toBe(0)
-    expect(JSON.parse(readFileSync(join(dir, baseline), 'utf8')).staged).toEqual([entry])
     writeFiles(dir, {
-      [baseline]: JSON.stringify({ entries: [], staged: [{ ...entry, allowance: 3 }] }),
-    })
-    expect(runStructure(dir).stdout).toContain('above 2 at the comparison base')
-    writeFiles(dir, {
-      [baseline]: staged,
       'standards.json': '{"structure":{"componentFiles":true}}',
+      [baseline]: JSON.stringify({ entries: [{ ...entry, allowance: 3 }] }),
     })
+    const padded = runStructure(dir)
+    expect(padded.exitCode).toBe(1)
+    expect(padded.stdout).toContain('below its allowance of 3')
     expect(structurePreflight(dir)).toContain('default rules, component-files')
     expect(structurePreflight(dir)).not.toContain('long-boolean-chain')
-    expect(runStructure(dir).stderr).toContain('only inactive rules can be staged')
     writeFiles(dir, { [baseline]: JSON.stringify({ entries: [entry] }) })
-    expect(runStructure(dir).exitCode).toBe(0)
+    const activation = runStructure(dir)
+    expect(activation.exitCode).toBe(0)
+    expect(activation.stdout).toContain('1 allowed by .baselines/structure.json')
+    initGitRepo(dir)
 
     const worse = extra + '\nconst useTheme = () => null'
     writeFiles(dir, { [source]: worse })
@@ -488,29 +486,68 @@ test(
 )
 
 test(
-  'staging is data only and cannot add active allowances or relax unrelated rules',
+  'component files activation leaves unrelated rules and repository metadata alone',
   () => {
-    const dir = join(scratch, 'component-stage')
+    const dir = join(scratch, 'component-metadata')
     const baseline = '.baselines/structure.json'
-    const entry = { key: 'component-files src/views.jsx', allowance: 1, reason: 'Split views' }
-    const active = { key: 'long-boolean-chain src/check.ts', allowance: 1, reason: 'Name guards' }
+    const entry = { key: 'component-files src/views.tsx', allowance: 1, reason: 'Split views' }
+    const cycle = { key: 'module-cycle src/a <-> src/b', allowance: 2, reason: 'Merge modules' }
     writeFiles(dir, {
-      'src/views.jsx': 'export const A = () => <a/>; export const B = () => <b/>',
-      'src/check.ts': 'export const check = a && b && c && d && e && f && g && h && i && j && k',
-      [baseline]: JSON.stringify({ entries: [active] }),
+      'standards.json': '{"structure":{"componentFiles":false}}',
+      'src/views.tsx': 'export const A = () => <a/>; export const B = () => <b/>',
+      [baseline]: JSON.stringify({ entries: [], staged: [cycle] }),
     })
     initGitRepo(dir)
-    writeFiles(dir, { [baseline]: JSON.stringify({ entries: [active], staged: [entry] }) })
-    expect(runStructure(dir).exitCode).toBe(0)
-    writeFiles(dir, { [baseline]: JSON.stringify({ entries: [], staged: [active] }) })
-    expect(runStructure(dir).stderr).toContain('only inactive rules can be staged')
-    writeFiles(dir, { [baseline]: JSON.stringify({ entries: [active], staged: [entry, entry] }) })
-    expect(runStructure(dir).stderr).toContain('listed more than once')
+    const metadata = { staged: { label: 'local' }, entries: [] }
+    writeFiles(dir, { [baseline]: JSON.stringify(metadata) })
+    expect(runStructure(dir, ['--shrink']).exitCode).toBe(0)
+    expect(JSON.parse(readFileSync(join(dir, baseline), 'utf8'))).toEqual(metadata)
     writeFiles(dir, {
       'standards.json': '{"structure":{"componentFiles":true}}',
-      [baseline]: JSON.stringify({ entries: [active, entry] }),
+      [baseline]: JSON.stringify({ entries: [entry] }),
     })
-    expect(runStructure(dir).stdout).toContain('not in the baseline at the comparison base')
+    expect(runStructure(dir).exitCode).toBe(0)
+    writeFiles(dir, {
+      'tsconfig.json': TS_CONFIG,
+      'src/a/one.ts': "import { b } from '../b/one.ts'\nexport const a = b + 1\n",
+      'src/b/one.ts': "import { a } from '../a/one.ts'\nexport const b = a + 1\n",
+      [baseline]: JSON.stringify({ entries: [entry, cycle] }),
+    })
+    const result = runStructure(dir)
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout).toContain(
+      cycle.key + ': the entry is not in the baseline at the comparison base',
+    )
+    expect(result.stdout).toContain('1 allowed by .baselines/structure.json')
+  },
+  DOWNLOAD_CAP_MS,
+)
+
+test(
+  'component files activation needs a comparison commit and reads the root config for subdirectories',
+  () => {
+    const dir = join(scratch, 'component-root')
+    const baseline = 'pkg/.baselines/structure.json'
+    const entry = { key: 'component-files src/pair.tsx', allowance: 1, reason: 'Separate views' }
+    writeFiles(dir, {
+      'pkg/src/pair.tsx': 'export const A = () => <a/>; export const B = () => <b/>',
+    })
+    git(dir, ['init', '-q', '-b', 'main'])
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-q', '-m', 'base without configuration'])
+    writeFiles(dir, {
+      'standards.json': '{"structure":{"componentFiles":true}}',
+      [baseline]: JSON.stringify({ entries: [entry] }),
+    })
+    expect(runStructure(dir, ['pkg']).exitCode).toBe(2)
+    git(dir, ['update-ref', 'refs/remotes/origin/main', 'HEAD'])
+    expect(runStructure(dir, ['pkg']).exitCode).toBe(0)
+    rmSync(join(dir, baseline))
+    initGitRepo(dir)
+    writeFiles(dir, { [baseline]: JSON.stringify({ entries: [entry] }) })
+    const late = runStructure(dir, ['pkg'])
+    expect(late.exitCode).toBe(1)
+    expect(late.stdout).toContain('not in the baseline at the comparison base')
   },
   DOWNLOAD_CAP_MS,
 )

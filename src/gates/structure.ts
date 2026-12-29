@@ -6,6 +6,9 @@ import { isRecord, listIgnored } from '../files.ts'
 import {
   excludedFor,
   loadStandards,
+  parseStandards,
+  parseStandardsText,
+  STANDARDS_FILE,
   SECTION,
   section,
   type Standards,
@@ -42,8 +45,14 @@ export async function structure(cwd: string, args: readonly string[]): Promise<n
   const ignored = listIgnored(standards.root, relative(standards.root, dir) || '.')
   const config = structureConfig(standards, ignored)
   const produced = await scanStructure(dir, standards.root, config.text)
-  const inactive = config.componentFiles ? [] : [COMPONENT_RULE]
-  return judgeBaseline(produced, dir, join(dir, STRUCTURE_BASELINE), shrinking, inactive)
+  return judgeBaseline(produced, dir, join(dir, STRUCTURE_BASELINE), shrinking, (base) => {
+    if (!config.componentFiles) return undefined
+    const text = base.readRoot(STANDARDS_FILE)
+    if (text === null) return COMPONENT_RULE
+    const path = `${STANDARDS_FILE} at the comparison base`
+    const previous = parseStandards(path, parseStandardsText(text, path))
+    return structureConfig(previous).componentFiles ? undefined : COMPONENT_RULE
+  })
 }
 
 /** Offline doctor readiness check: reports pinned version and host platform availability only. */
@@ -52,7 +61,7 @@ export function structurePreflight(dir: string): string {
   const tool = platformTool('structure-lint')
   const rules = ['default rules']
   if (config.componentFiles) rules.push(COMPONENT_RULE)
-  if (config.booleanChain) rules.push('configured long-boolean-chain limit')
+  if (config.booleanChain) rules.push('lowered long-boolean-chain limit')
   return `structure-lint ${tool.version} (${tool.platform}), managed mode, ${rules.join(', ')}`
 }
 
