@@ -1,3 +1,4 @@
+use super::Bindings;
 use crate::extract_body::CallableBody;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -12,10 +13,16 @@ pub(super) struct Render {
 }
 
 impl Render {
-    pub fn inspect<'a>(&mut self, body: Option<CallableBody<'a>>, semantic: &Semantic<'a>) {
+    pub fn inspect<'a>(
+        &mut self,
+        body: Option<CallableBody<'a>>,
+        semantic: &Semantic<'a>,
+        bindings: &Bindings,
+    ) {
         let mut visitor = Visitor {
             render: self,
             semantic,
+            bindings,
             item: false,
         };
         if let Some(body) = body {
@@ -27,6 +34,7 @@ impl Render {
 struct Visitor<'s, 'a> {
     render: &'s mut Render,
     semantic: &'s Semantic<'a>,
+    bindings: &'s Bindings,
     item: bool,
 }
 
@@ -70,11 +78,11 @@ impl Visitor<'_, '_> {
         };
         let reference = self.semantic.scoping().get_reference(id.reference_id());
         if let Some(symbol) = reference.symbol_id() {
-            self.render.items.insert(symbol);
+            self.render.items.insert(self.bindings.resolve(symbol));
         }
     }
 
-    fn iterator(&mut self, expr: &Expression<'_>) {
+    fn callback(&mut self, expr: &Expression<'_>, item: bool) {
         let body = match expr.get_inner_expression() {
             Expression::ArrowFunctionExpression(f) => CallableBody::from_arrow(&f.body),
             Expression::FunctionExpression(f) => {
@@ -83,17 +91,29 @@ impl Visitor<'_, '_> {
             }
             _ => return,
         };
-        self.item = true;
+        self.item = item;
         self.body(body);
         self.item = false;
     }
 
-    fn solid_items(&mut self, element: &JSXElement<'_>) {
+    fn solid_children(&mut self, element: &JSXElement<'_>) {
+        let name = match &element.opening_element.name {
+            JSXElementName::IdentifierReference(id) => id.name.as_str(),
+            JSXElementName::MemberExpression(member) => member.property.name.as_str(),
+            _ => return,
+        };
+        // Show and Match can wrap another iteration. Their own child is
+        // ordinary render content and does not qualify as a list item.
+        let item = match name {
+            "For" | "Index" => true,
+            "Show" | "Match" => false,
+            _ => return,
+        };
         for child in &element.children {
             if let JSXChild::ExpressionContainer(container) = child
                 && let Some(expr) = container.expression.as_expression()
             {
-                self.iterator(expr);
+                self.callback(expr, item);
             }
         }
     }
@@ -122,7 +142,7 @@ impl<'a> Visit<'a> for Visitor<'_, '_> {
             _ => None,
         };
         if let Some(expr) = callback.and_then(Argument::as_expression) {
-            self.iterator(expr);
+            self.callback(expr, true);
         }
         walk::walk_call_expression(self, call);
     }
@@ -134,11 +154,8 @@ impl<'a> Visit<'a> for Visitor<'_, '_> {
 
     fn visit_jsx_element(&mut self, element: &JSXElement<'a>) {
         self.render.has_output = true;
-        if !self.item
-            && matches!(&element.opening_element.name,
-            JSXElementName::IdentifierReference(id) if matches!(id.name.as_str(), "For" | "Index"))
-        {
-            self.solid_items(element);
+        if !self.item {
+            self.solid_children(element);
         }
         walk::walk_jsx_element(self, element);
     }

@@ -11,7 +11,9 @@ use structure_lint_core::report::{
     OutputFormat, build_graph_report, format_incomplete_diagnostics, render_graph_json,
     render_json, render_text,
 };
-use structure_lint_core::rules::{Language, find_rule, format_rule_explanation, format_rule_list};
+use structure_lint_core::rules::{
+    COMPONENT_FILES, Language, find_rule, format_rule_explanation, format_rule_list,
+};
 use structure_lint_core::{TOOL_NAME, TOOL_VERSION};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -144,13 +146,12 @@ fn run(cli: Cli) -> Result<i32, String> {
     }
 
     let mut config = load_config(&cli, &root)?;
-    // Collection must see explicit selections too, including opt-in rules.
-    for id in &cli.rule {
-        if !config.is_rule_enabled(id) {
-            config
-                .rules
-                .insert(id.clone(), RuleSetting::Options(Default::default()));
-        }
+    // Opt in before collection. Other rules keep their configured extraction policy.
+    if cli.rule.iter().any(|id| id == COMPONENT_FILES) {
+        config.rules.insert(
+            COMPONENT_FILES.to_owned(),
+            RuleSetting::Options(Default::default()),
+        );
     }
     if let Some(target) = cli.rust_target {
         if target.trim().is_empty() {

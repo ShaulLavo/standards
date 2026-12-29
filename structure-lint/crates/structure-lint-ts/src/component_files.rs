@@ -1,5 +1,8 @@
 //! File-local checks on declarations, independent of the prop and state analyses.
+mod bindings;
 mod render;
+
+use bindings::Bindings;
 
 use crate::extract::{LineIndex, is_hook_name, starts_uppercase};
 use crate::extract_body::CallableBody;
@@ -9,6 +12,7 @@ use oxc_semantic::{Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
 use render::Render;
 use rustc_hash::FxHashSet;
+use std::cmp::Reverse;
 use structure_lint_core::model::{Finding, plural, scoped_key};
 use structure_lint_core::rules::{COMPONENT_FILES, Language};
 
@@ -28,7 +32,7 @@ struct Site<'a> {
     line: u32,
     kind: Kind,
     tiny: bool,
-    render: Render,
+    items: FxHashSet<SymbolId>,
 }
 
 impl Site<'_> {
@@ -57,35 +61,63 @@ pub(super) fn check<'a>(
         return None;
     }
     let mut file = File {
-        exported: exported_names(facts),
+        bindings: Bindings::default(),
         facts,
         lines,
         semantic,
-        sites: Vec::new(),
+        declarations: Vec::new(),
     };
     for statement in &program.body {
         file.statement(statement);
     }
-    finding(path, &file.sites)
+    file.bindings.finish(facts, semantic);
+    let sites = file
+        .declarations
+        .iter()
+        .map(|decl| file.site(decl))
+        .collect::<Vec<_>>();
+    finding(path, &sites)
 }
 
 // Product discovery already excludes test directories and *.test.*, *.stories.*, *.fixture.*.
 fn is_example(stem: &str) -> bool {
     stem.split('/')
-        .any(|part| matches!(part, "stories" | "__stories__" | "fixture"))
+        .any(|part| matches!(part, "stories" | "__stories__" | "fixture" | "fixtures"))
         || stem.ends_with(".story")
         || stem.ends_with("-fixture")
         || stem.ends_with("-fixtures")
 }
 
 fn finding(path: &str, sites: &[Site<'_>]) -> Option<Finding> {
-    // Prefer a list over its item, and a full component over a private helper,
-    // regardless of declaration order. A hook can own a file only when it has no components.
+    // Count only other local components that would otherwise have to move.
+    // Break ties by name so reordering declarations cannot change the choice.
+    let required: FxHashSet<_> = sites
+        .iter()
+        .filter(|site| site.kind == Kind::Component && !site.tiny)
+        .filter_map(|site| site.symbol)
+        .collect();
     let primary = sites
         .iter()
         .filter(|site| site.kind == Kind::Component)
-        .min_by_key(|site| (site.tiny, site.render.items.is_empty()))
-        .or_else(|| sites.iter().find(|site| site.kind == Kind::Hook))?;
+        .min_by_key(|site| {
+            let items = site
+                .items
+                .intersection(&required)
+                .filter(|id| Some(**id) != site.symbol)
+                .count();
+            (
+                Reverse(items + usize::from(!site.tiny)),
+                site.tiny,
+                site.name != DEFAULT,
+                site.name,
+            )
+        })
+        .or_else(|| {
+            sites
+                .iter()
+                .filter(|site| site.kind == Kind::Hook)
+                .min_by_key(|site| site.name)
+        })?;
     let moved: Vec<_> = sites
         .iter()
         .filter(|site| {
@@ -95,10 +127,7 @@ fn finding(path: &str, sites: &[Site<'_>]) -> Option<Finding> {
             if site.kind != Kind::Component {
                 return true;
             }
-            !site.tiny
-                && !site
-                    .symbol
-                    .is_some_and(|id| primary.render.items.contains(&id))
+            !site.tiny && !site.symbol.is_some_and(|id| primary.items.contains(&id))
         })
         .collect();
     let first = moved.first()?;
@@ -120,10 +149,10 @@ fn finding(path: &str, sites: &[Site<'_>]) -> Option<Finding> {
 
 struct File<'s, 'a> {
     facts: &'s FileFacts,
-    exported: FxHashSet<&'s str>,
+    bindings: Bindings,
     lines: &'s LineIndex,
     semantic: &'s Semantic<'a>,
-    sites: Vec<Site<'a>>,
+    declarations: Vec<Definition<'a>>,
 }
 
 impl<'a> File<'_, 'a> {
@@ -142,7 +171,9 @@ impl<'a> File<'_, 'a> {
     fn declaration(&mut self, decl: &'a Declaration<'a>) {
         match decl {
             Declaration::FunctionDeclaration(f) => self.function(f),
-            Declaration::ClassDeclaration(class) => self.class(class),
+            Declaration::ClassDeclaration(class) => {
+                self.class(class.id.as_ref(), class, class.span)
+            }
             Declaration::VariableDeclaration(vars) => self.variables(vars),
             _ => {}
         }
@@ -160,7 +191,9 @@ impl<'a> File<'_, 'a> {
     fn default_export(&mut self, decl: &'a ExportDefaultDeclarationKind<'a>) {
         match decl {
             ExportDefaultDeclarationKind::FunctionDeclaration(f) => self.function(f),
-            ExportDefaultDeclarationKind::ClassDeclaration(class) => self.class(class),
+            ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                self.class(class.id.as_ref(), class, class.span)
+            }
             _ => self.default_expression(decl),
         }
     }
@@ -182,7 +215,7 @@ impl<'a> File<'_, 'a> {
         }
     }
 
-    fn class(&mut self, class: &'a Class<'a>) {
+    fn class(&mut self, id: Option<&'a BindingIdentifier<'a>>, class: &'a Class<'a>, span: Span) {
         let Some(base) = &class.heritage else {
             return;
         };
@@ -192,7 +225,8 @@ impl<'a> File<'_, 'a> {
             _ => return,
         };
         if matches!(name, "Component" | "PureComponent") {
-            self.record(class.id.as_ref(), class.span, None, true);
+            let body = class.body.body.iter().find_map(render_method);
+            self.record(id, span, body, true);
         }
     }
 
@@ -221,13 +255,13 @@ impl<'a> File<'_, 'a> {
                 Some(CallableBody::from_arrow(&arrow.body))
             }
             Expression::FunctionExpression(f) => f.body.as_deref().map(CallableBody::Block),
-            // A wrapper around a local declaration exports the same component.
-            Expression::Identifier(name)
-                if wrapped
-                    && (lazy || !self.facts.local_decls.contains_key(name.name.as_str())) =>
+            Expression::ClassExpression(class) => return self.class(id, class, span),
+            Expression::Identifier(target)
+                if !lazy && self.facts.local_decls.contains_key(target.name.as_str()) =>
             {
-                None
+                return self.bindings.link(id, target, self.semantic, wrapped);
             }
+            Expression::Identifier(_) if wrapped => None,
             _ => return,
         };
         self.record(id, span, body, wrapped);
@@ -240,15 +274,33 @@ impl<'a> File<'_, 'a> {
         body: Option<CallableBody<'a>>,
         wrapped: bool,
     ) {
-        let name = id.map_or(DEFAULT, |id| id.name.as_str());
+        self.declarations.push(Definition {
+            name: id.map_or(DEFAULT, |id| id.name.as_str()),
+            symbol: id.and_then(|id| id.symbol_id.get()),
+            span,
+            body,
+            wrapped,
+        });
+    }
+
+    fn site(&self, decl: &Definition<'a>) -> Site<'a> {
+        let Definition {
+            name,
+            symbol,
+            span,
+            body,
+            wrapped,
+        } = *decl;
+        let implementation = symbol.is_some_and(|id| self.bindings.is_implementation(id));
+        let candidate =
+            self.facts.is_jsx && (implementation || symbol.is_none() || starts_uppercase(name));
         let mut render = Render::default();
-        let candidate = self.facts.is_jsx && (id.is_none() || starts_uppercase(name));
         if candidate {
-            render.inspect(body, self.semantic);
+            render.inspect(body, self.semantic, &self.bindings);
         }
         let kind = if is_hook_name(name) {
             Kind::Hook
-        } else if candidate && (wrapped || render.has_output) {
+        } else if candidate && (implementation || wrapped || render.has_output) {
             Kind::Component
         } else {
             Kind::Utility
@@ -256,35 +308,32 @@ impl<'a> File<'_, 'a> {
         let line = self.lines.line_of(span.start);
         let tiny = kind == Kind::Component
             && self.lines.line_of(span.end - 1) - line < TINY_LINES
-            && id.is_some()
-            && !self.exported.contains(name);
-        self.sites.push(Site {
+            && symbol.is_some_and(|id| !self.bindings.is_exported(id));
+        Site {
             name,
-            symbol: id.and_then(|id| id.symbol_id.get()),
+            symbol,
             line,
             kind,
             tiny,
-            render,
-        });
+            items: render.items,
+        }
     }
 }
 
-// Resolve exports after the whole module is known, including export lists before
-// declarations and bindings such as const Card = memo(Inner); export { Card }.
-fn exported_names(facts: &FileFacts) -> FxHashSet<&str> {
-    let mut names = FxHashSet::default();
-    let named = facts
-        .local_exports
-        .iter()
-        .filter(|(alias, _)| !facts.type_only_local_exports.contains(*alias))
-        .map(|(_, local)| local.as_str());
-    for mut name in named.chain(facts.default_export_local.as_deref()) {
-        while names.insert(name) {
-            let Some(inner) = facts.component_wrappers.get(name) else {
-                break;
-            };
-            name = inner;
-        }
+struct Definition<'a> {
+    name: &'a str,
+    symbol: Option<SymbolId>,
+    span: Span,
+    body: Option<CallableBody<'a>>,
+    wrapped: bool,
+}
+
+fn render_method<'a>(element: &'a ClassElement<'a>) -> Option<CallableBody<'a>> {
+    let ClassElement::MethodDefinition(method) = element else {
+        return None;
+    };
+    if method.r#static || !method.key.is_specific_static_name("render") {
+        return None;
     }
-    names
+    method.value.body.as_deref().map(CallableBody::Block)
 }

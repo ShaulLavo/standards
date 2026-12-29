@@ -6,7 +6,7 @@ use tempfile::tempdir;
 const ENABLE: &str = "[rules]\ncomponent-files = true\n";
 const PAIR: &str = "export const First = () => <a/>; export const Second = () => <b/>;";
 
-fn scan(files: &[(&str, &str)], options: &[&str]) -> Vec<Value> {
+fn scan_all(files: &[(&str, &str)], options: &[&str]) -> Vec<Value> {
     let dir = tempdir().unwrap();
     for (path, text) in files {
         let file = dir.path().join(path);
@@ -28,10 +28,13 @@ fn scan(files: &[(&str, &str)], options: &[&str]) -> Vec<Value> {
     assert_eq!(report["complete"], true);
     let findings = report["findings"].as_array().unwrap();
     assert_eq!(result.status.success(), findings.is_empty());
-    findings
-        .iter()
+    findings.clone()
+}
+
+fn scan(files: &[(&str, &str)], options: &[&str]) -> Vec<Value> {
+    scan_all(files, options)
+        .into_iter()
         .filter(|finding| finding["rule"] == "component-files")
-        .cloned()
         .collect()
 }
 
@@ -90,6 +93,7 @@ fn only_private_components_up_to_fifteen_lines_can_stay() {
         "export { Helper as Badge }",
         "export default Helper",
         "export default memo(Helper)",
+        "export const Alias = Helper",
     ] {
         assert_eq!(
             check(&[("view.jsx", &format!("{export}\n{tiny}"))])[0]["measure"],
@@ -159,6 +163,7 @@ fn examples_and_tests_are_out_of_scope() {
         ("src/demo-fixture.tsx", PAIR),
         ("src/test.fixture.tsx", PAIR),
         ("fixtures/view.jsx", PAIR),
+        ("src/fixtures.tsx", PAIR),
     ]);
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0]["key"], "src/view.tsx");
@@ -179,4 +184,100 @@ fn default_components_classes_and_named_loaders_own_their_files() {
         assert_eq!(findings[0]["measure"], 1);
         assert!(findings[0]["notes"].to_string().contains("load"));
     }
+}
+
+#[test]
+fn forward_ref_and_its_local_render_function_are_one_component() {
+    let src = r#"
+        const render = (p, ref) => <input ref={ref}/>
+        export const Input = forwardRef(render)
+        const normalize = s => s.trim()
+    "#;
+    let findings = check(&[("input.tsx", src)]);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["measure"], 1);
+    assert!(findings[0]["notes"].to_string().contains("normalize"));
+}
+
+#[test]
+fn wrapper_exports_and_list_items_share_the_implementation_binding() {
+    let row = "function Item(){return <li/>} export const Row = memo(Item)";
+    let list = "export const List = () => items.map(x => <Row key={x}/>)";
+    let pair = format!("{row}\n{list}");
+    let chain = "const render = (p,ref) => <li/>; const Base = forwardRef(render); export const Row = memo(Base)";
+    assert!(
+        check(&[
+            ("items.tsx", &pair),
+            ("wrapped.tsx", &format!("{list}\n{chain}"))
+        ])
+        .is_empty()
+    );
+    let unrelated = format!("{row}\nexport const Other = () => <div/>");
+    assert_eq!(check(&[("extra.tsx", &unrelated)])[0]["measure"], 1);
+}
+
+#[test]
+fn local_list_item_beats_imported_item_in_either_order() {
+    let row = "export const Row = ({ cells }) => cells.map(c => <Cell value={c}/>)";
+    let table = "export const Table = ({ rows }) => rows.map(cells => <Row cells={cells}/>)";
+    for (first, second) in [(row, table), (table, row)] {
+        let src = format!("import {{ Cell }} from 'ui'\n{first}\n{second}");
+        assert!(check(&[("table.tsx", &src)]).is_empty());
+    }
+}
+
+#[test]
+fn class_render_and_solid_control_flow_keep_the_direct_item() {
+    let row = "export const Row = () => <li/>";
+    let files = [
+        (
+            "class.tsx",
+            "export class List extends React.Component { render(){ return this.props.items.map(x => <Row key={x}/>) } }",
+        ),
+        (
+            "show.tsx",
+            "export const List = p => <Show when={p.items}>{xs => <For each={xs()}>{x => <Row/>}</For>}</Show>",
+        ),
+        (
+            "namespace.tsx",
+            "import * as Solid from 'solid-js'; export const List = p => <Solid.For each={p.items}>{x => <Row/>}</Solid.For>",
+        ),
+    ];
+    let sources = files.map(|(path, list)| (path, format!("{row}\n{list}")));
+    let findings = check(
+        &sources
+            .each_ref()
+            .map(|(path, source)| (*path, source.as_str())),
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+    let nested = format!(
+        "{row}\nexport const List = p => <Show when={{p.items}}>{{xs => <For each={{xs()}}>{{x => <Cell><Row/></Cell>}}</For>}}</Show>"
+    );
+    assert_eq!(check(&[("nested.tsx", &nested)])[0]["measure"], 1);
+}
+
+#[test]
+fn class_expression_counts_under_its_variable_name() {
+    let src = "export const A = () => <a/>; export const B = class extends React.Component { render(){return <b/>} }";
+    let findings = check(&[("pair.tsx", src)]);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["measure"], 1);
+    assert!(findings[0]["notes"].to_string().contains("`B`"));
+}
+
+#[test]
+fn explicit_rule_keeps_existing_boolean_chain_disable_behavior() {
+    let files = [
+        (
+            "match.ts",
+            "export const matches = a && b && c && d && e && f && g && h && i && j && k",
+        ),
+        (
+            "structure-lint.toml",
+            "[rules]\nlong-boolean-chain = false\n",
+        ),
+    ];
+    let options = ["--rule", "long-boolean-chain"];
+    assert_eq!(scan_all(&files[..1], &options).len(), 1);
+    assert!(scan_all(&files, &options).is_empty());
 }
