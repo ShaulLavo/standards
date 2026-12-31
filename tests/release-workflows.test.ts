@@ -12,7 +12,7 @@ afterEach(cleanup)
 const root = join(import.meta.dir, '..')
 const policy = loadStandards(root).release!
 const read = (path: string) => readFileSync(join(root, path), 'utf8')
-const pin = 'c4dfc8a1a8b8c6d2d948e37af93877ed60629fd8'
+const pin = '25a7abb24777e8c3676a90b47dd809b7b5ce8dd2'
 const check = parse(read('.github/workflows/check.yml'))
 const ci = parse(read(policy.ci.workflow))
 const release = parse(read('.github/workflows/release.yml'))

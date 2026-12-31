@@ -90,7 +90,7 @@ jobs:
 
       # A local reusable workflow resolves $/ against the candidate commit. Pin setup before proof.
       - if: inputs.fast-release
-        uses: ShaulLavo/standards/actions/setup@c4dfc8a1a8b8c6d2d948e37af93877ed60629fd8 # v0.2.20
+        uses: ShaulLavo/standards/actions/setup@25a7abb24777e8c3676a90b47dd809b7b5ce8dd2 # v0.2.25
         with:
           toolchains: ${{ inputs.toolchains }}
 

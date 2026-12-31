@@ -191,7 +191,7 @@ beforeAll(() => {
 
 afterAll(() => {
   rmSync(scratch, { recursive: true, force: true })
-})
+}, INSTALL_CAP_MS)
 
 test('publint passes on the packed tarball', () => {
   expectRun(
